@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use jadawel_core::losses::LossKind;
 use jadawel_core::recovery as copy;
 use jadawel_core::SourceFormat;
-use maktab_kit::recovery::{self, About, Failure, Found, Kind, Made, Recovery, State};
+use maktab_kit::recovery::{self, About, Failure, Found, Kind, Made, Recovered, Recovery, State};
 
 use super::*;
 use crate::{loss_text, RecoveredAnswer};
@@ -24,6 +24,8 @@ const ROUND: Duration = Duration::from_secs(2);
 /// The workbook is cloned on the window's thread, so a copy waits for a pause in the work,
 /// but not for more than this many rounds.
 const ROUNDS_WITHOUT_PAUSE: u32 = 10;
+/// For the last copy, when the window ended by itself.
+const AT_THE_END: Duration = Duration::from_secs(10);
 
 thread_local! {
     static FOLDER: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
@@ -34,6 +36,14 @@ thread_local! {
 /// gets no copies.
 pub fn keep_unsaved_work_in(folder: Option<PathBuf>) {
     FOLDER.set(Some(folder));
+}
+
+/// The window is gone. If it was closed, its work is saved or discarded. If it ended by
+/// itself, as when a desktop on Linux takes the display away, the work gets its last copy.
+pub fn keep_last_copy(win: &Window) {
+    if !win.invoke_keep_now(AT_THE_END.as_millis() as i64) {
+        tracing::warn!("the window ended without a copy of the last changes");
+    }
 }
 
 /// Something to tell once nothing else is said or asked.
@@ -59,6 +69,10 @@ pub(super) struct Copies {
     stamp: Option<String>,
     /// What the file has, and the copy that was restored has not.
     missing: Vec<LossKind>,
+    /// Restored work that was not saved yet. Its file may have lost the download mark.
+    restored: bool,
+    /// The window was closed, and its changes are saved or discarded.
+    closed: bool,
 }
 
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
@@ -69,7 +83,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         match (weak.upgrade(), model.try_borrow_mut()) {
             (Some(w), Ok(mut e)) => {
                 let left = Duration::from_millis(left.try_into().unwrap_or_default());
-                e.copy_now(&w, left)
+                e.keep_now(&w, left)
             }
             _ => false,
         }
@@ -139,7 +153,7 @@ impl Editor {
 
     /// Something would be lost if the window went away now.
     fn has_unsaved_work(&self, w: &Window) -> bool {
-        self.session.is_dirty() || w.get_draft() != w.get_original()
+        self.session.is_dirty() || w.get_draft() != w.get_original() || self.chart_state() != 0
     }
 
     /// The cell that is being typed in.
@@ -150,11 +164,12 @@ impl Editor {
 
     fn work_state(&self, w: &Window) -> State {
         let draft = w.get_draft();
+        let chart = self.chart_state();
         let typed = if draft == w.get_original() {
-            0
+            chart
         } else {
             let mut hasher = DefaultHasher::new();
-            (draft.as_str(), self.typed_cell()).hash(&mut hasher);
+            (draft.as_str(), self.typed_cell(), chart).hash(&mut hasher);
             hasher.finish().max(1)
         };
         (self.session.revision(), typed)
@@ -193,7 +208,10 @@ impl Editor {
         let accepted = self.accepted.clone();
         let mut lost = self.copies.missing.clone();
         let kind = self.source.as_deref().and_then(ExcelKind::of);
+        // A chart that is being moved, or a text in its pane.
+        let charts = self.waiting_in_charts();
         move || {
+            let book = charts.put_in(book);
             let copy = copy::write(book, kind.unwrap_or_default(), &accepted)
                 .map_err(|error| error.to_string())?;
             lost.extend(copy.lost);
@@ -232,9 +250,14 @@ impl Editor {
         let Some(mut recovery) = self.copies.recovery.take() else {
             return;
         };
-        if let Some(failure) = recovery.failed().filter(|_| !self.copies.warned) {
-            self.copies.warned = true;
-            self.copies.notices.push_back(Notice::NoCopy(failure));
+        match recovery.failed() {
+            // One that fails after this is told again.
+            None => self.copies.warned = false,
+            Some(failure) if !self.copies.warned => {
+                self.copies.warned = true;
+                self.copies.notices.push_back(Notice::NoCopy(failure));
+            }
+            Some(_) => {}
         }
         if recovery.is_due(state) {
             let put_off = match self.copies.seen {
@@ -254,8 +277,17 @@ impl Editor {
 
     /// The session ends. Whether nothing is missing in the copy when this returns, after no
     /// longer than `left`.
+    fn keep_now(&mut self, w: &Window, left: Duration) -> bool {
+        if self.copies.closed || self.work_may_go(w) {
+            return true;
+        }
+        let start = Instant::now();
+        let is_stored = self.commit_last_chart(w);
+        self.copy_now(w, left.saturating_sub(start.elapsed())) && is_stored
+    }
+
     fn copy_now(&mut self, w: &Window, left: Duration) -> bool {
-        if self.work_may_go(w) || !self.has_unsaved_work(w) {
+        if !self.has_unsaved_work(w) {
             return true;
         }
         let Some(mut recovery) = self.copies.recovery.take() else {
@@ -290,6 +322,7 @@ impl Editor {
 
     /// The window is closed, and its changes are saved or discarded.
     pub(super) fn close_copies(&mut self) {
+        self.copies.closed = true;
         self.copies.timer.stop();
         self.drop_copy();
     }
@@ -298,6 +331,20 @@ impl Editor {
     pub(super) fn is_in_file(&mut self, stamp: String) {
         self.copies.stamp = Some(stamp);
         self.copies.missing.clear();
+        self.copies.restored = false;
+    }
+
+    /// Restored work goes to its own file, at `path`, with these bytes. Call what this gives
+    /// after the save, whatever became of it: the file may have lost the download mark since,
+    /// and gets it back if it has these bytes. Later saves leave the file as the user has it.
+    pub(super) fn mark_giver(&self, path: &Path, bytes: &[u8]) -> impl FnOnce() {
+        let is_restored = self.copies.restored;
+        let work = is_restored.then(|| (self.mark.clone(), path.to_owned(), bytes.to_vec()));
+        move || {
+            if let Some((mark, path, bytes)) = work {
+                mark.give_back(&path, &bytes, &Ok(()));
+            }
+        }
     }
 
     /// What the file has and the copy that was restored had not.
@@ -320,7 +367,7 @@ impl Editor {
         };
         let arabic = w.get_ui_rtl();
         w.set_offer_name(found.name("").into());
-        w.set_offer_when(recovery::ago(found.when, arabic).into());
+        w.set_offer_when(when_and_where(found, arabic).into());
         let lost = found.lost.iter().flatten();
         let lost: Vec<_> = lost.map(|name| copy::loss_named(name)).collect();
         let note = loss_text::for_recovered(&lost, arabic).unwrap_or_default();
@@ -384,6 +431,7 @@ impl Editor {
         let lost = found.lost.iter().flatten();
         self.copies.missing = lost.map(|name| copy::loss_named(name)).collect();
         self.mark = Mark::recovered(&more.mark, path.as_deref());
+        self.copies.restored = true;
         self.copies.stamp = stamp;
         self.copies.seen = None;
         self.copies.recovery = Some(found.adopt());
@@ -434,6 +482,8 @@ impl Editor {
         // These go by the revision too, and every workbook starts with the same one.
         self.entries = entry_rules::State::default();
         self.told_picture = None;
+        // So do a selected chart, its pane, and one that was copied.
+        self.charts = charts::State::default();
         self.normalize_selection();
     }
 
@@ -481,6 +531,30 @@ impl Editor {
             .into(),
         );
     }
+}
+
+/// The age of a copy, and the folder of its file: files in two folders can have the same
+/// name.
+fn when_and_where(found: &Recovered, arabic: bool) -> String {
+    let ago = recovery::ago(found.when, arabic);
+    let path = found.about.path.as_deref();
+    let folder = path.and_then(Path::parent).map(Path::to_string_lossy);
+    // What could turn the text around it is left out.
+    let turns = |c: char| {
+        let marks = ['\u{61c}', '\u{200e}', '\u{200f}'];
+        let ranges = ['\u{202a}'..='\u{202e}', '\u{2066}'..='\u{2069}'];
+        c.is_control() || marks.contains(&c) || ranges.iter().any(|range| range.contains(&c))
+    };
+    let folder: String = folder
+        .iter()
+        .flat_map(|f| f.chars())
+        .filter(|c| !turns(*c))
+        .collect();
+    if folder.is_empty() {
+        return ago;
+    }
+    let word = if arabic { "المجلد" } else { "Folder" };
+    format!("{ago} · {word}: \u{2068}{folder}\u{2069}")
 }
 
 /// A session on a copy, as the window sets up every other one.

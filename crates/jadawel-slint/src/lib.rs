@@ -25,8 +25,8 @@ use maktab_kit::store;
 pub mod update;
 pub use editor::{
     bind_editor, bind_editor_with_clipboard, bind_editor_with_desktop,
-    bind_editor_with_update_backend, bind_opened, keep_unsaved_work_in, open_editor_file,
-    OpenedFile,
+    bind_editor_with_update_backend, bind_opened, keep_last_copy, keep_unsaved_work_in,
+    open_editor_file, OpenedFile,
 };
 
 #[cfg(not(target_os = "macos"))]

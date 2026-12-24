@@ -351,7 +351,9 @@ fn main() {
     );
     // The window outlives the terminal the app was started from.
     console::detach();
-    if let Err(e) = window.run() {
+    let run = window.run();
+    jadawel_slint::keep_last_copy(&window);
+    if let Err(e) = run {
         fail_window(&format!("The window closed with an error: {e}"));
     }
 }

@@ -23,7 +23,7 @@ mod table;
 mod unsaved_copy;
 
 use areas::Go;
-pub use unsaved_copy::keep_unsaved_work_in;
+pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1392,10 +1392,12 @@ impl Editor {
             EditSession::open(data, Some("book.xlsx"), &Default::default())
                 .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
         };
-        match self
+        let give_mark = self.mark_giver(path, &bytes);
+        let done = self
             .document
-            .save(path, bytes, &warning, rtl, confirmed, reads_back)
-        {
+            .save(path, bytes, &warning, rtl, confirmed, reads_back);
+        give_mark();
+        match done {
             Ok(()) => {
                 self.accept_losses();
                 self.is_in_file(stamp);

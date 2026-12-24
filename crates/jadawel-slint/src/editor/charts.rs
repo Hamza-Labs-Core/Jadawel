@@ -10,6 +10,7 @@ use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
 use jadawel_core::layout::Rect;
 use jadawel_core::model::ChartKind;
 use jadawel_core::rules::typed_number;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) const NO_CHARTS: &str = "There are no charts on this sheet.";
 const NUMBER_MESSAGE: &str = "Type a number such as 1500.5, or leave the field empty.";
@@ -92,6 +93,36 @@ pub(super) struct State {
     row: usize,
     /// The form for a new series, while it is open: its name and its values.
     new: Option<(String, String)>,
+}
+
+/// What is done to a chart and not in the workbook yet, for a copy of the work.
+pub(super) struct Waiting {
+    sheet: usize,
+    place: Option<(usize, [f64; 4])>,
+    change: Option<(usize, ChartChange)>,
+}
+
+impl Waiting {
+    /// The workbook as it would be with this. What does not fit is left out.
+    pub(super) fn put_in(self, book: jadawel_core::Workbook) -> jadawel_core::Workbook {
+        if self.place.is_none() && self.change.is_none() {
+            return book;
+        }
+        let mut session = EditSession::from_workbook(book);
+        let sheet = self.sheet;
+        let placed = self
+            .place
+            .map(|(chart, place)| session.place_chart(sheet, chart, place));
+        let changed = self
+            .change
+            .map(|(chart, change)| session.change_chart(sheet, chart, &change));
+        for done in [placed, changed].into_iter().flatten() {
+            if let Err(error) = done {
+                tracing::info!(%error, "a chart in the copy is as it was before");
+            }
+        }
+        session.workbook().clone()
+    }
 }
 
 pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
@@ -452,6 +483,54 @@ impl Editor {
         }
         self.sync_charts(w);
         is_done
+    }
+
+    /// The same when the session ends. A text that does not fit stays, so that the window
+    /// says why when it is asked to close.
+    pub(super) fn commit_last_chart(&mut self, w: &Window) -> bool {
+        let typed = self.charts.typed.clone();
+        let is_done = self.commit_chart_pane(w);
+        if !is_done {
+            self.charts.typed = typed;
+        }
+        is_done
+    }
+
+    /// What would be put in the workbook next, if it fits. Nothing changes here.
+    pub(super) fn waiting_in_charts(&self) -> Waiting {
+        let moving = self.charts.moving;
+        let moving = moving.filter(|m| m.has_moved && m.now != m.was);
+        let typed = self.charts.typed.as_ref().zip(self.charts.shown);
+        let change = typed.and_then(|((field, index, text), chart)| {
+            let change = self.typed_change(chart, field, *index as usize, text);
+            Some((chart, change.ok()??))
+        });
+        Waiting {
+            sheet: self.sheet,
+            place: moving.map(|m| (m.chart, m.now)),
+            change,
+        }
+    }
+
+    /// A number for what waits, or 0 if nothing does.
+    pub(super) fn chart_state(&self) -> u64 {
+        // Most looks end here.
+        if self.charts.typed.is_none() && self.charts.moving.is_none() {
+            return 0;
+        }
+        let waiting = self.waiting_in_charts();
+        if waiting.place.is_none() && waiting.change.is_none() {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        waiting.sheet.hash(&mut hasher);
+        let place = waiting.place;
+        let place = place.map(|(chart, place)| (chart, place.map(f64::to_bits)));
+        place.hash(&mut hasher);
+        self.charts.shown.hash(&mut hasher);
+        let typed = self.charts.typed.as_ref();
+        typed.filter(|_| waiting.change.is_some()).hash(&mut hasher);
+        hasher.finish().max(1)
     }
 
     fn store_charts(&mut self) -> Result<()> {

@@ -83,12 +83,7 @@ impl Mark {
     /// The first save of restored work over its own file. That one may have lost
     /// the mark, or be another one by now. The mark of the document comes back,
     /// and nothing is taken away. Later saves leave the file as the user has it.
-    pub(crate) fn give_back(
-        &self,
-        file: &Path,
-        bytes: &[u8],
-        done: &Result<(), store::Refused>,
-    ) {
+    pub(crate) fn give_back(&self, file: &Path, bytes: &[u8], done: &Result<(), store::Refused>) {
         if self.text.is_some() {
             self.settle_replaced(file, bytes, done);
         }

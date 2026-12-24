@@ -8,7 +8,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::accepted::AcceptedLosses;
-use crate::error::Result;
+use crate::error::{JadawelError, Result};
 use crate::excel_kind::ExcelKind;
 use crate::losses::{losses_on_save_as, LossKind};
 use crate::model::Workbook;
@@ -24,32 +24,54 @@ pub struct WorkCopy {
     pub lost: Vec<LossKind>,
 }
 
-/// Write a copy of `wb`. `accepted` is what the user agreed to lose at the last save.
+/// A mistake in the writer is no reason to lose the work either.
+fn tried<T>(what: impl FnOnce() -> Result<T>) -> Result<T> {
+    let failed = || JadawelError::MalformedContent("it failed".into());
+    catch_unwind(AssertUnwindSafe(what)).unwrap_or_else(|_| Err(failed()))
+}
+
+/// Read a copy again, and see that it is all of `wb`. What nobody can read is no copy.
+fn check(bytes: &[u8], wb: &Workbook) -> Result<()> {
+    let again = open(bytes, "")?;
+    let is_cut = |wb: &Workbook| wb.sheets.iter().any(|sheet| sheet.truncated);
+    if again.sheets.len() != wb.sheets.len() || (is_cut(&again) && !is_cut(wb)) {
+        let less = "a part is missing when it is read again";
+        return Err(JadawelError::MalformedContent(less.into()));
+    }
+    Ok(())
+}
+
+/// Write a copy of `wb`. `accepted` is what the user agreed to lose at the last save. It
+/// is read again here, so do not call this on the thread of a window.
 pub fn write(mut wb: Workbook, kind: ExcelKind, accepted: &AcceptedLosses) -> Result<WorkCopy> {
-    let lost = |wb: &Workbook| {
-        let losses = losses_on_save_as(wb, kind);
-        losses.iter().map(|loss| loss.kind).collect()
+    let lost = |wb: &Workbook| -> Vec<LossKind> {
+        let losses = tried(|| Ok(losses_on_save_as(wb, kind)));
+        // What cannot be told may be missing.
+        losses.map_or(vec![LossKind::Other], |losses| {
+            losses.iter().map(|loss| loss.kind).collect()
+        })
     };
-    // A mistake in the writer is no reason to lose the work either.
-    let saved = catch_unwind(AssertUnwindSafe(|| {
+    let whole = tried(|| {
         let bytes = write_excel(&wb, kind)?;
-        let lost = match accepted.cover(&wb, kind) {
-            true => Vec::new(),
-            false => lost(&wb),
-        };
-        Result::Ok(WorkCopy { bytes, lost })
-    }));
-    match saved {
-        Ok(Ok(copy)) => return Ok(copy),
-        Ok(Err(error)) => tracing::info!(%error, "the copy of unsaved work is a plain one"),
-        Err(_) => tracing::warn!("the writer failed; the copy of unsaved work is a plain one"),
+        check(&bytes, &wb)?;
+        Ok(bytes)
+    });
+    match whole {
+        Ok(bytes) => {
+            let is_known = tried(|| Ok(accepted.cover(&wb, kind))).unwrap_or(false);
+            let lost = if is_known { Vec::new() } else { lost(&wb) };
+            return Ok(WorkCopy { bytes, lost });
+        }
+        Err(error) => tracing::info!(%error, "the copy of unsaved work is a plain one"),
     }
     wb.source = None;
-    let bytes = rebuild(&wb, kind, Budget::COPY)?;
-    Ok(WorkCopy {
-        bytes,
-        lost: lost(&wb),
-    })
+    let bytes = tried(|| {
+        let bytes = rebuild(&wb, kind, Budget::COPY)?;
+        check(&bytes, &wb)?;
+        Ok(bytes)
+    })?;
+    let lost = lost(&wb);
+    Ok(WorkCopy { bytes, lost })
 }
 
 /// Read a copy again. It is our own file, and may be larger than one that a save writes.
