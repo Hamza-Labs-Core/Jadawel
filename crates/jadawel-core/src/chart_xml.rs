@@ -170,42 +170,89 @@ fn tag<'i>(node: Node<'_, 'i>) -> &'i str {
     &text[..end.unwrap_or(text.len())]
 }
 
+/// A namespace as an attribute, `xmlns:c` or `xmlns`, and what it stands for.
+type Names = Vec<(String, String)>;
+
+/// The namespaces at `from` that are others at `to`, for elements that move there.
+fn names_of(from: Node<'_, '_>, to: Node<'_, '_>) -> Names {
+    from.namespaces()
+        .filter(|ns| ns.name() != Some("xml"))
+        .filter(|ns| to.lookup_namespace_uri(ns.name()) != Some(ns.uri()))
+        .map(|ns| {
+            let name = ns
+                .name()
+                .map_or("xmlns".into(), |name| format!("xmlns:{name}"));
+            (name, ns.uri().to_owned())
+        })
+        .collect()
+}
+
 /// New elements are written with the prefixes `c` and `a`. Where the file has others, the
 /// first element says what they are.
 fn fit(at: Node<'_, '_>, new: &str) -> String {
-    let mut names = String::new();
-    for (prefix, uri) in [("c", C), ("a", A)] {
-        if at.lookup_namespace_uri(Some(prefix)) != Some(uri) {
-            names += &format!(r#" xmlns:{prefix}="{uri}""#);
+    declare(new, &own_names(at))
+}
+
+fn own_names(at: Node<'_, '_>) -> Names {
+    let own = [("c", C), ("a", A)].into_iter();
+    own.filter(|(prefix, uri)| at.lookup_namespace_uri(Some(*prefix)) != Some(*uri))
+        .map(|(prefix, uri)| (format!("xmlns:{prefix}"), uri.to_owned()))
+        .collect()
+}
+
+/// The source of an element for a place at `to`, where other namespaces may be known.
+fn copied(node: Node<'_, '_>, to: Node<'_, '_>) -> String {
+    declare(source(node), &names_of(node, to))
+}
+
+/// The length of the tag, the comment or the like at the start.
+fn piece_len(xml: &str) -> usize {
+    for (start, end) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+        if xml.starts_with(start) {
+            return xml.find(end).map_or(xml.len(), |at| at + end.len());
         }
     }
+    crate::keep::tag_len(xml)
+}
+
+/// Say what the namespaces are in each element of `new` that has no other one around it.
+fn declare(new: &str, names: &[(String, String)]) -> String {
     if names.is_empty() {
         return new.to_owned();
     }
     // Several elements can stand side by side.
-    let mut out = String::with_capacity(new.len() + names.len());
+    let mut out = String::with_capacity(new.len() + 64);
     let mut depth = 0i32;
     let mut rest = new;
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
-        let end = rest.find('>').map_or(rest.len(), |end| end + 1);
-        let element = &rest[start..end.max(start)];
-        if element.starts_with("</") {
-            depth -= 1;
-            out.push_str(element);
-        } else {
-            let is_empty = element.ends_with("/>");
-            if depth == 0 {
-                let name = element.find([' ', '/', '>']).unwrap_or(element.len());
-                out.push_str(&element[..name]);
-                out.push_str(&names);
-                out.push_str(&element[name..]);
-            } else {
-                out.push_str(element);
-            }
-            depth += i32::from(!is_empty);
+        rest = &rest[start..];
+        let (piece, after) = rest.split_at(piece_len(rest));
+        rest = after;
+        if piece.starts_with("<!") || piece.starts_with("<?") {
+            out.push_str(piece);
+            continue;
         }
-        rest = &rest[end..];
+        if piece.starts_with("</") {
+            depth -= 1;
+            out.push_str(piece);
+            continue;
+        }
+        if depth == 0 {
+            let end = piece.find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
+            let (name, attributes) = piece.split_at(end.unwrap_or(piece.len()));
+            out.push_str(name);
+            for (name, uri) in names
+                .iter()
+                .filter(|(name, _)| !crate::keep::declares(piece, name))
+            {
+                out += &format!(r#" {name}="{}""#, escape_xml_attr(uri));
+            }
+            out.push_str(attributes);
+        } else {
+            out.push_str(piece);
+        }
+        depth += i32::from(!piece.ends_with("/>"));
     }
     out.push_str(rest);
     out
@@ -246,10 +293,8 @@ fn put(parent: Node<'_, '_>, order: &[&str], name: &str, new: Option<&str>, edit
 fn rebuilt(node: Node<'_, '_>, order: &[&str], changes: &[(&str, String)]) -> String {
     let text = source(node);
     let name = tag(node);
-    let open = match text.find('>') {
-        Some(end) => text[..end].trim_end_matches('/'),
-        None => text,
-    };
+    let open = &text[..crate::keep::tag_len(text)];
+    let open = open.trim_end_matches('>').trim_end_matches('/');
     let mut parts: Vec<(usize, String)> = node
         .children()
         .filter(Node::is_element)
@@ -927,7 +972,14 @@ pub(crate) fn set_kind(
             put_entries(doc, edits, |_| None);
         }
         // The old elements may have been written with other prefixes.
-        edits.push((group.range(), fit(plot, &new)));
+        let mut names = own_names(plot);
+        // Those that the old group declared for the series in it.
+        for (name, uri) in names_of(group, plot) {
+            if !names.iter().any(|(own, _)| *own == name) {
+                names.push((name, uri));
+            }
+        }
+        edits.push((group.range(), declare(&new, &names)));
         if is_pie {
             let axes = plot
                 .children()
@@ -1068,7 +1120,8 @@ pub(crate) fn add_series(xml: &mut String, new: &ChartSeries, format: &str) -> R
         let text = series_xml(kind_of(group)?, id, order, new, format);
         // All series have the same categories, which can be dates or names in several rows.
         let own = reference(new, false, format);
-        let text = text.replacen(&own, child(*old.first()?, "cat").map_or("", source), 1);
+        let old_names = child(*old.first()?, "cat").map(|cat| copied(cat, group));
+        let text = text.replacen(&own, &old_names.unwrap_or_default(), 1);
         let at = old.last()?.range().end;
         edits.push((at..at, fit(group, &text)));
         let now: Vec<_> = (0..old.len()).map(Some).chain([None]).collect();
@@ -1157,8 +1210,8 @@ pub(crate) fn swap_series(xml: &mut String, index: usize) -> Result<()> {
         let group = group(doc)?;
         let mut pair = all_series(group).skip(index);
         let (first, second) = (pair.next()?, pair.next()?);
-        let order = |n| child(n, "order").map(|n| source(n).to_owned());
-        let (one, two) = (order(first), order(second));
+        let order = |from, to| child(from, "order").map(|n| copied(n, to));
+        let (one, two) = (order(first, second), order(second, first));
         let with = |node, order: Option<String>| {
             rebuilt(node, SERIES, &[("order", order.unwrap_or_default())])
         };

@@ -313,6 +313,89 @@ fn every_change_is_saved_and_leaves_unknown_settings_alone() {
     }
 }
 
+/// The same chart as other apps can write it: with namespaces on elements deep inside.
+fn with_names_inside() -> Vec<Vec<u8>> {
+    const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+    const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const C14: &str = "http://schemas.microsoft.com/office/drawing/2007/8/2/chart";
+    const C16: &str = "http://schemas.microsoft.com/office/drawing/2014/chart";
+    const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    let labels = |names: &str| {
+        format!(
+            r#"<dLbls{names}><!-- 1 > 0 --><showLegendKey val="0"/><showVal val="1"/><showCatName val="0"/><showSerName val="0"/><showPercent val="0"/><showBubbleSize val="0"/></dLbls>"#
+        )
+    };
+    let extra = r#"<extLst><ext uri="{C3380CC4-5D6E-409C-BE32-E72D297353CC}"><c16:uniqueId val="{00000000-0000-4000-8000-000000000001}"/></ext></extLst>"#;
+    // Each element says again what the prefixes are.
+    let again = |xml: String| {
+        let names = format!(r#" xmlns:c="{C}" xmlns:a="{A}" xmlns:c16="{C16}""#);
+        xml.replace("<cat>", &format!("{}<cat{names}>", labels(&names)))
+            .replace("<order ", &format!("<order{names} "))
+            .replace("<axId ", &format!("<axId\n xmlns:c = '{C}' "))
+            .replace(
+                "</ser>",
+                &format!(
+                    "{}</ser>",
+                    extra.replace("<extLst", &format!("<extLst{names}"))
+                ),
+            )
+    };
+    // Only the group of the series does, and other elements have none.
+    let once = |xml: String| {
+        let names = format!(r#" xmlns="{C}" xmlns:c14="{C14}" xmlns:c16="{C16}" xmlns:mc="{MC}""#);
+        let (before, rest) = xml.split_once("<barChart>").unwrap();
+        let (group, after) = rest.split_once("</barChart>").unwrap();
+        let group = group
+            .replace("<cat>", &format!("{}<cat>", labels("")))
+            .replace("</ser>", &format!("{extra}</ser>"));
+        let prefixed = |xml: &str| {
+            let xml = xml.replace("</", "\0").replace("<a:", "\u{1}");
+            let xml = xml.replace('<', "<x:").replace("\0a:", "\u{2}");
+            let xml = xml.replace('\0', "</x:").replace('\u{1}', "<a:");
+            xml.replace('\u{2}', "</a:")
+        };
+        let before = prefixed(before).replace("xmlns=", "xmlns:x=");
+        format!(
+            "{before}<barChart{names}>{group}</barChart>{}",
+            prefixed(after)
+        )
+    };
+    vec![with(CHART, again), with(CHART, once)]
+}
+
+#[test]
+fn a_chart_with_namespaces_deep_inside_can_be_changed() {
+    let sand = Color::from_hex("C98B4B").unwrap();
+    for source in with_names_inside() {
+        let mut session = open(&source);
+        let old = info(&session);
+        assert!(old.changeable.data && old.changeable.axes);
+        let added = C::AddSeries {
+            name: "Again".into(),
+            values: "=Quarter!$B$2:$B$4".into(),
+        };
+        for what in [
+            added,
+            C::Kind(ChartKind::Line),
+            C::Color(0, sand),
+            C::Labels(true),
+            C::Kind(ChartKind::Area),
+            C::Title(Some("Other".into())),
+            C::Kind(ChartKind::Column),
+            C::Kind(ChartKind::Pie),
+            C::Kind(ChartKind::Line),
+        ] {
+            change(&mut session, &what).unwrap_or_else(|error| panic!("{what:?}: {error}"));
+            let (again, parts) = saved(&session);
+            let xml = text(&parts, CHART);
+            roxmltree::Document::parse(&xml).unwrap_or_else(|error| panic!("{what:?}: {error}"));
+            assert_eq!(info(&again), info(&session), "{what:?}");
+            assert!(xml.contains("c16:uniqueId"), "{what:?}: {xml}");
+        }
+        assert_eq!(info(&session).series.len(), old.series.len() + 1);
+    }
+}
+
 #[test]
 fn another_kind_keeps_the_series_their_colors_and_the_axes() {
     let mut session = open(&with_unknown());

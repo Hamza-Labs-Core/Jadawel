@@ -1235,7 +1235,7 @@ fn history_counts_a_rewritten_chart_whatever_its_name() {
 }
 
 #[test]
-fn a_pasted_chart_has_its_style_colors_and_workbook_for_itself() {
+fn a_pasted_chart_has_its_style_and_colors_for_itself() {
     use jadawel_core::chart_edit::ChartChange;
     let book_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     let source = Book::new()
@@ -1276,16 +1276,29 @@ fn a_pasted_chart_has_its_style_colors_and_workbook_for_itself() {
         let same = parts.values().filter(|data| data.as_slice() == content);
         same.count()
     };
-    let saved = save(&session, "paste-styled");
-    for content in [&b"<style/>"[..], b"<colors/>", b"a workbook"] {
-        assert_eq!(count(&saved, content), 2);
-    }
+    // Workbooks inside a workbook are left out when it is opened, because they can hold
+    // programs. Then nothing may refer to them either.
+    let check = |parts: &Parts, copies: usize| {
+        for (content, wanted) in [
+            (&b"<style/>"[..], copies),
+            (b"<colors/>", copies),
+            (b"a workbook", 0),
+        ] {
+            let what = String::from_utf8_lossy(content);
+            assert_eq!(count(parts, content), wanted, "{what}");
+        }
+        for name in parts.keys().filter(|name| name.starts_with("xl/charts/")) {
+            let xml = text(parts, name);
+            assert!(
+                !xml.contains("externalData") && !xml.contains("rId3"),
+                "{name}: {xml}"
+            );
+        }
+    };
+    check(&save(&session, "paste-styled"), 2);
     // Those of the first one go with it.
     session.delete_chart(0, 0).unwrap();
-    let saved = save(&session, "paste-styled-deleted");
-    for content in [&b"<style/>"[..], b"<colors/>", b"a workbook"] {
-        assert_eq!(count(&saved, content), 1);
-    }
+    check(&save(&session, "paste-styled-deleted"), 1);
 }
 
 #[test]
