@@ -1013,7 +1013,10 @@ impl EditSession {
                         },
                     );
                 } else {
-                    let (val, target_style) = typed_value(wb, target_style, raw);
+                    let old = wb.sheets[sheet_idx].get_cell(row, col);
+                    let old = old.filter(|cell| cell.formula.is_none());
+                    let old = old.map(|cell| cell.value.clone());
+                    let (val, target_style) = typed_value(wb, target_style, raw, old);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -4149,9 +4152,19 @@ fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
     })
 }
 
-/// The value of what is typed in a cell with this style, and the style that it gets.
-fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
+/// The value of what is typed in a cell with this style, and the style that it gets. `old`
+/// is what the cell had.
+fn typed_value(
+    wb: &mut Workbook,
+    style_id: usize,
+    raw: &str,
+    old: Option<CellValue>,
+) -> (CellValue, usize) {
     let (value, format) = crate::typing::typed(wb, style_id, raw);
+    // Editing a time without changing it leaves its format as it is.
+    let is_same = old.as_ref() == Some(&value);
+    let is_time = || (wb.format_code_for(style_id)).is_some_and(crate::typing::shows_only_time);
+    let format = format.filter(|_| !(is_same && is_time()));
     let Some(format) = format else {
         return (value, style_id);
     };

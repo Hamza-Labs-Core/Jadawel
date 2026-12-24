@@ -312,6 +312,10 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         Kind::Number => in_cell(read.number),
         _ => read.number,
     };
+    if read.kind == Kind::Time && number >= 1. && !needs_format {
+        let format = longer_than_a_day(code, number).map(Into::into);
+        return (CellValue::Number(number), format);
+    }
     let format = (needs_format && !read.format.is_empty()).then_some(read.format);
     (CellValue::Number(number), format)
 }
@@ -363,12 +367,30 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
     })
 }
 
+/// The format for `30:00` in a cell that has the format `code` for a time of the day, where it
+/// would look like 6:00. `None` if the cell counts hours or minutes already.
+fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
+    let lower = code.to_ascii_lowercase();
+    if ["[h", "[m", "[s"].iter().any(|unit| lower.contains(unit)) {
+        return None;
+    }
+    let (pattern, _) = date_pattern(code)?;
+    let seconds = (number * f64::from(SECONDS_OF_DAY)).round() as u32 % 60;
+    let has_seconds = pattern.contains(['s', 'S']) || seconds != 0;
+    Some(if has_seconds { "[h]:mm:ss" } else { "[h]:mm" })
+}
+
 /// Whether a format shows something of a date, if only its month.
 fn shows_days(code: &str) -> bool {
     is_calendar_date(code)
         || date_pattern(code).is_some_and(|(pattern, is_elapsed)| {
             !is_elapsed && !pattern.contains(['h', 'H', 's', 'S'])
         })
+}
+
+/// Whether a format shows a time and nothing of a date.
+pub(crate) fn shows_only_time(code: &str) -> bool {
+    date_pattern(code).is_some() && !shows_days(code)
 }
 
 pub(crate) fn part_of_day(seconds: u32) -> f64 {
