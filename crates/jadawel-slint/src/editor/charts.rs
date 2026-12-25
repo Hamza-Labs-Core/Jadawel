@@ -95,6 +95,15 @@ pub(super) struct State {
     row: usize,
     /// The form for a new series, while it is open: its name and its values.
     new: Option<(String, String)>,
+    /// What that form began with.
+    began: (String, String),
+}
+
+impl State {
+    /// The form for a new series has something else than it began with.
+    fn has_new(&self) -> bool {
+        self.new.as_ref().is_some_and(|new| *new != self.began)
+    }
 }
 
 /// What is done to a chart and not in the workbook yet, for a copy of the work.
@@ -263,7 +272,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     form.on_store(move || {
         let Some(w) = weak.upgrade() else { return true };
         let mut e = e.borrow_mut();
-        e.commit_chart_pane(&w)
+        e.close_chart_pane(&w)
     });
     let weak = win.as_weak();
     let e = editor.clone();
@@ -482,6 +491,22 @@ impl Editor {
         self.tell_chart_pane(w, result)
     }
 
+    /// The same when the window closes, also with a series that was typed and not added yet.
+    pub(super) fn close_chart_pane(&mut self, w: &Window) -> bool {
+        if self.charts.typed.is_some() || self.charts.has_new() {
+            w.set_brought_in(true);
+        }
+        self.commit_chart_pane(w) && self.add_typed_series(w)
+    }
+
+    fn add_typed_series(&mut self, w: &Window) -> bool {
+        if !self.charts.has_new() {
+            return true;
+        }
+        let result = self.run_chart_form(w, "add", 0, "");
+        self.tell_chart_pane(w, result)
+    }
+
     /// Say in the pane what became of its text, and show the charts. Whether it is done.
     fn tell_chart_pane(&mut self, w: &Window, result: Result<()>) -> bool {
         w.global::<ChartForm>().set_message(match &result {
@@ -504,7 +529,7 @@ impl Editor {
     /// window can go on, and says why when it is asked to close.
     pub(super) fn commit_last_chart(&mut self, w: &Window) -> bool {
         if self.charts.typed.is_none() && self.charts.moving.is_none() {
-            return true;
+            return self.add_typed_series(w);
         }
         let typed = self.charts.typed.clone();
         let result = self.store_charts();
@@ -512,7 +537,7 @@ impl Editor {
         if !is_done {
             self.charts.typed = typed;
         }
-        is_done
+        is_done && self.add_typed_series(w)
     }
 
     /// What would be put in the workbook next, if it fits. Nothing changes here.
@@ -842,7 +867,8 @@ impl Editor {
             }
             "new" => {
                 self.session.ensure_editable()?;
-                self.charts.new = Some(self.series_from_cells());
+                self.charts.began = self.series_from_cells();
+                self.charts.new = Some(self.charts.began.clone());
                 return Ok(());
             }
             "no-new" => {

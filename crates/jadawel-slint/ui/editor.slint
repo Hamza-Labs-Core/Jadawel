@@ -235,6 +235,12 @@ export component JadawelEditor inherits Window {
     /// and says why. One that is only open does nothing.
     public function settle-dialogs() -> bool {
         if (root.update-installing || root.update-asking) { return true; }
+        // A font or a size that is typed in the pane, without its Enter.
+        if (CellFormat.waiting-kind != "") {
+            if (!CellFormat.apply(CellFormat.waiting-kind,CellFormat.waiting)) { return false; }
+            CellFormat.forget();
+            root.brought-in = true;
+        }
         let kind = root.dialog;
         if (kind == "rename") {
             if (root.parameter == root.sheet-name) { return true; }
@@ -253,15 +259,26 @@ export component JadawelEditor inherits Window {
             tables.confirm();
         } else if (kind == "filter") {
             let part = root.filter-preserved ? -1 : FilterForm.changed-part();
+            if (part == -2) {
+                root.message = root.ui-rtl
+                    ? "غيّرت أكثر من قسم هنا، ولا يستخدم العمود إلا واحدًا. افتح القسم الذي تريده واختر «تطبيق»، أو اختر «إلغاء»."
+                    : "You changed more than one part here, and a column uses only one. Open the one you want and choose Apply, or choose Cancel.";
+                return false;
+            }
             if (part < 0) { return true; }
             if (part != FilterForm.part) { filters.show-part(part); }
             filters.apply();
         } else { return true; }
-        return root.dialog != kind;
+        if (root.dialog == kind) { return false; }
+        root.brought-in = true;
+        return true;
     }
+    /// Something that waited for its button went into the workbook for the question that comes
+    /// now, which says so.
+    in-out property <bool> brought-in;
     /// The same for the panes beside the sheet too.
     callback settle-open() -> bool;
-    settle-open => { return root.settle-dialogs(); }
+    settle-open => { root.brought-in = root.brought-in && unsaved.open; return root.settle-dialogs(); }
     /// Close what is open, as its Cancel does.
     public function close-dialogs() {
         if (RecentFiles.missing != "") { RecentFiles.answer(false); }
@@ -2883,8 +2900,9 @@ export component JadawelEditor inherits Window {
     unsaved := UnsavedDialog {
         occasion: root.dialog == "update" ? UnsavedOccasion.update : UnsavedOccasion.close;
         name: root.workbook-path == "" ? "" : root.workbook-title;
-        // Why the last try did not save.
-        note: root.dialog == "update" ? root.message : "";
+        // Why the last try did not save, or what the question counts beside what is seen.
+        note: root.dialog == "update" && root.message != "" ? root.message : !root.brought-in ? ""
+            : root.ui-rtl ? "يشمل ذلك ما أدخلته أو اخترته ولم تطبّقه بعد." : "This includes what you entered or chose but had not applied yet.";
         answered(chosen) => { root.answer-unsaved(chosen); }
     }
 }

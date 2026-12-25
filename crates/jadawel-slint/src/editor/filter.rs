@@ -766,11 +766,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let Some(w) = weak.upgrade() else {
             return -1;
         };
-        let (e, shown) = (model.borrow(), w.global::<FilterForm>().get_part());
+        let e = model.borrow();
         let now = e.filter.choices(&w);
         let changed = |part: &i32| now.get(*part as usize) != e.filter.opened.get(*part as usize);
-        let mut parts = std::iter::once(shown).chain(0..now.len() as i32);
-        parts.find(changed).unwrap_or(-1)
+        let mut parts = (0..now.len() as i32).filter(changed);
+        // A column has one filter, so nobody can say which of several is meant.
+        match (parts.next(), parts.next()) {
+            (Some(part), None) => part,
+            (Some(_), Some(_)) => -2,
+            _ => -1,
+        }
     });
     let model = editor.clone();
     form.on_search(move |query| model.borrow_mut().filter.search(&query));

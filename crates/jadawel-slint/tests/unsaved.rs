@@ -3,9 +3,10 @@
 //! fast, long names, and another language while it is open.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use i_slint_core::input::{InternalKeyEvent, KeyEventType};
+use jadawel_core::{EditSession, SecurityLimits};
 use jadawel_slint::{
-    open_editor_file, EditAction as A, EntryForm, FilterForm, JadawelEditor, PrintState, RuleForm,
-    TableForm,
+    open_editor_file, CellFormat, EditAction as A, EntryForm, FilterForm, JadawelEditor,
+    PrintState, RuleForm, TableForm,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
@@ -312,6 +313,7 @@ fn a_dialog_that_was_changed_is_asked_about() {
         let rule = ui.global::<RuleForm>().get_message();
         assert!(ui.get_unsaved_open(), "{what}: {}{rule}", ui.get_message());
         assert!(ui.get_dirty() && ui.window().is_visible(), "{what}");
+        assert!(says_applied(&ui), "{what}");
         press(&ui, Key::Escape);
         assert!(ui.get_dialog().is_empty() && ui.window().is_visible());
         assert!(!ui.global::<RuleForm>().get_editing());
@@ -368,6 +370,110 @@ fn a_dialog_that_cannot_be_used_keeps_the_window_and_says_why() {
     assert!(!ui.window().is_visible());
 }
 
+const APPLIED: [&str; 2] = [
+    "This includes what you entered or chose but had not applied yet.",
+    "يشمل ذلك ما أدخلته أو اخترته ولم تطبّقه بعد.",
+];
+
+fn says_applied(ui: &JadawelEditor) -> bool {
+    let words = APPLIED[usize::from(ui.get_ui_rtl())];
+    ElementHandle::find_by_accessible_label(ui, words)
+        .any(|e| e.size().width > 0. && e.size().height > 0.)
+}
+
+/// Click a field of the format pane, which selects all of it, and type.
+fn type_in_pane(ui: &JadawelEditor, field: &str, text: &str) {
+    if field == "Font name" {
+        let label = format!("Font: {}", ui.get_font_name());
+        click(ui, answer(ui, &label));
+        wait(600);
+    }
+    let found = ElementHandle::find_by_accessible_label(ui, field)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput) && e.size().width > 0.)
+        .unwrap_or_else(|| panic!("no field {field:?}"));
+    let (at, size) = (found.absolute_position(), found.size());
+    click(
+        ui,
+        LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.),
+    );
+    write(ui, text);
+}
+
+/// A font and a size count without their Enter, also when another program is in front.
+#[test]
+fn what_is_typed_in_the_format_pane_is_asked_about() {
+    for (field, text) in [("Font size", "17"), ("Font name", "Courier New")] {
+        for away in [false, true] {
+            let (_dir, _, ui) = list();
+            type_in_pane(&ui, field, text);
+            assert!(!ui.get_dirty(), "{field}");
+            if away {
+                ui.window()
+                    .dispatch_event(WindowEvent::WindowActiveChanged(false));
+                wait(1);
+            }
+            close(&ui);
+            assert!(ui.get_dirty() && says_applied(&ui), "{field}, {away}");
+            // Asked again, it still says so.
+            close(&ui);
+            assert!(says_applied(&ui));
+            let has = match field {
+                "Font size" => ui.global::<CellFormat>().get_size(),
+                _ => ui.get_font_name(),
+            };
+            assert_eq!(has, text);
+            ui.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+            wait(1);
+            press(&ui, Key::Escape);
+            close(&ui);
+            assert!(!says_applied(&ui), "it is no news any more");
+        }
+    }
+}
+
+#[test]
+fn a_size_that_cannot_be_used_keeps_the_window_and_one_that_was_left_does_not() {
+    let (_dir, _, ui) = list();
+    type_in_pane(&ui, "Font size", "9999");
+    for _ in 0..2 {
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!ui.get_message().is_empty() && !ui.get_dirty());
+    }
+    // The keyboard goes to the sheet, and the field shows the size of the cell again.
+    ui.invoke_focus_grid();
+    wait(1);
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    wait(1);
+    assert!(!ui.window().is_visible());
+}
+
+/// A column has one filter. Nobody can say which of two is meant.
+#[test]
+fn a_filter_with_two_changed_parts_keeps_the_window() {
+    for rtl in [false, true] {
+        let (_dir, _, ui) = list();
+        ui.set_ui_rtl(rtl);
+        bring(&ui, "filter", true);
+        let form = ui.global::<FilterForm>();
+        form.set_value_one("b".into());
+        assert_eq!(form.invoke_changed_part(), -2);
+        for _ in 0..2 {
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            wait(1);
+            assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+            assert_eq!(ui.get_dialog(), "filter");
+            assert!(!ui.get_message().is_empty() && !ui.get_dirty());
+        }
+        // One of them is put back, so the other one counts.
+        form.set_value_one("".into());
+        close(&ui);
+        assert!(ui.get_dirty() && says_applied(&ui));
+    }
+}
+
 /// A word as an input method shows it before it is finished.
 fn compose(ui: &JadawelEditor, word: &str) {
     let event = InternalKeyEvent {
@@ -411,9 +517,19 @@ fn a_word_that_is_still_composed_is_asked_about() {
         assert_eq!(ui.get_draft(), draft, "it comes once");
         close(&ui);
         press(&ui, Key::Return);
-        assert!(!ui.window().is_visible());
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(saved.matches('\u{6f22}').count(), 1, "{saved}");
+        // Only Excel files are written over, so Save asks for a place first.
+        assert_eq!(ui.get_dialog(), "save", "{}", ui.get_message());
+        assert!(ui.window().is_visible());
+        let copy = file.with_file_name("copy.xlsx");
+        ui.set_parameter(copy.to_string_lossy().as_ref().into());
+        ui.invoke_confirm();
+        assert!(!ui.window().is_visible(), "{}", ui.get_message());
+        let bytes = std::fs::read(&copy).unwrap();
+        let saved = EditSession::open(&bytes, None, &SecurityLimits::default()).unwrap();
+        let cell = saved.workbook().sheets[0].get_cell(0, 0).unwrap();
+        let text = cell.value.to_plain_string();
+        assert_eq!(text.matches('\u{6f22}').count(), 1, "{text}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
     }
 }
 

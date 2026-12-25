@@ -641,10 +641,11 @@ pub(crate) fn bind_editor_inner(
             }
             // What was typed in the chart pane is a change like any other.
             let is_stored = match model.try_borrow_mut() {
-                Ok(mut e) => e.commit_chart_pane(&w),
+                Ok(mut e) => e.close_chart_pane(&w),
                 Err(_) => true,
             };
             if !is_stored {
+                crate::chrome::raise(w.window());
                 return CloseRequestResponse::KeepWindowShown;
             }
             if w.get_dirty() || w.get_draft() != w.get_original() {
@@ -702,6 +703,10 @@ fn settle_open(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
     if model.try_borrow_mut().is_err() {
         return true;
     }
+    // The question that is open already goes on saying what it counts.
+    if !w.get_unsaved_open() {
+        w.set_brought_in(false);
+    }
     // The question would drop a word that an input method has not finished.
     crate::composing::finish(w.window());
     if !w.invoke_settle_dialogs() {
@@ -715,12 +720,16 @@ fn settle_open(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
         if !form.invoke_run("apply".into(), 0, "".into()) {
             return false;
         }
+        w.set_brought_in(true);
     }
     let is_changed = model.borrow_mut().brings_changed_entry(w);
     if is_changed {
         crate::print::dismiss(w);
         let form = w.global::<crate::EntryForm>();
-        return form.invoke_run("apply".into(), 0, "".into());
+        if !form.invoke_run("apply".into(), 0, "".into()) {
+            return false;
+        }
+        w.set_brought_in(true);
     }
     true
 }

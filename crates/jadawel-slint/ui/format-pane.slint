@@ -16,13 +16,19 @@ component Segments inherits Rectangle {
 component PaneField inherits Rectangle {
     in property <string> value;
     in property <string> name;
+    /// What it changes, for `CellFormat.waiting-kind`.
+    in property <string> kind;
     in property <bool> enabled: true;
     in property <TextHorizontalAlignment> align: center;
     callback accepted(string);
     public function start() { input.focus(); }
+    function reset() {
+        input.text = root.value;
+        if (CellFormat.waiting-kind == root.kind) { CellFormat.forget(); }
+    }
     height: 28px; background: Tokens.base; border-radius: 6px; clip: true;
     border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
-    changed value => { input.text = root.value; }
+    changed value => { root.reset(); }
     input := Field {
         x: 6px; width: parent.width - 12px; height: 100%;
         init => { self.text = root.value; }
@@ -30,7 +36,13 @@ component PaneField inherits Rectangle {
         accessible-label: root.name;
         changed has-focus => {
             CellFormat.typing = self.has-focus;
-            if (self.has-focus) { self.select-all(); } else { self.text = root.value; }
+            if (self.has-focus) { if (CellFormat.waiting-kind != root.kind) { self.select-all(); } }
+            // Another program in front does not end the typing.
+            else if (!CellFormat.is-away()) { root.reset(); }
+        }
+        edited => {
+            CellFormat.waiting-kind = self.text == root.value ? "" : root.kind;
+            CellFormat.waiting = self.text;
         }
         accepted => { root.accepted(self.text); }
     }
@@ -113,19 +125,19 @@ export component FormatPane inherits VerticalLayout {
             width: 216px; ghost: true; available: root.enabled;
             label: root.font-name + "   ⌄";
             description: (Tokens.rtl ? "الخط: " : "Font: ") + root.font-name;
-            clicked => { root.fonts-open = !root.fonts-open; CellFormat.typing = false; }
+            clicked => { root.fonts-open = !root.fonts-open; CellFormat.typing = false; CellFormat.forget(); }
         }
         if root.fonts-open: VerticalLayout {
             padding-top: 6px;
             PaneField {
-                value: root.font-name; name: Tokens.rtl ? "اسم الخط" : "Font name"; enabled: root.enabled;
+                kind: "font"; value: root.font-name; name: Tokens.rtl ? "اسم الخط" : "Font name"; enabled: root.enabled;
                 align: Tokens.rtl ? right : left;
-                accepted(name) => { root.fonts-open = false; CellFormat.typing = false; root.run("font", name); }
+                accepted(name) => { root.fonts-open = false; CellFormat.typing = false; CellFormat.forget(); root.run("font", name); }
             }
             for family in root.families: DialogButton {
                 width: 216px; list-item: true; label: family;
                 active: root.font-name == family; available: root.enabled;
-                clicked => { root.fonts-open = false; root.run("font", family); }
+                clicked => { root.fonts-open = false; CellFormat.forget(); root.run("font", family); }
             }
         }
         Rectangle { height: 8px; }
@@ -134,7 +146,7 @@ export component FormatPane inherits VerticalLayout {
             IconButton { icon: JadawelIcons.font-smaller; enabled: root.enabled;
                 text: Tokens.rtl ? "تصغير الخط" : "Smaller text";
                 clicked => { root.run("size", root.font-points - 1); } }
-            PaneField { width: 44px; value: CellFormat.size; name: Tokens.rtl ? "حجم الخط" : "Font size"; enabled: root.enabled;
+            PaneField { width: 44px; kind: "size"; value: CellFormat.size; name: Tokens.rtl ? "حجم الخط" : "Font size"; enabled: root.enabled;
                 accepted(size) => { root.run("size", size); } }
             IconButton { icon: JadawelIcons.font-larger; enabled: root.enabled;
                 text: Tokens.rtl ? "تكبير الخط" : "Larger text";

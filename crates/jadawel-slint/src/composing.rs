@@ -8,6 +8,14 @@ use i_slint_core::{
 };
 use slint::platform::WindowEvent;
 
+/// Whether a field lost the keyboard only because another program is in front. Its text is not
+/// done then.
+pub(crate) fn is_away(window: &slint::Window) -> bool {
+    let item = WindowInner::from_pub(window).focus_item.borrow().upgrade();
+    item.and_then(|item| item.downcast::<TextInput>())
+        .is_some_and(|field| !field.as_pin_ref().has_focus())
+}
+
 /// Put the word in its field, as if it was finished. The field keeps the keyboard. It tells about
 /// its new text, so nothing of the window may be borrowed.
 pub(crate) fn finish(window: &slint::Window) {

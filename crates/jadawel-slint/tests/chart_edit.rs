@@ -520,6 +520,48 @@ fn a_selected_chart_lets_go_to_another_sheet() {
     assert_eq!(w.get_active_sheet(), 0);
 }
 
+/// The name and the values of a new series count without its button.
+#[test]
+fn a_typed_series_is_asked_about_before_the_window_closes() {
+    for (values, fits) in [
+        (Some("B2:B7"), true),
+        (Some("nowhere"), false),
+        (None, true),
+    ] {
+        let w = shown(false);
+        let size = LogicalSize::new(1440., 1800.);
+        w.window().set_size(size.to_physical(1.));
+        w.window().dispatch_event(WindowEvent::Resized { size });
+        w.invoke_run_command(CHANGE);
+        let form = w.global::<ChartForm>();
+        assert!(form.invoke_run("new".into(), 0, "".into()));
+        if let Some(values) = values {
+            let field = element(&w, "Values of the new series");
+            let (at, size) = (field.absolute_position(), field.size());
+            let x = at.x + size.width / 2. - w.get_grid_x();
+            let y = at.y + size.height / 2. - w.get_grid_y();
+            let pointer = Pointer(&w);
+            pointer.down(x, y);
+            pointer.up(x, y);
+            control(&w, 'a');
+            for letter in values.chars() {
+                press(&w, &[letter.into()]);
+            }
+        }
+        assert!(!w.get_dirty());
+        w.window().dispatch_event(WindowEvent::CloseRequested);
+        let asks = values.is_some() && fits;
+        assert_eq!(w.get_unsaved_open(), asks, "{}", form.get_message());
+        assert_eq!(w.window().is_visible(), values.is_some());
+        assert_eq!(form.get_message().is_empty(), fits);
+        let series = &stored(&w)[0].series;
+        assert_eq!(series.len(), if asks { 3 } else { 2 });
+        if asks {
+            assert_eq!(series[2].values, "B2:B7");
+        }
+    }
+}
+
 #[test]
 fn what_the_chart_has_already_does_not_hold_the_window() {
     let w = shown(false);

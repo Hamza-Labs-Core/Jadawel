@@ -52,8 +52,8 @@ export global FilterForm {
     callback fold(int, bool) -> int;
     /// Fill `colors`, which stays empty until its part is opened.
     callback find-colors();
-    /// The part where something was changed that waits for its button, or -1. The one that
-    /// shows comes first.
+    /// The part where something was changed that waits for its button, or -1. With more than one
+    /// of them it is -2.
     callback changed-part() -> int;
 }
 
