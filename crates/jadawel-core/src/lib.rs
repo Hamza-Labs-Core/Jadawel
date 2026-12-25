@@ -9,6 +9,7 @@
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
 mod accepted;
+mod arabic_order;
 pub mod chart;
 pub mod chart_edit;
 pub mod chart_look;

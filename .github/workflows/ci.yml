@@ -48,6 +48,16 @@ jobs:
             exit 1
           fi
 
+      - name: Leave out the tables that only other languages need
+        shell: bash
+        run: |
+          grep '^regex-syntax ' "$RUNNER_TEMP/wasm-tree"
+          if grep -E '^regex(-syntax|-automata)? .*(default|unicode-(age|bool|script|segment))' "$RUNNER_TEMP/wasm-tree"; then
+            exit 1
+          fi
+          cargo tree --locked -p jadawel-slint -e normal --prefix none --format '{p} {f}' | grep '^jadawel-core .*complete-tables'
+          cargo tree --locked -p jadawel -e normal --prefix none --format '{p} {f}' | grep '^regex-syntax .*unicode-bool'
+
       - name: An embedding app can leave the log file out
         shell: bash
         run: |

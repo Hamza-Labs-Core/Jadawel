@@ -9,16 +9,30 @@ publish.workspace = true
 description = "Spreadsheet parsing, workbook model, formula engine, Hijri dates, and virtualized grid layout for Jadawel."
 
 [features]
-default = ["logging"]
+default = ["complete-tables", "logging"]
 # Writes a rotating log file (`logging::init_file_logging`). An app that embeds
 # the engine and keeps its own log turns this off, and the two log crates are
 # then not built at all.
 logging = ["dep:tracing-appender", "dep:tracing-subscriber"]
+# The sorting rules of every language, and all that the library for regular expressions
+# has. Nothing here needs more than the rules of Arabic and the parts that are named below:
+# without this the results are the same and a program for the web is much smaller. A few
+# kinds of patterns take longer.
+complete-tables = ["regex/default"]
 
 [dependencies]
-icu_collator = "2"
+# Without `complete-tables` the rules of Arabic go to `icu_collator` through an interface
+# that can change with every 2.x.
+icu_collator = "~2.4"
+# The rules of Arabic in `arabic_order/tables.rs` are copied from this version. They must not
+# meet base tables of another one, also in a project without a lock file.
+icu_collator_data = "=2.4.0"
+icu_collections = "~2.4"
 icu_locale_core = "2"
-regex = "1.13"
+icu_normalizer = "~2.4"
+icu_provider = "2.4"
+regex = { version = "1.13", default-features = false, features = ["std", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "unicode-case", "unicode-gencat", "unicode-perl"] }
+zerovec = "0.11"
 chrono.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true

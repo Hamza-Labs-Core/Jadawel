@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+use crate::arabic_order::ArabicOrder;
 use crate::filter::{AutoFilter, ColorRule, FilterColors, FilterParts, FilterRule, Pass};
-use icu_collator::Collator;
-use icu_locale_core::locale;
 use std::collections::BTreeSet;
 
 /// Shown when the cells of a formatting rule would not stay together.
@@ -272,8 +271,8 @@ impl EditSession {
             self.recalc = report;
         }
         let sheet = &self.wb.sheets[index];
-        let collator = Collator::try_new(locale!("ar").into(), Default::default())
-            .map_err(|_| invalid("Arabic collation is unavailable."))?;
+        let collator =
+            ArabicOrder::new(None).ok_or_else(|| invalid("Arabic collation is unavailable."))?;
         let mut order = (first..=last)
             .filter(|&r| !sheet.skip_row(r, true))
             .map(|row| {
