@@ -2785,7 +2785,10 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "icu_collator",
+ "icu_collections",
  "icu_locale_core",
+ "icu_normalizer",
+ "icu_provider",
  "regex",
  "roxmltree",
  "thiserror 2.0.21",
@@ -2793,6 +2796,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "zerovec",
  "zip",
 ]
 

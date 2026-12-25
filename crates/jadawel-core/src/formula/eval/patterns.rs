@@ -84,8 +84,8 @@ pub(super) struct Pattern {
 fn has_doubtful(text: &str) -> bool {
     static DOUBTFUL: OnceLock<Option<Regex>> = OnceLock::new();
     let doubtful = DOUBTFUL.get_or_init(|| {
-        let all = r"[\p{Alphabetic}\p{M}\p{N}\p{Pc}\p{Join_Control}]";
-        Regex::new(&format!(r"[{all}&&[^\p{{L}}\p{{Nd}}\x00-\x7F]]")).ok()
+        // `\w` is every letter and mark, `\p{Pc}`, `\p{Nd}` and what joins letters.
+        Regex::new(r"[[\w\p{N}]&&[^\p{L}\p{Nd}\x00-\x7F]]").ok()
     });
     match doubtful {
         Some(doubtful) => doubtful.is_match(text),
@@ -776,6 +776,18 @@ mod tests {
         assert!(read(r"(\w+)@(\w+)\.com")
             .unwrap()
             .is_quick(&"a".repeat(32_767)));
+    }
+
+    /// The library names all parts of `\w` only with `complete-tables`.
+    #[test]
+    #[cfg(feature = "complete-tables")]
+    fn doubtful_letters_are_all_that_can_be_in_a_word() {
+        let all = r"[\p{Alphabetic}\p{M}\p{N}\p{Pc}\p{Join_Control}]";
+        let named = Regex::new(&format!(r"[{all}&&[^\p{{L}}\p{{Nd}}\x00-\x7F]]")).unwrap();
+        for c in '\0'..=char::MAX {
+            let text = c.encode_utf8(&mut [0; 4]).to_owned();
+            assert_eq!(has_doubtful(&text), named.is_match(&text), "{c:?}");
+        }
     }
 
     #[test]

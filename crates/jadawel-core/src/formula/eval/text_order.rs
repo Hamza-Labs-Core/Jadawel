@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The order of texts, as the sort button puts them, and where Excel may have another one.
-use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::{Collator, CollatorBorrowed};
-use icu_locale_core::locale;
+use crate::arabic_order::ArabicOrder;
+use icu_collator::options::Strength;
 use std::cmp::Ordering;
 
 /// Excel sorts as if these were not there.
@@ -10,9 +9,9 @@ const SKIPPED: [char; 2] = ['-', '\''];
 
 pub(super) struct TextOrder {
     /// Upper and lower case are the same.
-    full: Option<CollatorBorrowed<'static>>,
+    full: Option<ArabicOrder>,
     /// So are letters with and without a sign, such as `e` and `é`, or `ا` and `أ`.
-    letters: Option<CollatorBorrowed<'static>>,
+    letters: Option<ArabicOrder>,
 }
 
 #[derive(PartialEq)]
@@ -60,14 +59,9 @@ impl Kind {
 
 impl TextOrder {
     pub(super) fn new() -> Self {
-        let collator = |strength| {
-            let mut options = CollatorOptions::default();
-            options.strength = Some(strength);
-            Collator::try_new(locale!("ar").into(), options).ok()
-        };
         Self {
-            full: collator(Strength::Secondary),
-            letters: collator(Strength::Primary),
+            full: ArabicOrder::new(Some(Strength::Secondary)),
+            letters: ArabicOrder::new(Some(Strength::Primary)),
         }
     }
 
