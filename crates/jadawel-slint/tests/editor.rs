@@ -302,10 +302,17 @@ fn desktop_shell_and_pointer_input() {
         // The rail sits on the Maktab base surface of the current theme.
         let base = if dark { (26, 29, 35) } else { (245, 247, 250) };
         assert_eq!((p.r, p.g, p.b), base);
-        // So does the title bar's card surface.
-        let p = image.as_slice()[3 * image.width() as usize + 680];
+        // The title bar has its cloth, and under it a card surface.
+        let bar = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+            let p = image.as_slice()[3 * image.width() as usize + 680];
+            (p.r, p.g, p.b)
+        };
+        let tokens = w.global::<jadawel_slint::Tokens>();
+        tokens.set_bar_graphics(false);
         let card = if dark { (27, 30, 36) } else { (255, 255, 255) };
-        assert_eq!((p.r, p.g, p.b), card);
+        assert_eq!(bar(&w.window().take_snapshot().unwrap()), card);
+        tokens.set_bar_graphics(true);
+        assert_ne!(bar(&image), card);
         if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
