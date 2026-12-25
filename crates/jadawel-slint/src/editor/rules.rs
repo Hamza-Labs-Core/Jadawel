@@ -561,6 +561,15 @@ pub(super) struct Form {
     was: Option<RuleInfo>,
     /// How many cells or percent, as it is typed.
     rank: Option<String>,
+    /// The rule and its cells when the form came up.
+    opened: (RuleSpec, String),
+}
+
+impl Form {
+    /// Somebody changed it, and it waits for its button.
+    fn is_changed(&self) -> bool {
+        self.spec != self.opened.0 || (!self.follows && self.cells != self.opened.1)
+    }
 }
 
 /// What was drawn for the rules in the list.
@@ -661,6 +670,19 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 }
 
 impl Editor {
+    /// The form has something that waits for its button. Then it shows, for what there is to
+    /// say about it.
+    pub(super) fn brings_changed_rule(&mut self, w: &Window) -> bool {
+        let is_changed = |e: &Self| e.rules.form.as_ref().is_some_and(Form::is_changed);
+        if !w.global::<RuleForm>().get_open() || !is_changed(self) {
+            return false;
+        }
+        w.set_inspector_open(true);
+        // The rule may be gone by now.
+        self.sync_rules(w);
+        is_changed(self)
+    }
+
     fn form(&mut self) -> Option<&mut Form> {
         self.rules.form.as_mut()
     }
@@ -732,15 +754,18 @@ impl Editor {
                     }
                     return Ok(());
                 }
+                let spec = RuleSpec {
+                    test,
+                    format,
+                    stop: false,
+                };
+                let cells = rule_areas_text(&self.selected_areas());
                 self.rules.form = Some(Form {
                     id: None,
                     kind,
-                    spec: RuleSpec {
-                        test,
-                        format,
-                        stop: false,
-                    },
-                    cells: rule_areas_text(&self.selected_areas()),
+                    opened: (spec.clone(), cells.clone()),
+                    spec,
+                    cells,
                     follows: true,
                     of,
                     was: None,
@@ -756,6 +781,7 @@ impl Editor {
                 }
                 let kind = Kind::of(&rule.spec.test).ok_or_else(|| invalid(OTHER_RULE_MESSAGE))?;
                 self.rules.form = Some(Form {
+                    opened: (rule.spec.clone(), rule_areas_text(&rule.areas)),
                     was: Some(rule.clone()),
                     rank: None,
                     id: Some(id),

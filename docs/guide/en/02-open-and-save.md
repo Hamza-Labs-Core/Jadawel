@@ -145,6 +145,8 @@ When you close the window with changes that are not saved, Jadawel asks whether 
 - **Keep editing**, <kbd>Esc</kbd> or a click beside the question goes back to the workbook.
 - **Discard changes** closes the window without saving.
 
+What you changed in an open box or in a form beside the sheet, such as a formatting rule, goes into the workbook first, so the question counts it. If it cannot be used, the window stays open and says why.
+
 On a Mac, **Quit Jadawel** (<kbd>Cmd</kbd>+<kbd>Q</kbd>) and **Quit** in the Dock ask the same question.
 
 ## A file does not open

@@ -230,6 +230,38 @@ export component JadawelEditor inherits Window {
             root.quick-save(false);
         } else { root.discard(); }
     }
+    /// What was changed in an open dialog and waits for its button goes into the workbook, as the
+    /// button does, before the window closes. `false` when it cannot be used: the dialog stays
+    /// and says why. One that is only open does nothing.
+    public function settle-dialogs() -> bool {
+        if (root.update-installing || root.update-asking) { return true; }
+        let kind = root.dialog;
+        if (kind == "rename") {
+            if (root.parameter == root.sheet-name) { return true; }
+            root.confirm();
+        } else if (kind == "size") {
+            if (!sizes.changed-since()) { return true; }
+            sizes.confirm();
+        } else if (kind == "colour") {
+            if (!colours.changed-since()) { return true; }
+            colours.confirm();
+        } else if (kind == "number-format") {
+            if (!number-formats.changed-since()) { return true; }
+            number-formats.confirm();
+        } else if (kind == "table") {
+            if (!tables.changed-since()) { return true; }
+            tables.confirm();
+        } else if (kind == "filter") {
+            let part = root.filter-preserved ? -1 : FilterForm.changed-part();
+            if (part < 0) { return true; }
+            if (part != FilterForm.part) { filters.show-part(part); }
+            filters.apply();
+        } else { return true; }
+        return root.dialog != kind;
+    }
+    /// The same for the panes beside the sheet too.
+    callback settle-open() -> bool;
+    settle-open => { return root.settle-dialogs(); }
     /// Close what is open, as its Cancel does.
     public function close-dialogs() {
         if (RecentFiles.missing != "") { RecentFiles.answer(false); }

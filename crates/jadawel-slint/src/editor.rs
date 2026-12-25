@@ -611,6 +611,9 @@ pub(crate) fn bind_editor_inner(
                 .all(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c))
     });
     let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_settle_open(move || weak.upgrade().is_none_or(|w| settle_open(&w, &model)));
+    let weak = win.as_weak();
     let updater_close = updater.clone();
     let closing = shared.clone();
     let model = editor.clone();
@@ -631,9 +634,10 @@ pub(crate) fn bind_editor_inner(
             if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
                 return CloseRequestResponse::KeepWindowShown;
             }
-            // The question would drop a word that an input method has not finished.
-            if model.try_borrow_mut().is_ok() {
-                crate::composing::finish(w.window());
+            // What a dialog or a form has is asked about too, or stays with the reason.
+            if !w.invoke_settle_open() {
+                crate::chrome::raise(w.window());
+                return CloseRequestResponse::KeepWindowShown;
             }
             // What was typed in the chart pane is a change like any other.
             let is_stored = match model.try_borrow_mut() {
@@ -688,6 +692,37 @@ pub(crate) fn bind_editor_inner(
 fn set_up(session: &mut EditSession) {
     session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
     session.set_region(crate::region::region());
+}
+
+/// Before the window closes: what is typed or chosen and waits for its button goes into the
+/// workbook, as the button does, so that the question about unsaved changes counts it. `false`
+/// when it cannot be used. It stays then, with the reason. What is only open does nothing.
+fn settle_open(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
+    // In the middle of a command nobody can answer.
+    if model.try_borrow_mut().is_err() {
+        return true;
+    }
+    // The question would drop a word that an input method has not finished.
+    crate::composing::finish(w.window());
+    if !w.invoke_settle_dialogs() {
+        return false;
+    }
+    let is_changed = model.borrow_mut().brings_changed_rule(w);
+    if is_changed {
+        // Nothing can be changed under the print window.
+        crate::print::dismiss(w);
+        let form = w.global::<crate::RuleForm>();
+        if !form.invoke_run("apply".into(), 0, "".into()) {
+            return false;
+        }
+    }
+    let is_changed = model.borrow_mut().brings_changed_entry(w);
+    if is_changed {
+        crate::print::dismiss(w);
+        let form = w.global::<crate::EntryForm>();
+        return form.invoke_run("apply".into(), 0, "".into());
+    }
+    true
 }
 
 /// Whether the workbook takes changes: not during an update, and not behind the
