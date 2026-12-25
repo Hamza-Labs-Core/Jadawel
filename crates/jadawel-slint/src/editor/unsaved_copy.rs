@@ -81,6 +81,10 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_keep_now(move |left| {
+        // A word that an input method has not finished is typed text too.
+        if let Some(w) = weak.upgrade().filter(|_| model.try_borrow_mut().is_ok()) {
+            crate::composing::finish(w.window());
+        }
         // This can come in the middle of a command. The last copy has to do then.
         match (weak.upgrade(), model.try_borrow_mut()) {
             (Some(w), Ok(mut e)) => {

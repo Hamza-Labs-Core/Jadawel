@@ -631,6 +631,10 @@ pub(crate) fn bind_editor_inner(
             if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
                 return CloseRequestResponse::KeepWindowShown;
             }
+            // The question would drop a word that an input method has not finished.
+            if model.try_borrow_mut().is_ok() {
+                crate::composing::finish(w.window());
+            }
             // What was typed in the chart pane is a change like any other.
             let is_stored = match model.try_borrow_mut() {
                 Ok(mut e) => e.commit_chart_pane(&w),

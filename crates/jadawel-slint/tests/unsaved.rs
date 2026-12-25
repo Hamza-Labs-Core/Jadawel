@@ -2,6 +2,7 @@
 //! The question about unsaved changes as the user meets it: with a pointer that is too
 //! fast, long names, and another language while it is open.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use i_slint_core::input::{InternalKeyEvent, KeyEventType};
 use jadawel_slint::{open_editor_file, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
@@ -13,8 +14,8 @@ fn wait(ms: u64) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
 }
 
-/// A window on a file of this name, with a change that is not saved.
-fn changed(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
+/// A window on a file of this name.
+fn opened(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
     thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
     if !READY.replace(true) {
         i_slint_backend_testing::init_no_event_loop();
@@ -28,6 +29,12 @@ fn changed(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
     ui.window().set_size(LogicalSize::new(1200., 760.));
     ui.show().unwrap();
     ui.invoke_focus_grid();
+    (dir, file, ui)
+}
+
+/// The same, with a change that is not saved.
+fn changed(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
+    let (dir, file, ui) = opened(name);
     ui.set_draft("typed".into());
     assert!(ui.invoke_action(A::Commit, 0) && ui.get_dirty());
     (dir, file, ui)
@@ -183,6 +190,69 @@ fn an_unfinished_formula_is_not_asked_about_twice() {
         assert_eq!(ui.get_draft(), "=SUM(A1+)");
         assert!(ui.window().is_visible() && ui.get_dirty());
         assert!(!ui.get_closing() && !ui.get_update_asking());
+        assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
+    }
+}
+
+/// A word as an input method shows it before it is finished.
+fn compose(ui: &JadawelEditor, word: &str) {
+    let event = InternalKeyEvent {
+        event_type: KeyEventType::UpdateComposition,
+        preedit_text: word.into(),
+        ..Default::default()
+    };
+    ui.window().dispatch_event(WindowEvent::internal(event));
+    wait(1);
+}
+
+/// The cell of a saved file is open for typing, and nothing is typed yet.
+fn typing(formula: bool) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
+    let (dir, file, ui) = opened("plan.csv");
+    wait(1);
+    if formula {
+        ui.invoke_focus_formula();
+    } else {
+        press(&ui, Key::F2);
+    }
+    wait(1);
+    assert_eq!(ui.get_formula_has_focus(), formula);
+    assert_eq!(ui.get_entry_has_focus(), !formula);
+    assert!(!ui.get_dirty() && !ui.get_pending_edit());
+    (dir, file, ui)
+}
+
+#[test]
+fn a_word_that_is_still_composed_is_asked_about() {
+    for formula in [false, true] {
+        let (_dir, file, ui) = typing(formula);
+        let before = ui.get_draft();
+        compose(&ui, "\u{6f22}");
+        assert_eq!(ui.get_draft(), before);
+        assert!(!ui.get_dirty() && !ui.get_pending_edit());
+        close(&ui);
+        assert!(ui.get_pending_edit() && ui.get_draft().contains('\u{6f22}'));
+        let draft = ui.get_draft();
+        press(&ui, Key::Escape);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert_eq!(ui.get_draft(), draft, "it comes once");
+        close(&ui);
+        press(&ui, Key::Return);
+        assert!(!ui.window().is_visible());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved.matches('\u{6f22}').count(), 1, "{saved}");
+    }
+}
+
+#[test]
+fn a_cell_that_is_only_open_is_not_asked_about() {
+    for formula in [false, true] {
+        let (_dir, file, ui) = typing(formula);
+        // The input method was called off.
+        compose(&ui, "\u{6f22}");
+        compose(&ui, "");
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(!ui.get_unsaved_open() && !ui.window().is_visible());
         assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
     }
 }

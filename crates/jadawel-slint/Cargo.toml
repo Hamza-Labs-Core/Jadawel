@@ -19,6 +19,8 @@ jadawel-render.workspace = true
 maktab-kit = { workspace = true, features = ["slint", "update", "save", "recovery", "files", "settings", "help", "print"] }
 slint.workspace = true
 tracing.workspace = true
+# A word that an input method has not finished. Slint has no public way to take it.
+i-slint-core = { version = "=1.19.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Reads the spreadsheet format that Excel puts on the clipboard. arboard uses it too.

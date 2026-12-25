@@ -983,6 +983,8 @@ impl UpdateHost for JadawelEditor {
     }
     fn settle(&self) -> bool {
         crate::print::dismiss(self);
+        // The question would drop a word that an input method has not finished.
+        crate::composing::finish(self.window());
         // Before the dialogs close, so that the pane keeps what it says.
         let chart = self.global::<crate::ChartForm>();
         if chart.get_open() && !chart.invoke_store() {

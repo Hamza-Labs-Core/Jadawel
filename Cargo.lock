@@ -2823,6 +2823,7 @@ dependencies = [
  "clipboard-win",
  "guide-build",
  "i-slint-backend-testing",
+ "i-slint-core",
  "jadawel-core",
  "jadawel-render",
  "maktab-kit",
