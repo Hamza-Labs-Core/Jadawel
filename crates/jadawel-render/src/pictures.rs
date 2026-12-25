@@ -15,6 +15,10 @@ use crate::{metafile, svg};
 
 /// How much memory pictures may take. A picture that needs more is drawn as a frame and stays
 /// in the file.
+///
+/// SVG drawings and metafiles have no pixels of their own. They are drawn as large as their
+/// place needs, at most 2048 pixels on the longer side, so of these limits only
+/// `max_kept_bytes`, and `max_pixels` at 0, matter for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureLimits {
     /// A picture with more pixels is not opened. With 0, no picture or drawing is read at all.
@@ -40,6 +44,12 @@ impl PictureLimits {
     /// Pictures in view that need more than this get a frame.
     fn most(&self) -> usize {
         self.max_kept_bytes.saturating_mul(2)
+    }
+
+    /// Whether a picture may not be read, by what its file says about its size.
+    fn is_above(&self, decoder: &impl ImageDecoder) -> bool {
+        let (w, h) = decoder.dimensions();
+        u64::from(w) * u64::from(h) > self.max_pixels || decoder.total_bytes() > self.max_read_bytes
     }
 }
 
@@ -246,6 +256,28 @@ impl Pictures {
         if let Some(wake) = self.wake.as_ref().filter(|_| has_room) {
             wake();
         }
+    }
+
+    /// Whether a picture has no pixels because of the limits, and not because it is damaged.
+    pub fn is_too_large(&self, picture: &Picture) -> bool {
+        if self.limits.max_pixels == 0 {
+            return false;
+        }
+        let shelf = open(&self.shelf);
+        let held = shelf.held.get(&key(picture));
+        if held.is_some_and(|held| held.missed.is_some()) {
+            return true;
+        }
+        drop(shelf);
+        if is_drawing(picture) {
+            return false;
+        }
+        let is_above = || {
+            let decoder = decoder(&picture.bytes)?;
+            Some(self.limits.is_above(&decoder))
+        };
+        let is_above = catch_unwind(AssertUnwindSafe(is_above));
+        is_above.ok().flatten().unwrap_or_default()
     }
 
     /// The picture for a place of this many pixels on its longer side.
@@ -464,27 +496,37 @@ fn read(
     catch_unwind(AssertUnwindSafe(read)).ok().flatten()
 }
 
-fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits) -> Option<Read> {
-    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
-    let reader_of_size = reader().ok()?;
-    if !matches!(
-        reader_of_size.format()?,
+type Reader<'a> = ImageReader<Cursor<&'a [u8]>>;
+
+/// Reads a file with pixels of a kind that is known.
+fn reader(bytes: &[u8]) -> Option<Reader<'_>> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let is_known = matches!(
+        reader.format()?,
         ImageFormat::Png
             | ImageFormat::Jpeg
             | ImageFormat::Gif
             | ImageFormat::Bmp
             | ImageFormat::WebP
-    ) {
-        return None;
-    }
-    let decoder = reader_of_size.into_decoder().ok()?;
+    );
+    is_known.then_some(reader)
+}
+
+/// Knows the size of a picture before its pixels are read.
+fn decoder(bytes: &[u8]) -> Option<impl ImageDecoder + '_> {
+    reader(bytes)?.into_decoder().ok()
+}
+
+fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits) -> Option<Read> {
+    let decoder = decoder(bytes)?;
     let (w, h) = decoder.dimensions();
-    let is_too_large = u64::from(w) * u64::from(h) > limits.max_pixels
-        || decoder.total_bytes() > limits.max_read_bytes;
-    if w == 0 || h == 0 || is_too_large {
+    if w == 0 || h == 0 || limits.is_above(&decoder) {
         return None;
     }
-    let mut pixels = reader().ok()?.decode().ok()?.into_rgba8();
+    drop(decoder);
+    let mut pixels = reader(bytes)?.decode().ok()?.into_rgba8();
     for pixel in pixels.pixels_mut() {
         let [r, g, b, a] = pixel.0;
         if a < 255 {
@@ -682,7 +724,9 @@ mod tests {
         };
         let pictures = Pictures::default().with_limits(kept);
         assert_eq!(size(pictures.get(&plain, 100.)), (100, 100));
-        assert_eq!(size(pictures.get(&png(false), 100.)), (0, 0));
+        let second = png(false);
+        assert_eq!(size(pictures.get(&second, 100.)), (0, 0));
+        assert!(pictures.is_too_large(&second));
         // Once the first one is out of view, the other one takes its place.
         pictures.turn_page();
         assert_eq!(size(pictures.get(&png(false), 100.)), (100, 100));
@@ -694,6 +738,28 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn only_what_the_limits_keep_out_is_too_large() {
+        let is_too_large = |picture: &Picture, max_pixels| {
+            let limits = PictureLimits {
+                max_pixels,
+                ..PictureLimits::default()
+            };
+            let pictures = Pictures::default().with_limits(limits);
+            let _ = pictures.get(picture, 100.);
+            pictures.is_too_large(picture)
+        };
+        let good = picture(100, 100);
+        assert!(!is_too_large(&good, 10_000));
+        assert!(is_too_large(&good, 9_999));
+        // Nothing is read then, so nothing is known about it.
+        assert!(!is_too_large(&good, 0));
+        let damaged = Picture::new(good.bytes[..good.bytes.len() / 2].into());
+        assert!(!is_too_large(&damaged, 10_000));
+        assert!(!is_too_large(&Picture::new(b"no picture"[..].into()), 1));
+        assert!(!is_too_large(&drawing(0), 1));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -1248,6 +1248,7 @@ impl ViewerState {
             &self.layout,
             &self.viewport,
             self.dark_theme,
+            self.ui_rtl,
         );
         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
         buf.make_mut_bytes().copy_from_slice(&frame.data);
@@ -1299,13 +1300,17 @@ fn rasterize_snapshot(
     layout: &GridLayout,
     viewport: &Viewport,
     dark_theme: bool,
+    arabic: bool,
 ) -> RasterFrame {
     let sheet = &workbook.sheets[active_sheet];
     let dl = layout.build_display_list(workbook, sheet, viewport, renderer.shaper());
-    let theme = if dark_theme {
-        dark_page_theme(1)
-    } else {
-        RenderTheme::light()
+    let theme = RenderTheme {
+        arabic,
+        ..if dark_theme {
+            dark_page_theme(1)
+        } else {
+            RenderTheme::light()
+        }
     };
     let pixmap = renderer.render(&dl, &theme, 1.0);
     RasterFrame {
