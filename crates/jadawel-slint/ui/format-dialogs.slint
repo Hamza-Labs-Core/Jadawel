@@ -91,7 +91,10 @@ export component ColourDialog inherits Rectangle {
         root.hue = clamp(hue, 0, 359);
         root.pick-tone(root.strength, root.light);
     }
-    function confirm() { root.apply(typed.text); }
+    /// What it had when it came up. Something else is a change that waits for the button.
+    private property <string> was;
+    public function changed-since() -> bool { return typed.text != root.was; }
+    public function confirm() { root.apply(typed.text); }
 
     public function open() {
         root.cell = -1;
@@ -99,6 +102,7 @@ export component ColourDialog inherits Rectangle {
             : root.target == "ink" ? (CellFormat.has-ink ? CellFormat.ink : #080808)
             : root.target == "tab" ? (SheetTools.has-color ? SheetTools.tab-color : #1d4ed8)
             : root.target == "line" ? CellFormat.line-colour : root.start);
+        root.was = typed.text;
         grid.focus();
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.
@@ -226,10 +230,14 @@ export component NumberFormatDialog inherits Rectangle {
     callback apply(string);
     callback cancel();
     private property <FormatSample> sample: CellFormat.sample(code.text, CellFormat.revision);
-    function confirm() { if (root.sample.valid) { root.apply(code.text); } }
+    /// What it had when it came up. Something else is a change that waits for the button.
+    private property <string> was;
+    public function changed-since() -> bool { return code.text != root.was; }
+    public function confirm() { if (root.sample.valid) { root.apply(code.text); } }
 
     public function open() {
         code.text = CellFormat.code;
+        root.was = code.text;
         code.start();
     }
     public function wrap(backwards: bool) -> bool {

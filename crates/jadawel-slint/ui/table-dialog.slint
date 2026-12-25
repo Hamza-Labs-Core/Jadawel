@@ -138,7 +138,17 @@ export component TableDialog inherits Rectangle {
     changed night => { if (root.visible) { root.draw(); } }
     changed shade => { if (root.visible) { root.draw(); } }
     changed arabic => { if (root.visible) { root.draw(); } }
-    function confirm() { if (TableForm.apply()) { root.done(); } }
+    /// Everything that is chosen, as one text.
+    function chosen() -> string {
+        return TableForm.name + "\n" + (TableForm.header ? "h" : "") + (TableForm.total ? "t" : "")
+            + (TableForm.row-bands ? "r" : "") + (TableForm.column-bands ? "c" : "")
+            + (TableForm.first-column ? "f" : "") + (TableForm.last-column ? "l" : "")
+            + (TableForm.excel ? "e" + TableForm.style : "j" + TableForm.hue + "." + TableForm.layout);
+    }
+    /// What it had when it came up. Something else is a change that waits for the button.
+    private property <string> was;
+    public function changed-since() -> bool { return root.chosen() != root.was; }
+    public function confirm() { if (TableForm.apply()) { root.done(); } }
     function draw() { TableForm.refresh(root.listing); }
     function pick-hue(hue: int) {
         TableForm.hue = clamp(hue, 0, 7);
@@ -163,6 +173,7 @@ export component TableDialog inherits Rectangle {
     public function open() {
         root.listing = TableForm.excel;
         root.draw();
+        root.was = root.chosen();
         if (root.listing) { gallery.focus(); } else { layouts.focus(); }
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.

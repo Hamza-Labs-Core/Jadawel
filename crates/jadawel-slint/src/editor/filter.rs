@@ -68,6 +68,8 @@ type Counts = std::collections::HashMap<DateGroup, (usize, usize)>;
 /// What the open dialog lists.
 #[derive(Default)]
 pub(super) struct State {
+    /// What each part of the dialog had when it came up.
+    opened: Vec<String>,
     items: Vec<Item>,
     ticks: Vec<bool>,
     /// Those of a search, which begins with all that it finds.
@@ -306,6 +308,25 @@ impl State {
         }
     }
 
+    /// What each part of the dialog has, in the order of its parts.
+    fn choices(&self, w: &Window) -> Vec<String> {
+        let form = w.global::<FilterForm>();
+        let condition = (
+            (form.get_test_one(), form.get_value_one()),
+            form.get_join(),
+            (form.get_test_two(), form.get_value_two()),
+        );
+        let copy = (form.get_list(), form.get_criteria(), form.get_target());
+        vec![
+            format!("{:?}", self.rule()),
+            format!("{condition:?}"),
+            format!("{:?}", (form.get_top(), form.get_count())),
+            form.get_period().to_string(),
+            form.get_color().to_string(),
+            format!("{:?}", (copy, form.get_unique())),
+        ]
+    }
+
     /// The rule for the ticks. Whole months and years are written as such.
     fn rule(&self) -> FilterRule {
         let is_on = |at: usize| self.is_on(at) && self.shown[at];
@@ -474,6 +495,7 @@ impl Editor {
         form.set_color(0);
         self.show_filter_rule(w, rule.as_ref(), has_dates);
         form.set_list(jadawel_core::edit::rule_areas_text(&[range]).into());
+        self.filter.opened = self.filter.choices(w);
     }
 
     /// Fill the other parts, with the rule of the column if it has one.
@@ -598,6 +620,10 @@ impl Editor {
         form.set_more_colors(found.has_more);
         form.set_color(chosen);
         self.filter.colors = Some(colors);
+        // Nobody chose this one.
+        if let Some(opened) = self.filter.opened.get_mut(COLOR as usize) {
+            *opened = chosen.to_string();
+        }
     }
 
     fn typed_condition(&self, test: i32, text: &str) -> Result<Condition> {
@@ -735,6 +761,22 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         toggle_all(0, is_on);
     });
     form.on_fold(changes(State::fold));
+    let (weak, model) = (win.as_weak(), editor.clone());
+    form.on_changed_part(move || {
+        let Some(w) = weak.upgrade() else {
+            return -1;
+        };
+        let e = model.borrow();
+        let now = e.filter.choices(&w);
+        let changed = |part: &i32| now.get(*part as usize) != e.filter.opened.get(*part as usize);
+        let mut parts = (0..now.len() as i32).filter(changed);
+        // A column has one filter, so nobody can say which of several is meant.
+        match (parts.next(), parts.next()) {
+            (Some(part), None) => part,
+            (Some(_), Some(_)) => -2,
+            _ => -1,
+        }
+    });
     let model = editor.clone();
     form.on_search(move |query| model.borrow_mut().filter.search(&query));
     let (weak, model) = (win.as_weak(), editor.clone());

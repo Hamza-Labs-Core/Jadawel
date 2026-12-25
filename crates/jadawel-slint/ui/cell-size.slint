@@ -42,10 +42,14 @@ export component SizeDialog inherits Rectangle {
     callback cancel();
     private property <string> kind: root.column ? "cols" : "rows";
     private property <string> name: root.column ? (Tokens.rtl ? "عرض العمود" : "Column width") : (Tokens.rtl ? "ارتفاع الصف" : "Row height");
-    function confirm() { root.apply(root.column ? "width" : "height", size.text); }
+    /// What it had when it came up. Something else is a change that waits for the button.
+    private property <string> was;
+    public function changed-since() -> bool { return size.text != root.was; }
+    public function confirm() { root.apply(root.column ? "width" : "height", size.text); }
 
     public function open() {
         size.text = root.column ? CellSize.width : CellSize.height;
+        root.was = size.text;
         size.start();
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.

@@ -35,6 +35,12 @@ export global CellFormat {
 
     /// A field of the pane has the keyboard.
     in-out property <bool> typing;
+    /// What is typed in such a field and waits for Enter: "font" or "size", and its text.
+    in-out property <string> waiting-kind;
+    in-out property <string> waiting;
+    public function forget() { self.waiting-kind = ""; self.waiting = ""; }
+    /// Another program is in front, so a field without the keyboard was not left.
+    callback is-away() -> bool;
 
     /// Do `kind` with `value` to the selection. `false` when it did not work.
     callback apply(string, string) -> bool;

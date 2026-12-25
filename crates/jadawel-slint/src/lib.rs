@@ -11,6 +11,7 @@ fn register_document_font() {
 }
 
 pub mod chrome;
+mod composing;
 pub mod data;
 mod download_mark;
 mod editor;

@@ -169,9 +169,16 @@ struct Form {
     of: (u64, usize),
     /// The rule before it was changed.
     was: Option<EntryInfo>,
+    /// The rule and its cells when the form came up.
+    opened: (EntryRule, String),
 }
 
 impl Form {
+    /// Somebody changed it, and it waits for its button.
+    fn is_changed(&self) -> bool {
+        self.rule != self.opened.0 || (!self.follows && self.cells != self.opened.1)
+    }
+
     fn what(&self) -> What {
         What::of(&self.rule.test).unwrap_or(What::Any)
     }
@@ -514,6 +521,19 @@ impl Editor {
         Ok(())
     }
 
+    /// The form has something that waits for its button. Then it shows, for what there is to
+    /// say about it.
+    pub(super) fn brings_changed_entry(&mut self, w: &Window) -> bool {
+        let is_changed = |e: &Self| e.entries.form.as_ref().is_some_and(Form::is_changed);
+        if !w.global::<EntryForm>().get_open() || !is_changed(self) {
+            return false;
+        }
+        w.set_inspector_open(true);
+        // The rule may be gone by now.
+        self.sync_entry_pane(w);
+        is_changed(self)
+    }
+
     /// Keep what is typed. `false` when it is something else to do.
     fn type_in_entry(&mut self, kind: &str, value: &str) -> bool {
         let Some(form) = self.entries.form.as_mut() else {
@@ -611,11 +631,14 @@ impl Editor {
                     test: EntryTest::List(ListSource::Items(Vec::new())),
                     ..EntryRule::default()
                 };
+                let rule = old.map_or(first, |old| old.rule.clone());
+                let cells = rule_areas_text(&self.selected_areas());
                 self.entries.form = Some(Form {
                     id: None,
-                    rule: old.map_or(first, |old| old.rule.clone()),
+                    opened: (rule.clone(), cells.clone()),
+                    rule,
                     items: None,
-                    cells: rule_areas_text(&self.selected_areas()),
+                    cells,
                     follows: true,
                     of,
                     was: None,
@@ -630,6 +653,7 @@ impl Editor {
                     return Err(invalid(OTHER_ENTRY_MESSAGE));
                 }
                 self.entries.form = Some(Form {
+                    opened: (info.rule.clone(), rule_areas_text(&info.areas)),
                     id: Some(at),
                     rule: info.rule.clone(),
                     items: None,

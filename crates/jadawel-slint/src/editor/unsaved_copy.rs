@@ -81,11 +81,14 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_keep_now(move |left| {
+        // What waits for its button is work too, and so is a word that an input method has not
+        // finished. What cannot be used is missing.
+        let is_whole = weak.upgrade().is_none_or(|w| w.invoke_settle_open());
         // This can come in the middle of a command. The last copy has to do then.
         match (weak.upgrade(), model.try_borrow_mut()) {
             (Some(w), Ok(mut e)) => {
                 let left = Duration::from_millis(left.try_into().unwrap_or_default());
-                e.keep_now(&w, left)
+                e.keep_now(&w, left) && is_whole
             }
             _ => false,
         }

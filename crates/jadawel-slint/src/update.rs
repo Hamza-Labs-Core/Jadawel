@@ -983,6 +983,10 @@ impl UpdateHost for JadawelEditor {
     }
     fn settle(&self) -> bool {
         crate::print::dismiss(self);
+        // What cannot be used calls the update off. It stays, with the reason.
+        if !self.invoke_settle_open() {
+            return false;
+        }
         // Before the dialogs close, so that the pane keeps what it says.
         let chart = self.global::<crate::ChartForm>();
         if chart.get_open() && !chart.invoke_store() {
