@@ -2785,6 +2785,7 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "icu_collator",
+ "icu_collator_data",
  "icu_collections",
  "icu_locale_core",
  "icu_normalizer",
