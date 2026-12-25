@@ -251,7 +251,7 @@ fn recalculate_workbook_inner(
     clock: &dyn CalcClock,
 ) -> Result<RecalcReport> {
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
-    let seed = random_seed();
+    let seed = clock.random_seed().unwrap_or_else(random_seed);
     let report = spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
         recalculate_once(wb, limits, now, seed, deadline, spills)
     })?;
@@ -259,7 +259,8 @@ fn recalculate_workbook_inner(
     Ok(report)
 }
 
-/// Where the numbers of `RANDARRAY` start, another place each time.
+/// Where the numbers of `RANDARRAY` start, another place each time. See also
+/// [`CalcClock::random_seed`].
 fn random_seed() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let clock = local_now().map_or(0, |now| now.and_utc().timestamp_micros() as u64);
@@ -1107,7 +1108,7 @@ pub fn evaluate_formula_str_with_clock(
         ranks: Default::default(),
         patterns: Default::default(),
         circular: &empty,
-        seed: random_seed(),
+        seed: clock.random_seed().unwrap_or_else(random_seed),
     };
     if let Some(written) = written {
         expr = ctx.place(wb, at, &written, true).0;

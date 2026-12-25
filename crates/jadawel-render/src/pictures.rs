@@ -6,24 +6,50 @@ use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use image::{ImageFormat, ImageReader};
+use image::{ImageDecoder, ImageFormat, ImageReader};
 use jadawel_core::layout::Rect;
 use jadawel_core::picture::Picture;
 use tiny_skia::{IntSize, Pixmap, Transform};
 
 use crate::{metafile, svg};
 
-/// A picture with more pixels is not opened.
-const MAX_PIXELS: u64 = 64_000_000;
+/// How much memory pictures may take. A picture that needs more is drawn as a frame and stays
+/// in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureLimits {
+    /// A picture with more pixels is not opened. With 0, no picture or drawing is read at all.
+    pub max_pixels: u64,
+    /// One picture may take this many bytes while it is read. One with 16 bits for each colour
+    /// needs twice as many as others.
+    pub max_read_bytes: u64,
+    /// So many bytes are kept for all pictures, and twice as many for those in view.
+    pub max_kept_bytes: usize,
+}
+
+impl Default for PictureLimits {
+    fn default() -> Self {
+        Self {
+            max_pixels: 64_000_000,
+            max_read_bytes: u64::MAX,
+            max_kept_bytes: KEPT,
+        }
+    }
+}
+
+impl PictureLimits {
+    /// Pictures in view that need more than this get a frame.
+    fn most(&self) -> usize {
+        self.max_kept_bytes.saturating_mul(2)
+    }
+}
+
 /// The longer side of what is kept of a picture.
 const MAX_EDGE: u32 = 2048;
 const MIN_EDGE: u32 = 64;
 /// It is not halved below this.
 const LAST_EDGE: u32 = 8;
-/// So many bytes are kept for all pictures, more only for those in view.
+/// See [`PictureLimits::max_kept_bytes`].
 const KEPT: usize = 256 * 1024 * 1024;
-/// Pictures in view that need more than this get a frame.
-const MOST: usize = 2 * KEPT;
 /// The pixels of all drawings of one print. The rest of them get a frame.
 const PAPER: usize = if cfg!(test) { 8 << 20 } else { KEPT };
 /// The sizes on paper are this many pixels apart, so that boxes of almost one size share.
@@ -56,6 +82,7 @@ pub(crate) struct Pictures {
     shelf: Arc<Mutex<Shelf>>,
     paper: Mutex<Paper>,
     wake: Option<Wake>,
+    limits: PictureLimits,
 }
 
 /// Where the bytes are says which picture it is. They are kept with it, so that no other
@@ -114,6 +141,7 @@ struct Shelf {
     reading: Option<(Key, u32)>,
     is_working: bool,
     now: u64,
+    limits: PictureLimits,
 }
 
 fn open<T>(shelf: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -134,7 +162,7 @@ impl Shelf {
         let key = key(&held.picture);
         let before = self.held.remove(&key);
         let mut size = held.size() + self.held.values().map(Held::size).sum::<usize>();
-        while size > KEPT {
+        while size > self.limits.max_kept_bytes {
             // What is in view stays. Otherwise it would be read again and again.
             let old = self.held.iter().filter(|(_, h)| h.seen < self.now);
             let Some(old) = old.min_by_key(|(_, h)| h.seen).map(|(key, _)| *key) else {
@@ -142,7 +170,7 @@ impl Shelf {
             };
             size -= self.held.remove(&old).map_or(0, |held| held.size());
         }
-        if size > MOST {
+        if size > self.limits.most() {
             held.missed = Some(held.size());
             held.pixels = None;
             // A smaller one is better than a frame.
@@ -172,7 +200,7 @@ impl Shelf {
                 continue;
             };
             let more = missed.saturating_sub(held.size());
-            if size + more <= MOST {
+            if size + more <= self.limits.most() {
                 size += more;
                 fits.push(*key);
             }
@@ -195,6 +223,16 @@ impl Pictures {
             wake: Some(Arc::new(wake)),
             ..Self::default()
         }
+    }
+
+    pub fn with_limits(mut self, limits: PictureLimits) -> Self {
+        open(&self.shelf).limits = limits;
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> PictureLimits {
+        self.limits
     }
 
     /// A new view begins. Pictures that are not in it may go.
@@ -249,7 +287,7 @@ impl Pictures {
             shelf.waiting.clear();
         }
         drop(shelf);
-        let read = read(picture, edge, &|| false).map(Read::levels);
+        let read = read(picture, edge, self.limits, &|| false).map(Read::levels);
         let mut shelf = open(&self.shelf);
         shelf.put(picture.clone(), edge, read);
         let pixels = shelf.held.get(&key(picture)).and_then(|h| h.pixels.clone());
@@ -273,7 +311,7 @@ impl Pictures {
         if paper.is_full {
             return None;
         }
-        let read = read(picture, edge, stop);
+        let read = read(picture, edge, self.limits, stop);
         if stop() {
             return None;
         }
@@ -294,7 +332,7 @@ impl Pictures {
 
     /// Start to read what waits. It stops when nothing is left.
     fn work(&self, wake: Wake) -> bool {
-        let shelf = self.shelf.clone();
+        let (shelf, limits) = (self.shelf.clone(), self.limits);
         let work = move || loop {
             let next = {
                 let mut shelf = open(&shelf);
@@ -306,7 +344,7 @@ impl Pictures {
             let Some(Wanted { picture, edge, .. }) = next else {
                 return;
             };
-            let read = read(&picture, edge, &|| false).map(Read::levels);
+            let read = read(&picture, edge, limits, &|| false).map(Read::levels);
             {
                 let mut shelf = open(&shelf);
                 shelf.reading = None;
@@ -396,7 +434,15 @@ fn average(data: &[u8], (w, h): (u32, u32), (to_w, to_h): (u32, u32)) -> Vec<u8>
 }
 
 /// `stop` says when nobody waits for it any more.
-fn read(picture: &Picture, edge: u32, stop: &dyn Fn() -> bool) -> Option<Read> {
+fn read(
+    picture: &Picture,
+    edge: u32,
+    limits: PictureLimits,
+    stop: &dyn Fn() -> bool,
+) -> Option<Read> {
+    if limits.max_pixels == 0 {
+        return None;
+    }
     // Someone else's file must not end the app.
     let read = || {
         let svg = picture.svg.as_deref().and_then(|svg| svg::draw(svg, edge));
@@ -412,13 +458,13 @@ fn read(picture: &Picture, edge: u32, stop: &dyn Fn() -> bool) -> Option<Read> {
                 let size = (pixels.width(), pixels.height());
                 shrink(pixels.take(), size, edge)
             }
-            false => read_pixels(&picture.bytes, edge),
+            false => read_pixels(&picture.bytes, edge, limits),
         })
     };
     catch_unwind(AssertUnwindSafe(read)).ok().flatten()
 }
 
-fn read_pixels(bytes: &[u8], edge: u32) -> Option<Read> {
+fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits) -> Option<Read> {
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
     let reader_of_size = reader().ok()?;
     if !matches!(
@@ -431,8 +477,11 @@ fn read_pixels(bytes: &[u8], edge: u32) -> Option<Read> {
     ) {
         return None;
     }
-    let (w, h) = reader_of_size.into_dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    let decoder = reader_of_size.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let is_too_large = u64::from(w) * u64::from(h) > limits.max_pixels
+        || decoder.total_bytes() > limits.max_read_bytes;
+    if w == 0 || h == 0 || is_too_large {
         return None;
     }
     let mut pixels = reader().ok()?.decode().ok()?.into_rgba8();
@@ -588,6 +637,65 @@ mod tests {
         assert_eq!(size(pictures.get(&good, 100.)), (40, 40));
     }
 
+    #[test]
+    fn a_host_can_lower_the_limits() {
+        let png = |wide: bool| {
+            let image = match wide {
+                true => image::DynamicImage::new_rgba16(100, 100),
+                false => image::DynamicImage::new_rgba8(100, 100),
+            };
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            Picture::new(bytes.into())
+        };
+        let usual = PictureLimits::default();
+        let seen = |picture: &Picture, limits| {
+            size(Pictures::default().with_limits(limits).get(picture, 100.))
+        };
+        let (plain, wide) = (png(false), png(true));
+        for picture in [&plain, &wide] {
+            assert_eq!(seen(picture, usual), (100, 100));
+        }
+        let pixels = |max_pixels| PictureLimits {
+            max_pixels,
+            ..usual
+        };
+        assert_eq!(seen(&plain, pixels(10_000)), (100, 100));
+        assert_eq!(seen(&plain, pixels(9_999)), (0, 0));
+        // 16 bits for each colour take twice the room.
+        let bytes = PictureLimits {
+            max_read_bytes: 40_000,
+            ..usual
+        };
+        assert_eq!(seen(&plain, bytes), (100, 100));
+        assert_eq!(seen(&wide, bytes), (0, 0));
+        // Nothing is read, and drawings are not either.
+        assert_eq!(seen(&drawing(0), usual), (128, 128));
+        assert_eq!(seen(&drawing(0), pixels(0)), (0, 0));
+        assert_eq!(seen(&plain, pixels(0)), (0, 0));
+        // Two pictures of 40 KB and their smaller copies have no room together.
+        let kept = PictureLimits {
+            max_kept_bytes: 40_000,
+            ..usual
+        };
+        let pictures = Pictures::default().with_limits(kept);
+        assert_eq!(size(pictures.get(&plain, 100.)), (100, 100));
+        assert_eq!(size(pictures.get(&png(false), 100.)), (0, 0));
+        // Once the first one is out of view, the other one takes its place.
+        pictures.turn_page();
+        assert_eq!(size(pictures.get(&png(false), 100.)), (100, 100));
+        assert_eq!(
+            open(&pictures.shelf)
+                .held
+                .values()
+                .filter(|h| h.pixels.is_some())
+                .count(),
+            1
+        );
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_window_does_not_wait_for_a_picture() {
@@ -651,11 +759,13 @@ mod tests {
     fn a_picture_without_room_comes_when_there_is_some() {
         let mut shelf = Shelf::default();
         let (a, b) = (picture(4, 4), picture(5, 5));
-        let read = |p: &Picture| super::read(p, MIN_EDGE, &|| false).map(Read::levels);
+        let read = |p: &Picture| {
+            super::read(p, MIN_EDGE, PictureLimits::default(), &|| false).map(Read::levels)
+        };
         shelf.put(a.clone(), 64, read(&a));
         shelf.put(b.clone(), 64, None);
         let missing = shelf.held.get_mut(&key(&b)).unwrap();
-        missing.missed = Some(MOST);
+        missing.missed = Some(PictureLimits::default().most());
         assert!(!shelf.make_room(), "the other one is in view");
         shelf.now += 1;
         shelf.held.get_mut(&key(&b)).unwrap().seen = shelf.now;

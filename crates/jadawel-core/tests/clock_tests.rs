@@ -71,6 +71,46 @@ impl CalcClock for SteppingClock {
     }
 }
 
+struct SeededClock(Option<u64>);
+
+impl CalcClock for SeededClock {
+    fn monotonic_ms(&self) -> Result<f64, ClockError> {
+        Ok(1.0)
+    }
+
+    fn local_date(&self) -> Result<CivilDate, ClockError> {
+        CivilDate::new(2026, 12, 25)
+    }
+
+    fn random_seed(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+#[test]
+fn an_edit_that_is_repeated_with_its_seed_has_the_same_random_numbers() {
+    let numbers = |seed: Option<u64>| {
+        let mut session = EditSession::new_blank(false);
+        session.set_clock(Arc::new(SeededClock(seed)));
+        let date = CivilDate::new(2026, 12, 25).unwrap();
+        session
+            .set_cell_input_on(0, 0, 0, "=RANDARRAY(3,2)", date)
+            .unwrap();
+        session
+            .set_cell_input_on(0, 0, 3, "=SUM(A1#)", date)
+            .unwrap();
+        let sheet = &session.workbook().sheets[0];
+        let at = [(0, 0), (1, 0), (2, 1), (0, 3)];
+        at.map(|(row, col)| match sheet.get_cell(row, col).unwrap().value {
+            CellValue::Number(number) => number.to_bits(),
+            ref other => panic!("{other:?}"),
+        })
+    };
+    assert_eq!(numbers(Some(7)), numbers(Some(7)));
+    assert_ne!(numbers(Some(7)), numbers(Some(8)));
+    assert_ne!(numbers(None), numbers(None));
+}
+
 fn workbook_with_formulas(count: u32, date_1904: bool) -> Workbook {
     let mut wb = Workbook::new("ClockTest", SourceFormat::Xlsx);
     wb.date_1904 = date_1904;
