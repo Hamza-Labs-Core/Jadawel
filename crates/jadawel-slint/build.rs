@@ -36,6 +36,11 @@ fn main() {
     // The shared Maktab chrome (title bar, tokens, UI font), imported in `.slint` as
     // `@maktab-kit/kit.slint`. The kit's build script publishes its `ui` folder here.
     let kit = std::env::var_os("DEP_MAKTAB_KIT_UI_DIR").expect("maktab-kit is a dependency");
+    // For tests/cashmere.rs.
+    println!(
+        "cargo:rustc-env=MAKTAB_KIT_UI={}",
+        std::path::Path::new(&kit).display()
+    );
     let config = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))
         .with_debug_info(debug_info)
