@@ -45,6 +45,8 @@ use pictures::{Pictures, Seen};
 #[derive(Debug, Clone)]
 pub struct RenderTheme {
     pub dark: bool,
+    /// The language of what stands in the place of a picture, and not that of the workbook.
+    pub arabic: bool,
     pub paper: Color,
     pub header_bg: Color,
     pub header_selected_bg: Color,
@@ -68,6 +70,7 @@ impl RenderTheme {
     pub fn light() -> Self {
         Self {
             dark: false,
+            arabic: false,
             paper: Color::rgb(255, 255, 255),
             header_bg: Color::rgb(238, 236, 242),
             header_selected_bg: Color::rgb(221, 212, 255),
@@ -91,6 +94,7 @@ impl RenderTheme {
     pub fn dark() -> Self {
         Self {
             dark: true,
+            arabic: false,
             paper: Color::rgb(23, 22, 28),
             header_bg: Color::rgb(33, 31, 40),
             header_selected_bg: Color::rgb(64, 54, 106),
@@ -109,6 +113,23 @@ impl RenderTheme {
             placeholder_bg: Color::rgb(33, 31, 40),
             placeholder_border: Color::rgb(85, 80, 95),
         }
+    }
+}
+
+/// What stands in the place of a picture that is not drawn.
+fn image_label(name: &str, shows: Option<&str>, arabic: bool) -> String {
+    let kind = if arabic { "صورة" } else { "Image" };
+    match shows {
+        Some(shows) if !shows.is_empty() => format!("[{kind}: {name}] — {shows}"),
+        _ => format!("[{kind}: {name}]"),
+    }
+}
+
+/// Why a picture above the [`PictureLimits`] has only a frame.
+pub fn too_large_note(arabic: bool) -> &'static str {
+    match arabic {
+        true => "هذه الصورة أكبر من أن تُعرض هنا، وتبقى في الملف.",
+        false => "This picture is too large to show here. It stays in the file.",
     }
 }
 
@@ -487,8 +508,7 @@ impl Renderer {
                         &mut Target::Pixels(&mut pixmap, mask),
                         *rect,
                         cur_clip,
-                        name,
-                        description.as_deref(),
+                        &image_label(name, description.as_deref(), theme.arabic),
                         theme,
                         dl.zoom,
                         scale,
@@ -510,16 +530,22 @@ impl Renderer {
                         Seen::Later => {
                             fill_rect(&mut pixmap, *rect, theme.placeholder_bg, scale, mask)
                         }
-                        Seen::Never => self.draw_image_card(
-                            &mut Target::Pixels(&mut pixmap, mask),
-                            *rect,
-                            cur_clip,
-                            name,
-                            description.as_deref(),
-                            theme,
-                            dl.zoom,
-                            scale,
-                        ),
+                        Seen::Never => {
+                            let is_too_large = self.pictures.is_too_large(picture);
+                            let shows = match is_too_large {
+                                true => Some(too_large_note(theme.arabic)),
+                                false => description.as_deref(),
+                            };
+                            self.draw_image_card(
+                                &mut Target::Pixels(&mut pixmap, mask),
+                                *rect,
+                                cur_clip,
+                                &image_label(name, shows, theme.arabic),
+                                theme,
+                                dl.zoom,
+                                scale,
+                            )
+                        }
                     }
                 }
                 DisplayCommand::DrawChartPlaceholder {
@@ -638,31 +664,26 @@ impl Renderer {
         target: &mut Target<'_>,
         rect: Rect,
         clip: Rect,
-        name: &str,
-        description: Option<&str>,
+        label: &str,
         theme: &RenderTheme,
         zoom: f32,
         scale: f32,
     ) {
         target.fill_rect(rect, theme.placeholder_bg, scale);
         target.stroke_rect(rect, 1.5, theme.placeholder_border, true, scale);
-        let label = match description {
-            Some(d) if !d.is_empty() => format!("[Image: {name}] — {d}"),
-            _ => format!("[Image: {name}]"),
-        };
         self.shaper.draw_target(
             target,
             rect,
             rect,
             clip,
-            &label,
+            label,
             None,
             &TextStyleSpec {
                 font_family: "Carlito".into(),
                 font_size_pt: 10.0 * zoom,
                 bold: false,
                 italic: true,
-                rtl: jadawel_core::text::is_rtl_text(&label),
+                rtl: jadawel_core::text::is_rtl_text(label),
             },
             theme.muted,
             HorizontalAlign::Center,

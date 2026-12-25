@@ -8,7 +8,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 use jadawel_core::layout::{DisplayCommand, GridLayout, Rect, Viewport};
 use jadawel_core::model::{HorizontalAlign, Sheet, SourceFormat, VerticalAlign, Workbook};
 use jadawel_core::picture::{InCell, Picture};
-use jadawel_render::{RenderTheme, Renderer};
+use jadawel_render::{too_large_note, PictureLimits, RenderTheme, Renderer};
 
 const RED: [u8; 3] = [200, 30, 40];
 const GREEN: [u8; 3] = [30, 160, 60];
@@ -172,6 +172,52 @@ fn a_picture_in_a_cell_keeps_its_shape() {
         };
         same(drawn(&picture, Some(in_cell), places), wanted);
     }
+}
+
+/// Its frame says so, in the language of the app.
+#[test]
+fn a_picture_that_is_too_large_says_so() {
+    let picture = colors(ImageFormat::Png);
+    let frame = |max_pixels, arabic, picture: &Picture, description: Option<&str>| {
+        let mut book = Workbook::new("Pictures", SourceFormat::Xlsx);
+        book.sheets.push(Sheet::new("Pictures"));
+        let renderer = Renderer::new().with_picture_limits(PictureLimits {
+            max_pixels,
+            ..PictureLimits::default()
+        });
+        let view = Viewport {
+            width: 500.,
+            height: 200.,
+            ..Viewport::default()
+        };
+        let sheet = &book.sheets[0];
+        let layout = GridLayout::for_sheet(sheet);
+        let mut list = layout.build_display_list(&book, sheet, &view, renderer.shaper());
+        list.commands = vec![DisplayCommand::DrawPicture {
+            rect: Rect::new(20., 20., 460., 160.),
+            picture: picture.clone(),
+            in_cell: None,
+            name: "Colors".into(),
+            description: description.map(Into::into),
+        }];
+        let theme = RenderTheme {
+            arabic,
+            ..RenderTheme::light()
+        };
+        renderer.render(&list, &theme, 1.).take()
+    };
+    let damaged = Picture::new(picture.bytes[..picture.bytes.len() / 2].into());
+    for arabic in [false, true] {
+        let too_large = frame(1, arabic, &picture, Some("A red box"));
+        let same = frame(1 << 20, arabic, &damaged, Some(too_large_note(arabic)));
+        assert!(
+            too_large == same,
+            "the note is in the frame, arabic: {arabic}"
+        );
+        let other = frame(1 << 20, arabic, &damaged, None);
+        assert!(too_large != other, "and only there, arabic: {arabic}");
+    }
+    assert!(frame(1, false, &picture, None) != frame(1, true, &picture, None));
 }
 
 /// Someone sees that there is a picture, and what it is called.

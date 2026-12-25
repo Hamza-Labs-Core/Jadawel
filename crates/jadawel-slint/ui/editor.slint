@@ -1052,7 +1052,7 @@ export component JadawelEditor inherits Window {
             root.page-chosen(root.white-page);
         }
     }
-    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); if recovered.open { root.tell-offer(); } }
+    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); root.redraw(0,0); if recovered.open { root.tell-offer(); } }
     changed update-installing => {
         if (root.update-installing) {
             root.inline-edit = false;
