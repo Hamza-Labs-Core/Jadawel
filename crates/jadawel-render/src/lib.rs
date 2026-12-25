@@ -531,16 +531,16 @@ impl Renderer {
                             fill_rect(&mut pixmap, *rect, theme.placeholder_bg, scale, mask)
                         }
                         Seen::Never => {
-                            let is_too_large = self.pictures.is_too_large(picture);
-                            let shows = match is_too_large {
-                                true => Some(too_large_note(theme.arabic)),
-                                false => description.as_deref(),
-                            };
+                            let described = description.as_deref().filter(|d| !d.is_empty());
+                            let note = self.pictures.is_too_large(picture);
+                            let note = note.then(|| too_large_note(theme.arabic));
+                            let shows: Vec<&str> = described.into_iter().chain(note).collect();
+                            let shows = shows.join(" — ");
                             self.draw_image_card(
                                 &mut Target::Pixels(&mut pixmap, mask),
                                 *rect,
                                 cur_clip,
-                                &image_label(name, shows, theme.arabic),
+                                &image_label(name, Some(&shows), theme.arabic),
                                 theme,
                                 dl.zoom,
                                 scale,

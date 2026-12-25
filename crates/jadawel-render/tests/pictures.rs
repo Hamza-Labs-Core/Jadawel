@@ -174,7 +174,7 @@ fn a_picture_in_a_cell_keeps_its_shape() {
     }
 }
 
-/// Its frame says so, in the language of the app.
+/// Its frame says so, in the language of the app, beside what the picture shows.
 #[test]
 fn a_picture_that_is_too_large_says_so() {
     let picture = colors(ImageFormat::Png);
@@ -208,14 +208,22 @@ fn a_picture_that_is_too_large_says_so() {
     };
     let damaged = Picture::new(picture.bytes[..picture.bytes.len() / 2].into());
     for arabic in [false, true] {
-        let too_large = frame(1, arabic, &picture, Some("A red box"));
-        let same = frame(1 << 20, arabic, &damaged, Some(too_large_note(arabic)));
-        assert!(
-            too_large == same,
-            "the note is in the frame, arabic: {arabic}"
-        );
-        let other = frame(1 << 20, arabic, &damaged, None);
-        assert!(too_large != other, "and only there, arabic: {arabic}");
+        let note = too_large_note(arabic);
+        let both = format!("A red box — {note}");
+        for (description, wanted) in [
+            (Some("A red box"), both.as_str()),
+            (Some(""), note),
+            (None, note),
+        ] {
+            let too_large = frame(1, arabic, &picture, description);
+            let same = frame(1 << 20, arabic, &damaged, Some(wanted));
+            assert!(too_large == same, "{description:?}, arabic: {arabic}");
+            let other = frame(1 << 20, arabic, &damaged, description);
+            assert!(
+                too_large != other,
+                "only there, {description:?}, arabic: {arabic}"
+            );
+        }
     }
     assert!(frame(1, false, &picture, None) != frame(1, true, &picture, None));
 }
