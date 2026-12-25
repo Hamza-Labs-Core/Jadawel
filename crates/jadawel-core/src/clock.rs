@@ -93,6 +93,13 @@ pub trait CalcClock: Send + Sync {
             .to_naive_datetime()
             .ok_or(ClockError::InvalidDate)
     }
+
+    /// Where the numbers of `RANDARRAY` start in the next recalculation. `None`, as by default,
+    /// is another place each time. A host that repeats edits later, for example after a crash,
+    /// returns the same number for the same edit, and the results are the same again.
+    fn random_seed(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Captured calculation timing context for a single recalculation pass.

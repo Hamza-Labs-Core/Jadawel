@@ -38,6 +38,7 @@ mod cell_ink;
 mod rules;
 use cell_ink::CellInk;
 use page::Target;
+pub use pictures::PictureLimits;
 use pictures::{Pictures, Seen};
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
@@ -136,7 +137,14 @@ impl Renderer {
     /// Read pictures on another thread. Until one is there, its place is empty, and `wake`
     /// says that it can be drawn.
     pub fn with_later_pictures(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        self.pictures = Pictures::later(wake);
+        self.pictures = Pictures::later(wake).with_limits(self.pictures.limits());
+        self
+    }
+
+    /// Give pictures less memory than by default, for example in a browser. Those that need
+    /// more are drawn as frames.
+    pub fn with_picture_limits(mut self, limits: PictureLimits) -> Self {
+        self.pictures = self.pictures.with_limits(limits);
         self
     }
 
