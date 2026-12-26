@@ -262,6 +262,34 @@ fn a_list_can_wait_for_another_cell() {
 }
 
 #[test]
+fn inline_labels_survive_picking_undo_redo_and_xlsx() {
+    let mut s = book();
+    let labels = ["=1+1", "'نعم", "=A1", "'"];
+    add(&mut s, "D1:D4", &items(&labels));
+    let mut s = again(&s);
+    assert_eq!(listed(&mut s, "D1"), labels);
+    for (i, label) in labels.iter().enumerate() {
+        let row = i as u32;
+        let cell = format!("D{}", row + 1);
+        let list = s.entry_list(0, row, 3).unwrap();
+        s.pick_entry(0, row, 3, &list.items[i]).unwrap();
+        assert_eq!(shown(&s, &cell), *label);
+        assert!(s.undo());
+        assert_eq!(shown(&s, &cell), "");
+        assert!(s.redo());
+        assert_eq!(shown(&s, &cell), *label);
+    }
+    let mut read = again(&s);
+    assert_eq!(listed(&mut read, "D1"), labels);
+    assert_eq!(misfits(&mut read, "D1:D4"), []);
+    for (i, label) in labels.iter().enumerate() {
+        let cell = format!("D{}", i + 1);
+        assert!(cells::formula(&read, &cell).is_empty());
+        assert_eq!(shown(&read, &cell), *label);
+    }
+}
+
+#[test]
 fn picking_gives_the_value_of_the_cell() {
     let mut s = book();
     put(&mut s, "F1", "2026-05-01");
@@ -317,6 +345,29 @@ fn messages_come_from_the_file() {
     let off = list(text).replace("count=", r#"disablePrompts="1" count="#);
     let mut s = open(&Package::new().after(SALES, "</sheetData>", &off));
     assert!(s.entry_rules(0).unwrap().hint((1, 3)).is_none());
+}
+
+#[test]
+fn list_alerts_and_hidden_buttons_round_trip() {
+    for severity in [Severity::Stop, Severity::Warning, Severity::Information] {
+        let mut s = book();
+        let mut rule = items(&["المبيعات", "Support"]);
+        rule.has_button = false;
+        rule.severity = severity;
+        rule.hint.text = "اختر القسم".into();
+        rule.error.title = "قسم غير معروف".into();
+        rule.error.text = "Choose a department".into();
+        add(&mut s, "D1:D3", &rule);
+        let mut read = again(&s);
+        let rules = read.entry_rules(0).unwrap();
+        assert_eq!(rules.hint((1, 3)), Some(&rule.hint));
+        assert_eq!(rules.at((1, 3)).unwrap().rule, rule);
+        assert!(!rules.has_button((1, 3)));
+        assert_eq!(listed(&mut read, "D2"), ["المبيعات", "Support"]);
+        assert!(fits(&mut read, "D2", "المبيعات"));
+        let wrong = read.check_entry(0, 1, 3, "Other").unwrap().unwrap();
+        assert_eq!(wrong.severity, Some(severity));
+    }
 }
 
 #[test]
