@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.86"
+version = "0.1.87"
 dependencies = [
  "maktab-kit",
 ]
