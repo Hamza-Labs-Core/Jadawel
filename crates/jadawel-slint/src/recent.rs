@@ -103,6 +103,17 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
 /// Ask where to save, or to export, with the system's window, or for a path
 /// where there is none.
 fn ask_save(win: &JadawelEditor, export: bool) {
+    ask_save_with(win, export, |window, question, then| {
+        files::save(window, question, then)
+    });
+}
+
+/// `save` asks. It says whether it did: with another window for files open, it does not.
+fn ask_save_with(
+    win: &JadawelEditor,
+    export: bool,
+    save: impl FnOnce(&slint::Window, Save, Box<dyn FnOnce(Answer)>) -> bool,
+) {
     let rtl = win.get_ui_rtl();
     let suggested = if export {
         win.get_export_path()
@@ -144,10 +155,11 @@ fn ask_save(win: &JadawelEditor, export: bool) {
     let weak = win.as_weak();
     win.set_choosing(true);
     // With another one open, this one does not come up.
-    if !files::asking() {
+    let is_first = !files::asking();
+    if is_first {
         win.set_choosing_place(true);
     }
-    let is_asked = files::save(win.window(), question, move |answer| {
+    let then = move |answer: Answer| {
         let Some(win) = weak.upgrade() else { return };
         win.set_choosing_place(false);
         match answer {
@@ -165,10 +177,14 @@ fn ask_save(win: &JadawelEditor, export: bool) {
             }
         }
         win.set_choosing(files::asking());
-    });
+    };
+    let is_asked = save(win.window(), question, Box::new(then));
     // Answered already, or another one is open.
     win.set_choosing(files::asking());
     if !is_asked {
+        if is_first {
+            win.set_choosing_place(false);
+        }
         not_asked(win, export);
     }
 }
@@ -650,14 +666,14 @@ mod tests {
     fn a_save_that_nobody_is_asked_about_does_not_leave_the_window_closing() {
         let folder = Folder::new("not-asked");
         let (win, _) = folder.window(None);
-        // As `ask_save` goes on when the Kit says that it did not ask.
+        // The Kit says that it did not ask.
         let (weak, waited) = (win.as_weak(), Rc::new(Slot::new(0)));
         let count = waited.clone();
         win.on_ask_save(move |export| {
             let win = weak.unwrap();
             assert!(win.get_closing());
             count.set(count.get() + 1);
-            not_asked(&win, export);
+            ask_save_with(&win, export, |_, _, _| false);
             true
         });
         win.set_draft("typed".into());
@@ -667,6 +683,7 @@ mod tests {
             assert_eq!(waited.get(), round);
             assert!(win.window().is_visible() && win.get_dirty());
             assert!(!win.get_closing() && !win.get_unsaved_open());
+            assert!(!win.get_choosing_place());
             assert!(win.get_message().contains("already open"));
             #[cfg(feature = "winit")]
             assert!(!crate::leaving::is_closing(&win));
