@@ -3246,6 +3246,7 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         let old = &self.session.recalc_report().old_results;
         self.layout.set_old_results(self.sheet, old);
+        let preview = self.chart_preview();
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));
@@ -3308,7 +3309,13 @@ impl Editor {
             x
         });
         w.set_cell_y(y);
-        let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
+        let dl = l.build_display_list_with_preview(
+            book,
+            sheet,
+            v,
+            self.renderer.shaper(),
+            preview.as_ref(),
+        );
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);
