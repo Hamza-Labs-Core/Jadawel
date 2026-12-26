@@ -5,8 +5,8 @@
 mod system;
 
 use jadawel_slint::{
-    keep_unsaved_work_in, leaving::hear_the_end, open_editor_file, EditAction, JadawelEditor,
-    PrintState,
+    keep_unsaved_work_in, leaving::hear_the_end, open_editor_file, shared, EditAction,
+    JadawelEditor, PrintState,
 };
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, Language};
@@ -40,7 +40,9 @@ fn child(case: &str, folder: &Path) {
     keep_unsaved_work_in(Some(copies.clone()));
     let ui = JadawelEditor::new().unwrap();
     open_editor_file(&ui, file).unwrap();
-    // As the app does it.
+    // As the app does it. The window has its language from the settings only
+    // after `install`; without it, it stays in Arabic.
+    shared::install(&ui);
     hear_the_end(&ui);
     ui.show().unwrap();
     ui.invoke_focus_grid();
