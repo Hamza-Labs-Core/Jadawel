@@ -2520,6 +2520,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
 pub struct CsvExportOptions {
     /// Field delimiter (`b','` for CSV, `b'\t'` for TSV).
     pub delimiter: u8,
+    /// Format numbers with a decimal comma and the workbook's grouping sign.
+    /// Use a semicolon delimiter for CSV and a tab for TSV.
+    pub decimal_comma: bool,
     /// Prepend UTF-8 BOM (`0xEF 0xBB 0xBF`) so Excel auto-detects Arabic UTF-8 CSV files.
     pub utf8_bom: bool,
     /// Prefix cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'` to neutralize CSV
@@ -2537,6 +2540,7 @@ impl Default for CsvExportOptions {
     fn default() -> Self {
         Self {
             delimiter: b',',
+            decimal_comma: false,
             utf8_bom: true,
             neutralize_formula_injection: false,
             max_cells: 1_000_000,
@@ -2615,6 +2619,11 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
             "delimited export cell count exceeds cap".to_string(),
         ));
     }
+    tracing::debug!(
+        decimal_comma = opts.decimal_comma,
+        "exporting delimited text"
+    );
+    let signs = wb.region.for_decimal_csv().signs();
     let delim_ch = opts.delimiter as char;
     for r in 0..rows {
         if r > 0 {
@@ -2624,11 +2633,30 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
             if c > 0 {
                 out.push(opts.delimiter);
             }
-            let raw = sheet.formatted_cell_text(r, c, wb);
+            let raw = if opts.decimal_comma {
+                sheet
+                    .get_cell(r, c)
+                    .map(|cell| {
+                        crate::numfmt::format_value_with(
+                            &cell.value,
+                            wb.format_code_for(cell.style_id),
+                            wb.date_1904,
+                            signs,
+                        )
+                        .text
+                    })
+                    .unwrap_or_default()
+            } else {
+                sheet.formatted_cell_text(r, c, wb)
+            };
             let is_plain_numeric = matches!(
                 sheet.get_cell(r, c).map(|cell| &cell.value),
                 Some(CellValue::Number(_))
-            ) && raw.trim().parse::<f64>().is_ok_and(f64::is_finite);
+            ) && if opts.decimal_comma {
+                crate::parser::csv::regional_number(&raw, wb.region.for_decimal_csv()).is_some()
+            } else {
+                raw.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            };
             let dangerous_prefix = !is_plain_numeric
                 && raw
                     .chars()

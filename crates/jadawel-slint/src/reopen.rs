@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jadawel_core::edit::EditSession;
-use jadawel_core::{parse_file, SecurityLimits, Workbook};
+use jadawel_core::{SecurityLimits, Workbook};
 use maktab_kit::settings;
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
+use slint::ComponentHandle;
 
 use crate::update::UpdateInjection;
 use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
@@ -22,6 +23,8 @@ pub struct Opening {
     /// Counts every sheet of the file; the window lists the visible ones.
     pub sheet: Option<usize>,
     pub dark: bool,
+    /// Semicolon CSV and tab-separated TSV with decimal commas.
+    pub csv_comma: bool,
     /// The language of the window. Without it, that of the shared settings.
     pub rtl: Option<bool>,
 }
@@ -33,9 +36,13 @@ impl Opening {
             return Ok(None);
         };
         log_opening(path);
-        parse_file(path, &SecurityLimits::default())
-            .map(Some)
-            .map_err(|e| format!("Error opening {}: {e}", path.display()))
+        jadawel_core::parser::parse_file_with_csv_region(
+            path,
+            &SecurityLimits::default(),
+            self.csv_comma.then(crate::region::region),
+        )
+        .map(Some)
+        .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
 
     /// The file for a window, which can save it in place.
@@ -44,7 +51,7 @@ impl Opening {
             return Ok(None);
         };
         log_opening(path);
-        OpenedFile::read(path)
+        OpenedFile::read_with_csv(path, self.csv_comma)
             .map(Some)
             .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
@@ -87,8 +94,16 @@ impl Opening {
         .map_err(|e| e.to_string())?;
         // Another file gets another window, as when it is opened on the desktop.
         // It reads its language and its look from the shared settings.
-        win.on_open_file(|path| start_app(path.as_str()));
-        win.on_new_workbook(|| start_app(NEW_WORKBOOK));
+        win.set_opened_csv_comma(self.csv_comma);
+        win.set_csv_comma(self.csv_comma);
+        let weak = win.as_weak();
+        win.on_open_file(move |path| {
+            start_app(
+                path.as_str(),
+                weak.upgrade().is_some_and(|win| win.get_csv_comma()),
+            )
+        });
+        win.on_new_workbook(|| start_app(NEW_WORKBOOK, false));
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
         }
@@ -101,9 +116,14 @@ impl Opening {
 /// what an update closed.
 pub const NEW_WORKBOOK: &str = "edit";
 
-fn start_app(argument: &str) -> bool {
+fn start_app(argument: &str, csv_comma: bool) -> bool {
     std::env::current_exe()
-        .and_then(|app| std::process::Command::new(app).arg(argument).spawn())
+        .and_then(|app| {
+            std::process::Command::new(app)
+                .arg(argument)
+                .args(csv_comma.then_some("--csv-comma"))
+                .spawn()
+        })
         .map_err(|error| tracing::warn!(%error, "could not start another window"))
         .is_ok()
 }
@@ -144,12 +164,14 @@ fn window_after_update(
     view: &str,
     updates: Option<UpdateInjection>,
 ) -> Result<JadawelEditor, String> {
-    let view = View::parse(view);
+    let csv_view = view.strip_prefix("csv-comma ");
+    let view = View::parse(csv_view.unwrap_or(view));
     if view.as_ref().is_some_and(|view| view.old_dark) {
         crate::shared::hand_over_dark();
     }
     let again = Opening {
         file: Some(path.clone()),
+        csv_comma: csv_view.is_some(),
         ..Default::default()
     };
     match again.read() {

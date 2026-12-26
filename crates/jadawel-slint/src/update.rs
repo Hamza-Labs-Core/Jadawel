@@ -1006,7 +1006,11 @@ impl UpdateHost for JadawelEditor {
             return None;
         }
         let path = std::path::absolute(crate::reopen::plain_path(path.as_str())).ok()?;
-        Some((path, self.invoke_view_state().into()))
+        let view = self.invoke_view_state();
+        if self.get_opened_csv_comma() {
+            return Some((path, format!("csv-comma {view}")));
+        }
+        Some((path, view.into()))
     }
     fn let_work_go(&self) {
         self.invoke_let_work_go();

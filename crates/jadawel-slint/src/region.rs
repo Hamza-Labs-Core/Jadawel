@@ -10,7 +10,9 @@ static REGION: OnceLock<Region> = OnceLock::new();
 /// Read numbers and dates as they are written in the region of this computer. Without it,
 /// only dates that are the same everywhere are read.
 pub fn use_computer_region() {
-    let _ = REGION.set(of_computer());
+    let region = of_computer();
+    tracing::debug!(decimal_comma = ?region.has_decimal_comma, grouping_known = region.thousands.is_some(), "read regional number signs");
+    let _ = REGION.set(region);
 }
 
 /// Read numbers and dates as in this region.
@@ -93,7 +95,7 @@ fn is_comma(sign: &str) -> Option<bool> {
 }
 
 /// A sign of one character. A space can be one.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
 fn one(sign: &str) -> Option<char> {
     let mut signs = sign.chars();
     signs.next().filter(|_| signs.next().is_none())
@@ -106,11 +108,39 @@ fn of_computer() -> Region {
         names.find(|name| !name.is_empty()).unwrap_or_default()
     };
     let numbers = of_locale(&named(["LC_ALL", "LC_NUMERIC", "LANG"]));
+    // Read the installed LC_NUMERIC definition, including local overrides,
+    // without changing the process-wide C locale.
+    #[cfg(target_os = "linux")]
+    let numbers = std::process::Command::new("/usr/bin/locale")
+        .args(["decimal_point", "thousands_sep"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success() && out.stderr.is_empty())
+        .and_then(|out| numeric_signs(numbers, std::str::from_utf8(&out.stdout).ok()?))
+        .unwrap_or(numbers);
     Region {
         has_decimal_comma: numbers.has_decimal_comma,
         thousands: numbers.thousands,
         ..of_locale(&named(["LC_ALL", "LC_TIME", "LANG"]))
     }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn numeric_signs(mut region: Region, output: &str) -> Option<Region> {
+    let unknown = region.has_decimal_comma.is_none();
+    let mut lines = output.split_terminator('\n');
+    region.has_decimal_comma = Some(match lines.next()? {
+        "," => true,
+        "." | "٫" => false,
+        _ => return None,
+    });
+    let grouping = lines.next()?;
+    // C/POSIX gives a point and no grouping. Keep ambiguous numbers as text.
+    if grouping.is_empty() && region.has_decimal_comma == Some(false) && unknown {
+        return None;
+    }
+    region.thousands = one(grouping);
+    Some(region)
 }
 
 /// The region of a locale such as `ar_EG.UTF-8`.
@@ -190,6 +220,21 @@ fn has_decimal_comma(language: &str, country: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_numeric_signs_override_the_locale_name_only_for_numbers() {
+        let original = of_locale("en_US.UTF-8");
+        let local = numeric_signs(original, ",\n\u{202f}\n").unwrap();
+        assert_eq!(local.dates, original.dates);
+        assert_eq!(local.signs().decimal, ',');
+        assert_eq!(local.signs().thousands, '\u{a0}');
+        let point = numeric_signs(of_locale("ar_MA"), ".\n'\n").unwrap();
+        assert_eq!(point.signs().decimal, '.');
+        assert_eq!(point.signs().thousands, '\'');
+        assert!(numeric_signs(Region::default(), ".\n\n").is_none());
+        assert!(numeric_signs(original, ",\n").is_none());
+        assert!(numeric_signs(original, "unknown\n.\n").is_none());
+    }
 
     #[test]
     fn locales_say_which_part_of_a_date_comes_first() {

@@ -499,6 +499,9 @@ export component JadawelEditor inherits Window {
     in property <string> narrow-note;
     in property <string> save-path;
     in property <string> export-path;
+    in-out property <bool> csv-comma: false;
+    // Updates reopen the source with its original separators even after a different export.
+    in property <bool> opened-csv-comma: false;
     in property <image> grid-image;
     in property <length> cell-x;
     in property <length> cell-y;
@@ -1325,6 +1328,7 @@ export component JadawelEditor inherits Window {
             return;
         }
         if (root.update-installing) { return; }
+        if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
@@ -1429,6 +1433,7 @@ export component JadawelEditor inherits Window {
             document: root.workbook-title;
             saved: root.on-disk && !root.dirty && !root.pending;
             unsaved: root.dirty || root.pending;
+            csv-comma: root.csv-comma;
             show-save: !root.read-only && !root.update-installing;
             busy: root.update-installing;
             printing: PrintState.open;

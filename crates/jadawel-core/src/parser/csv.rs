@@ -164,13 +164,24 @@ fn count_unquoted(line: &str, delim: char) -> usize {
 }
 
 /// Parses CSV or TSV bytes into a single-sheet [`Workbook`].
-#[tracing::instrument(skip(bytes, limits), fields(title, bytes_len = bytes.len()))]
+#[tracing::instrument(skip(bytes, limits, title), fields(title_len = title.chars().count(), bytes_len = bytes.len()))]
 pub fn parse_delimited(
     bytes: &[u8],
     title: &str,
     forced_delimiter: Option<u8>,
     hint_format: SourceFormat,
     limits: &SecurityLimits,
+) -> Result<Workbook> {
+    parse_with_region(bytes, title, forced_delimiter, hint_format, limits, None)
+}
+
+pub(super) fn parse_with_region(
+    bytes: &[u8],
+    title: &str,
+    forced_delimiter: Option<u8>,
+    hint_format: SourceFormat,
+    limits: &SecurityLimits,
+    region: Option<crate::typing::Region>,
 ) -> Result<Workbook> {
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(JadawelError::SecurityLimit(format!(
@@ -191,6 +202,7 @@ pub fn parse_delimited(
     };
 
     debug!(
+        decimal_comma = region.is_some(),
         encoding = encoding_name,
         delimiter = ?delimiter,
         format = ?actual_format,
@@ -262,7 +274,12 @@ pub fn parse_delimited(
                 }
             }
         }
-        let value = parse_csv_scalar(raw);
+        let value = match region {
+            Some(region) => regional_number(raw, region)
+                .map(CellValue::Number)
+                .unwrap_or_else(|| parse_csv_scalar(raw, false)),
+            None => parse_csv_scalar(raw, true),
+        };
         raw.clear();
         sheet.set_cell(
             row,
@@ -380,7 +397,31 @@ fn integer_survives_f64(text: &str, n: f64) -> bool {
     printed == canonical && (negative == (n < 0.0) || n == 0.0)
 }
 
-fn parse_csv_scalar(raw: &str) -> CellValue {
+// Keep the original spelling of non-numbers, including identifiers. Never
+// retry an invalid local number as a point decimal.
+pub(crate) fn regional_number(raw: &str, region: crate::typing::Region) -> Option<f64> {
+    let plain = region.plain(raw);
+    let standard = region.standard(&plain)?;
+    let percent = standard.strip_suffix('%');
+    let digits = percent.map_or(standard.as_ref(), str::trim_end);
+    if digits
+        .split_once(['e', 'E'])
+        .is_some_and(|(_, exponent)| exponent.contains(','))
+    {
+        return None;
+    }
+    let digits = digits.replace(',', "");
+    if digits.starts_with('0') && digits.len() > 1 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<f64>().ok()?;
+    if !n.is_finite() || !integer_survives_f64(&digits, n) {
+        return None;
+    }
+    Some(if percent.is_some() { n / 100. } else { n })
+}
+
+fn parse_csv_scalar(raw: &str, read_number: bool) -> CellValue {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return CellValue::Text(Arc::from(raw));
@@ -395,7 +436,7 @@ fn parse_csv_scalar(raw: &str) -> CellValue {
         && trimmed.starts_with('0')
         && !trimmed.starts_with("0.")
         && trimmed.bytes().all(|b| b.is_ascii_digit());
-    if !looks_like_leading_zero_id {
+    if read_number && !looks_like_leading_zero_id {
         if let Ok(n) = trimmed.parse::<f64>() {
             if n.is_finite() && integer_survives_f64(trimmed, n) {
                 return CellValue::Number(n);
