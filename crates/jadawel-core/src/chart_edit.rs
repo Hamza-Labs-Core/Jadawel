@@ -559,6 +559,7 @@ impl EditSession {
 
     /// Put a chart at another place, or give it another size: its start, its top, its width
     /// and its height in pixels at 100%, as [`crate::layout::GridLayout::place_of`] has them.
+    #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn place_chart(&mut self, index: usize, chart: usize, place: [f64; 4]) -> Result<()> {
         if place.iter().any(|n| !n.is_finite()) {
             return Err(gone());
@@ -571,6 +572,7 @@ impl EditSession {
         })
     }
 
+    #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn delete_chart(&mut self, index: usize, chart: usize) -> Result<()> {
         self.change_charts(index, |_, _, charts| {
             if chart >= charts.models.len() {
@@ -581,6 +583,7 @@ impl EditSession {
     }
 
     /// A copy for [`Self::paste_chart`]. `size` is its width and height in pixels at 100%.
+    #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn copy_chart(&self, index: usize, chart: usize, size: (f64, f64)) -> Result<ChartCopy> {
         let charts = Charts::of(self.workbook(), index)?;
         let path = charts.paths.get(chart).ok_or_else(gone)?.clone();
@@ -605,6 +608,7 @@ impl EditSession {
     }
 
     /// Add a copied chart with its corner at `at`, and return its number.
+    #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn paste_chart(&mut self, index: usize, copy: &ChartCopy, at: (f64, f64)) -> Result<usize> {
         let mut number = 0;
         self.change_charts(index, |wb, sheet, charts| {
@@ -775,21 +779,53 @@ impl EditSession {
         })
     }
 
+    /// Apply the same XML edit as commit without changing the workbook or history.
+    #[tracing::instrument(skip_all, fields(sheet_index = index, chart_index = chart))]
+    pub fn preview_chart(
+        &self,
+        index: usize,
+        chart: usize,
+        change: &ChartChange,
+    ) -> Result<crate::layout::ChartPreview> {
+        let book = self.workbook();
+        self.ensure_editable()?;
+        let mut charts = Charts::of(book, index)?;
+        charts.change(book, &book.sheets[index], chart, change)?;
+        Ok(crate::layout::ChartPreview::Content(
+            chart,
+            Box::new(charts.models.swap_remove(chart)),
+            charts.colors.swap_remove(chart),
+        ))
+    }
+
+    #[tracing::instrument(skip_all, fields(sheet_index = index, chart_index = chart))]
     pub fn change_chart(&mut self, index: usize, chart: usize, change: &ChartChange) -> Result<()> {
         self.change_charts(index, |book, sheet, charts| {
-            if chart >= charts.models.len() {
-                return Err(gone());
-            }
-            let path = charts.paths[chart].to_ascii_lowercase();
-            let all = book.sheets.iter().flat_map(|s| &s.chart_paths);
-            if all.filter(|p| p.to_ascii_lowercase() == path).count() > 1 {
-                return Err(refused(CHART_SHARED_MESSAGE));
-            }
-            let mut part = charts.parts[chart].to_string();
-            change_part(book, sheet, &charts.models[chart], &mut part, change)?;
-            charts.parts[chart] = part.into();
-            charts.read(chart, &book.theme_colors)
+            charts.change(book, sheet, chart, change)
         })
+    }
+}
+
+impl Charts {
+    fn change(
+        &mut self,
+        book: &Workbook,
+        sheet: &Sheet,
+        chart: usize,
+        change: &ChartChange,
+    ) -> Result<()> {
+        if chart >= self.models.len() {
+            return Err(gone());
+        }
+        let path = self.paths[chart].to_ascii_lowercase();
+        let all = book.sheets.iter().flat_map(|s| &s.chart_paths);
+        if all.filter(|p| p.to_ascii_lowercase() == path).count() > 1 {
+            return Err(refused(CHART_SHARED_MESSAGE));
+        }
+        let mut part = self.parts[chart].to_string();
+        change_part(book, sheet, &self.models[chart], &mut part, change)?;
+        self.parts[chart] = part.into();
+        self.read(chart, &book.theme_colors)
     }
 }
 
