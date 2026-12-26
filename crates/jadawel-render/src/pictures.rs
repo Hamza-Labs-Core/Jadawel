@@ -680,6 +680,23 @@ mod tests {
     }
 
     #[test]
+    fn a_grayscale_picture_needs_room_for_four_bytes_per_pixel() {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_luma8(100, 100)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let picture = Picture::new(bytes.into());
+        for (max_read_bytes, expected) in [(39_999, (0, 0)), (40_000, (100, 100))] {
+            let pictures = Pictures::default().with_limits(PictureLimits {
+                max_read_bytes,
+                ..PictureLimits::default()
+            });
+            assert_eq!(size(pictures.get(&picture, 100.)), expected);
+            assert_eq!(pictures.is_too_large(&picture), max_read_bytes < 40_000);
+        }
+    }
+
+    #[test]
     fn a_host_can_lower_the_limits() {
         let png = |wide: bool| {
             let image = match wide {
