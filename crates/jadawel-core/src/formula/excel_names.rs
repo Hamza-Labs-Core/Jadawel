@@ -657,6 +657,56 @@ mod tests {
     }
 
     #[test]
+    fn statistics_keep_distinct_legacy_and_modern_names() {
+        for name in [
+            "COVARIANCE.P",
+            "COVARIANCE.S",
+            "FORECAST.LINEAR",
+            "MODE.MULT",
+            "MODE.SNGL",
+            "PERCENTILE.EXC",
+            "PERCENTILE.INC",
+            "PERCENTRANK.EXC",
+            "PERCENTRANK.INC",
+            "QUARTILE.EXC",
+            "QUARTILE.INC",
+            "RANK.AVG",
+            "RANK.EQ",
+            "STDEV.P",
+            "STDEV.S",
+            "VAR.P",
+            "VAR.S",
+        ] {
+            let plain = format!("{name}(A1:A4)");
+            let file = format!("_xlfn.{plain}");
+            assert_eq!(to_file(&plain), file);
+            assert_eq!(to_file(&file), file);
+            assert_eq!(to_shown(&file), plain);
+        }
+        for name in [
+            "COVAR",
+            "FORECAST",
+            "FREQUENCY",
+            "LARGE",
+            "MEDIAN",
+            "MODE",
+            "PERCENTILE",
+            "PERCENTRANK",
+            "QUARTILE",
+            "RANK",
+            "SMALL",
+            "STDEV",
+            "STDEVP",
+            "TREND",
+            "VAR",
+            "VARP",
+        ] {
+            let plain = format!("{name}(A1:A4)");
+            assert_eq!(to_file(&plain), plain);
+        }
+    }
+
+    #[test]
     fn only_what_excel_prefixes_is_prefixed_and_shown_plain_again() {
         assert!(PREFIXED.windows(2).all(|pair| pair[0] < pair[1]));
         for (shown, file) in [

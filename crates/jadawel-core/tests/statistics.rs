@@ -87,6 +87,11 @@ fn results_are_those_of_excel() {
         (&[EXCLUSIVE], "PERCENTRANK.EXC(A1:A9,5.43)", 0.381),
         (&[EXCLUSIVE], "PERCENTRANK.EXC(A1:A9,5.43,1)", 0.3),
         (&[mode], "MODE(A1:A6)", 4.),
+        (&[], "MODE({3,3,1,1})", 3.),
+        (&["1 2 4"], "QUARTILE(A1:A3,4.5)", 4.),
+        (&["1 2 4"], "QUARTILE.INC(A1:A3,-0.5)", 1.),
+        (&["1 2 4"], "TRIMMEAN(A1:A3,1)", 2.),
+        (&[], "DEVSQ(F1:F3)", 0.),
         (&[mode], "MODE.SNGL(A1:A6)", 4.),
         (&[SMALL], "GEOMEAN(A1:A7)", 5.476986969656962),
         (&[SMALL], "HARMEAN(A1:A7)", 5.028375962061728),
@@ -128,7 +133,15 @@ fn results_are_those_of_excel() {
         (&[], "MEDIAN({1,2,3})+STDEV.P({1,1,1})", 2.),
         (&[STRENGTH], "ROUND(STDEV.S(A1:A10),2)", 27.46),
     ] {
-        let found = result(columns, formula);
+        let mut s = lists(columns);
+        put(&mut s, "H1", &format!("={formula}"));
+        let found = value(&s, "H1");
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        put(&mut again, "G1", "1");
+        assert!(
+            is_near(&value(&again, "H1"), wanted),
+            "after XLSX round trip: {formula}"
+        );
         assert!(
             is_near(&found, wanted),
             "{formula}: {found:?}, not {wanted}"
@@ -144,6 +157,21 @@ fn errors_are_those_of_excel() {
         (&["1 2 3"], "SMALL(B1:B3,1)", "#NUM!"),
         (&["1 2 3"], "RANK(5,A1:A3)", "#N/A"),
         (&["1 2 3"], "MODE(A1:A3)", "#N/A"),
+        (&["1 2 3"], "QUARTILE.EXC(A1:A3,-0.5)", "#NUM!"),
+        (&["1 2 3"], "LARGE(A1:A3,\"bad\")", "#VALUE!"),
+        (
+            &["1 2 3"],
+            "FORECAST.LINEAR(\"bad\",A1:A3,A1:A3)",
+            "#VALUE!",
+        ),
+        (&["1 2 3"], "TRIMMEAN(A1:A2,1)", "#DIV/0!"),
+        (&["1 2 =1/0"], "RANK(1,A1:A3)", "#DIV/0!"),
+        (&["1 2 =1/0"], "FREQUENCY(A1:A3,A1:A2)", "#DIV/0!"),
+        (&["1 2 =1/0"], "FREQUENCY(A1:A2,A1:A3)", "#DIV/0!"),
+        (&[], "SLOPE(A1:A3,B1:B3)", "#N/A"),
+        (&[], "AVEDEV(F1:F3)", "#DIV/0!"),
+        (&[], "GEOMEAN(F1:F3)", "#DIV/0!"),
+        (&[], "HARMEAN(F1:F3)", "#DIV/0!"),
         (&["1 2 3"], "STDEV.S(A1)", "#DIV/0!"),
         (&["1 2 3"], "VAR.P(B1:B3)", "#DIV/0!"),
         (&["1 2 3"], "PERCENTILE.INC(A1:A3,1.1)", "#NUM!"),
@@ -178,6 +206,9 @@ fn some_fill_more_than_one_cell() {
     put(&mut s, "D1", "=FREQUENCY(A1:A9,B1:B3)");
     filled(&s, "D1 D2 D3 D4", &[1., 2., 4., 2.]);
     assert_eq!(value(&s, "D5"), CellValue::Empty);
+    put(&mut s, "F1", "=FREQUENCY(A1:A9,G1:G3)");
+    filled(&s, "F1", &[9.]);
+    assert_eq!(value(&s, "F2"), CellValue::Empty);
     put(&mut s, "A5", "75");
     filled(&s, "D1 D2 D3 D4", &[0., 3., 4., 2.]);
 
@@ -196,6 +227,8 @@ fn some_fill_more_than_one_cell() {
     filled(&s, "E1 E2", &first);
     put(&mut s, "F1", "=TREND(B1:B12,A1:A12,C1:C2)");
     filled(&s, "F1 F2", &[146171.51515151514, 150244.24242424243]);
+    put(&mut s, "H1", "=TREND(B1:B12,A1:A12,13,)");
+    filled(&s, "H1", &[146171.51515151514]);
     put(&mut s, "G1", "=TREND(B1:B12,A1:A12,13,FALSE)");
     filled(&s, "G1", &[220615.2]);
 }
@@ -205,23 +238,9 @@ fn some_fill_more_than_one_cell() {
 fn the_result_of_the_file_stays_where_nobody_knows() {
     for formula in [
         "LARGE(A1:A3,1.5)",
-        "TREND(A1:A3,B1:C3)",
         "LARGE(A1:A3)",
-        "MODE.MULT({3,3,1,1})",
-        // The first one of those that are there most often, or the smallest one?
-        "MODE({3,3,1,1})",
-        "MODE.SNGL(D1:D4)",
-        "MODE.MULT(D1:E4)",
-        "QUARTILE(A1:A3,4.5)",
-        "QUARTILE.INC(A1:A3,-0.5)",
-        "QUARTILE.EXC(A1:A3,-0.5)",
-        "AVEDEV(F1:F3)",
-        "DEVSQ(F1:F3)",
-        "GEOMEAN(F1:F3)",
-        "HARMEAN(F1:F3)",
         "CORREL({1E200,-1E200,5},{1,2,3})",
         "SLOPE({1,2,3},{1E200,-1E200,5})",
-        "TREND(A1:A3,B1:B3,4,)",
     ] {
         let mut s = lists(&["1 2 4", "1 2 3", "3 5 4", "3 3 1 1", "1 1 3 3"]);
         put(&mut s, "H1", &format!("={formula}"));
@@ -240,8 +259,13 @@ fn the_result_of_the_file_stays_where_nobody_knows() {
 }
 
 #[test]
-fn the_most_frequent_number_is_known_if_it_is_the_first_and_the_smallest() {
-    for (list, wanted) in [("1 1 3 3", 1.), ("5 1 3 1 3 2", 1.), ("3 1 3 1 3", 3.)] {
+fn mode_returns_the_first_of_the_tied_numbers() {
+    for (list, wanted) in [
+        ("3 3 1 1", 3.),
+        ("1 1 3 3", 1.),
+        ("5 1 3 1 3 2", 1.),
+        ("3 1 3 1 3", 3.),
+    ] {
         let found = result(&[list], "MODE.SNGL(A1:A9)");
         assert_eq!(found, CellValue::Number(wanted), "{list}");
     }
@@ -395,4 +419,47 @@ fn those_that_excel_allows_take_several_sheets() {
     }
     put(&mut s, "H1", "=LARGE(Jan:Mar!A1,1)");
     assert_eq!(shown(&s, "H1"), "#UNKNOWN!");
+}
+
+#[test]
+fn tied_modes_follow_input_order_after_reopening() {
+    let mut s = lists(&["3 3 1 1", "1 1 3 3"]);
+    put(&mut s, "D1", "=MODE.MULT(A1:B4)");
+    assert_eq!(column(&s, "D", 1..=3), ["3", "1", ""]);
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    put(&mut again, "A1", "1");
+    assert_eq!(column(&again, "D", 1..=3), ["1", "", ""]);
+}
+
+#[test]
+fn trend_uses_each_predictor_in_either_orientation() {
+    // y = 1 + 2x + 3z on the corners of a unit square.
+    let mut s = lists(&["1 3 4 6", "0 1 0 1", "0 0 1 1", "2 3", "3 4"]);
+    put(&mut s, "F1", "=TREND(A1:A4,B1:C4,D1:E2)");
+    put(
+        &mut s,
+        "F4",
+        "=TREND({1,3,4,6},{0,1,0,1;0,0,1,1},{2,3;3,4})",
+    );
+    put(&mut s, "F6", "=TREND({2;3;5},{1,0;0,1;1,1},{2,3},FALSE)");
+    put(&mut s, "F8", "=TREND(A1:A4,B1:C4)");
+    for (cell, expected) in [
+        ("F1", 14.),
+        ("F2", 19.),
+        ("F4", 14.),
+        ("G4", 19.),
+        ("F6", 13.),
+        ("F8", 1.),
+        ("F11", 6.),
+    ] {
+        assert!(
+            is_near(&value(&s, cell), expected),
+            "{cell}: {:?}",
+            value(&s, cell)
+        );
+    }
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    put(&mut again, "D1", "5");
+    assert!(is_near(&value(&again, "F1"), 20.));
+    assert!(is_near(&value(&again, "F2"), 19.));
 }

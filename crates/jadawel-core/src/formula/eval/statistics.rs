@@ -270,6 +270,7 @@ fn finite(number: f64) -> Attempt<f64> {
 }
 
 impl EvalCtx<'_, '_> {
+    #[tracing::instrument(level = "trace", skip_all, fields(function = name, arguments = args.len()))]
     pub(super) fn statistic(
         &mut self,
         wb: &Workbook,
@@ -317,11 +318,7 @@ impl EvalCtx<'_, '_> {
                     return Err(*error);
                 }
                 self.range_arg(wb, at.0, list).ok_or(CellError::Value)?;
-                // Whether an error in the list matters is not described.
-                let list = match self.ranked_numbers(wb, at, list) {
-                    Ok(list) => list,
-                    Err(_) => return self.not_described(),
-                };
+                let list = self.ranked_numbers(wb, at, list)?;
                 let (from, to) = self.place_in(&list, number);
                 if from == to {
                     return Err(CellError::Na);
@@ -339,11 +336,6 @@ impl EvalCtx<'_, '_> {
                 let list = self.ranked_numbers(wb, at, list)?;
                 let told = self.single_number(wb, at, quarter)?;
                 let quarter = told.trunc();
-                let is_quarter = |number: f64| (0. ..=4.).contains(&number);
-                if is_quarter(quarter) && !is_quarter(told) {
-                    // Whether 4.5 is too large or the same as 4 is not described.
-                    return self.not_described();
-                }
                 percentile(&list, quarter / 4., name == "QUARTILE.EXC")
             }
             (
@@ -364,15 +356,16 @@ impl EvalCtx<'_, '_> {
                 if !(0. ..=1.).contains(&part) || list.is_empty() {
                     return Err(CellError::Num);
                 }
-                if part == 1. {
-                    return self.not_described();
-                }
+
                 // As many at each end.
                 let count = list.len();
                 let cut = (to_15_digits(count as f64 * part) / 2.) as usize;
                 let kept = &list[cut..count - cut];
                 if let Some(error) = self.charge_work(kept.len() as u64) {
                     return Err(error);
+                }
+                if kept.is_empty() {
+                    return Err(CellError::Div0);
                 }
                 Ok(kept.iter().sum::<f64>() / kept.len() as f64)
             }
@@ -400,11 +393,6 @@ impl EvalCtx<'_, '_> {
             }
             ("MODE" | "MODE.SNGL", args) => self.once(wb, at, name, args, |ctx| {
                 let modes = ctx.most_frequent(wb, at, args)?;
-                // Whether the first one or the smallest one counts is not described.
-                let is_known = modes.iter().all(|mode| *mode >= modes[0]);
-                if !is_known {
-                    return ctx.not_described();
-                }
                 modes.first().copied().ok_or(CellError::Na)
             }),
             _ if takes_whole(name, 0) && takes_whole(name, 2) => {
@@ -414,10 +402,8 @@ impl EvalCtx<'_, '_> {
                     } else {
                         ctx.numeric_args(wb, at.0, at.1, at.2, args)?
                     };
-                    if numbers.is_empty()
-                        && matches!(name, "AVEDEV" | "DEVSQ" | "GEOMEAN" | "HARMEAN")
-                    {
-                        return ctx.not_described();
+                    if numbers.is_empty() && matches!(name, "AVEDEV" | "GEOMEAN" | "HARMEAN") {
+                        return Err(CellError::Div0);
                     }
                     let is_spread =
                         name == "DEVSQ" || name.starts_with("STDEV") || name.starts_with("VAR");
@@ -702,25 +688,12 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<Line> {
         let line = self.line_of(wb, at, ys, xs)?;
         if line.count == 0. {
-            // Nothing in either of them, or never in the same place.
-            return self.not_described();
+            return Err(CellError::Na);
         }
         Ok(line)
     }
 
-    /// Whether an argument has several rows and several columns.
-    fn is_table(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> bool {
-        match arg {
-            Expr::Array(grid) => grid.rows > 1 && grid.cols > 1,
-            Expr::Number(_) => false,
-            _ => self
-                .resolve_range_bounds(wb, at.0, arg)
-                .is_some_and(|(_, r1, c1, r2, c2)| r1 != r2 && c1 != c2),
-        }
-    }
-
-    /// The numbers that are there most often, the first one first. Which one that is in a
-    /// block with rows and columns is not described.
+    /// Ties follow the order in which the numbers first appear.
     fn most_frequent(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Vec<f64>> {
         let mut numbers = self.numeric_args(wb, at.0, at.1, at.2, args)?;
         if let Some(error) = self.charge_work(numbers.len() as u64) {
@@ -735,26 +708,23 @@ impl EvalCtx<'_, '_> {
         }
         let modes = found.into_iter().filter(|&(_, times)| times == most);
         let modes: Vec<f64> = modes.map(|(number, _)| number).collect();
-        if modes.len() > 1 && args.iter().any(|arg| self.is_table(wb, at, arg)) {
-            return self.not_described();
-        }
         Ok(modes)
     }
 
     /// `MODE.MULT`: all of them, below each other.
+    #[tracing::instrument(level = "trace", skip_all, fields(arguments = args.len()))]
     pub(super) fn modes(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
         let args: Vec<Expr> = args
             .iter()
             .map(|arg| self.whole(wb, at, "MODE.MULT", arg, false))
             .collect();
         let modes = self.most_frequent(wb, at, &args)?;
-        // In which order they come is not described.
-        self.unsupported |= !modes.is_sorted();
         let cells: Vec<_> = modes.into_iter().map(CellValue::Number).collect();
         Ok(Grid::new(cells.len(), 1, cells))
     }
 
     /// How many numbers there are up to each limit, and how many are above all of them.
+    #[tracing::instrument(level = "trace", skip_all, fields(arguments = args.len()))]
     pub(super) fn frequency(
         &mut self,
         wb: &Workbook,
@@ -765,19 +735,16 @@ impl EvalCtx<'_, '_> {
             return self.not_described();
         };
         let numbers = self.whole(wb, at, "FREQUENCY", numbers, false);
-        let numbers = match self.ranked_numbers(wb, at, &numbers) {
-            Ok(numbers) => numbers,
-            Err(CellError::Limit) => return Err(CellError::Limit),
-            Err(_) => return self.not_described(),
-        };
+        let numbers = self.ranked_numbers(wb, at, &numbers)?;
         let limits = self.grid(wb, at, limits);
         let mut order = Vec::with_capacity(limits.cells.len());
-        for (index, limit) in limits.cells.iter().enumerate() {
+        for limit in &limits.cells {
             match limit {
-                CellValue::Number(limit) if !limit.is_nan() && !limits.is_cut() => {
-                    order.push((*limit, index));
+                CellValue::Number(limit) if limit.is_finite() => {
+                    order.push((*limit, order.len()));
                 }
-                // How many results there are with something else among them is not described.
+                CellValue::Error(error) => return Err(*error),
+                CellValue::Empty | CellValue::Text(_) | CellValue::RichText(_) => {}
                 _ => return self.not_described(),
             }
         }
@@ -823,20 +790,85 @@ impl EvalCtx<'_, '_> {
         Ok((grid.size(), numbers.collect::<Attempt<_>>()?))
     }
 
-    /// The straight line through some points, at other places. Lines through points with
-    /// several values each keep the result of the file.
+    fn multiple_trend(
+        &mut self,
+        ys: &[f64],
+        vertical: bool,
+        known: ((usize, usize), &[f64]),
+        target: ((usize, usize), &[f64]),
+        has_constant: bool,
+    ) -> Attempt<Grid> {
+        let shape = |(rows, cols)| if vertical { (rows, cols) } else { (cols, rows) };
+        let (n, width) = shape(known.0);
+        if n != ys.len() || width == 0 {
+            return Err(CellError::Na);
+        }
+        let (m, predictors) = shape(target.0);
+        if predictors != width {
+            return Err(CellError::Ref);
+        }
+        let (xs, new) = (known.1, target.1);
+
+        let column = |values: &[f64], rows: usize, j: usize| {
+            (0..rows)
+                .map(|i| {
+                    values[if vertical {
+                        i * width + j
+                    } else {
+                        j * rows + i
+                    }]
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut basis = Vec::new();
+        let mut predictions = vec![0.; m];
+        if has_constant {
+            project(ys, &mut predictions, &mut basis, vec![1.; n], vec![1.; m])?;
+        }
+        for j in 0..width {
+            if let Some(error) =
+                self.charge_work(((n + m) as u64).saturating_mul(1 + 2 * basis.len() as u64))
+            {
+                return Err(error);
+            }
+            project(
+                ys,
+                &mut predictions,
+                &mut basis,
+                column(xs, n, j),
+                column(new, m, j),
+            )?;
+        }
+        let cells = predictions
+            .into_iter()
+            .map(|y| finite(y).map_or_else(CellValue::Error, CellValue::Number))
+            .collect();
+        let (rows, cols) = if vertical { (m, 1) } else { (1, m) };
+        Ok(Grid::new(rows, cols, cells))
+    }
+
+    /// Fit one or more predictors and return one result per observation.
+    #[tracing::instrument(level = "trace", skip_all, fields(arguments = args.len()))]
     pub(super) fn trend(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        // `TREND(B1:B9,A1:A9,C1,)`: nothing says what the last one is then.
-        if args.is_empty() || args.len() > 4 || args.get(3) == Some(&Expr::Missing) {
+        if args.is_empty() || args.len() > 4 {
             return self.not_described();
         }
         let given = |index: usize| args.get(index).filter(|arg| **arg != Expr::Missing);
         let (size, ys) = self.block_of(wb, at, &args[0])?;
+        let has_constant = self.setting(wb, at, args, 3, 1.)? != 0.;
         let xs = match given(1) {
             Some(arg) => {
                 let (other, xs) = self.block_of(wb, at, arg)?;
                 if other != size {
-                    return self.not_described();
+                    if size.0 != 1 && size.1 != 1 {
+                        return Err(CellError::Na);
+                    }
+                    let target = given(2).map(|arg| self.block_of(wb, at, arg)).transpose()?;
+                    let known = (other, xs.as_slice());
+                    let target = target
+                        .as_ref()
+                        .map_or(known, |(shape, values)| (*shape, values.as_slice()));
+                    return self.multiple_trend(&ys, size.1 == 1, known, target, has_constant);
                 }
                 xs
             }
@@ -847,13 +879,12 @@ impl EvalCtx<'_, '_> {
                 let (other, new) = self.block_of(wb, at, arg)?;
                 let is_like = (size.1 == 1 && other.1 == 1) || (size.0 == 1 && other.0 == 1);
                 if !is_like {
-                    return self.not_described();
+                    return Err(CellError::Ref);
                 }
                 (other, new)
             }
             None => (size, xs.clone()),
         };
-        let has_constant = self.setting(wb, at, args, 3, 1.)? != 0.;
         if let Some(error) = self.charge_work((ys.len() + new.len()) as u64) {
             return Err(error);
         }
@@ -875,6 +906,43 @@ impl EvalCtx<'_, '_> {
         });
         Ok(Grid::new(rows, cols, cells.collect()))
     }
+}
+
+/// Modified Gram-Schmidt with a second pass for nearly parallel predictors.
+/// Apply each transformation to the prediction points too. This avoids forming
+/// the normal equations or inverting a matrix.
+fn project(
+    ys: &[f64],
+    predictions: &mut [f64],
+    basis: &mut Vec<(Vec<f64>, Vec<f64>)>,
+    mut x: Vec<f64>,
+    mut new: Vec<f64>,
+) -> Attempt<()> {
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(u, v)| u * v).sum::<f64>();
+    let norm = |a: &[f64]| a.iter().fold(0_f64, |length, v| length.hypot(*v));
+    let original = finite(norm(&x))?;
+    for _ in 0..2 {
+        for (q, target) in basis.iter() {
+            let weight = dot(&x, q);
+            for (v, u) in x.iter_mut().zip(q).chain(new.iter_mut().zip(target)) {
+                *v -= weight * u;
+            }
+        }
+    }
+    let length = finite(norm(&x))?;
+    // Redundant predictors add no independent information.
+    if length <= original * f64::EPSILON * ys.len() as f64 {
+        return Ok(());
+    }
+    for v in x.iter_mut().chain(&mut new) {
+        *v /= length;
+    }
+    let coefficient = finite(dot(&x, ys))?;
+    for (y, v) in predictions.iter_mut().zip(&new) {
+        *y += coefficient * v;
+    }
+    basis.push((x, new));
+    Ok(())
 }
 
 /// The functions that make one number out of many.
