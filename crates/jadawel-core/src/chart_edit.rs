@@ -139,7 +139,7 @@ impl ChartCopy {
 
 /// The charts of one sheet, while they are changed.
 #[derive(Clone, PartialEq)]
-struct Charts {
+pub(crate) struct Charts {
     models: Vec<ChartModel>,
     paths: Vec<String>,
     parts: Vec<Arc<str>>,
@@ -180,7 +180,7 @@ fn chart_id<'a>(object: Node<'a, '_>) -> Option<&'a str> {
 }
 
 impl Charts {
-    fn of(wb: &Workbook, index: usize) -> Result<Self> {
+    pub(crate) fn of(wb: &Workbook, index: usize) -> Result<Self> {
         let sheet = wb.sheets.get(index).ok_or_else(gone)?;
         let mut charts = Self {
             models: sheet.charts.clone(),
@@ -214,6 +214,67 @@ impl Charts {
         Ok(charts)
     }
 
+    /// Literal chart and axis titles, data labels, series and category names.
+    /// Linked caches belong to the source cells and must never be edited here.
+    fn literals(xml: &str) -> Result<Vec<(std::ops::Range<usize>, String)>> {
+        let doc = Document::parse(xml).map_err(|_| gone())?;
+        Ok(doc
+            .descendants()
+            .filter(|n| n.is_text())
+            .filter_map(|n| {
+                let parent = n.parent()?;
+                let literal = parent.has_tag_name("t")
+                    && parent.ancestors().any(|a| a.has_tag_name("rich"))
+                    || parent.has_tag_name("v")
+                        && (parent.parent().is_some_and(|a| a.has_tag_name("tx"))
+                            || parent.ancestors().any(|a| a.has_tag_name("strLit")));
+                literal.then(|| (n.range(), n.text().unwrap_or_default().to_owned()))
+            })
+            .collect())
+    }
+
+    pub(crate) fn texts(&self) -> impl Iterator<Item = (usize, usize, String)> + '_ {
+        self.parts.iter().enumerate().flat_map(|(chart, xml)| {
+            Self::literals(xml)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(move |(i, (_, s))| (chart, i, s))
+        })
+    }
+
+    pub(crate) fn correct(
+        &mut self,
+        wb: &Workbook,
+        changes: std::collections::BTreeMap<usize, Vec<(usize, String)>>,
+    ) -> Result<()> {
+        let old = self.bytes();
+        for (chart, items) in changes {
+            let path = &self.paths[chart];
+            if wb
+                .sheets
+                .iter()
+                .flat_map(|s| &s.chart_paths)
+                .filter(|p| p.eq_ignore_ascii_case(path))
+                .count()
+                > 1
+            {
+                return Err(refused(CHART_SHARED_MESSAGE));
+            }
+            let mut xml = self.parts[chart].to_string();
+            let literals = Self::literals(&xml)?;
+            for (i, value) in items.into_iter().rev() {
+                xml.replace_range(literals[i].0.clone(), &chart_parts::escape(&value));
+            }
+            self.parts[chart] = xml.into();
+            self.read(chart, &wb.theme_colors)?;
+        }
+        if chart_parts::stored_bytes(wb) + self.bytes().saturating_sub(old) > MAX_STORED_BYTES {
+            return Err(crate::edit::drawings_too_large());
+        }
+        Ok(())
+    }
+
     /// Read a chart again after a change of its file.
     fn read(&mut self, at: usize, theme: &[Color]) -> Result<()> {
         let (part, old) = (&self.parts[at], &self.models[at]);
@@ -243,7 +304,7 @@ impl Charts {
         parts + drawing.sum::<usize>()
     }
 
-    fn put(self, sheet: &mut Sheet) {
+    pub(crate) fn put(self, sheet: &mut Sheet) {
         sheet.charts = self.models;
         sheet.chart_paths = self.paths;
         sheet.chart_parts = self.parts;

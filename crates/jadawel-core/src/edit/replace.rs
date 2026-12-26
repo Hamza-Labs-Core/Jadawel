@@ -231,16 +231,30 @@ impl EditSession {
         let Some(&((sheet, row, col), _)) = plan.first() else {
             return Ok(report);
         };
+        self.apply_replacements(
+            plan,
+            ArrayBudgetProjection::SetCell {
+                sheet,
+                row,
+                col,
+                removes_cell: false,
+                adds_cell: false,
+            },
+            |_| {},
+        )?;
+        Ok(report)
+    }
+
+    fn apply_replacements(
+        &mut self,
+        plan: Vec<Planned>,
+        projection: ArrayBudgetProjection,
+        other: impl FnOnce(&mut Workbook),
+    ) -> Result<()> {
         let rows: BTreeSet<(usize, u32)> = plan.iter().map(|((s, r, _), _)| (*s, *r)).collect();
-        let projection = ArrayBudgetProjection::SetCell {
-            sheet,
-            row,
-            col,
-            removes_cell: false,
-            adds_cell: false,
-        };
         let history = self.keep_history();
         let result = self.run_recalc_transaction(projection, |wb| {
+            other(wb);
             let mut headers = Vec::new();
             // Many cells usually get the same few formats.
             let mut styles = BTreeMap::new();
@@ -277,8 +291,7 @@ impl EditSession {
                 self.refit_rows(sheet, row..=row);
             }
         }
-        self.add_to_history(history)?;
-        Ok(report)
+        self.add_to_history(history)
     }
 
     /// The history before a command, when the workbook is too large to be kept whole.
@@ -472,6 +485,9 @@ impl EditSession {
         Some((cell, format))
     }
 }
+
+mod spelling;
+pub use spelling::TextPlace;
 
 #[cfg(test)]
 mod tests {

@@ -1026,3 +1026,39 @@ fn preview_matches_commit_and_leaves_the_source_and_history_untouched() {
         saved(&session);
     }
 }
+
+#[test]
+fn spelling_in_chart_and_cell_is_one_ordinary_edit() {
+    use jadawel_core::edit::TextPlace;
+    let mut session = open(ONE);
+    change(&mut session, &ChartChange::Title(Some("recieve".into()))).unwrap();
+    change(
+        &mut session,
+        &ChartChange::AxisTitle(true, Some("recieve".into())),
+    )
+    .unwrap();
+    session.set_cell_input(0, 10, 0, "recieve").unwrap();
+    session.set_cell_input(0, 11, 0, "=\"recieve\"").unwrap();
+    let edits: std::collections::BTreeMap<_, _> = session
+        .spelling_text(0)
+        .into_iter()
+        .filter(|(_, t)| t == "recieve")
+        .map(|(p, t)| (p, std::iter::once(0..t.len()).collect()))
+        .collect();
+    assert_eq!(edits.len(), 3);
+    assert!(edits.contains_key(&TextPlace::Cell(10, 0)));
+    session.correct_spelling(0, edits, "receive").unwrap();
+    assert!(session.undo());
+    assert_eq!(info(&session).title.as_deref(), Some("recieve"));
+    assert!(session.redo());
+    let (again, _) = saved(&session);
+    assert_eq!(info(&again).title.as_deref(), Some("receive"));
+    assert_eq!(
+        again
+            .spelling_text(0)
+            .iter()
+            .filter(|(_, t)| t == "receive")
+            .count(),
+        3
+    );
+}

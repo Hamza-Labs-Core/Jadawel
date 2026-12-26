@@ -20,6 +20,7 @@ mod replace;
 mod rules;
 mod sheets;
 mod size;
+mod spelling;
 mod table;
 mod unsaved_copy;
 
@@ -451,6 +452,7 @@ pub(crate) fn bind_editor_inner(
     });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
+    spelling::bind(win, &editor);
     table::bind(win, &editor);
     filter::bind(win, &editor);
     rules::bind(win, &editor);

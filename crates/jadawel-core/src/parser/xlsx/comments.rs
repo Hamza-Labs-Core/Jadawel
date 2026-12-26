@@ -74,7 +74,7 @@ pub(super) fn read(
     let mut threads = HashSet::new();
     // Excel also writes fallback notes. Show the actual discussion once.
     for threaded in [true, false] {
-        for rel in rels.values().filter(|r| kind(r) == Some(threaded)) {
+        for (id, rel) in rels.iter().filter(|(_, r)| kind(r) == Some(threaded)) {
             let Some(xml) = part(zip, base, rel) else {
                 continue;
             };
@@ -91,7 +91,11 @@ pub(super) fn read(
             } else {
                 "comment"
             };
-            for node in doc.descendants().filter(|n| n.has_tag_name(tag)) {
+            for (number, node) in doc
+                .descendants()
+                .filter(|n| n.has_tag_name(tag))
+                .enumerate()
+            {
                 let Some(at) = node.attribute("ref").and_then(parse_cell_ref) else {
                     continue;
                 };
@@ -102,13 +106,18 @@ pub(super) fn read(
                     continue;
                 };
                 let mut body = String::new();
+                let mut ends = Vec::new();
                 if threaded {
                     body.push_str(text.text().unwrap_or_default());
+                    ends.push(body.len());
                 } else {
                     for run in text.descendants().filter(|n| {
                         n.has_tag_name("t") && !n.ancestors().any(|a| a.has_tag_name("rPh"))
                     }) {
-                        body.push_str(&from_file(run.text().unwrap_or_default()));
+                        if let Some(value) = run.text() {
+                            body.push_str(&from_file(value));
+                            ends.push(body.len());
+                        }
                     }
                 }
                 let author = if threaded {
@@ -122,7 +131,11 @@ pub(super) fn read(
                 }
                 .unwrap_or_default();
                 let time = node.attribute("dT").unwrap_or_default();
-                if !account_optional(bytes, body.len() + author.len() + time.len() + 96, limits) {
+                if !account_optional(
+                    bytes,
+                    body.len() + author.len() + time.len() + 160 + id.len() + ends.len() * 8,
+                    limits,
+                ) {
                     return;
                 }
                 if threaded {
@@ -139,6 +152,14 @@ pub(super) fn read(
                     out.push_str(label);
                     out.push_str(" · ");
                 }
+                comments.bodies.push(crate::keep::Body {
+                    at,
+                    range: out.len()..out.len() + body.len(),
+                    id: id.clone(),
+                    number,
+                    changed: false,
+                    ends,
+                });
                 out.push_str(&body);
             }
         }

@@ -13,6 +13,7 @@ description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and
 winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
 
 [dependencies]
+nosos-spell = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "a34d68945ded43c6e03fdbc0e01145d34db5d3bf" }
 msoffice-crypto = { version = "0.1.1", features = ["crypto-ops"] }
 zeroize = "1"
 arboard.workspace = true
