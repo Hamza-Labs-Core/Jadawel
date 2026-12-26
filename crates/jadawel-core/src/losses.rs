@@ -1342,6 +1342,9 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
+            // Ordinary saves keep these permissions. A sort can drop a range
+            // that covers only some of the rows being rearranged.
+            _ if name == "protectedRanges" => found.insert(K::ProtectedRanges),
             // They are written back, unless they no longer have a place.
             _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}
