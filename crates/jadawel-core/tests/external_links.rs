@@ -217,3 +217,62 @@ fn a_new_link_has_no_result_and_a_missing_sheet_is_still_an_error() {
     put(&mut s, "B1", "=Nowhere!A1+1");
     assert_eq!(shown(&s, "B1"), "#REF!");
 }
+
+#[test]
+fn arabic_source_and_cached_numbers_survive_edit_refresh_and_save() {
+    let part = "xl/externalLinks/externalLink7.xml";
+    let rels = "xl/externalLinks/_rels/externalLink7.xml.rels";
+    let xml = format!(
+        r#"<externalLink xmlns="{MAIN}" xmlns:r="{REL}"><externalBook r:id="rId1"><sheetNames><sheetName val="Data"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1" t="n"><v>12</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"#
+    );
+    let bytes = file(r#"<c r="A20"><f>[1]Data!A1+A1</f><v>99</v></c>"#, "")
+        .after(
+            "xl/workbook.xml",
+            "</sheets>",
+            r#"<externalReferences><externalReference r:id="rId9"/></externalReferences>"#,
+        )
+        .part(part, "externalLink", xml.clone())
+        .link(
+            "xl/workbook.xml",
+            "rId9",
+            "externalLink",
+            "externalLinks/externalLink7.xml",
+        )
+        .link(
+            part,
+            "rId1",
+            "externalLinkPath",
+            "file:///tmp/%D8%B3%D8%B9%D8%B1.xlsx",
+        )
+        .bytes();
+    let mut s = open(&bytes);
+    put(&mut s, "A1", "7");
+    assert_eq!(shown(&s, "A20"), "19");
+    assert_eq!(
+        s.workbook().linked_files(),
+        ["/tmp/\u{633}\u{639}\u{631}.xlsx"]
+    );
+    let after = Package::read(&saved(&s));
+    assert_eq!(after.text(part), xml);
+    assert_eq!(after.text(rels), Package::read(&bytes).text(rels));
+    assert!(after.text("[Content_Types].xml").contains(part));
+    let mut rebuilt = s.workbook().clone();
+    rebuilt.forget_source();
+    let saved_again = write_xlsx(&rebuilt).unwrap();
+    let package = Package::read(&saved_again);
+    assert_eq!(package.text(part), xml);
+    assert_eq!(package.text(rels), after.text(rels));
+    let mut reopened = open(&saved_again);
+    put(&mut reopened, "A1", "8");
+    assert_eq!(shown(&reopened, "A20"), "20");
+    assert_eq!(
+        reopened.workbook().linked_files(),
+        s.workbook().linked_files()
+    );
+    put(&mut reopened, "B20", "=SUM('[1]Data'!A1:A1)");
+    assert_eq!(shown(&reopened, "B20"), "12");
+    let mut source = session(&[("A1", "20")]);
+    source.rename_sheet(0, "Data").unwrap();
+    s.update_link(0, source.workbook()).unwrap();
+    assert_eq!(shown(&open(&saved(&s)), "A20"), "27");
+}

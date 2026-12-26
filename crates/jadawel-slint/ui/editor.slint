@@ -534,6 +534,8 @@ export component JadawelEditor inherits Window {
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
     /// What a file with this name will not have, in Arabic or English.
+    callback linked-files(bool) -> string;
+    callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
     /// The kind of spreadsheet that a name belongs to, such as `XLSM`.
     pure callback excel-kind(string) -> string;
@@ -966,7 +968,7 @@ export component JadawelEditor inherits Window {
             // What was wrong with a formula is not what this asks.
             if (kind == "discard") { root.message = ""; }
             root.dialog = kind;
-            root.omissions = kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
+            root.omissions = kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
             root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
@@ -1063,6 +1065,9 @@ export component JadawelEditor inherits Window {
             cancel-button.focus();
         }
         else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
+        else if (root.dialog == "links") {
+            if (root.update-link(root.parameter)) { root.dismiss(); }
+        }
         else if (root.dialog == "open") {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
             else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
@@ -1159,6 +1164,7 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 128, ar: "المصنفات المرتبطة", en: "Linked workbooks", keys: "" },
         { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
         { id: 125, ar: "نسخ ورقة إلى مصنف آخر", en: "Copy sheet to another workbook", keys: "" },
         { id: 126, ar: "لصق ورقة", en: "Paste sheet", keys: "" },
@@ -1330,6 +1336,7 @@ export component JadawelEditor inherits Window {
         if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id == 128 { root.open-dialog("links", ""); return; }
         if id == 127 {
             if (root.sheets.length <= 1 || SheetTools.run("copy-sheet","")) { root.request-sheet-deletion(); }
             return;
@@ -2703,6 +2710,7 @@ export component JadawelEditor inherits Window {
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
                     text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
@@ -2712,8 +2720,9 @@ export component JadawelEditor inherits Window {
                     visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field {
-                        accessible-label: root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind : "";
-                        accessible-description: root.omissions;
+                        accessible-label: root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
+                            : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
+                        accessible-description: root.dialog == "links" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
@@ -2734,7 +2743,9 @@ export component JadawelEditor inherits Window {
                 }
                 message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
-                    text: root.message != "" ? root.message : root.confirming-stale
+                    text: root.message != "" ? root.message : root.dialog == "links"
+                        ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
+                        : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog && root.replace-path != "" && root.parameter == root.replace-path
                         ? (root.ui-rtl ? "سيُستبدل الملف الذي اخترته." : "This replaces the file you chose.")
@@ -2764,6 +2775,7 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "links" ? (root.ui-rtl ? "تحديث" : "Update")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
                         : root.dialog == "open" || root.dialog == "online" ? (root.ui-rtl ? "فتح" : "Open")

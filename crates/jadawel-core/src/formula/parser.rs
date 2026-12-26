@@ -295,12 +295,20 @@ impl Parser {
                 cols,
                 cells,
             )))),
-            Token::ExternalRef(raw) => {
-                // Consume optional trailing cell/range reference after external prefix.
+            Token::ExternalRef(mut raw) => {
+                // The quoted form leaves the address in the following tokens.
+                if let Token::Ident(address) = self.peek() {
+                    raw.push('!');
+                    raw.push_str(address);
+                }
                 if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {
                     self.advance();
                     if matches!(self.peek(), Token::Colon) {
                         self.advance();
+                        if let Token::Ident(end) = self.peek() {
+                            raw.push(':');
+                            raw.push_str(end);
+                        }
                         if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {
                             self.advance();
                         }

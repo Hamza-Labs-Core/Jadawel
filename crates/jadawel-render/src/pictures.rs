@@ -23,8 +23,7 @@ use crate::{metafile, svg};
 pub struct PictureLimits {
     /// A picture with more pixels is not opened. With 0, no picture or drawing is read at all.
     pub max_pixels: u64,
-    /// One picture may take this many bytes while it is read. One with 16 bits for each colour
-    /// needs twice as many as others.
+    /// Each of the decoded source and the full-size RGBA buffer must fit this many bytes.
     pub max_read_bytes: u64,
     /// So many bytes are kept for all pictures, and twice as many for those in view.
     pub max_kept_bytes: usize,
@@ -49,7 +48,11 @@ impl PictureLimits {
     /// Whether a picture may not be read, by what its file says about its size.
     fn is_above(&self, decoder: &impl ImageDecoder) -> bool {
         let (w, h) = decoder.dimensions();
-        u64::from(w) * u64::from(h) > self.max_pixels || decoder.total_bytes() > self.max_read_bytes
+        let pixels = u64::from(w) * u64::from(h);
+        // Even a single-channel source becomes RGBA before it is scaled down.
+        pixels > self.max_pixels
+            || pixels > self.max_read_bytes / 4
+            || decoder.total_bytes() > self.max_read_bytes
     }
 }
 
@@ -677,6 +680,23 @@ mod tests {
             assert_eq!(size(pictures.get(&bad, 100.)), (0, 0));
         }
         assert_eq!(size(pictures.get(&good, 100.)), (40, 40));
+    }
+
+    #[test]
+    fn a_grayscale_picture_needs_room_for_four_bytes_per_pixel() {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_luma8(100, 100)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let picture = Picture::new(bytes.into());
+        for (max_read_bytes, expected) in [(39_999, (0, 0)), (40_000, (100, 100))] {
+            let pictures = Pictures::default().with_limits(PictureLimits {
+                max_read_bytes,
+                ..PictureLimits::default()
+            });
+            assert_eq!(size(pictures.get(&picture, 100.)), expected);
+            assert_eq!(pictures.is_too_large(&picture), max_read_bytes < 40_000);
+        }
     }
 
     #[test]

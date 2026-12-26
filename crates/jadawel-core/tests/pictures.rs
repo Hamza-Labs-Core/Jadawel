@@ -134,6 +134,15 @@ fn a_right_to_left_sheet_counts_from_the_right() {
 }
 
 #[test]
+fn floating_pictures_use_the_title_when_the_description_is_blank() {
+    for (description, expected) in [("A red boat", "A red boat"), ("  ", "قارب أحمر")] {
+        let image = pic([r#" title="قارب أحمر""#, "", "", ""]).replace("A red boat", description);
+        let session = open(&with_drawing(ARABIC, &two_cells(&image)));
+        assert_eq!(drawn(session.workbook(), 1)[0].3.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn a_picture_is_cut_turned_mirrored_and_faded() {
     let vector = r#"<a:alphaModFix amt="40000"/><a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip r:embed="rId2"/></a:ext></a:extLst>"#;
     let cut = r#"<a:srcRect l="25000" t="-10000" r="12.5%"/>"#;
