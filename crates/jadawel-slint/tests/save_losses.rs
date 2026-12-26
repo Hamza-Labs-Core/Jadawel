@@ -442,7 +442,10 @@ fn save_as_ods_describes_losses_in_both_languages() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let (ui, _) = open(dir.path(), "source.xlsx", &book());
-    for arabic in [false, true] {
+    for (arabic, formatting, validation) in [
+        (false, "conditional formatting", "data validation"),
+        (true, "التنسيق الشرطي", "التحقق من البيانات"),
+    ] {
         ui.set_ui_rtl(arabic);
         ui.invoke_save_to(
             dir.path()
@@ -455,8 +458,7 @@ fn save_as_ods_describes_losses_in_both_languages() {
         assert_eq!(ui.get_dialog(), "save");
         let warning = ui.get_omissions();
         assert!(
-            warning.contains("ODS")
-                && warning.contains(if arabic { "???????" } else { "formatting" }),
+            warning.contains("ODS") && warning.contains(formatting) && warning.contains(validation),
             "{warning}"
         );
         press(&ui, Key::Escape);
