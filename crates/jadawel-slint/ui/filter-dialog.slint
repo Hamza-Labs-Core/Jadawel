@@ -77,6 +77,11 @@ component FilterList inherits FocusScope {
         return row < 0 || row >= root.count ? "" : row < root.names.length ? root.names[row]
             : root.rows[row].text != "" ? root.rows[row].text : Tokens.rtl ? "(فارغ)" : "(Blank)";
     }
+    pure function branch-name(row: int) -> string {
+        return !root.ticks || row < 0 || row >= root.rows.length || !root.rows[row].branch ? ""
+            : root.rows[row].open ? (Tokens.rtl ? " · موسّع" : " · expanded")
+            : (Tokens.rtl ? " · مطوي" : " · collapsed");
+    }
     pure function state-name(row: int) -> string {
         return !root.ticks || row < 0 || row >= root.rows.length ? ""
             : root.rows[row].state == 1 ? (Tokens.rtl ? " · محدد" : " · selected")
@@ -98,7 +103,7 @@ component FilterList inherits FocusScope {
 
     focus-on-click: false;
     accessible-role: list; accessible-item-count: root.count;
-    accessible-label: root.title + (root.count > 0 && root.current >= 0 ? " · " + root.text(root.current) + root.state-name(root.current) : "");
+    accessible-label: root.title + (root.count > 0 && root.current >= 0 ? " · " + root.text(root.current) + root.state-name(root.current) + root.branch-name(root.current) : "");
     key-pressed(ev) => {
         if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
         if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
@@ -125,7 +130,7 @@ component FilterList inherits FocusScope {
         x: 0px; y: i * 28px; width: root.width; height: 28px; border-radius: 6px;
         background: self.is-current ? Tokens.accent-soft : transparent;
         border-width: self.is-current && root.has-focus ? 2px : 0px; border-color: Tokens.focus;
-        accessible-role: list-item; accessible-label: root.text(self.line);
+        accessible-role: list-item; accessible-label: root.text(self.line) + (self.own.state == 2 ? root.state-name(self.line) : "") + root.branch-name(self.line);
         accessible-item-selected: self.is-current;
         accessible-checkable: root.ticks; accessible-checked: root.ticks && self.own.state == 1;
         accessible-action-default => { root.go(self.line); if (root.ticks) { root.toggled(self.line); } }
