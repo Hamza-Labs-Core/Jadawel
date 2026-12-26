@@ -1388,6 +1388,7 @@ pub struct Workbook {
     /// Those of the workbook's names that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
+    pub(crate) links: Vec<Arc<crate::external::Link>>,
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
@@ -1486,6 +1487,7 @@ impl Workbook {
             defined_names: HashMap::new(),
             hidden_names: Default::default(),
             properties: Vec::new(),
+            links: Vec::new(),
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),

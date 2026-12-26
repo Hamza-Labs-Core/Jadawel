@@ -427,7 +427,7 @@ fn saved_panes_follow_freeze_edits_without_reviving_a_split() {
 
 #[test]
 fn excel_view_and_groups_survive_both_save_paths() {
-    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><tabColor rgb="FF226688"/><outlinePr summaryBelow="0" summaryRight="0"/><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0" rightToLeft="1" view="pageLayout" showRowColHeaders="0" showZeros="0" zoomScale="85" zoomScalePageLayoutView="85"><pane state="split" xSplit="2010.5" ySplit="900" activePane="bottomRight" topLeftCell="D8"/><selection pane="topLeft" activeCell="A1" sqref="A1"/><selection pane="bottomRight" activeCell="E9" sqref="E9:F10"/></sheetView></sheetViews><cols><col min="1" max="1" collapsed="1"/><col min="2" max="16384" width="12.345" customWidth="0" bestFit="1" style="0" hidden="1" outlineLevel="2"/></cols><sheetData><row r="1" collapsed="1"/><row r="2" hidden="1" outlineLevel="1"/></sheetData></worksheet>"#;
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><tabColor rgb="FF226688"/><outlinePr summaryBelow="0" summaryRight="0"/><pageSetUpPr fitToPage="1" autoPageBreaks="0"/></sheetPr><sheetViews><sheetView workbookViewId="0" rightToLeft="1" view="pageLayout" showRowColHeaders="0" showZeros="0" zoomScale="85" zoomScalePageLayoutView="85"><pane state="split" xSplit="2010.5" ySplit="900" activePane="bottomRight" topLeftCell="D8"/><selection pane="topLeft" activeCell="A1" sqref="A1"/><selection pane="bottomRight" activeCell="E9" sqref="E9:F10"/></sheetView></sheetViews><cols><col min="1" max="1" collapsed="1"/><col min="2" max="16384" width="12.345" customWidth="0" bestFit="1" style="0" hidden="1" outlineLevel="2"/></cols><sheetData><row r="1" collapsed="1"/><row r="2" hidden="1" outlineLevel="1"/></sheetData></worksheet>"#;
     let file = with_sheet(&save(session().workbook()), xml);
     for rebuild in [false, true] {
         let mut book = open(&file);
@@ -445,6 +445,7 @@ fn excel_view_and_groups_survive_both_save_paths() {
             ("tabColor", "rgb", "FF226688"),
             ("outlinePr", "summaryBelow", "0"),
             ("pageSetUpPr", "fitToPage", "1"),
+            ("pageSetUpPr", "autoPageBreaks", "0"),
             ("sheetView", "showZeros", "0"),
             ("sheetView", "showRowColHeaders", "0"),
             ("sheetView", "view", "pageLayout"),
