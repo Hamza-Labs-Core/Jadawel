@@ -85,7 +85,7 @@ fn bars(
         let end = to.min(visible);
         let mut at = (from.max(0.) / step).floor() * step;
         while at < end {
-            for pair in pattern.chunks_exact(2) {
+            for pair in pattern.as_chunks::<2>().0 {
                 if style == SlantDashDot {
                     for row in 0..2 {
                         let offset = row as f32 * one;
