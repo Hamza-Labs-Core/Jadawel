@@ -126,6 +126,8 @@ Or use the keys:
 
 ## Select cells of one kind
 
+Press <kbd>F5</kbd>, then <kbd>Tab</kbd> for **Special** or <kbd>Tab</kbd> twice for **Recent**. Use ↑ and ↓, then <kbd>Enter</kbd>. The last ten distinct destinations include the sheet name, so you can return from another sheet. They stay in this window only. For example, try `الأسعار!C٥`, switch sheets, then choose it under **Recent**.
+
 Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choose what to select:
 
 | Command | What it selects |
@@ -136,6 +138,10 @@ Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choos
 | **Go to special: errors** | Cells that show an error, such as `#N/A` |
 | **Go to special: visible cells only** | All cells, without hidden rows and columns. Or press <kbd>Alt+;</kbd> (<kbd>Option+;</kbd> on a Mac) |
 | **Go to special: last cell** | The last cell with data |
+| **Go to special: Comments and notes** | Cells with notes or threaded comments in the opened workbook |
+| **Go to special: Conditional formats** | Cells covered by a formatting rule, even when its condition is false |
+| **Go to special: Data validation** | Cells with an entry rule, including empty cells |
+| **Go to special: Current region** | The block around the active cell bounded by empty rows and columns |
 
 - Select a range first to look only there. If one cell is selected, the whole sheet counts.
 - Hidden rows and columns are always left out.
