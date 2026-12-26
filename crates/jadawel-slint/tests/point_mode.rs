@@ -465,6 +465,32 @@ fn the_question_repeats_no_old_message() {
 }
 
 #[test]
+fn arrows_keep_literal_equals_in_text_cells_and_table_headers() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let mut session = numbers(rtl);
+        session
+            .create_table(0, 0, 0, 3, 1, TableCreateOptions::default())
+            .unwrap();
+        let patch = StylePatch {
+            num_fmt_code: Some(Some("@".into())),
+            ..Default::default()
+        };
+        session.set_range_style(0, 5, 3, 5, 3, &patch).unwrap();
+        let w = window(session, !rtl, 1.);
+        for (row, col, text, next) in [(0, 0, "=A1+", "B1"), (5, 3, "='ورقة'!", "E6")] {
+            go(&w, row, col);
+            write(&w, text);
+            press(&w, &[sides(rtl).1]);
+            assert_eq!(w.get_address(), next);
+            assert_eq!(w.get_pointed(), "");
+            go(&w, row, col);
+            assert_eq!(w.get_display_value(), text);
+        }
+    }
+}
+
+#[test]
 fn a_table_header_is_a_text() {
     let mut session = numbers(false);
     session
@@ -588,12 +614,27 @@ fn a_screen_reader_is_told_the_picked_cells() {
         let empty = said("");
         go(&w, 5, 1);
         write(&w, "=");
+        let enter = if rtl { "إدخال" } else { "Enter" };
+        assert_eq!(said(enter), 1);
+        press(&w, &[Key::F2]);
+        assert_eq!(said(if rtl { "تحرير" } else { "Edit" }), 1);
+        press(&w, &[Key::F2]);
         press(&w, &[Key::UpArrow]);
+        assert_eq!(
+            said(if rtl {
+                "اختيار خلايا"
+            } else {
+                "Point"
+            }),
+            1
+        );
         assert_eq!((said(text), said("")), (1, empty));
         // The end of the picking is not said as an empty text.
         write(&w, "+");
         assert_eq!((said(text), said("")), (0, empty));
+        assert_eq!(said(enter), 1);
         press(&w, &[Key::Escape]);
+        assert_eq!((said(enter), said("")), (0, empty));
     }
 }
 

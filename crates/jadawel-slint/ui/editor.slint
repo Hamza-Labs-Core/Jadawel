@@ -2396,6 +2396,12 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: root.mode-name;
+                    accessible-live-region: root.mode-name == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: root.pick-note;
                     // Off without cells, or the end of the picking would be said as an empty text.
                     accessible-live-region: root.pointed == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
