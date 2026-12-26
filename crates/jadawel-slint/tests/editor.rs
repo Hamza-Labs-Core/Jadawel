@@ -45,13 +45,21 @@ fn input(w: &JadawelEditor, raw: &str) {
 #[test]
 fn sparkline_controls_announce_edits_and_undo() {
     let w = editor(EditSession::new_blank(false));
+    let labelled = |label: &str| {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+            .next()
+            .is_some()
+    };
+    assert!(labelled("A1 "));
     w.set_spark_range("B1:D1".into());
     w.set_spark_high(true);
     act(&w, A::Sparkline, 0);
     assert!(w.get_spark_note().contains("B1:D1"));
     assert!(w.get_spark_high());
+    assert!(labelled(&format!("A1 {} ", w.get_spark_note())));
     act(&w, A::Sparkline, 3);
     assert!(w.get_spark_note().is_empty());
+    assert!(labelled("A1 "));
     act(&w, A::Undo, 0);
     assert!(w.get_spark_note().contains("B1:D1"));
     act(&w, A::Redo, 0);
