@@ -85,6 +85,10 @@ impl Editor {
         if sheet == self.sheet {
             return end;
         }
+        tracing::debug!(
+            returning = sheet == self.formula_sheet(),
+            "visited sheet during formula entry"
+        );
         let is_home = |home: &mut Home| home.shown.sheet == sheet;
         if let Some(home) = self.home.take_if(is_home) {
             self.show(home.shown);
@@ -108,6 +112,7 @@ impl Editor {
     /// Back to the cell that the formula is for, which stays open.
     pub(super) fn go_home(&mut self, w: &Window) {
         if let Some(home) = self.home.take() {
+            tracing::debug!("returned to formula cell");
             self.show(home.shown);
             self.sync_around_draft(w);
         }
@@ -146,7 +151,15 @@ impl Editor {
         w.set_read_only(self.session.ensure_editable().is_err());
         w.set_writes_formula(draft.starts_with('='));
         if let Some(pick) = &pick {
-            w.set_pointed(SharedString::from(&draft[pick.start..pick.end]));
+            // A local pick has no qualifier in the draft. Name its sheet while looking away.
+            let text = &draft[pick.start..pick.end];
+            let local = home.as_ref().is_some_and(|h| h.shown.sheet == pick.sheet);
+            w.set_pointed(if local {
+                let name = &self.session.workbook().sheets[pick.sheet].name;
+                format!("{name}!{text}").into()
+            } else {
+                text.into()
+            });
             self.viewport.pointed = (pick.sheet == self.sheet).then_some(pick.marked);
         }
         w.set_draft(draft);

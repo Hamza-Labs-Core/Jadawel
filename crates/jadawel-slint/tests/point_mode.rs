@@ -861,6 +861,82 @@ fn cells_of_another_sheet_are_picked() {
 }
 
 #[test]
+fn dragging_on_a_third_sheet_replaces_the_previous_pick() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let mut session = numbers(rtl);
+        session.add_sheet("My Sheet", rtl).unwrap();
+        let w = window(session, rtl, 1.);
+        // Start below the SUM help card, which takes pointer events over the top rows.
+        let b12 = middle(&w, 11, 1);
+        let c14 = middle(&w, 13, 2);
+        other_sheet(&w, rtl);
+        press(&w, &[Key::Control, Key::PageDown]);
+        assert_eq!(w.get_sheet_name(), "My Sheet");
+        assert_eq!(
+            w.get_pick_note(),
+            if rtl {
+                "الخلايا المختارة: 'ورقة'!A2:B3"
+            } else {
+                "Cells picked: 'ورقة'!A2:B3"
+            }
+        );
+        down(&w, b12);
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12");
+        up(&w, c14);
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12:C14");
+        assert_eq!(w.get_pointed(), "'My Sheet'!B12:C14");
+        assert!(w.get_home_cell().contains("!B6"));
+        if jadawel_slint::ui_has_debug_info() {
+            let note = w.get_pick_note();
+            assert!(note.ends_with("'My Sheet'!B12:C14"));
+            assert!(ElementHandle::find_by_accessible_label(&w, note.as_str())
+                .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
+        }
+        write(&w, "+");
+        assert_eq!(w.get_pick_note(), "");
+        press(&w, &[Key::Control, Key::PageUp]);
+        press(&w, &[Key::DownArrow]);
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12:C14+'ورقة'!A2");
+        press(&w, &[Key::Escape]);
+        assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B6".into()));
+        assert_eq!(w.get_pick_note(), "");
+    }
+}
+
+#[test]
+fn visiting_another_sheet_names_a_local_pick_only_in_the_ui() {
+    let w = editor(numbers(false), false);
+    let origin = w.get_sheet_name();
+    go(&w, 5, 1);
+    write(&w, "=");
+    press(&w, &[Key::UpArrow]);
+    press(&w, &[Key::Control, Key::PageDown]);
+    assert_eq!(w.get_pick_note(), format!("Cells picked: {origin}!B5"));
+    assert_eq!(w.get_draft(), "=B5");
+    press(&w, &[Key::Control, Key::PageUp]);
+    assert_eq!(w.get_pick_note(), "Cells picked: B5");
+    assert_eq!(w.get_draft(), "=B5");
+    press(&w, &[Key::Escape]);
+}
+
+#[test]
+fn a_sheet_visit_preserves_the_text_to_replace() {
+    let w = editor(numbers(false), false);
+    let b2 = middle(&w, 1, 1);
+    go(&w, 5, 1);
+    write(&w, "=1+9");
+    press(&w, &[Key::F2]);
+    press(&w, &[Key::Shift, Key::LeftArrow]);
+    press(&w, &[Key::Control, Key::PageDown]);
+    assert_eq!(w.get_sheet_name(), "ورقة");
+    click(&w, b2);
+    assert_eq!(w.get_draft(), "=1+'ورقة'!B2");
+    press(&w, &[Key::Escape]);
+    assert_eq!(w.get_draft(), "");
+}
+
+#[test]
 fn a_formula_from_another_sheet_is_stored_in_its_cell() {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
