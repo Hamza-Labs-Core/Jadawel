@@ -49,6 +49,7 @@ pub mod security;
 mod sheet_view;
 mod shown;
 mod special;
+pub mod styles;
 pub mod table;
 pub mod table_looks;
 pub mod table_xml;

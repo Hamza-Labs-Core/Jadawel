@@ -128,6 +128,7 @@ pub enum FillDirection {
 /// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
 #[derive(Debug, Clone, Default)]
 pub struct StylePatch {
+    pub named: Option<Arc<CellStyle>>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
@@ -147,6 +148,9 @@ pub struct StylePatch {
 
 impl StylePatch {
     pub fn apply_to(&self, style: &mut CellStyle) {
+        if let Some(template) = &self.named {
+            crate::styles::apply(style, template);
+        }
         if let Some(b) = self.bold {
             style.font.bold = b;
         }
@@ -174,10 +178,12 @@ impl StylePatch {
             }
         }
         if let Some(c) = self.text_color {
+            style.theme_ink = None;
             style.font.color = c;
             style.font.theme_text = false;
         }
         if let Some(bg) = self.fill_color {
+            style.theme_fill = None;
             style.fill = FillStyle {
                 background: bg,
                 ..FillStyle::default()
@@ -542,6 +548,11 @@ impl EditSession {
         change(&mut self.wb.sheets[index]);
     }
 
+    pub(crate) fn edit_styles(&mut self) -> Result<&mut Workbook> {
+        self.ensure_editable()?;
+        self.push_undo_checkpoint();
+        Ok(&mut self.wb)
+    }
     pub fn workbook(&self) -> &Workbook {
         &self.wb
     }
@@ -1739,7 +1750,8 @@ impl EditSession {
         }
 
         let points = patch.font_size_pt.filter(|p| p.is_finite());
-        let resizes = points.is_some()
+        let resizes = patch.named.is_some()
+            || points.is_some()
             || patch.wrap_text.is_some()
             || patch.font_family.is_some()
             || patch.indent.is_some()
@@ -1747,12 +1759,14 @@ impl EditSession {
         let rows = range.start_row..=range.end_row;
         if whole {
             self.set_axis_style(sheet_idx, range, patch)?;
+            self.wb.register_preset(patch);
             if resizes {
                 self.refit_rows(sheet_idx, rows);
             }
             return Ok(());
         }
         self.push_undo_checkpoint();
+        self.wb.register_preset(patch);
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
         let mut larger = false;
         for r in range.start_row..=range.end_row {
@@ -4635,6 +4649,11 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(64)
             .saturating_add(ts.name.len())
             .saturating_add(ts.elements.len().saturating_mul(144));
+    }
+    for named in &wb.named_styles {
+        total = total
+            .saturating_add(std::mem::size_of_val(named))
+            .saturating_add(named.name.len());
     }
     for v in wb.number_formats.values() {
         total = total.saturating_add(32).saturating_add(v.len());

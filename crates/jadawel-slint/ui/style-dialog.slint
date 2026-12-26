@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { CellFormat } from "cell-format.slint";
+
+component Heading inherits Text {
+    color: Tokens.ink;
+    font-size: 15px;
+    font-weight: 600;
+    horizontal-alignment: Tokens.rtl ? right : left;
+}
+
+export component StyleDialog inherits Rectangle {
+    in property <bool> rtl;
+    in property <string> message;
+    callback apply(string,string);
+    callback cancel();
+    background: Tokens.scrim;
+    TouchArea {}
+    public function enter() {
+        gallery.current-index = 0;
+        name.text = "";
+        colors.current-index = CellFormat.palette;
+        fonts.current-index = CellFormat.theme-pair;
+        gallery.focus();
+    }
+    public function wrap(back: bool) -> bool {
+        if (back && gallery.has-focus) { close.focus(); return true; }
+        if (!back && close.has-focus) { gallery.focus(); return true; }
+        return false;
+    }
+    private property <string> chosen: CellFormat.style-names[gallery.current-index];
+    private property <[color]> swatches: colors.current-index == 1
+        ? [#006d77,#e76f51,#264653,#e9c46a,#2a9d8f,#8338ec]
+        : colors.current-index == 2 ? [#803d58,#bc6c25,#606c38,#dda15e,#457b9d,#6d597a]
+        : [#4472c4,#ed7d31,#a5a5a5,#ffc000,#5b9bd5,#70ad47];
+    card := Rectangle {
+        width: min(540px,parent.width - 16px); height: 460px;
+        x: (parent.width - self.width)/2; y: max(0px,(parent.height - self.height)/2);
+        border-radius: 10px; background: Tokens.panel;
+        accessible-role: groupbox;
+        accessible-label: root.rtl ? "أنماط الخلايا ونُسق المصنف" : "Cell styles and workbook themes";
+        pure function start(offset: length, size: length) -> length {
+            return root.rtl ? self.width - offset - size : offset;
+        }
+        Heading { x: 20px; width: parent.width - 40px; y: 16px; text: root.rtl ? "نمط الخلايا المحددة" : "Style for selected cells"; }
+        gallery := ComboBox {
+            x: card.start(20px,self.width); y: 44px; width: parent.width - 190px;
+            model: root.rtl ? CellFormat.gallery-ar : CellFormat.gallery;
+            accessible-label: root.rtl ? "نمط الخلية" : "Cell style";
+            accessible-description: root.rtl ? "اختر نمطًا ثم طبّقه على التحديد" : "Choose a style, then apply it to the selection";
+        }
+        Button { x: card.start(parent.width - 160px,self.width); y: 44px; width: 140px;
+            text: root.rtl ? "تطبيق النمط" : "Apply style"; clicked => { root.apply("named",root.chosen); } }
+        Heading { x: 20px; width: parent.width - 40px; y: 90px; text: root.rtl ? "إنشاء نمط أو تحديثه من الخلية النشطة" : "Create or update from the active cell"; }
+        name := LineEdit { x: card.start(20px,self.width); y: 118px; width: parent.width - 190px;
+            accessible-label: root.rtl ? "اسم النمط الجديد" : "New style name";
+            placeholder-text: root.rtl ? "اسم النمط الجديد" : "New style name"; }
+        Button { x: card.start(parent.width - 160px,self.width); y: 118px; width: 140px;
+            enabled: name.text != ""; text: root.rtl ? "إنشاء" : "Create"; clicked => { root.apply("create-style",name.text); } }
+        Button { x: card.start(20px,self.width); y: 160px; width: (parent.width - 50px)/2;
+            enabled: gallery.current-index >= 21; text: root.rtl ? "تحديث النمط المختار" : "Update chosen style"; clicked => { root.apply("modify-style",root.chosen); } }
+        Button { x: card.start(parent.width/2 + 5px,self.width); y: 160px; width: (parent.width - 50px)/2;
+            enabled: gallery.current-index >= 21; text: root.rtl ? "حذف النمط المختار" : "Delete chosen style"; clicked => { root.apply("delete-style",root.chosen); } }
+        Heading { x: 20px; width: parent.width - 40px; y: 210px; text: root.rtl ? "نسق المصنف" : "Workbook theme"; }
+        colors := ComboBox { x: card.start(20px,self.width); y: 238px; width: 128px;
+            accessible-label: root.rtl ? "لوحة الألوان" : "Color palette";
+            model: root.rtl ? ["مكتب","محيط","خريف"] : ["Office","Ocean","Autumn"]; }
+        fonts := ComboBox { x: card.start(158px,self.width); y: 238px; width: parent.width - 178px;
+            accessible-label: root.rtl ? "خطوط العناوين والنص والعربية" : "Heading, body and Arabic fonts";
+            model: ["Calibri Light / Calibri / Arial","Cambria / Georgia / Traditional Arabic","Aptos Display / Aptos / Tahoma"]; }
+        for swatch[i] in root.swatches: Rectangle {
+            x: card.start(20px + i * (card.width - 40px)/6,self.width); y: 284px;
+            width: (card.width - 40px)/6; height: 16px; background: swatch;
+        }
+        Rectangle {
+            x: 20px; width: parent.width - 40px; y: 300px; height: 56px; background: white;
+            Text { x: 12px; y: 4px; color: root.swatches[0]; text: "Quarterly totals";
+                font-family: ["Calibri Light","Cambria","Aptos Display"][fonts.current-index]; font-size: 19px; }
+            Text { x: 12px; y: 30px; color: black; text: "Output   1,250";
+                font-family: ["Calibri","Georgia","Aptos"][fonts.current-index]; }
+            Text { x: parent.width - self.width - 12px; y: 12px; text: "الإجمالي"; color: root.swatches[0]; font-size: 22px;
+                font-family: ["Arial","Traditional Arabic","Tahoma"][fonts.current-index]; }
+        }
+        Text { x: 20px; width: parent.width - 40px; y: 362px; height: 38px; color: Tokens.warn-ink; text: root.message; wrap: word-wrap; }
+        Button { x: card.start(20px,self.width); y: 404px; width: 190px;
+            text: root.rtl ? "تطبيق نسق المصنف" : "Apply workbook theme";
+            clicked => { root.apply("workbook-theme","" + (colors.current-index * 3 + fonts.current-index)); } }
+        close := Button { x: card.start(parent.width - 140px,self.width); width: 120px; y: 404px;
+            text: root.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+    }
+}
