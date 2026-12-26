@@ -1447,7 +1447,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Text(s) => bounded_text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
-            Expr::ExternalInert(_) => {
+            Expr::ExternalInert(raw) => {
+                if let Some(values) = wb.link_values(raw, 1) {
+                    return values[0].clone();
+                }
                 self.lacks_file();
                 CellValue::Error(CellError::Ref)
             }
@@ -1570,6 +1573,16 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return (cells, true);
         }
         match expr {
+            Expr::ExternalInert(raw) => {
+                if let Some(mut values) = wb.link_values(raw, self.limits.max_range_elements) {
+                    if !include_empty {
+                        values.retain(|v| !v.is_empty());
+                    }
+                    return (values, true);
+                }
+                self.lacks_file();
+                (vec![CellValue::Error(CellError::Ref)], true)
+            }
             Expr::RangeRef { .. } => (
                 self.collect_range_values(wb, sheet_idx, expr, include_empty),
                 true,

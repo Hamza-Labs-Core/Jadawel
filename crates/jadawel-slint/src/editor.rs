@@ -309,6 +309,7 @@ pub(crate) fn bind_editor_inner(
         home: None,
         brush: None,
         names: None,
+        recent_places: Vec::new(),
         areas: areas::Areas::default(),
         copies: unsaved_copy::Copies::default(),
         help: formula_help::State::default(),
@@ -345,6 +346,75 @@ pub(crate) fn bind_editor_inner(
     brush::bind(win, &editor);
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
+    let model = editor.clone();
+    win.on_linked_files(move |rtl| {
+        let files = model.borrow().session.workbook().linked_files();
+        if files.is_empty() {
+            return (if rtl {
+                "لا توجد مصنفات مرتبطة."
+            } else {
+                "No linked workbooks."
+            })
+            .into();
+        }
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("\u{2066}[{}] \u{2068}{name}\u{2069}\u{2069}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    });
+    let model = editor.clone();
+    let weak = win.as_weak();
+    win.on_update_link(move |typed| {
+        use std::io::Read;
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let mut refresh = || -> Result<()> {
+            let bad = || invalid("Cannot update workbook link");
+            let (number, path) = typed
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(bad)?;
+            let index = number
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(bad)?;
+            let path = Path::new(path.trim());
+            if index >= e.session.workbook().linked_files().len()
+                || !path.is_absolute()
+                || !path.is_file()
+            {
+                return Err(bad());
+            }
+            let limits = jadawel_core::SecurityLimits::default();
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(limits.max_package_bytes() + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limits.max_package_bytes() {
+                return Err(bad());
+            }
+            let source = EditSession::open(&bytes, Some("source.xlsx"), &limits)?;
+            e.session.update_link(index, source.workbook())
+        };
+        let result = refresh();
+        if result.is_err() {
+            e.told = Some(
+                if w.get_ui_rtl() {
+                    "تعذر التحديث. تحقق من الرقم والمسار وأسماء الأوراق والخلايا المحفوظة."
+                } else {
+                    "Could not update. Check the number, path, sheet names and cached cells."
+                }
+                .to_owned(),
+            );
+        }
+        e.finish(&w, result)
+    });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
@@ -567,6 +637,10 @@ pub(crate) fn bind_editor_inner(
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
             let notes = [
+                editor
+                    .session
+                    .workbook()
+                    .cell_comment(editor.sheet, row, col),
                 editor.narrow_note(row, col, ar),
                 editor.old_note(row, col, ar),
             ];
@@ -1057,8 +1131,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve comments or hyperlinks." => {
-                "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
+            "Sorting cannot preserve hyperlinks." => {
+                "يتعذر الحفاظ على الارتباطات التشعبية عند الفرز."
             }
             r if entry_rules::is_said(r) => return r.to_owned(),
             r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
@@ -1307,6 +1381,7 @@ struct Editor {
     brush: Option<brush::Brush>,
     /// For the name box.
     names: Option<go_to::Names>,
+    recent_places: Vec<SharedString>,
     /// The last picture that was told, and the cell in which it begins.
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
@@ -3150,6 +3225,10 @@ impl Editor {
         let (place, count) = icon.map_or((0, 0), |icon| icon.place);
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
+        let bar = look.as_ref().and_then(|look| look.bar);
+        w.set_rule_bar_percent(
+            bar.map_or(-1, |bar| ((bar.to - bar.from).abs() * 100.).round() as i32),
+        );
         w.set_by_rule(look.is_some());
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
@@ -3167,6 +3246,13 @@ impl Editor {
                         format_cell_ref(area.end_row, area.end_col)
                     )
                 })
+                .unwrap_or_default()
+                .into(),
+        );
+        w.set_discussion(
+            self.viewport
+                .selection
+                .and_then(|_| book.cell_comment(self.sheet, r, c))
                 .unwrap_or_default()
                 .into(),
         );

@@ -14,7 +14,7 @@ The **Sort and filter** dialog opens. Its title shows the column and the rows it
 
 The first row stays in place. Sorting moves whole rows, with every column of each row, also the columns you did not select.
 
-Jadawel does not sort rows that hold merged cells, array formulas, results of a [formula that fills more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell) or hidden rows. It also does not sort a sheet with comments or hyperlinks, or rows of which only some have a formatting rule. Give the rule all the rows first.
+Jadawel does not sort rows that hold merged cells, array formulas, results of a [formula that fills more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell) or hidden rows. It also does not sort a sheet with hyperlinks, or rows of which only some have a formatting rule. Give the rule all the rows first.
 
 ### Show only some rows
 
@@ -126,6 +126,16 @@ In the form, write a number like `1234.5` or `1,234.5`, and a date like `2026-12
 
 A rule covers all the cells you selected, also those that a filter hides.
 
+### Compare numbers at a glance
+
+Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use Tab to move between controls and the arrow keys in the gallery.
+
+- **Data bars** show gains and losses. Choose a bar color and a negative color. Turn **Gradient** off for solid bars. Press **Axis** to cycle through automatic placement, the middle of the cell and no axis. With a middle axis, −5 and 5 have equal lengths on opposite sides.
+- **Color scale** lets you change the two end colors and the optional middle color. Use the lowest or highest value, a number, a percentage of the range, a percentile or a formula such as `=$B$1`. The 50th percentile is the median.
+- **Icons** include arrows, lights, ratings, flags, stars, triangles and boxes. Set each cutoff and choose whether a value exactly at the cutoff gets the higher icon.
+
+On right-to-left sheets, icons start on the right and bars grow in the opposite direction. A screen reader announces the icon rank or the percentage of the cell covered by a bar. Choose **Apply**. Use <kbd>Ctrl+Z</kbd> to undo and <kbd>Ctrl+Y</kbd> to redo.
+
 ### Change or remove rules
 
 Choose **Conditional formatting** without a new rule to see the rules of the sheet. Click a rule, and use the buttons above the list to edit it, move it up or down, or delete it. When two rules disagree, the upper one wins.
@@ -204,7 +214,7 @@ The name of a series is a text or a cell. For a cell, start with an equal sign: 
 
 Jadawel shows the pictures of a workbook where the file puts them, over the cells or in a cell. They keep their size, and they are cropped, turned, mirrored and faded as the file says. PNG, JPEG, GIF, BMP, WebP, SVG, EMF and WMF pictures are shown. They are printed too.
 
-- To go to the pictures of the sheet one after another, run **Next picture** from the command field. Jadawel selects the cell where the picture begins and says what it shows.
+- To go to the pictures of the sheet one after another, run **Next picture** from the command field. Jadawel selects the cell where the picture begins and says what it shows. For a picture over the cells, the screen reader reads the description. If it is blank, it reads the title or, if there is no title, the picture name.
 - A picture in a cell is shown whole, as large as the cell allows. Make the row or the column larger to see more of it. The cell can be copied, moved and sorted like others. What you type there takes the place of the picture.
 - For a picture in a cell, the formula field shows the word “Picture” and its description.
 - A large picture can take a moment to appear. You can go on working.

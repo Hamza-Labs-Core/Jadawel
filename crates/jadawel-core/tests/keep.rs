@@ -295,7 +295,15 @@ fn an_unedited_file_is_saved_byte_for_byte() {
         ("full", full()),
         ("everything", everything()),
     ] {
-        let session = open(&package);
+        let mut session = open(&package);
+        if name == "everything" {
+            let a1 = MergedRange::clamped(0, 0, 0, 0);
+            assert_eq!(
+                session.metadata_cells(1, &[a1], jadawel_core::SpecialMetadata::Comments),
+                Ok(vec![a1])
+            );
+            assert!(!session.is_dirty());
+        }
         assert_eq!(losses(&session), [], "{name}");
         let saved = save(name, &package, &session);
         assert_eq!(differences(&package, &saved), [""; 0], "{name}");
@@ -606,6 +614,12 @@ fn what_points_to_cells_follows_them_and_comes_back() {
     for (name, edit, places, (row, col)) in edits {
         let mut session = open(&package);
         edit(&mut session);
+        let here = MergedRange::clamped(row, col, row, col);
+        assert_eq!(
+            session.metadata_cells(1, &[here], jadawel_core::SpecialMetadata::Comments),
+            Ok(vec![here]),
+            "{name}"
+        );
         // Saved views have their own filters, breaks and selections, and nobody knows what
         // the strange part in this file points to.
         assert_eq!(
@@ -1114,6 +1128,73 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
         losses_as(&session, ExcelKind::Xlsm),
         [(K::Signature, vec![])]
     );
+}
+
+#[test]
+fn editing_numbers_keeps_buttons_objects_and_their_previews() {
+    let png = include_bytes!("../../../assets/logo.png").as_slice();
+    let vml = "xl/drawings/vmlDrawing1.vml";
+    let objects = r#"<picture r:id="bg"/><oleObjects><oleObject shapeId="1026" r:id="ole"><objectPr altText="Invoice" r:id="preview"><anchor><from><col>2</col><row>3</row></from><to><col>5</col><row>6</row></to></anchor></objectPr></oleObject></oleObjects><controls><control shapeId="1027" name="Print" r:id="button"/><control shapeId="1028" r:id="active"/></controls>"#;
+    let button = r#"<v:shape id="_x0000_s1027"><v:imagedata o:relid="img"/><x:ClientData ObjectType="Button"><x:Anchor>1, 2, 7, 4, 3, 0, 9, 0</x:Anchor><x:FmlaMacro>[0]!Print</x:FmlaMacro></x:ClientData></v:shape>"#;
+    let package = with_macros()
+        .after(ARABIC, r#"<legacyDrawing r:id="rId2"/>"#, objects)
+        .before(vml, "</xml>", button)
+        .part("xl/media/preview.png", "image/png", png.to_vec())
+        .link(vml, "img", "image", "../media/preview.png")
+        .link(ARABIC, "preview", "image", "../media/preview.png")
+        .link(ARABIC, "bg", "image", "../media/preview.png")
+        .part(
+            "xl/embeddings/object.bin",
+            "application/vnd.openxmlformats-officedocument.oleObject",
+            vec![0, 255],
+        )
+        .link(ARABIC, "ole", "oleObject", "../embeddings/object.bin")
+        .part(
+            "xl/ctrlProps/button.xml",
+            "application/vnd.ms-excel.controlproperties+xml",
+            "<formControlPr/>",
+        )
+        .link(ARABIC, "button", "ctrlProp", "../ctrlProps/button.xml")
+        .part(
+            "xl/activeX/control.xml",
+            "application/vnd.ms-office.activeX+xml",
+            "<ocx/>",
+        )
+        .link(ARABIC, "active", "control", "../activeX/control.xml")
+        .part(
+            "xl/activeX/control.bin",
+            "application/vnd.ms-office.activeX",
+            vec![0, 1, 255],
+        )
+        .link(
+            "xl/activeX/control.xml",
+            "bin",
+            "activeXControlBinary",
+            "control.bin",
+        )
+        .link(BOOK, "custom", "customXml", "../customXml/item1.xml");
+    let mut session =
+        EditSession::open(&package.bytes(), Some("buttons.xlsm"), &Default::default()).unwrap();
+    session.set_cell_input(1, 1, 1, "42").unwrap();
+    assert_eq!(losses(&session), [(K::Macros, vec![])]);
+    assert!(losses_as(&session, ExcelKind::Xlsm).is_empty());
+    let saved = save_as("buttons", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(saved.parts[VBA], package.parts[VBA]);
+    assert!(saved
+        .text("[Content_Types].xml")
+        .contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml"));
+    assert_eq!(differences(&package, &saved), [BOOK, ARABIC]);
+    assert!(saved.text(ARABIC).contains(objects));
+    let reopened = open(&saved);
+    let images = &reopened.workbook().sheets[1].images;
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].description.as_deref(), Some("Invoice"));
+    assert_eq!(images[0].anchor.from_row, 3);
+    assert_eq!(images[1].name, "Print");
+    assert_eq!(images[1].anchor.from_row, 7);
+    for image in images {
+        assert_eq!(image.picture.as_ref().unwrap().bytes.as_ref(), png);
+    }
 }
 
 #[test]
@@ -2199,4 +2280,160 @@ fn phonetic_uses_the_guide_of_the_referenced_string() {
     assert_eq!(reading(&session, 1), "とうきょう");
     session.set_cell_input(1, 2, 0, "大阪").unwrap();
     assert_eq!(reading(&session, 1), "大阪");
+}
+
+#[test]
+fn page_settings_and_breaks_follow_edits_and_reopen() {
+    let props = r#"<sheetPr><pageSetUpPr autoPageBreaks="0" fitToPage="1"/></sheetPr>"#;
+    let settings = concat!(
+        r#"<printOptions horizontalCentered="1" verticalCentered="1" headings="1" gridLines="1"/>"#,
+        r#"<pageMargins left="0.5" right="1" top="0.75" bottom="1.25" header="0.25" footer="0.5"/>"#,
+        r#"<pageSetup paperSize="9" orientation="landscape" scale="85" fitToWidth="2" fitToHeight="0" pageOrder="overThenDown" useFirstPageNumber="1" firstPageNumber="7"/>"#,
+        r#"<headerFooter differentFirst="1" differentOddEven="1" scaleWithDoc="0" alignWithMargins="0">"#,
+        r#"<oddHeader>&amp;Rتقرير &amp;P</oddHeader><oddFooter>&amp;C&amp;N</oddFooter>"#,
+        r#"<evenHeader>&amp;L&amp;A</evenHeader><evenFooter>&amp;Rزوجي</evenFooter>"#,
+        r#"<firstHeader>&amp;Cالأول &amp;&amp; &amp;D</firstHeader><firstFooter>&amp;F</firstFooter></headerFooter>"#
+    );
+    let breaks = concat!(
+        r#"<rowBreaks count="2" manualBreakCount="1"><brk id="4" max="5" man="1"/><brk id="8" max="16383" man="0"/></rowBreaks>"#,
+        r#"<colBreaks count="2" manualBreakCount="2"><brk id="1" max="1048575" man="1"/><brk id="16383" max="1048575" man="1"/></colBreaks>"#
+    );
+    let package = Package::new().before(ARABIC,"<sheetViews>",props)
+        .after(ARABIC,"</sheetData>", &format!("{settings}{breaks}"))
+        .after(BOOK,"</sheets>",&format!(r#"<definedNames><definedName name="_xlnm.Print_Area" localSheetId="1">'{ARABIC_NAME}'!$A$1:$B$10</definedName><definedName name="_xlnm.Print_Titles" localSheetId="1">'{ARABIC_NAME}'!$1:$2</definedName></definedNames>"#));
+    let mut session = open(&package);
+    assert!(losses(&session).is_empty());
+    session.insert_rows(1, 4, 2).unwrap();
+    session.insert_cols(1, 1, 2).unwrap();
+    session.delete_rows(1, 10, 1).unwrap();
+    session.delete_cols(1, 0, 1).unwrap();
+    let saved = save("page-settings", &package, &session);
+    let xml = saved.text(ARABIC);
+    assert!(xml.contains(props) && xml.contains(settings));
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    for name in ["rowBreaks", "colBreaks"] {
+        let node = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == name)
+            .unwrap();
+        assert_eq!(node.attribute("count"), Some("1"));
+        assert_eq!(node.attribute("manualBreakCount"), Some("1"));
+        if name == "rowBreaks" {
+            assert_eq!(
+                node.first_element_child().unwrap().attribute("max"),
+                Some("6")
+            );
+        }
+    }
+    let reopened = open(&saved);
+    for book in [session.workbook(), reopened.workbook()] {
+        let sheet = &book.sheets[1];
+        let setup = sheet.page_setup();
+        assert_eq!(setup.row_breaks, [6]);
+        assert_eq!(setup.col_breaks, [2]);
+        assert_eq!(sheet.page_text_layout(), [false, false]);
+        assert_eq!(setup.fit, Some((2, 0)));
+        assert_eq!(setup.scale, Some(85));
+        assert_eq!(setup.margins, Some([54., 72., 90., 36.]));
+        assert_eq!(sheet.page_text_offsets(), [18., 36.]);
+        assert!(
+            setup.centered
+                && setup.centered_down
+                && setup.gridlines
+                && setup.headings
+                && setup.across_first
+        );
+        assert_eq!(sheet.page_text(1), ["&Cالأول && &D", "&F"]);
+        assert_eq!(sheet.page_text(2), ["&L&A", "&Rزوجي"]);
+        assert_eq!(sheet.page_text(3), ["&Rتقرير &P", "&C&N"]);
+        assert_eq!(sheet.print_titles(), (Some((0, 1)), None));
+        assert_eq!(sheet.print_areas(), [MergedRange::clamped(0, 0, 10, 2)]);
+    }
+}
+
+const PEOPLE: &str = "xl/persons/person.xml";
+const THREAD: &str = "xl/threadedComments/threadedComment1.xml";
+const NOTES: &str = "xl/comments1.xml";
+const VML: &str = "xl/drawings/vmlDrawing1.vml";
+
+fn discussion() -> Package {
+    Package::new()
+        .part(PEOPLE, "application/vnd.ms-excel.person+xml", r#"<personList xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><person displayName="Lee" id="{11111111-1111-1111-1111-111111111111}" userId="lee" providerId="local"/><person displayName="نور" id="{22222222-2222-2222-2222-222222222222}" userId="noor" providerId="local"/></personList>"#)
+        .link(BOOK, "rId10", "http://schemas.microsoft.com/office/2017/10/relationships/person", "persons/person.xml")
+        .part(THREAD, "application/vnd.ms-excel.threadedcomments+xml", r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="B1" dT="2025-01-01T00:00:00Z" personId="{11111111-1111-1111-1111-111111111111}" id="{33333333-3333-3333-3333-333333333333}" done="1"><text>One &amp; two</text></threadedComment><threadedComment ref="B1" dT="2025-01-02T00:00:00Z" personId="{22222222-2222-2222-2222-222222222222}" id="{44444444-4444-4444-4444-444444444444}" parentId="{33333333-3333-3333-3333-333333333333}"><text>رد</text></threadedComment></ThreadedComments>"#)
+        .link(ARABIC, "rId7", "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment", "../threadedComments/threadedComment1.xml")
+}
+
+#[test]
+fn threads_without_legacy_notes_follow_columns() {
+    let only_threads = discussion();
+    let mut standalone = open(&only_threads);
+    assert!(standalone.workbook().sheets[1].has_comments);
+    standalone.delete_cols(1, 0, 1).unwrap();
+    let shifted = save("discussion-only", &only_threads, &standalone);
+    assert_eq!(
+        shifted.text(THREAD),
+        only_threads.text(THREAD).replace("B1", "A1")
+    );
+}
+
+#[test]
+fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
+    let package = discussion()
+        .before(ARABIC, "</worksheet>", r#"<legacyDrawing r:id="rId9"/>"#)
+        .part(VML, "application/vnd.openxmlformats-officedocument.vmlDrawing", r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025"><v:textbox><div>المبيعات!A1</div></v:textbox><x:ClientData ObjectType="Note"><x:Anchor>1, 5, 0, 4, 3, 6, 3, 7</x:Anchor><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"#)
+        .link(ARABIC, "rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")
+        .part(NOTES, "comments", format!(r#"<comments xmlns="{MAIN}"><authors><author>Sam</author></authors><commentList><comment ref="A1" authorId="0"><text><r><t>مرحبا</t></r><r><t> بالعالم</t></r></text></comment><comment ref="B1" authorId="0"><text><t>Compatibility fallback</t></text></comment></commentList></comments>"#))
+        .link(ARABIC, "rId8", "comments", "../comments1.xml");
+    let mut edited = open(&package);
+    edited.set_cell_input(1, 0, 1, "123").unwrap();
+    let preserved = save("discussions-edited", &package, &edited);
+    for path in [PEOPLE, THREAD, NOTES, VML] {
+        assert_eq!(preserved.text(path), package.text(path));
+    }
+    let mut s = open(&package);
+    let note = s.workbook().cell_comment(1, 0, 0).unwrap();
+    assert!(note.contains("Sam") && note.contains("مرحبا بالعالم"));
+    let thread = s.workbook().cell_comment(1, 0, 1).unwrap();
+    for text in ["Lee", "One & two", "نور", "رد", "2025-01-02"] {
+        assert!(thread.contains(text));
+    }
+    assert!(!thread.contains("fallback"));
+    assert!(note.starts_with('\u{200f}'));
+    s.sort_rows(1, 0, 9, 0, true).unwrap();
+    assert!(s.undo());
+    assert_eq!(s.workbook().cell_comment(1, 0, 1), Some(thread.clone()));
+    assert!(s.redo());
+    s.insert_rows(1, 0, 2).unwrap();
+    s.insert_cols(1, 0, 2).unwrap();
+    s.delete_rows(1, 0, 1).unwrap();
+    s.delete_cols(1, 0, 1).unwrap();
+    s.rename_sheet(1, "تقرير").unwrap();
+    s.move_sheet(1, 0).unwrap();
+    assert_eq!(s.workbook().cell_comment(0, 10, 1), Some(note.clone()));
+    assert_eq!(s.workbook().cell_comment(0, 10, 2), Some(thread.clone()));
+    assert!(losses(&s).is_empty());
+    let saved = save("discussions", &package, &s);
+    assert_eq!(saved.text(PEOPLE), package.text(PEOPLE));
+    assert_eq!(
+        saved.text(THREAD),
+        package.text(THREAD).replace("B1", "C11")
+    );
+    assert_eq!(
+        saved.text(NOTES),
+        package
+            .text(NOTES)
+            .replace("B1", "C11")
+            .replace("A1", "B11")
+    );
+    assert!(saved.text(VML).contains("المبيعات!A1"));
+    assert!(saved.text(VML).contains("2, 5, 10, 4, 4, 6, 13, 7"));
+    let mut again = open(&saved);
+    assert_eq!(again.workbook().cell_comment(0, 10, 1), Some(note));
+    assert_eq!(again.workbook().cell_comment(0, 10, 2), Some(thread));
+    again.delete_rows(0, 10, 1).unwrap();
+    let gone = save("discussions-deleted", &saved, &again);
+    assert!(!gone.text(THREAD).contains("parentId"));
+    assert!(!gone.text(NOTES).contains("<comment "));
+    assert!(!gone.text(VML).contains("<v:shape"));
 }

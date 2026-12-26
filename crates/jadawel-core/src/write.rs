@@ -1505,6 +1505,17 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     // workbook that opens can be saved, and opens again with all of them.
     let mut drawing_room = crate::chart_parts::SaveRoom::new(wb, &chart_paths);
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
+    for link in &wb.links {
+        for (path, xml) in [(&link.path, &link.xml), (&link.rels_path, &link.rels)] {
+            zip.start_file(path.as_str(), opts)
+                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+            BudgetZipWriter::new(&mut zip, &mut total_uncompressed).push_str(xml)?;
+        }
+        extra_content_types.insert(
+            format!("/{}", link.path),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml".into(),
+        );
+    }
     let is_safe_extra_part = |path: &str| -> bool {
         let p = path.trim_start_matches('/');
         if p.is_empty()
@@ -1631,7 +1642,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.attributes(&view.outline)?;
                 w.push_str("/>")?;
             }
-            w.push_str(page)?;
+            w.push_str(&page)?;
             w.push_str("</sheetPr>")?;
         }
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
@@ -2571,6 +2582,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(&format!("\" sheetId=\"{sid}\" r:id=\"rId{rid}\"/>"))?;
         }
         w.push_str("</sheets>")?;
+        if !wb.links.is_empty() {
+            w.charge_nodes(1 + wb.links.len())?;
+            w.push_str("<externalReferences>")?;
+            for index in 0..wb.links.len() {
+                w.push_str(&format!(r#"<externalReference r:id="link{index}"/>"#))?;
+            }
+            w.push_str("</externalReferences>")?;
+        }
         if !wb.defined_names.is_empty() || wb.sheets.iter().any(|s| !s.local_names.is_empty()) {
             w.charge_nodes(1)?;
             w.push_str("<definedNames>")?;
@@ -2643,6 +2662,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(&format!(
                 "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
             ))?;
+        }
+        w.charge_nodes(wb.links.len())?;
+        for (index, link) in wb.links.iter().enumerate() {
+            w.push_str(&format!(
+                r#"<Relationship Id="link{index}" Type="{R_NS}/externalLink" Target=""#
+            ))?;
+            w.write_escaped_attr(&link.path[3..])?;
+            w.push_str("\"/>")?;
         }
         if spills {
             let rid = wb.sheets.len() + 3;

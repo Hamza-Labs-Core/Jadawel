@@ -257,7 +257,7 @@ fn total(
 }
 
 /// The block of filled cells around one, as Excel finds it.
-fn block(sheet: &Sheet, row: u32, col: u32) -> MergedRange {
+pub(super) fn block(sheet: &Sheet, row: u32, col: u32) -> MergedRange {
     let filled = |r1: u32, c1: u32, r2: u32, c2: u32| {
         (r1..=r2).any(|r| {
             sheet

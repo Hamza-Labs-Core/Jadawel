@@ -57,6 +57,8 @@ If the file cannot be replaced, a message says why. It can be read-only, open in
 
 A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel cannot save OpenDocument files (`.ods`), so such a file stays as it is and Jadawel offers **Save a copy**.
 
+Edit the numbers and save as `.xlsm` to keep the macros, buttons, ActiveX controls, embedded objects, sheet backgrounds and custom XML. Jadawel never runs macros or activates objects. When a preview is available, use **Next picture** in the command field to move to it and hear its description. If you choose `.xlsx`, Jadawel warns you before removing macros from the saved copy.
+
 Cells that use a function from the macros keep their last result. Jadawel cannot calculate them, so it tells you that results may be out of date. Excel calculates them again. If such a function has the name of an Excel function, for example `TextJoin`, the cells still use the one from the macros, also in formulas you type.
 
 ## Save as
@@ -98,7 +100,11 @@ Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet dire
 
 ## What a saved file loses
 
-Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
+Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use **Alt + Page Down** and **Alt + Page Up**. Arabic notes read from right to left.
+
+When you save as XLSX, the file keeps authors, times, replies and whether a discussion is resolved. Notes and replies follow their cells when you sort rows or insert or delete rows or columns. Deleting the cell itself removes its discussion.
+
+Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
 
 Some things cannot stay. Jadawel names them before it saves, with their sheets:
 
@@ -146,6 +152,8 @@ Limits of printing:
 - The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.
 
 To always print the same cells, select them and run **Set print area** from the command field. **Clear print area** removes it. Jadawel follows the page setup, the print area and the page breaks of an `.xlsx` file, and keeps them in the copy you save.
+
+When you save an `.xlsx` file, Jadawel keeps the paper size, orientation, margins, scaling, centring, gridlines and headings, along with the rows and columns repeated on each page. It also keeps separate headers and footers for the first, odd and even pages. A manual page break moves with the row or column that starts the next page. Deleting that row or column removes the break.
 
 ## Close with unsaved changes
 

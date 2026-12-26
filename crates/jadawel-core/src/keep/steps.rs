@@ -109,7 +109,14 @@ fn shift_span(lo: u32, hi: u32, at: u32, delta: i64, limit: u32) -> Option<(u32,
     (lo <= hi).then_some((lo, hi))
 }
 
-pub(super) fn shift_range(r: MergedRange, at: u32, delta: i64, rows: bool) -> Option<MergedRange> {
+/// A break belongs to the row or column that starts the next page.
+pub(crate) fn shift_break(index: u32, at: u32, delta: i64, rows: bool) -> Option<u32> {
+    let limit = if rows { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS };
+    let (new, _) = shift_span(index, index, at, delta, limit)?;
+    (new > 0).then_some(new)
+}
+
+pub(crate) fn shift_range(r: MergedRange, at: u32, delta: i64, rows: bool) -> Option<MergedRange> {
     let mut new = r;
     if rows {
         if r.start_row > 0 || r.end_row < MAX_EXCEL_ROWS - 1 {
@@ -663,7 +670,7 @@ impl Step {
                 delta,
                 rows,
             } if same_name(sheet, home) && *rows == is_row => {
-                shift_span(index, index, *at, *delta, MAX_EXCEL_ROWS).map(|(index, _)| index)
+                shift_break(index, *at, *delta, is_row)
             }
             _ => Some(index),
         }

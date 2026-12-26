@@ -472,9 +472,11 @@ export component JadawelEditor inherits Window {
     // values, or only colors.
     in property <int> rule-icon;
     in property <int> rule-icons;
+    in property <int> rule-bar-percent: -1;
     in property <bool> by-rule;
     property <string> rule-note: root.rule-icons > 0
         ? (root.ui-rtl ? "أيقونة " + root.rule-icon + " من " + root.rule-icons : "Icon " + root.rule-icon + " of " + root.rule-icons)
+        : root.rule-bar-percent >= 0 ? (root.ui-rtl ? "شريط بيانات " + root.rule-bar-percent + "٪" : "Data bar " + root.rule-bar-percent + "%")
         : root.by-rule ? (root.ui-rtl ? "منسقة بقاعدة" : "Formatted by a rule") : "";
     // What data validation says about the active cell.
     property <string> entry-note: EntryCheck.misfit ? (root.ui-rtl ? "لا توافق قاعدتها" : "Does not fit its rule")
@@ -493,11 +495,13 @@ export component JadawelEditor inherits Window {
         : root.cell-error == "#NAME?" ? (root.ui-rtl
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
-    /// Why the result in the active cell may be out of date.
     in property <string> pivot-range;
     property <string> pivot-note: root.pivot-range == "" ? "" :
         root.ui-rtl ? "جدول محوري " + root.pivot-range + " للقراءة فقط" :
         "Pivot table " + root.pivot-range + ", read only";
+    in property <string> discussion;
+    changed discussion => { comment-scroll.content-y = 0px; }
+    /// Why the result in the active cell may be out of date.
     in property <string> old-note;
     /// Why the active cell shows `####`.
     in property <string> narrow-note;
@@ -538,6 +542,8 @@ export component JadawelEditor inherits Window {
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
     /// What a file with this name will not have, in Arabic or English.
+    callback linked-files(bool) -> string;
+    callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
     /// The kind of Excel file that a name belongs to, such as `XLSM`.
     pure callback excel-kind(string) -> string;
@@ -933,6 +939,11 @@ export component JadawelEditor inherits Window {
         name-box.start();
     }
     function go-to-place() {
+        if (name-box.page == 1 && Places.chosen >= 0) {
+            root.go-to-special(["blanks","constants","formulas","errors","visible","last","comments","formats","validation","region"][Places.chosen]);
+            return;
+        }
+        if (name-box.page == 2 && Places.chosen < 0) { return; }
         if (Places.go(name-box.typed())) { root.focus-grid(); }
     }
     function go-to-special(kind: string) {
@@ -965,7 +976,7 @@ export component JadawelEditor inherits Window {
             // What was wrong with a formula is not what this asks.
             if (kind == "discard") { root.message = ""; }
             root.dialog = kind;
-            root.omissions = kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
+            root.omissions = kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
             root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
@@ -1062,6 +1073,9 @@ export component JadawelEditor inherits Window {
             cancel-button.focus();
         }
         else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
+        else if (root.dialog == "links") {
+            if (root.update-link(root.parameter)) { root.dismiss(); }
+        }
         else if (root.dialog == "open") {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
             else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
@@ -1158,6 +1172,7 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 128, ar: "المصنفات المرتبطة", en: "Linked workbooks", keys: "" },
         { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
         { id: 125, ar: "نسخ ورقة إلى مصنف آخر", en: "Copy sheet to another workbook", keys: "" },
         { id: 126, ar: "لصق ورقة", en: "Paste sheet", keys: "" },
@@ -1192,6 +1207,10 @@ export component JadawelEditor inherits Window {
         { id: 87, ar: "تحديد خاص: الأخطاء", en: "Go to special: errors", keys: "" },
         { id: 88, ar: "تحديد خاص: الخلايا الظاهرة فقط", en: "Go to special: visible cells only", keys: "Alt+;" },
         { id: 89, ar: "تحديد خاص: آخر خلية", en: "Go to special: last cell", keys: "Ctrl+End" },
+        { id: 151, ar: "تحديد خاص: التعليقات والملاحظات", en: "Go to special: comments and notes", keys: "" },
+        { id: 152, ar: "تحديد خاص: التنسيق الشرطي", en: "Go to special: conditional formats", keys: "" },
+        { id: 153, ar: "تحديد خاص: التحقق من صحة البيانات", en: "Go to special: data validation", keys: "" },
+        { id: 154, ar: "تحديد خاص: المنطقة الحالية", en: "Go to special: current region", keys: "" },
         { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
@@ -1234,7 +1253,7 @@ export component JadawelEditor inherits Window {
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
-        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
+        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "Ctrl+Shift+J" },
         { id: 113, ar: "التحقق من صحة البيانات", en: "Data validation", keys: "" },
         { id: 114, ar: "وضع دوائر حول القيم المخالفة", en: "Circle values that do not fit", keys: "" },
         { id: 115, ar: "القيمة المخالفة التالية", en: "Next value that does not fit", keys: "" },
@@ -1325,6 +1344,7 @@ export component JadawelEditor inherits Window {
         if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id == 128 { root.open-dialog("links", ""); return; }
         if id == 127 {
             if (root.sheets.length <= 1 || SheetTools.run("copy-sheet","")) { root.request-sheet-deletion(); }
             return;
@@ -1362,6 +1382,10 @@ export component JadawelEditor inherits Window {
         if (id == 83) { root.open-name-box(); return; }
         if (id >= 84 && id <= 89) {
             root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
+            return;
+        }
+        if (id >= 151 && id <= 154) {
+            root.go-to-special(["comments","formats","validation","region"][id - 151]);
             return;
         }
         if (id == 119) { root.run-chart("next"); return; }
@@ -1687,6 +1711,10 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Escape) { root.formats-open = false; root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
             }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"j","ت")) {
+                root.open-rules();
+                return accept;
+            }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
@@ -1698,7 +1726,10 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Escape) { root.message = ""; root.focus-grid(); return accept; }
                 if (ev.text == Key.Return) { root.go-to-place(); return accept; }
                 if (ev.text == Key.DownArrow || ev.text == Key.UpArrow) { name-box.choose(ev.text == Key.DownArrow ? 1 : -1); return accept; }
-                if (ev.text == Key.Tab || ev.text == Key.Backtab) { root.focus-grid(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    name-box.show-page(mod(name-box.page + (ev.modifiers.shift || ev.text == Key.Backtab ? 2 : 1), 3));
+                    return accept;
+                }
                 if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
                     && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
             }
@@ -2157,16 +2188,23 @@ export component JadawelEditor inherits Window {
             }
             stage := Rectangle {
                 x: root.ui-rtl ? panel.width : rail.width;
-                y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room;
+                y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room - comment-panel.height;
                 background: Tokens.canvas; clip: true;
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
+                        if (root.dialog == "" && ev.modifiers.alt && root.discussion != ""
+                            && (ev.text == Key.PageUp || ev.text == Key.PageDown)) {
+                            let step = max(16px, comment-scroll.height - 20px);
+                            comment-scroll.content-y = clamp(comment-scroll.content-y + (ev.text == Key.PageUp ? step : -step),
+                                comment-scroll.height - comment-scroll.content-height, 0px);
+                            return accept;
+                        }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             if (Keyboard.is(ev.text,"c","ؤ")) { if (ev.modifiers.shift) { root.press-brush(); } else { root.copy-selection(); } return accept; }
@@ -2453,6 +2491,22 @@ export component JadawelEditor inherits Window {
                     accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
             }
+            comment-panel := Rectangle {
+                x: stage.x; y: stage.y + stage.height; width: stage.width;
+                height: root.discussion == "" ? 0px : min(120px, comment-body.preferred-height + 16px);
+                visible: root.discussion != ""; background: Tokens.base; clip: true;
+                Rectangle { width: 100%; height: 1px; background: Tokens.border-stage; }
+                comment-scroll := Flickable {
+                    x: 12px; y: 6px; width: max(1px, parent.width - 24px); height: max(1px, parent.height - 12px);
+                    content-width: self.width; content-height: max(self.height, comment-body.preferred-height);
+                    comment-body := Text {
+                        width: comment-scroll.width; text: root.discussion; wrap: word-wrap;
+                        font-size: 13px; color: Tokens.ink-body;
+                        horizontal-alignment: CellFormat.reads-right(self.text) ? right : left;
+                        accessible-live-region: polite;
+                    }
+                }
+            }
             // Under the grid and not on it, so that it hides no cells.
             warning-bar := Rectangle {
                 /// The list has more to say about this.
@@ -2529,7 +2583,9 @@ export component JadawelEditor inherits Window {
                 }
             }
             // Over the pane and the grid.
-            if name-box.has-focus && Places.names.length > 0: PlaceList {
+            if name-box.has-focus: PlaceList {
+                rows: name-box.rows; page: name-box.page;
+                switch-page(index) => { name-box.show-page(index); }
                 x: root.ui-rtl ? parent.width - 14px - self.width : 14px; y: 76px;
                 pick(index) => { Places.chosen = index; root.go-to-place(); }
             }
@@ -2556,7 +2612,7 @@ export component JadawelEditor inherits Window {
             Rectangle {
                 width: 1px; height: 1px;
                 accessible-role: text;
-                accessible-label: name-box.has-focus && Places.chosen >= 0 && Places.chosen < Places.names.length ? Places.names[Places.chosen] : "";
+                accessible-label: name-box.has-focus && Places.chosen >= 0 && Places.chosen < name-box.rows.length ? name-box.rows[Places.chosen] : "";
                 accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
             }
         }
@@ -2689,6 +2745,7 @@ export component JadawelEditor inherits Window {
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
                     text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
@@ -2697,7 +2754,10 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
-                    parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
+                    parameter-field := Field {
+                        accessible-label: root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
+                        accessible-description: root.dialog == "links" ? message-label.text + "\n" + root.omissions : "";
+                        x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
                 if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
@@ -2709,7 +2769,9 @@ export component JadawelEditor inherits Window {
                 }
                 message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
-                    text: root.message != "" ? root.message : root.confirming-stale
+                    text: root.message != "" ? root.message : root.dialog == "links"
+                        ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
+                        : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog && root.replace-path != "" && root.parameter == root.replace-path
                         ? (root.ui-rtl ? "سيُستبدل الملف الذي اخترته." : "This replaces the file you chose.")
@@ -2735,6 +2797,7 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "links" ? (root.ui-rtl ? "تحديث" : "Update")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
                         : root.dialog == "open" || root.dialog == "online" ? (root.ui-rtl ? "فتح" : "Open")

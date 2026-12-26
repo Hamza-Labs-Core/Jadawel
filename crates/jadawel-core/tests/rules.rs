@@ -464,6 +464,31 @@ fn the_page_shows_what_the_rules_say() {
 
 /// On a sheet from right to left, bars grow to the left and icons are on the right.
 #[test]
+fn negative_bars_reverse_the_gradient_on_rtl_sheets() {
+    for (sheet, rtl) in [(0, false), (1, true)] {
+        let mut s = open(&Package::new());
+        s.set_cell_input(sheet, 0, 0, "-5").unwrap();
+        let mut test = jadawel_core::rules::RuleTest::bar(Color::rgb(1, 2, 3));
+        if let jadawel_core::rules::RuleTest::Bar { fades, .. } = &mut test {
+            *fades = true;
+        }
+        let spec = jadawel_core::rules::RuleSpec {
+            test,
+            format: Default::default(),
+            stop: false,
+        };
+        s.add_format_rule(
+            sheet,
+            &jadawel_core::read_rule_areas("A1:A10").unwrap(),
+            &spec,
+        )
+        .unwrap();
+        let drawn = commands(&mut s, sheet);
+        assert!(drawn.iter().any(|c| matches!(c, DisplayCommand::DrawBar { pale_left: Some(left), color, .. } if *left != rtl && *color == Color::rgb(255,0,0))));
+    }
+}
+
+#[test]
 fn bars_and_icons_follow_the_sheet() {
     let icons = r#"<cfRule type="iconSet" priority="2"><iconSet><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet></cfRule>"#;
     for (path, sheet) in [(SALES, 0), (ARABIC, 1)] {

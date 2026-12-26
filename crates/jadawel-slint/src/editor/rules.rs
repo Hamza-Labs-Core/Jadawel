@@ -333,6 +333,9 @@ fn set_name(set: &str) -> (&'static str, &'static str) {
         "3Flags" => ("3 flags", "3 أعلام"),
         "4Rating" => ("4 ratings", "4 مستويات"),
         "5Rating" => ("5 ratings", "5 مستويات"),
+        "3Stars" => ("3 stars", "٣ نجوم"),
+        "3Triangles" => ("3 triangles", "٣ مثلثات"),
+        "5Boxes" => ("5 boxes", "٥ مربعات"),
         "5Quarters" => ("5 quarters", "5 أرباع"),
         _ => ("Icons", "أيقونات"),
     }
@@ -451,6 +454,7 @@ enum At {
     Number,
     Percent,
     Percentile,
+    Formula,
 }
 
 impl At {
@@ -459,6 +463,7 @@ impl At {
             Limit::Lowest => Self::Lowest,
             Limit::Highest => Self::Highest,
             Limit::Automatic => Self::Automatic,
+            Limit::Number(value) if value.trim_start().starts_with('=') => Self::Formula,
             Limit::Number(_) => Self::Number,
             Limit::Percent(_) => Self::Percent,
             Limit::Percentile(_) => Self::Percentile,
@@ -470,6 +475,7 @@ impl At {
             Self::Lowest => ("Lowest", "أدنى قيمة"),
             Self::Highest => ("Highest", "أعلى قيمة"),
             Self::Automatic => ("Automatic", "تلقائي"),
+            Self::Formula => ("Formula", "صيغة"),
             Self::Number => ("Number", "رقم"),
             Self::Percent => ("Percent", "نسبة مئوية"),
             Self::Percentile => ("Percentile", "مئين"),
@@ -482,11 +488,15 @@ impl At {
     }
 
     fn with(self, old: &Limit) -> Limit {
-        let value = value_of(old).to_owned();
+        let value = value_of(old)
+            .trim_start()
+            .trim_start_matches('=')
+            .to_owned();
         match self {
             Self::Lowest => Limit::Lowest,
             Self::Highest => Limit::Highest,
             Self::Automatic => Limit::Automatic,
+            Self::Formula => Limit::Number(format!("={value}")),
             Self::Number => Limit::Number(value),
             Self::Percent => Limit::Percent(value),
             Self::Percentile => Limit::Percentile(value),
@@ -508,14 +518,14 @@ fn typed_value(limit: &mut Limit) -> Option<&mut String> {
     }
 }
 
-const TYPED: [At; 3] = [At::Number, At::Percent, At::Percentile];
+const TYPED: [At; 4] = [At::Number, At::Percent, At::Percentile, At::Formula];
 
 /// The kinds as the list shows them: up to two of its own, and then those with a value.
-fn slots(kinds: &[At]) -> [Option<At>; 5] {
+fn slots(kinds: &[At]) -> [Option<At>; 6] {
     let own = &kinds[..kinds.len() - TYPED.len()];
-    let [number, percent, percentile] = TYPED.map(Some);
+    let [number, percent, percentile, formula] = TYPED.map(Some);
     let own = |at: usize| own.get(at).copied();
-    [own(0), own(1), number, percent, percentile]
+    [own(0), own(1), number, percent, percentile, formula]
 }
 
 /// The limits of a rule, and what each one can be.
@@ -819,6 +829,11 @@ impl Editor {
                         (self.session).change_format_rule(sheet, id, &areas, &form.spec)?;
                     }
                 }
+                tracing::debug!(
+                    editing = form.id.is_some(),
+                    areas = areas.len(),
+                    "applied conditional formatting"
+                );
                 self.rules.form = None;
             }
             _ => self.change_form(kind, id),
@@ -855,6 +870,16 @@ impl Editor {
                     if let Some((_, or_equal)) = limits.iter_mut().rev().nth(index) {
                         *or_equal = !*or_equal;
                     }
+                }
+            }
+            "axis" => {
+                if let RuleTest::Bar { axis, is_older, .. } = spec {
+                    *is_older = false;
+                    *axis = match axis {
+                        Axis::Automatic => Axis::Middle,
+                        Axis::Middle => Axis::Without,
+                        Axis::Without => Axis::Automatic,
+                    };
                 }
             }
             "toggle" => match (spec, index) {
@@ -899,6 +924,15 @@ impl Editor {
             ("ink", _) => {
                 form.spec.format.text_color = Some(color);
                 form.spec.format.theme_text = false;
+            }
+            (
+                "negative",
+                RuleTest::Bar {
+                    negative, is_older, ..
+                },
+            ) => {
+                *negative = color;
+                *is_older = false;
             }
             ("bar", RuleTest::Bar { color: old, .. }) => *old = color,
             (point, RuleTest::Scale(points)) => {
@@ -1168,8 +1202,23 @@ impl Editor {
             pane.set_looks_for(key.into());
         }
         pane.set_has_bar(form.kind == Kind::Bar);
-        if let RuleTest::Bar { color, .. } = test {
+        if let RuleTest::Bar {
+            color,
+            negative,
+            axis,
+            ..
+        } = test
+        {
             pane.set_bar_color(shown(*color));
+            pane.set_negative_color(shown(*negative));
+            pane.set_axis_name(
+                match axis {
+                    Axis::Automatic => pick("Automatic", "تلقائي"),
+                    Axis::Middle => pick("Middle", "الوسط"),
+                    Axis::Without => pick("None", "بلا محور"),
+                }
+                .into(),
+            );
         }
         pane.set_preview(picture(&form.spec, PREVIEW, &numbers_for(test)));
         // The formulas are written for this cell.
@@ -1289,7 +1338,7 @@ fn sized(width: f32) -> ColumnSpec {
 fn numbers_for(test: &RuleTest) -> Vec<f64> {
     match test {
         RuleTest::Scale(_) => (1..=5).map(f64::from).collect(),
-        RuleTest::Bar { .. } => vec![4.],
+        RuleTest::Bar { .. } => vec![-2., 4.],
         RuleTest::Icons { limits, .. } => (0..=limits.len()).map(|n| n as f64).collect(),
         _ => Vec::new(),
     }
@@ -1305,7 +1354,7 @@ fn plain(spec: &RuleSpec) -> RuleSpec {
             }
         }
         RuleTest::Bar { low, high, .. } => {
-            (*low, *high) = (Limit::Number("0".into()), Limit::Number("5".into()));
+            (*low, *high) = (Limit::Number("-3".into()), Limit::Number("5".into()));
         }
         RuleTest::Scale(points) => {
             let colors: Vec<Color> = points.iter().map(|(_, color)| *color).collect();

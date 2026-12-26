@@ -36,9 +36,9 @@ pub struct PageSetup {
     pub centered_down: bool,
     /// The pages go across the sheet before they go down.
     pub across_first: bool,
-    /// A page ends before each of these rows, in order.
+    /// A manual break ends the page before each of these rows, in order.
     pub row_breaks: Vec<u32>,
-    /// A page ends before each of these columns, in order.
+    /// A manual break ends the page before each of these columns, in order.
     pub col_breaks: Vec<u32>,
 }
 
@@ -47,14 +47,14 @@ type Attributes = Vec<(String, String)>;
 /// The parts of a worksheet about printing, kept to be written again.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct PageParts {
-    fit: bool,
+    properties: Attributes,
     options: Attributes,
     margins: Attributes,
     page: Attributes,
     /// `headerFooter` with its attributes and the texts in it.
     header: Option<(Attributes, Attributes)>,
-    rows: Vec<u32>,
-    cols: Vec<u32>,
+    rows: Vec<PageBreak>,
+    cols: Vec<PageBreak>,
 }
 
 /// The attributes without a namespace. Those with one point at parts of the
@@ -66,17 +66,38 @@ fn attributes(node: Node<'_, '_>) -> Attributes {
         .collect()
 }
 
-fn breaks(node: Node<'_, '_>, last: u32) -> Vec<u32> {
-    let mut at: Vec<u32> = node
-        .children()
+#[derive(Debug, Clone, PartialEq)]
+struct PageBreak {
+    id: u32,
+    min: u32,
+    max: u32,
+    manual: bool,
+    pivot: bool,
+}
+
+fn breaks(node: Node<'_, '_>, last: u32) -> Vec<PageBreak> {
+    node.children()
         .filter(|n| n.tag_name().name() == "brk")
-        .filter_map(|n| n.attribute("id")?.parse().ok())
-        .filter(|&id| id > 0 && id < last)
+        .filter_map(|n| {
+            let id = n.attribute("id")?.parse().ok()?;
+            (id > 0 && id < last).then(|| PageBreak {
+                id,
+                min: n.attribute("min").and_then(|v| v.parse().ok()).unwrap_or(0),
+                max: n.attribute("max").and_then(|v| v.parse().ok()).unwrap_or(0),
+                manual: matches!(n.attribute("man"), Some("1" | "true")),
+                pivot: matches!(n.attribute("pt"), Some("1" | "true")),
+            })
+        })
         .take(MAX_BREAKS)
-        .collect();
-    at.sort_unstable();
-    at.dedup();
-    at
+        .collect()
+}
+
+// Multiple partial breaks can start at the same row or column.
+fn positions(breaks: &[PageBreak]) -> Vec<u32> {
+    let mut ids: Vec<_> = breaks.iter().filter(|b| b.manual).map(|b| b.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn get<'a>(of: &'a Attributes, name: &str) -> Option<&'a str> {
@@ -112,23 +133,53 @@ fn paper(code: u32) -> Option<(f32, f32)> {
     })
 }
 
+fn escaped(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("&#10;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn start(name: &str, attributes: &Attributes, end: &str, out: &mut String) {
+    out.push('<');
+    out.push_str(name);
+    for (name, value) in attributes {
+        out.push_str(&format!(" {name}=\""));
+        escaped(value, out);
+        out.push('"');
+    }
+    out.push_str(end);
+}
+
 impl PageParts {
     /// Reads one child of `worksheet`, if it is about printing.
     pub(crate) fn read(&mut self, node: Node<'_, '_>) {
         match node.tag_name().name() {
             "sheetPr" => {
-                self.fit = node
+                self.properties = node
                     .children()
                     .find(|n| n.tag_name().name() == "pageSetUpPr")
-                    .is_some_and(|n| matches!(n.attribute("fitToPage"), Some("1" | "true")));
+                    .map(attributes)
+                    .unwrap_or_default();
             }
             "printOptions" => self.options = attributes(node),
             "pageMargins" => self.margins = attributes(node),
             "pageSetup" => self.page = attributes(node),
             "headerFooter" => {
                 let texts = node.children().filter(|n| n.is_element()).map(|n| {
-                    let text = n.text().unwrap_or_default();
-                    (n.tag_name().name().to_owned(), text.to_owned())
+                    let text = n
+                        .children()
+                        .filter(|c| c.is_text())
+                        .filter_map(|c| c.text())
+                        .collect::<String>();
+                    (n.tag_name().name().to_owned(), text)
                 });
                 self.header = Some((attributes(node), texts.collect()));
             }
@@ -139,38 +190,22 @@ impl PageParts {
     }
 
     /// Print settings inside the worksheet properties.
-    pub(crate) fn first(&self) -> &'static str {
-        if self.fit {
-            r#"<pageSetUpPr fitToPage="1"/>"#
-        } else {
-            ""
+    pub(crate) fn first(&self) -> String {
+        let mut out = String::new();
+        if !self.properties.is_empty() {
+            start("pageSetUpPr", &self.properties, "/>", &mut out);
         }
+        out
     }
 
     /// The parts that come after the cells and before the drawings.
     pub(crate) fn last(&self) -> String {
-        fn escaped(text: &str, out: &mut String) {
-            for c in text.chars() {
-                match c {
-                    '&' => out.push_str("&amp;"),
-                    '<' => out.push_str("&lt;"),
-                    '>' => out.push_str("&gt;"),
-                    '"' => out.push_str("&quot;"),
-                    '\n' => out.push_str("&#10;"),
-                    c => out.push(c),
-                }
-            }
-        }
-        fn start(name: &str, attributes: &Attributes, end: &str, out: &mut String) {
-            out.push('<');
-            out.push_str(name);
-            for (name, value) in attributes {
-                out.push_str(&format!(" {name}=\""));
-                escaped(value, out);
-                out.push('"');
-            }
-            out.push_str(end);
-        }
+        tracing::trace!(
+            rows = self.rows.len(),
+            columns = self.cols.len(),
+            headers_or_footers = self.header.is_some(),
+            "writing worksheet print settings"
+        );
         let mut out = String::new();
         for (name, attributes) in [
             ("printOptions", &self.options),
@@ -191,19 +226,24 @@ impl PageParts {
             }
             out.push_str("</headerFooter>");
         }
-        for (name, breaks, max) in [
-            ("rowBreaks", &self.rows, MAX_EXCEL_COLS - 1),
-            ("colBreaks", &self.cols, MAX_EXCEL_ROWS - 1),
-        ] {
+        for (name, breaks) in [("rowBreaks", &self.rows), ("colBreaks", &self.cols)] {
             if breaks.is_empty() {
                 continue;
             }
             let count = breaks.len();
+            let manual = breaks.iter().filter(|b| b.manual).count();
             out.push_str(&format!(
-                r#"<{name} count="{count}" manualBreakCount="{count}">"#
+                r#"<{name} count="{count}" manualBreakCount="{manual}">"#
             ));
-            for id in breaks {
-                out.push_str(&format!(r#"<brk id="{id}" max="{max}" man="1"/>"#));
+            for b in breaks {
+                out.push_str(&format!(
+                    r#"<brk id="{}" min="{}" max="{}" man="{}" pt="{}"/>"#,
+                    b.id,
+                    b.min,
+                    b.max,
+                    u8::from(b.manual),
+                    u8::from(b.pivot)
+                ));
             }
             out.push_str(&format!("</{name}>"));
         }
@@ -212,17 +252,39 @@ impl PageParts {
 
     /// Rows or columns were put in or taken out at `at`.
     pub(crate) fn shift(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
-        let breaks = if rows { &mut self.rows } else { &mut self.cols };
-        for id in breaks.iter_mut().filter(|id| **id > at) {
-            *id = if delete {
-                id.saturating_sub(count).max(at)
-            } else {
-                id.saturating_add(count)
+        let delta = if delete {
+            -i64::from(count)
+        } else {
+            i64::from(count)
+        };
+        let (along, across) = if rows {
+            (&mut self.rows, &mut self.cols)
+        } else {
+            (&mut self.cols, &mut self.rows)
+        };
+        along.retain_mut(|b| {
+            let Some(id) = crate::keep::shift_break(b.id, at, delta, rows) else {
+                return false;
             };
-        }
-        let last = if rows { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS };
-        breaks.retain(|&id| id > 0 && id < last);
-        breaks.dedup();
+            b.id = id;
+            true
+        });
+        across.retain_mut(|b| {
+            let span = if rows {
+                MergedRange::clamped(b.min, 0, b.max, u32::MAX)
+            } else {
+                MergedRange::clamped(0, b.min, u32::MAX, b.max)
+            };
+            let Some(new) = crate::keep::shift_range(span, at, delta, rows) else {
+                return false;
+            };
+            (b.min, b.max) = if rows {
+                (new.start_row, new.end_row)
+            } else {
+                (new.start_col, new.end_col)
+            };
+            true
+        });
     }
 }
 
@@ -306,8 +368,7 @@ impl Sheet {
             scale: get(page, "scale")
                 .and_then(|v| v.parse::<u16>().ok())
                 .map(|v| v.clamp(10, 400)),
-            fit: parts
-                .fit
+            fit: on(&parts.properties, "fitToPage")
                 .then(|| (pages("fitToWidth"), pages("fitToHeight"))),
             margins: margins(),
             gridlines: on(&parts.options, "gridLines"),
@@ -315,8 +376,8 @@ impl Sheet {
             centered: on(&parts.options, "horizontalCentered"),
             centered_down: on(&parts.options, "verticalCentered"),
             across_first: get(page, "pageOrder") == Some("overThenDown"),
-            row_breaks: parts.rows.clone(),
-            col_breaks: parts.cols.clone(),
+            row_breaks: positions(&parts.rows),
+            col_breaks: positions(&parts.cols),
         }
     }
 
@@ -450,7 +511,7 @@ mod tests {
     #[test]
     fn page_variants_are_selected_only_when_enabled() {
         let mut sheet = Sheet::new("Test");
-        let xml = r#"<headerFooter differentFirst="1" differentOddEven="true" scaleWithDoc="0"><oddHeader>normal</oddHeader><firstFooter>&amp;F</firstFooter><evenHeader>even</evenHeader></headerFooter>"#;
+        let xml = r#"<headerFooter differentFirst="1" differentOddEven="true" scaleWithDoc="0"><oddHeader>nor<!--split-->mal</oddHeader><firstFooter>&amp;F</firstFooter><evenHeader>even</evenHeader></headerFooter>"#;
         let doc = roxmltree::Document::parse(xml).unwrap();
         sheet.page_parts.read(doc.root_element());
         assert_eq!(sheet.page_text(1), ["", "&F"]);
@@ -462,18 +523,28 @@ mod tests {
         assert_eq!(sheet.page_text(2), sheet.page_text(3));
     }
 
+    fn manual(id: u32, max: u32) -> PageBreak {
+        PageBreak {
+            id,
+            min: 0,
+            max,
+            manual: true,
+            pivot: false,
+        }
+    }
+
     #[test]
     fn breaks_move_with_their_rows() {
         let mut parts = PageParts {
-            rows: vec![5, 10],
+            rows: vec![manual(5, 20), manual(10, 20)],
             ..PageParts::default()
         };
         parts.shift(5, 2, true, false);
-        assert_eq!(parts.rows, [5, 12]);
+        assert_eq!(positions(&parts.rows), [7, 12]);
         parts.shift(0, 3, true, true);
-        assert_eq!(parts.rows, [2, 9]);
+        assert_eq!(positions(&parts.rows), [4, 9]);
         parts.shift(1, 20, true, true);
-        assert_eq!(parts.rows, [1]);
+        assert!(parts.rows.is_empty());
     }
 
     #[test]
@@ -493,7 +564,7 @@ mod tests {
         let mut book = session.workbook().clone();
         let six = ["left", "right", "top", "bottom", "header", "footer"];
         book.sheets[0].page_parts = PageParts {
-            fit: true,
+            properties: pairs(&[("fitToPage", "1"), ("autoPageBreaks", "0")]),
             options: pairs(&[
                 ("gridLines", "1"),
                 ("horizontalCentered", "1"),
@@ -509,8 +580,17 @@ mod tests {
                 pairs(&[("differentFirst", "1")]),
                 pairs(&[("oddFooter", "&C&P / &N \"<تقرير>\"")]),
             )),
-            rows: vec![5, 40],
-            cols: vec![2],
+            rows: vec![
+                manual(5, 12),
+                PageBreak {
+                    id: 40,
+                    min: 2,
+                    max: 10,
+                    manual: false,
+                    pivot: true,
+                },
+            ],
+            cols: vec![manual(2, MAX_EXCEL_ROWS - 1)],
         };
         let bytes = crate::write_xlsx(&book).unwrap();
         let limits = crate::SecurityLimits::default();
@@ -519,6 +599,8 @@ mod tests {
         assert_eq!(sheet.page_parts, book.sheets[0].page_parts);
         assert_eq!(sheet.print_areas(), areas);
         let setup = sheet.page_setup();
+        assert_eq!(setup.row_breaks, [5]);
+        assert_eq!(setup.col_breaks, [2]);
         assert_eq!(setup.landscape, Some(true));
         assert_eq!(setup.fit, Some((1, 0)));
         assert_eq!(setup.margins, Some([36.; 4]));

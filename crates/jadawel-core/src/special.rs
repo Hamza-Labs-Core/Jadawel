@@ -82,6 +82,75 @@ pub fn special_cells(
     }
 }
 
+/// Workbook metadata can cover empty cells far beyond the last value.
+#[derive(Clone, Copy, Debug)]
+pub enum SpecialMetadata {
+    Comments,
+    ConditionalFormats,
+    DataValidation,
+}
+
+impl crate::EditSession {
+    pub fn metadata_cells(
+        &mut self,
+        index: usize,
+        within: &[MergedRange],
+        kind: SpecialMetadata,
+    ) -> Result<Vec<MergedRange>, NoSpecial> {
+        let book = self.workbook();
+        let sheet = book.sheets.get(index).ok_or(NoSpecial::Missing)?;
+        let ranges = match kind {
+            SpecialMetadata::Comments => {
+                crate::keep::comment_cells(book, sheet).unwrap_or_default()
+            }
+            SpecialMetadata::ConditionalFormats => self
+                .format_rules(index)
+                .into_iter()
+                .flat_map(|rule| rule.areas)
+                .collect(),
+            SpecialMetadata::DataValidation => self
+                .entry_rules(index)
+                .iter()
+                .flat_map(|rules| rules.rules())
+                .flat_map(|rule| rule.areas.iter().copied())
+                .collect(),
+        };
+        let clipped = intersections(within, ranges)?;
+        special_cells(&self.workbook().sheets[index], &clipped, Special::Visible)
+    }
+}
+
+// Overlapping rules must not cause an edit to be applied twice.
+fn intersections(
+    within: &[MergedRange],
+    ranges: Vec<MergedRange>,
+) -> Result<Vec<MergedRange>, NoSpecial> {
+    let ranges = Ranges::new(ranges.into_iter());
+    let mut found = Vec::new();
+    for &area in within {
+        for r in ranges.within(area) {
+            let part = MergedRange::clamped(
+                area.start_row.max(r.start_row),
+                area.start_col.max(r.start_col),
+                area.end_row.min(r.end_row),
+                area.end_col.min(r.end_col),
+            );
+            let mut parts = vec![part];
+            for hole in found.iter().filter(|&&other| ranges_intersect(part, other)) {
+                parts = crate::keep::all_without(&parts, std::slice::from_ref(hole));
+                if parts.is_empty() {
+                    break;
+                }
+            }
+            found.extend(parts);
+            if found.len() > MAX_AREAS {
+                return Err(NoSpecial::TooMany);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn is_filled(cell: &Cell) -> bool {
     !cell.value.is_empty() || cell.formula.is_some()
 }
@@ -358,6 +427,62 @@ mod tests {
 
     fn found(s: &EditSession, kind: Special) -> Result<Vec<MergedRange>, NoSpecial> {
         special_cells(&s.workbook().sheets[0], &[ALL], kind)
+    }
+
+    #[test]
+    fn overlapping_rules_select_each_visible_cell_once() {
+        let scope = [area(1, 1, 4, 4), area(7, 7, 8, 8)];
+        let rules = vec![area(0, 0, 2, 2), area(1, 1, 3, 3), area(7, 8, 9, 10)];
+        let parts = intersections(&scope, rules).unwrap();
+        let mut selected = std::collections::BTreeSet::new();
+        for part in parts {
+            for row in part.start_row..=part.end_row {
+                for col in part.start_col..=part.end_col {
+                    assert!(selected.insert((row, col)));
+                }
+            }
+        }
+        assert_eq!(selected.len(), 11);
+        assert!(selected.contains(&(8, 8)));
+        assert!(!selected.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn rules_outside_the_data_do_not_change_the_workbook() {
+        use crate::rules::{RuleSpec, RuleTest};
+        use crate::validation::{EntryRule, EntryTest, ListSource};
+        let mut s = book();
+        let target = area(22, 3, 26, 3);
+        let format = RuleSpec {
+            test: RuleTest::Formula("=TRUE".into()),
+            format: crate::table::DxfStyle {
+                bold: Some(true),
+                ..Default::default()
+            },
+            stop: false,
+        };
+        s.add_format_rule(0, &[target], &format).unwrap();
+        let entry = EntryRule {
+            test: EntryTest::List(ListSource::Items(vec!["one".into(), "two".into()])),
+            ..Default::default()
+        };
+        s.add_entry_rule(0, &[target], &entry).unwrap();
+        let revision = s.revision();
+        for kind in [
+            SpecialMetadata::ConditionalFormats,
+            SpecialMetadata::DataValidation,
+        ] {
+            assert_eq!(s.metadata_cells(0, &[ALL], kind), Ok(vec![target]));
+            assert_eq!(
+                s.metadata_cells(0, &[area(25, 0, 30, 5)], kind),
+                Ok(vec![area(25, 3, 26, 3)])
+            );
+            assert_eq!(
+                s.metadata_cells(0, &[area(0, 0, 1, 1)], kind),
+                Err(NoSpecial::Missing)
+            );
+        }
+        assert_eq!(s.revision(), revision);
     }
 
     #[test]
