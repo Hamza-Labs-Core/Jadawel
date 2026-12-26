@@ -45,6 +45,8 @@ You do not have to type `B2` yourself. Type `=`, and then point at the cell:
 - Click the header of a column or a row for all of it, as in `=SUM(B:B)`.
 - After <kbd>F2</kbd>, a double-click or a click in the formula bar, the mouse picks cells and the arrows move through the text. Press <kbd>F2</kbd> again to pick with the arrows.
 - For a cell of another sheet, click that sheet in the list, or press <kbd>Ctrl+Page Up</kbd> or <kbd>Ctrl+Page Down</kbd>. The formula stays open in the formula bar. Pick the cell there, and it gets the name of the sheet: `=Prices!B2`.
+- Drag from B2 to C4 on **My Sheet** to insert `='My Sheet'!B2:C4`. Jadawel adds the quotes for you. Type `+` before picking on another sheet to keep the first reference. Without the operator, the new pick replaces it.
+- The status bar and screen reader identify the picked cells and their sheet. If the formula is complete and the caret is after the last value, choosing a sheet saves the formula and opens that sheet.
 - <kbd>Enter</kbd> keeps the formula and <kbd>Esc</kbd> drops it. Both bring you back to its cell. The status bar says which cell that is while you are on another sheet.
 
 If something is missing in a formula, <kbd>Enter</kbd> does not store it. The cell stays open, the caret goes to that place, and a line at the bottom of the grid says what is missing. Brackets that are only missing at the end are added for you: `=SUM(A1:A5` becomes `=SUM(A1:A5)`. After a comma, a value comes first. To leave without the formula, press <kbd>Esc</kbd>.

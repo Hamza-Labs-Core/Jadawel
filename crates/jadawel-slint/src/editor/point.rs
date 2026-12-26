@@ -273,7 +273,13 @@ impl Editor {
             marked = area;
         }
         let text = match self.home {
-            Some(_) => reference_on_sheet(&self.current().name, area),
+            Some(_) => {
+                tracing::trace!(
+                    range = area.start_row != area.end_row || area.start_col != area.end_col,
+                    "picked cells on another sheet"
+                );
+                reference_on_sheet(&self.current().name, area)
+            }
             None => reference_text(area),
         };
         let (before, after) = (&draft[..target.start], &draft[target.end..]);
