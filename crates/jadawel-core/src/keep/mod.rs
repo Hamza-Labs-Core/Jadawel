@@ -46,7 +46,7 @@ pub(crate) use results::{
 };
 pub(crate) use rules::{
     all_without, alone, alone_of, can_sort, clear as clear_rules, clear_for_move, clear_of,
-    for_copy as rules_for_copy, has_lost as has_lost_rules, set as set_rules, set_of,
+    for_copy as rules_for_copy, for_transfer, has_lost as has_lost_rules, set as set_rules, set_of,
     set_with_loss, sheet_with, sheet_with_rules, tidy as tidy_rules, written, Basis, Family,
     OwnRules,
 };

@@ -301,6 +301,7 @@ pub(crate) fn bind_editor_inner(
         told: None,
         used: None,
         held: None,
+        group: Vec::new(),
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
         entries: entry_rules::State::default(),
@@ -1288,6 +1289,7 @@ struct Editor {
     /// The header, or its edge, that the pointer holds.
     held: Option<size::Held>,
     /// The selections that undo (first) and redo (second) go back to, by revision.
+    group: Vec<usize>,
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
@@ -1698,18 +1700,28 @@ impl Editor {
             self.finish_formula(w)?;
             let draft = w.get_draft();
             let (row, col) = self.active();
-            self.check_typed(w, (row, col))?;
+            let targets = if self.group.contains(&self.sheet) {
+                self.group.clone()
+            } else {
+                vec![self.sheet]
+            };
+            for &sheet in &targets {
+                self.check_typed(w, sheet, (row, col))?;
+            }
             self.stop_adding();
             let before = self.place();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
-            if self.adds_up {
-                self.session
-                    .set_total_input(self.sheet, row, col, draft.as_str())?;
-            } else {
-                self.session
-                    .set_cell_input(self.sheet, row, col, draft.as_str())?;
-            }
+            let total = self.adds_up;
+            self.session.for_each(&targets, |session, sheet| {
+                if total {
+                    session.set_total_input(sheet, row, col, draft.as_str())?;
+                } else {
+                    session.set_cell_input(sheet, row, col, draft.as_str())?;
+                }
+                Ok(())
+            })?;
+            tracing::debug!(sheets = targets.len(), "committed cell input");
             self.adds_up = false;
             self.remember_place(before);
             if size(self.current()) != before_size {
@@ -2133,6 +2145,9 @@ impl Editor {
                     session.set_range_style(sheet, r, c, r2, c2, &patch)
                 })?;
             }
+        }
+        if matches!(action, DeleteSheet | AddSheet | ShowSheet | Undo | Redo) {
+            self.group.clear();
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
         if !self.current().is_visible() {

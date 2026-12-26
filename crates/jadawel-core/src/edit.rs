@@ -2670,25 +2670,34 @@ impl EditSession {
     /// Copy `sheet_idx` to a new sheet (assigning unique table IDs and names and rewriting
     /// formulas on the copied sheet to target the copied tables' new names), undoably.
     pub fn copy_sheet(&mut self, sheet_idx: usize, new_name: Option<&str>) -> Result<usize> {
+        self.copy_from(None, sheet_idx, new_name)
+    }
+
+    fn copy_from(
+        &mut self,
+        foreign: Option<&Workbook>,
+        sheet_idx: usize,
+        new_name: Option<&str>,
+    ) -> Result<usize> {
         self.ensure_editable()?;
-        if sheet_idx >= self.wb.sheets.len() {
-            return Err(JadawelError::MalformedContent(
-                "sheet index out of bounds".to_string(),
-            ));
-        }
+        let source = foreign
+            .unwrap_or(&self.wb)
+            .sheets
+            .get(sheet_idx)
+            .ok_or_else(|| JadawelError::MalformedContent("sheet index out of bounds".into()))?;
         if self.wb.sheets.len() >= MAX_SHEETS {
             return Err(JadawelError::SecurityLimit(
                 "workbook sheet limit exceeded".to_string(),
             ));
         }
         // The copy would not have it, and nobody would know.
-        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |_| true)?;
-        if !crate::chart_parts::can_copy(&self.wb.sheets[sheet_idx]) {
+        check_opaque_table_collision(source, |_| true)?;
+        if !crate::chart_parts::can_copy(source) {
             return Err(JadawelError::MalformedContent(
                 "This sheet has a styled chart or diagram that cannot be copied.".to_string(),
             ));
         }
-        let added_cells = self.wb.sheets[sheet_idx].cells.len();
+        let added_cells = source.cells.len();
         if self.total_cells().saturating_add(added_cells) > MAX_EDIT_WORKBOOK_CELLS {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
@@ -2697,7 +2706,7 @@ impl EditSession {
         let target_name = match new_name {
             Some(raw) => validate_sheet_name(raw, &self.wb.sheets, None)?,
             None => {
-                let base = &self.wb.sheets[sheet_idx].name;
+                let base = &source.name;
                 let mut n = 2u32;
                 loop {
                     let suffix = format!(" ({n})");
@@ -2714,7 +2723,10 @@ impl EditSession {
 
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            let mut dup = wb.sheets[sheet_idx].clone();
+            let mut dup = foreign.unwrap_or(wb).sheets[sheet_idx].clone();
+            if let Some(other) = foreign {
+                sheets::detach(&mut dup, other, wb);
+            }
             crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
             let mut drawings = crate::chart_parts::Rewriter::for_a_copy();
@@ -2727,14 +2739,45 @@ impl EditSession {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
             dup.name = target_name.clone();
-            let source = &wb.sheets[sheet_idx];
-            let copied = crate::keep::Copied::of(wb, source, &target_name);
-            dup.copied = Some(Arc::new(copied));
+            if foreign.is_none() {
+                let copied = crate::keep::Copied::of(wb, &wb.sheets[sheet_idx], &target_name);
+                dup.copied = Some(Arc::new(copied));
+            }
+            for formula in dup
+                .cells
+                .values_mut()
+                .filter_map(|cell| cell.formula.as_mut())
+            {
+                let new = replace_sheet_refs_in_formula(formula, &source_name, Some(&target_name));
+                if new != formula.as_ref() {
+                    *formula = Arc::from(new);
+                }
+            }
+            for column in dup.tables.iter_mut().flat_map(|table| &mut table.columns) {
+                for expr in [
+                    &mut column.calculated_column_formula,
+                    &mut column.totals_row_formula,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *expr = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
+                }
+            }
             // Its print area, for example, is on the copy.
             for expr in dup.local_names.values_mut() {
                 *expr = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
             }
-            let own = |family| crate::keep::rules_for_copy(wb, sheet_idx, &target_name, family);
+            let own = |family| match foreign {
+                Some(other) => crate::keep::for_transfer(
+                    other,
+                    sheet_idx,
+                    &target_name,
+                    family,
+                    wb.steps.len(),
+                ),
+                None => crate::keep::rules_for_copy(wb, sheet_idx, &target_name, family),
+            };
             dup.rules = own(crate::keep::Family::Formats);
             dup.entry_rules = own(crate::keep::Family::Entries);
 
@@ -2884,24 +2927,48 @@ impl EditSession {
                 });
                 drawings.finish(wb);
             }
-            let names = sheets::names_for_copy(wb, sheet_idx, &dup.local_names, |expr| {
-                let mut new = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
-                for (old_disp, old_internal, new_table) in &renames {
-                    for old_table in [old_disp, old_internal] {
-                        let act = StructuredRefRewrite::RenameTable {
-                            old_table,
-                            new_table,
-                        };
-                        new = rewrite_copy(&new, &act);
+            let names = sheets::names_for_copy(
+                foreign.unwrap_or(wb),
+                sheet_idx,
+                &dup.local_names,
+                |expr| {
+                    let mut new =
+                        replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
+                    for (old_disp, old_internal, new_table) in &renames {
+                        for old_table in [old_disp, old_internal] {
+                            let act = StructuredRefRewrite::RenameTable {
+                                old_table,
+                                new_table,
+                            };
+                            new = rewrite_copy(&new, &act);
+                        }
                     }
-                }
-                new
-            });
+                    new
+                },
+            );
             for (name, expr) in names {
-                if wb.hidden_names.contains(&name.to_lowercase()) {
+                if foreign
+                    .unwrap_or(wb)
+                    .hidden_names
+                    .contains(&name.to_lowercase())
+                {
                     dup.hidden_names.insert(name.to_lowercase());
                 }
                 dup.local_names.insert(name, expr);
+            }
+            if let Some(other) = foreign {
+                // When the name stays the same the rewrite above cannot detect a self reference.
+                let local = sheets::names_for_copy(other, sheet_idx, &dup.local_names, |expr| {
+                    replace_sheet_refs_in_formula(expr, &source_name, None)
+                });
+                for (name, _) in local {
+                    if let Some(expr) = other.defined_names.get(&name) {
+                        if other.hidden_names.contains(&name.to_lowercase()) {
+                            dup.hidden_names.insert(name.to_lowercase());
+                        }
+                        dup.local_names.insert(name, expr.clone());
+                    }
+                }
             }
             new_idx = wb.sheets.len();
             wb.sheets.push(dup);

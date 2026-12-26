@@ -792,9 +792,8 @@ fn sheets_can_be_deleted_added_and_copied() {
 
     let mut session = open(&package);
     session.copy_sheet(1, None).unwrap();
-    // The notes belong to the first of the two.
-    assert_eq!(losses(&session), [(K::Comments, vec![2])]);
-    assert_eq!(session.missing_on_copy(2), [K::Comments]);
+    assert!(losses(&session).is_empty());
+    assert!(session.missing_on_copy(2).is_empty());
     let saved = save("copied", &package, &session);
     let copy = saved
         .parts
@@ -802,7 +801,15 @@ fn sheets_can_be_deleted_added_and_copied() {
         .find(|p| p.starts_with("xl/worksheets/sheet") && *p != SALES && *p != ARABIC);
     let copy = saved.text(copy.unwrap());
     assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
-    assert!(!copy.contains("legacyDrawing"));
+    assert!(copy.contains("legacyDrawing"));
+    assert_eq!(
+        saved.text("xl/comments2.xml"),
+        package.text("xl/comments1.xml")
+    );
+    assert_eq!(
+        saved.text("xl/drawings/vmlDrawing2.vml"),
+        package.text("xl/drawings/vmlDrawing1.vml")
+    );
     // The small charts of the copy show its own cells.
     let charts = format!("<xm:f>'{ARABIC_NAME} (2)'!A1:B1</xm:f>");
     assert!(copy.replace("&apos;", "'").contains(&charts), "{copy}");
@@ -887,6 +894,18 @@ fn a_copy_keeps_its_rules_when_rows_move() {
             assert!(!kept.contains(&kind), "{name}: {kind:?} on {sheets:?}");
         }
         let saved = save(name, &package, &s);
+        for (part, row) in [(1, before + on_original), (2, before + on_copy)] {
+            let comments = saved.text(&format!("xl/comments{part}.xml"));
+            assert!(
+                comments.contains(&format!(r#"ref="A{}""#, row + 1)),
+                "{name}: {comments}"
+            );
+            let drawing = saved.text(&format!("xl/drawings/vmlDrawing{part}.vml"));
+            assert!(
+                drawing.contains(&format!("<x:Row>{row}</x:Row>")),
+                "{name}: {drawing}"
+            );
+        }
         let original = saved.text(ARABIC).replace("&apos;", "'");
         for (sheet, title, moved) in [
             (original, ARABIC_NAME.to_owned(), before + on_original),
@@ -988,7 +1007,7 @@ fn a_copy_before_its_sheet_does_not_take_its_place_in_the_file() {
     let mut session = open(&package);
     let copy = session.duplicate_sheet(1).unwrap();
     session.move_sheet(copy, 1).unwrap();
-    assert_eq!(losses(&session), [(K::Comments, vec![1])]);
+    assert!(losses(&session).is_empty());
     let saved = save("copy-first", &package, &session);
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
 
