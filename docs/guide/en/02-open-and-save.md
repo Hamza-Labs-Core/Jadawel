@@ -92,7 +92,11 @@ Jadawel deletes the copy when you save, or when you choose **Discard changes**. 
 
 ## What a saved file loses
 
-Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
+Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use **Alt + Page Down** and **Alt + Page Up**. Arabic notes read from right to left.
+
+When you save as XLSX, the file keeps authors, times, replies and whether a discussion is resolved. Notes and replies follow their cells when you sort rows or insert or delete rows or columns. Deleting the cell itself removes its discussion.
+
+Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
 
 Some things cannot stay. Jadawel names them before it saves, with their sheets:
 

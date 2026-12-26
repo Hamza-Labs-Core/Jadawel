@@ -566,6 +566,10 @@ pub(crate) fn bind_editor_inner(
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
             let notes = [
+                editor
+                    .session
+                    .workbook()
+                    .cell_comment(editor.sheet, row, col),
                 editor.narrow_note(row, col, ar),
                 editor.old_note(row, col, ar),
             ];
@@ -1053,8 +1057,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve comments or hyperlinks." => {
-                "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
+            "Sorting cannot preserve hyperlinks." => {
+                "يتعذر الحفاظ على الارتباطات التشعبية عند الفرز."
             }
             r if entry_rules::is_said(r) => return r.to_owned(),
             r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
@@ -3128,6 +3132,13 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        w.set_discussion(
+            self.viewport
+                .selection
+                .and_then(|_| book.cell_comment(self.sheet, r, c))
+                .unwrap_or_default()
+                .into(),
+        );
         self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));

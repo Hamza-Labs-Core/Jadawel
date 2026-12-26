@@ -429,6 +429,11 @@ impl<'a> Plan<'a> {
                             }
                             false
                         }
+                        // Text in a note box can look like a sheet reference.
+                        // Keep checking the rest, including control formulas.
+                        None if name.starts_with("xl/drawings/vmldrawing") => {
+                            changed.in_text(&adjust::without_note_text(&xml))
+                        }
                         None => changed.in_text(&xml),
                     }
                 }

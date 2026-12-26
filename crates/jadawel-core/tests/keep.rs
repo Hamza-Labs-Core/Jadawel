@@ -2128,3 +2128,90 @@ fn phonetic_uses_the_guide_of_the_referenced_string() {
     session.set_cell_input(1, 2, 0, "大阪").unwrap();
     assert_eq!(reading(&session, 1), "大阪");
 }
+
+const PEOPLE: &str = "xl/persons/person.xml";
+const THREAD: &str = "xl/threadedComments/threadedComment1.xml";
+const NOTES: &str = "xl/comments1.xml";
+const VML: &str = "xl/drawings/vmlDrawing1.vml";
+
+fn discussion() -> Package {
+    Package::new()
+        .part(PEOPLE, "application/vnd.ms-excel.person+xml", r#"<personList xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><person displayName="Lee" id="{11111111-1111-1111-1111-111111111111}" userId="lee" providerId="local"/><person displayName="نور" id="{22222222-2222-2222-2222-222222222222}" userId="noor" providerId="local"/></personList>"#)
+        .link(BOOK, "rId10", "http://schemas.microsoft.com/office/2017/10/relationships/person", "persons/person.xml")
+        .part(THREAD, "application/vnd.ms-excel.threadedcomments+xml", r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="B1" dT="2025-01-01T00:00:00Z" personId="{11111111-1111-1111-1111-111111111111}" id="{33333333-3333-3333-3333-333333333333}" done="1"><text>One &amp; two</text></threadedComment><threadedComment ref="B1" dT="2025-01-02T00:00:00Z" personId="{22222222-2222-2222-2222-222222222222}" id="{44444444-4444-4444-4444-444444444444}" parentId="{33333333-3333-3333-3333-333333333333}"><text>رد</text></threadedComment></ThreadedComments>"#)
+        .link(ARABIC, "rId7", "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment", "../threadedComments/threadedComment1.xml")
+}
+
+#[test]
+fn threads_without_legacy_notes_follow_columns() {
+    let only_threads = discussion();
+    let mut standalone = open(&only_threads);
+    assert!(standalone.workbook().sheets[1].has_comments);
+    standalone.delete_cols(1, 0, 1).unwrap();
+    let shifted = save("discussion-only", &only_threads, &standalone);
+    assert_eq!(
+        shifted.text(THREAD),
+        only_threads.text(THREAD).replace("B1", "A1")
+    );
+}
+
+#[test]
+fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
+    let package = discussion()
+        .before(ARABIC, "</worksheet>", r#"<legacyDrawing r:id="rId9"/>"#)
+        .part(VML, "application/vnd.openxmlformats-officedocument.vmlDrawing", r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025"><v:textbox><div>المبيعات!A1</div></v:textbox><x:ClientData ObjectType="Note"><x:Anchor>1, 5, 0, 4, 3, 6, 3, 7</x:Anchor><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"#)
+        .link(ARABIC, "rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")
+        .part(NOTES, "comments", format!(r#"<comments xmlns="{MAIN}"><authors><author>Sam</author></authors><commentList><comment ref="A1" authorId="0"><text><r><t>مرحبا</t></r><r><t> بالعالم</t></r></text></comment><comment ref="B1" authorId="0"><text><t>Compatibility fallback</t></text></comment></commentList></comments>"#))
+        .link(ARABIC, "rId8", "comments", "../comments1.xml");
+    let mut edited = open(&package);
+    edited.set_cell_input(1, 0, 1, "123").unwrap();
+    let preserved = save("discussions-edited", &package, &edited);
+    for path in [PEOPLE, THREAD, NOTES, VML] {
+        assert_eq!(preserved.text(path), package.text(path));
+    }
+    let mut s = open(&package);
+    let note = s.workbook().cell_comment(1, 0, 0).unwrap();
+    assert!(note.contains("Sam") && note.contains("مرحبا بالعالم"));
+    let thread = s.workbook().cell_comment(1, 0, 1).unwrap();
+    for text in ["Lee", "One & two", "نور", "رد", "2025-01-02"] {
+        assert!(thread.contains(text));
+    }
+    assert!(!thread.contains("fallback"));
+    assert!(note.starts_with('\u{200f}'));
+    s.sort_rows(1, 0, 9, 0, true).unwrap();
+    assert!(s.undo());
+    assert_eq!(s.workbook().cell_comment(1, 0, 1), Some(thread.clone()));
+    assert!(s.redo());
+    s.insert_rows(1, 0, 2).unwrap();
+    s.insert_cols(1, 0, 2).unwrap();
+    s.delete_rows(1, 0, 1).unwrap();
+    s.delete_cols(1, 0, 1).unwrap();
+    s.rename_sheet(1, "تقرير").unwrap();
+    s.move_sheet(1, 0).unwrap();
+    assert_eq!(s.workbook().cell_comment(0, 10, 1), Some(note.clone()));
+    assert_eq!(s.workbook().cell_comment(0, 10, 2), Some(thread.clone()));
+    assert!(losses(&s).is_empty());
+    let saved = save("discussions", &package, &s);
+    assert_eq!(saved.text(PEOPLE), package.text(PEOPLE));
+    assert_eq!(
+        saved.text(THREAD),
+        package.text(THREAD).replace("B1", "C11")
+    );
+    assert_eq!(
+        saved.text(NOTES),
+        package
+            .text(NOTES)
+            .replace("B1", "C11")
+            .replace("A1", "B11")
+    );
+    assert!(saved.text(VML).contains("المبيعات!A1"));
+    assert!(saved.text(VML).contains("2, 5, 10, 4, 4, 6, 13, 7"));
+    let mut again = open(&saved);
+    assert_eq!(again.workbook().cell_comment(0, 10, 1), Some(note));
+    assert_eq!(again.workbook().cell_comment(0, 10, 2), Some(thread));
+    again.delete_rows(0, 10, 1).unwrap();
+    let gone = save("discussions-deleted", &saved, &again);
+    assert!(!gone.text(THREAD).contains("parentId"));
+    assert!(!gone.text(NOTES).contains("<comment "));
+    assert!(!gone.text(VML).contains("<v:shape"));
+}

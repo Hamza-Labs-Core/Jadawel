@@ -481,6 +481,22 @@ pub(super) fn comments(track: Track<'_>, xml: &str) -> Option<String> {
     Some(edits.finish())
 }
 
+pub(super) fn without_note_text(xml: &str) -> String {
+    let Ok(doc) = Document::parse(xml) else {
+        return xml.to_owned();
+    };
+    let mut edits = Edits::new(xml);
+    for shape in doc.descendants().filter(|n| n.has_tag_name("shape")) {
+        if child(shape, "ClientData").and_then(|data| data.attribute("ObjectType")) == Some("Note")
+        {
+            if let Some(text) = child(shape, "textbox") {
+                edits.remove(text);
+            }
+        }
+    }
+    edits.finish()
+}
+
 /// The old drawing of a sheet, if it has only the boxes of notes.
 pub(super) fn notes(track: Track<'_>, xml: &str) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
