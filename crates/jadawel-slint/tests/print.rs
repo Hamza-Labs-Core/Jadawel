@@ -605,6 +605,52 @@ fn a_sheet_is_centered_between_top_and_bottom_if_the_file_says_so() {
     assert!((down - 0.5).abs() < 0.03, "{down}");
 }
 
+#[test]
+fn excel_margin_positions_and_print_switch() {
+    // Excel PDF, A4, 0.5 inch sides, 0.75 top/bottom and 0.25 header/footer.
+    // Text boxes in points: Left starts at 37, Ledger centred at 297,
+    // 1 / 1 ends at 558, reference.xlsx spans y=810..822.
+    for rtl in [false, true] {
+        let xml = r#"</sheetData><pageMargins left="0.5" right="0.5" top="0.75" bottom="0.75" header="0.25" footer="0.25"/><pageSetup paperSize="9" scale="100" orientation="portrait"/><headerFooter><oddHeader>&amp;L&amp;"Arial,Bold"&amp;12&amp;KFF0000Left&amp;C&amp;A&amp;R&amp;P / &amp;N</oddHeader><oddFooter>&amp;C&amp;F&amp;G</oddFooter></headerFooter>"#;
+        let book = with_part(
+            &ledger(2, 2, rtl),
+            "xl/worksheets/sheet1.xml",
+            "</sheetData>",
+            xml,
+        );
+        let paper =
+            Paper::new(book, 0, vec![], "reference").with_source(Some(Path::new("reference.xlsx")));
+        let mut setup = paper.config(rtl).setup;
+        assert_eq!(setup.option("headers"), 1);
+        for enabled in [true, false] {
+            setup.options.insert("headers", enabled.into());
+            let job = build(&paper, &setup);
+            let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+            let page = pdf.page(0, 1., &Cancel::default()).unwrap();
+            let ink = |x: u32, y: u32| {
+                let i = ((y * page.width + x) * 4) as usize;
+                &page.rgba[i..i + 3]
+            };
+            let mark = |mut xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+                xs.any(|x| ys.clone().any(|y| ink(x, y)[1] < 180))
+            };
+            assert_eq!(mark(35..45, 18..34), enabled);
+            assert_eq!(mark(284..310, 18..34), enabled);
+            assert_eq!(mark(550..560, 18..34), enabled);
+            assert_eq!(mark(270..325, 807..824), enabled);
+            assert!(!mark(0..page.width, 0..17));
+            assert!(!mark(0..page.width, 825..page.height));
+            assert_eq!(paper.notes().header_pictures, enabled);
+            if enabled {
+                assert!((36..60).any(|x| (18..34).any(|y| {
+                    let p = ink(x, y);
+                    p[0] > 200 && p[1] < 120
+                })));
+            }
+        }
+    }
+}
+
 /// A1 is changed, and B1 needs a function that is not known here.
 fn with_old_results() -> EditSession {
     let mut book = ledger(1, 1, false);
@@ -660,13 +706,14 @@ fn what_is_not_right_on_paper_is_told() {
     let second = paper.notes().cut;
     assert!(second >= 1 && second < whole, "{second} of {whole}");
 
-    // What the file has for paper and is not used.
+    // Text headers print without a warning. Formula print areas still warn.
     let book = ledger(3, 3, false);
     let sheet = "xl/worksheets/sheet1.xml";
     let with = "</sheetData><headerFooter><oddHeader>&amp;CReport</oddHeader></headerFooter>";
     let headed = with_part(&book, sheet, "</sheetData>", with);
     let (_, notes) = export(headed, None, "Ledger").unwrap();
     assert!(notes.headers && !notes.other_area);
+    assert!(notes.words(false).is_empty());
     let area = r#"</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">OFFSET(Ledger!$A$1,0,0,2,2)</definedName></definedNames>"#;
     let book = with_part(&book, "xl/workbook.xml", "</sheets>", area);
     let (_, notes) = export(book, None, "Ledger").unwrap();

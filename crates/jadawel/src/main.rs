@@ -144,7 +144,8 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             }
             // Without a sheet, every sheet of the workbook.
             let (job, notes) =
-                jadawel_slint::print::export(wb, sheet_idx, &title).map_err(|e| e.to_string())?;
+                jadawel_slint::print::export_from(wb, sheet_idx, &title, Some(&input))
+                    .map_err(|e| e.to_string())?;
             for note in notes.words(false) {
                 eprintln!("warning: {note}");
             }

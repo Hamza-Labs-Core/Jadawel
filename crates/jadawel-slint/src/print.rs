@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF": a sheet cut into pages, drawn as text and
 //! shapes in the real colours of the workbook.
+mod headers;
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -69,6 +71,7 @@ pub struct Paper {
     frozen: Vec<FreezePanes>,
     sheet: usize,
     title: String,
+    source: Option<PathBuf>,
     selection: Vec<MergedRange>,
     what: Vec<What>,
     /// The formatting rules of every sheet, once they are needed.
@@ -87,6 +90,8 @@ pub struct Notes {
     pub cut: usize,
     /// The file has headers or footers.
     pub headers: bool,
+    /// A printed margin contains an unsupported picture.
+    pub header_pictures: bool,
     /// The file has a print area that is not a list of cells.
     pub other_area: bool,
     /// All the cells to print are hidden, so there is only an empty page.
@@ -116,10 +121,10 @@ impl Notes {
             (n, true) if few(n) => out.push(format!("{n} أرقام لا تتسع لها أعمدتها.")),
             (n, true) => out.push(format!("{n} رقمًا لا تتسع لها أعمدتها.")),
         }
-        if self.headers {
+        if self.header_pictures {
             out.push(match arabic {
-                false => "Headers and footers in this file are not printed yet.".into(),
-                true => "لا تُطبع بعدُ رؤوس الصفحات وتذييلاتها التي في هذا الملف.".into(),
+                false => "Pictures in headers and footers are not printed.".into(),
+                true => "لا تُطبع الصور في رؤوس الصفحات وتذييلاتها.".into(),
             });
         }
         if self.other_area {
@@ -170,9 +175,16 @@ impl Paper {
             book,
             sheet,
             title: title.into(),
+            source: None,
             selection,
             what,
         }
+    }
+
+    /// Use the workbook path for explicit file and directory fields only.
+    pub fn with_source(mut self, source: Option<&Path>) -> Self {
+        self.source = source.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_owned()));
+        self
     }
 
     /// What colors, bars and icons the rules of a sheet give its cells.
@@ -218,6 +230,13 @@ impl Paper {
             switch("gridlines", ("Gridlines", "خطوط الشبكة")),
             switch("names", ("Row and column names", "أسماء الصفوف والأعمدة")),
         ]);
+        if self.book.sheets.iter().any(Sheet::has_headers) {
+            config.extras.push(switch(
+                "headers",
+                ("Headers and footers", "رؤوس الصفحات وتذييلاتها"),
+            ));
+            config.setup.options.insert("headers", 1);
+        }
         let options = &mut config.setup.options;
         options.insert("gridlines", file.gridlines.into());
         options.insert("names", file.headings.into());
@@ -363,6 +382,7 @@ impl Source for Paper {
             // An empty sheet is an empty page.
             let nothing = [MergedRange::clamped(0, 0, 0, 0)];
             let part = self.part(self.sheet, &nothing, setup);
+            notes.headers |= part.sheet.has_headers();
             part.cut(&nothing[0], 0, 0, &mut leaves)?;
             parts.push(part);
         }
@@ -375,6 +395,9 @@ impl Source for Paper {
         };
         let cut =
             Leaves {
+                fields: (setup.options.get("headers").copied().unwrap_or(1) != 0 && notes.headers)
+                    .then(|| headers::Fields::new(self.source.as_deref(), &self.title)),
+                pictures: Cell::new(false),
                 book: &self.book,
                 renderer: &renderer,
                 theme: theme(),
@@ -394,6 +417,13 @@ impl Source for Paper {
         };
         let mut printout = compose(&info, &cut, &whole, cancel)?;
         printout.partial |= cut.partial.get();
+        notes.header_pictures = cut.pictures.get();
+        tracing::debug!(
+            enabled = cut.fields.is_some(),
+            pictures_skipped = notes.header_pictures,
+            pages = cut.count(),
+            "Printed workbook headers and footers"
+        );
         notes.old = cut.old.borrow().len();
         notes.cut = cut.cut.borrow().len();
         if let Ok(mut told) = self.notes.lock() {
@@ -879,6 +909,8 @@ fn cut(
 }
 
 struct Leaves<'a> {
+    fields: Option<headers::Fields>,
+    pictures: Cell<bool>,
     book: &'a Workbook,
     renderer: &'a Renderer,
     theme: RenderTheme,
@@ -908,6 +940,48 @@ impl Pages for Leaves<'_> {
         }
         let leaf = &self.leaves[page];
         let part = &self.parts[leaf.part];
+        if let Some(fields) = &self.fields {
+            // First/even variants restart on each sheet. Page fields keep
+            // their original job numbers even when printing a page range.
+            let first = self.leaves.partition_point(|item| item.part < leaf.part);
+            let markup = part.sheet.page_text(page - first + 1);
+            let [scaled, aligned] = part.sheet.page_text_layout();
+            let [top, right, bottom, left] = part.margins;
+            let (left, right) = if aligned { (left, right) } else { (54., 54.) };
+            let scale = if scaled { part.scale as f32 } else { 1. };
+            for (i, offset) in part.sheet.page_text_offsets().into_iter().enumerate() {
+                if markup[i].is_empty() {
+                    continue;
+                }
+                let footer = i == 1;
+                let (y, height) = if footer {
+                    (part.size.1 - bottom, bottom - offset)
+                } else {
+                    (offset, top - offset)
+                };
+                let bounds = Rect::new(left, y, part.size.0 - left - right, height);
+                let (sections, picture) = fields.expand(
+                    markup[i],
+                    &part.sheet.name,
+                    page + 1,
+                    self.count(),
+                    scale,
+                    &self.book.theme_colors,
+                );
+                if picture {
+                    self.pictures.set(true);
+                }
+                if bounds.w > 0. && bounds.h > 0. {
+                    self.renderer.draw_margin_text(
+                        &sections,
+                        bounds,
+                        footer,
+                        part.sheet.right_to_left,
+                        &mut self.page(part, canvas, cancel),
+                    );
+                }
+            }
+        }
         let rtl = part.sheet.right_to_left;
         let beside = |title: Option<Span>, body: Span| {
             let title = title.filter(|t| body.0 >= t.1 - 0.01);
@@ -1271,8 +1345,18 @@ pub fn to_pdf(book: Workbook, sheet: Option<usize>, title: &str) -> Result<Print
 
 /// The same with what the user should know, for the command line.
 pub fn export(book: Workbook, sheet: Option<usize>, title: &str) -> Result<(Printout, Notes)> {
+    export_from(book, sheet, title, None)
+}
+
+/// Command-line export with the original path for file and directory fields.
+pub fn export_from(
+    book: Workbook,
+    sheet: Option<usize>,
+    title: &str,
+    source: Option<&Path>,
+) -> Result<(Printout, Notes)> {
     let first = book.sheets.iter().position(|s| s.is_visible()).unwrap_or(0);
-    let paper = Paper::new(book, sheet.unwrap_or(first), Vec::new(), title);
+    let paper = Paper::new(book, sheet.unwrap_or(first), Vec::new(), title).with_source(source);
     let mut setup = paper.config(false).setup;
     if sheet.is_none() {
         let all = paper.what.iter().position(|w| *w == What::Workbook);
