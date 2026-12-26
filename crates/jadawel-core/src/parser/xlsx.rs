@@ -28,6 +28,7 @@ use crate::table::{
 use crate::xml_text::from_file;
 
 mod cell_pictures;
+mod previews;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
 pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
@@ -1911,6 +1912,8 @@ fn parse_worksheet(
             }
         }
     }
+
+    previews::read(root, base_dir, rels, zip, preserved, limits, &mut sheet);
 
     // Parse tables (`xl/tables/table*.xml`), preserving raw XML, table relationships,
     // related extension subparts, and unreadable/overlapping/out-of-bounds table parts.
