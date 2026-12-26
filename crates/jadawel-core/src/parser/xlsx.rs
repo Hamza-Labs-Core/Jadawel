@@ -558,6 +558,9 @@ fn note_unkept_parts(
     let mut hold = |path: &str| {
         held.insert(path.trim_start_matches('/').to_ascii_lowercase());
     };
+    if wb.theme_xml.is_some() {
+        hold(crate::styles::THEME);
+    }
     preserved.drawings.keys().for_each(|path| hold(path));
     for link in &wb.links {
         hold(&link.path);
@@ -886,7 +889,6 @@ fn parse_styles(
 ) -> Result<()> {
     let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
     let root = doc.root_element();
-    wb.unkept.styles(root, lost_content);
     let mut ink_links = Vec::new();
     let mut fill_links = Vec::new();
 
@@ -1216,6 +1218,7 @@ fn parse_styles(
             wb.styles = parsed_styles;
         }
     }
+    wb.unkept.styles(root, lost_content, wb.named_styles.len());
 
     Ok(())
 }

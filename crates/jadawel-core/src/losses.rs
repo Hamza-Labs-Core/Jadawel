@@ -976,7 +976,12 @@ impl Unkept {
     }
 
     /// Go through `xl/styles.xml`.
-    pub(crate) fn styles(&mut self, root: Node<'_, '_>, cells: &mut CellContent) {
+    pub(crate) fn styles(
+        &mut self,
+        root: Node<'_, '_>,
+        cells: &mut CellContent,
+        kept_names: usize,
+    ) {
         let book = &mut self.kinds;
         walk(root, &STYLES, book);
         let list = |name: &str, item: fn(Node<'_, '_>) -> KindSet| -> Vec<KindSet> {
@@ -1034,10 +1039,13 @@ impl Unkept {
                 });
             }
         }
+        // Entries with missing names or unresolved xfId references cannot be rebuilt.
         if child(root, "cellStyles")
             .into_iter()
             .flat_map(elements)
-            .any(|style| style.attribute("builtinId") != Some("0"))
+            .filter(|style| style.has_tag_name("cellStyle"))
+            .count()
+            > kept_names
         {
             book.insert(K::NamedStyles);
         }
