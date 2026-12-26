@@ -309,6 +309,7 @@ pub(crate) fn bind_editor_inner(
         home: None,
         brush: None,
         names: None,
+        recent_places: Vec::new(),
         areas: areas::Areas::default(),
         copies: unsaved_copy::Copies::default(),
         help: formula_help::State::default(),
@@ -1306,6 +1307,7 @@ struct Editor {
     brush: Option<brush::Brush>,
     /// For the name box.
     names: Option<go_to::Names>,
+    recent_places: Vec<SharedString>,
     /// The last picture that was told, and the cell in which it begins.
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.

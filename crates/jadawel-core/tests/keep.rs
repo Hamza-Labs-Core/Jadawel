@@ -295,7 +295,15 @@ fn an_unedited_file_is_saved_byte_for_byte() {
         ("full", full()),
         ("everything", everything()),
     ] {
-        let session = open(&package);
+        let mut session = open(&package);
+        if name == "everything" {
+            let a1 = MergedRange::clamped(0, 0, 0, 0);
+            assert_eq!(
+                session.metadata_cells(1, &[a1], jadawel_core::SpecialMetadata::Comments),
+                Ok(vec![a1])
+            );
+            assert!(!session.is_dirty());
+        }
         assert_eq!(losses(&session), [], "{name}");
         let saved = save(name, &package, &session);
         assert_eq!(differences(&package, &saved), [""; 0], "{name}");
@@ -606,6 +614,12 @@ fn what_points_to_cells_follows_them_and_comes_back() {
     for (name, edit, places, (row, col)) in edits {
         let mut session = open(&package);
         edit(&mut session);
+        let here = MergedRange::clamped(row, col, row, col);
+        assert_eq!(
+            session.metadata_cells(1, &[here], jadawel_core::SpecialMetadata::Comments),
+            Ok(vec![here]),
+            "{name}"
+        );
         // Saved views have their own filters, breaks and selections, and nobody knows what
         // the strange part in this file points to.
         assert_eq!(

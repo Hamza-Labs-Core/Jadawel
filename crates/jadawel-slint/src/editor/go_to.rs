@@ -2,7 +2,8 @@
 //! The name box: go to a cell, a name, a table or a sheet.
 use super::*;
 use crate::Places;
-use jadawel_core::model::MergedRange;
+use jadawel_core::model::{format_cell_ref, MergedRange};
+use jadawel_core::SpecialMetadata;
 use jadawel_core::{
     find_places, named_places, search_key, shown_part, special_cells, NoPlace, NoSpecial, Special,
 };
@@ -49,6 +50,10 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     places.on_refresh(move |typed| {
         let Some(w) = weak.upgrade() else { return };
         let mut e = model.borrow_mut();
+        w.global::<Places>()
+            .set_recent(ModelRc::from(Rc::new(VecModel::from(
+                e.recent_places.clone(),
+            ))));
         let typed = search_key(&typed);
         let typed = typed.trim();
         let names = e.names().iter().filter(|name| name.key.contains(typed));
@@ -64,6 +69,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         };
         let mut e = model.borrow_mut();
         let result = e.commit_here(&w).and_then(|()| e.go_to(&typed));
+        tracing::debug!(success = result.is_ok(), "Go To destination");
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -77,6 +83,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             "picture" => e.next_picture(w.get_ui_rtl()),
             kind => e.go_to_special(kind),
         });
+        tracing::debug!(success = result.is_ok(), "Go To special");
         e.finish(&w, result)
     });
 }
@@ -113,6 +120,21 @@ impl Editor {
         if areas.is_empty() && places.iter().any(|place| place.cells.is_some()) {
             return Err(invalid(HIDDEN_CELLS));
         }
+        // Store resolved addresses so unqualified references still work from other sheets.
+        let mut recent = format!("'{}'!", sheet.name.replace('\'', "''"));
+        for (i, area) in areas.iter().enumerate() {
+            if i > 0 {
+                recent.push(',');
+            }
+            recent.push_str(&format_cell_ref(area.start_row, area.start_col));
+            if (area.start_row, area.start_col) != (area.end_row, area.end_col) {
+                recent.push(':');
+                recent.push_str(&format_cell_ref(area.end_row, area.end_col));
+            }
+        }
+        self.recent_places.retain(|place| place.as_str() != recent);
+        self.recent_places.insert(0, recent.into());
+        self.recent_places.truncate(10);
         self.sheet = on;
         self.select_all_of(&areas);
         Ok(())
@@ -124,18 +146,6 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }
-        let kind = match kind {
-            "blanks" => Special::Blanks,
-            "constants" => Special::Constants,
-            "formulas" => Special::Formulas,
-            "errors" => Special::Errors,
-            "visible" => Special::Visible,
-            _ => {
-                self.stop_adding();
-                self.choose(false, Go::Move, |e| e.jump("last", false));
-                return Ok(());
-            }
-        };
         let mut within = self.selected_areas();
         let sheet = self.current();
         if let [area] = within[..] {
@@ -147,7 +157,38 @@ impl Editor {
                 within = std::iter::once(MergedRange::clamped(0, 0, rows, cols)).collect();
             }
         }
-        let cells = special_cells(sheet, &within, kind).map_err(|why| {
+        let regular = |kind| special_cells(sheet, &within, kind);
+        let cells = match kind {
+            "blanks" => regular(Special::Blanks),
+            "constants" => regular(Special::Constants),
+            "formulas" => regular(Special::Formulas),
+            "errors" => regular(Special::Errors),
+            "visible" => regular(Special::Visible),
+            "region" => {
+                let (row, col) = self.active();
+                special_cells(sheet, &[table::block(sheet, row, col)], Special::Visible)
+            }
+            "comments" => {
+                self.session
+                    .metadata_cells(self.sheet, &within, SpecialMetadata::Comments)
+            }
+            "formats" => self.session.metadata_cells(
+                self.sheet,
+                &within,
+                SpecialMetadata::ConditionalFormats,
+            ),
+            "validation" => {
+                self.session
+                    .metadata_cells(self.sheet, &within, SpecialMetadata::DataValidation)
+            }
+            "last" => {
+                self.stop_adding();
+                self.choose(false, Go::Move, |e| e.jump("last", false));
+                return Ok(());
+            }
+            _ => Err(NoSpecial::Missing),
+        }
+        .map_err(|why| {
             invalid(match why {
                 NoSpecial::Missing => NO_SPECIAL,
                 NoSpecial::TooMany => TOO_MANY,

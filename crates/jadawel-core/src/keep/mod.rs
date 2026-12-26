@@ -402,6 +402,35 @@ fn ready(wb: &Workbook) -> Option<&Source> {
     wb.source.as_deref().filter(|s| !s.bytes.is_empty())
 }
 
+/// Resolve original notes and threaded comments through the same edits as saving.
+pub(crate) fn comment_cells(
+    wb: &Workbook,
+    sheet: &Sheet,
+) -> Option<Vec<crate::model::MergedRange>> {
+    let track = steps::track_of(wb, sheet)?;
+    let mut archive = Archive::open(&ready(wb)?.bytes)?;
+    let mut cells = Vec::new();
+    for link in archive.links(sheet.kept.as_ref()?.part()) {
+        if link.external || !(link.is("comments") || link.is("threadedComment")) {
+            continue;
+        }
+        let xml = archive.text(&link.part?.to_ascii_lowercase())?;
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        for node in doc
+            .descendants()
+            .filter(|n| matches!(n.tag_name().name(), "comment" | "threadedComment"))
+        {
+            let Some((r, c)) = node.attribute("ref").and_then(crate::model::parse_cell_ref) else {
+                continue;
+            };
+            if let steps::Fate::Stays((r, c)) = track.cell(r, c) {
+                cells.push(crate::model::MergedRange::clamped(r, c, r, c));
+            }
+        }
+    }
+    Some(cells)
+}
+
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.
 pub(crate) fn save(wb: &Workbook, kind: ExcelKind, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
     let Some(source) = ready(wb) else {
