@@ -163,3 +163,11 @@ On Linux there is no question at a shutdown, only the copy of your work that com
 ## A file does not open
 
 A message box shows **Error opening**, the path of the file and the reason, in English. Jadawel does not open a window. The file may be damaged, too large (more than 64 MB without its pictures), or not a spreadsheet. Open it in the program that made it and save a copy as `.xlsx`. See [Fixing problems](11-fix-problems.md).
+
+## Passwords for Excel files
+
+Choose **File → Save with password** or press `Shift+F12`. Enter a new password, press `Enter`, then choose a new Excel file. Keep the password somewhere safe. Jadawel cannot recover it.
+
+Applying the password turns off automatic recovery and protects subsequent Excel saves in this window, even if you cancel the file picker. The original file remains unchanged until you replace it. Save frequently with `Ctrl+S`. CSV and TSV export is unavailable while protected.
+
+Open a protected workbook as usual. Type the password and press `Enter`. If it is incorrect, try again or press `Esc` to cancel. Jadawel opens Standard and Agile files and saves with Agile encryption.
