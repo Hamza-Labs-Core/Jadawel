@@ -279,6 +279,7 @@ pub(crate) fn bind_editor_inner(
         document,
         accepted: AcceptedLosses::default(),
         accepted_stale: false,
+        accepted_ods: String::new(),
         old_page: 0,
         session,
         source,
@@ -602,10 +603,16 @@ pub(crate) fn bind_editor_inner(
     let model = editor.clone();
     win.on_file_omissions(move |name, arabic| {
         let e = model.borrow();
+        if is_ods(Path::new(name.as_str())) {
+            return crate::loss_text::for_ods(e.session.workbook(), e.missing(), arabic).into();
+        }
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
         crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
     });
     win.on_excel_kind(|name| {
+        if is_ods(Path::new(name.as_str())) {
+            return "ODS".into();
+        }
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
         kind.extension().to_uppercase().into()
     });
@@ -929,7 +936,12 @@ fn shown_text(book: &jadawel_core::Workbook, sheet: usize, row: u32, col: u32) -
     })
 }
 
-const EXCEL_ONLY: &str = "Save requires .xlsx, .xlsm, .xltx or .xltm";
+fn is_ods(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ods"))
+}
+
+const SAVE_FORMATS: &str = "Save requires .ods, .xlsx, .xlsm, .xltx or .xltm";
 
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
@@ -1010,8 +1022,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::typing::COMMA_MESSAGE => {
                 "اكتب الكسور بفاصلة، وضع ; بين وسائط الدالة، مثل ‎=ROUND(1,25;1)."
             }
-            EXCEL_ONLY => {
-                "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
+            SAVE_FORMATS => {
+                "يتطلب الحفظ امتداد ‎.ods أو ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
             }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
@@ -1258,6 +1270,7 @@ struct Editor {
     /// What the file on disk has lost already, and the user knows about.
     accepted: AcceptedLosses,
     accepted_stale: bool,
+    accepted_ods: String,
     /// Which part of the list of old results is shown.
     old_page: usize,
     session: EditSession,
@@ -1332,7 +1345,7 @@ impl Editor {
         let other = opened.is_some_and(|path| self.other_format(path).is_some());
         let excel = opened.and_then(ExcelKind::of).is_some();
         w.set_other_format(other);
-        w.set_can_replace(excel && !other);
+        w.set_can_replace((excel || opened.is_some_and(is_ods)) && !other);
         let path = source.map(|path| path.to_string_lossy().into_owned());
         w.set_workbook_path(path.unwrap_or_default().into());
         // The file was read just now, so its disk answers.
@@ -1352,7 +1365,14 @@ impl Editor {
             .unwrap_or_else(|| "Jadawel".to_owned());
         // A workbook with macros stays one, and a template too.
         let kind = self.source.as_deref().and_then(ExcelKind::of);
-        let extension = kind.unwrap_or_default().extension();
+        let extension = if suffix == "edited"
+            && self.source.as_deref().is_some_and(is_ods)
+            && self.session.workbook().has_ods_package()
+        {
+            "ods"
+        } else {
+            kind.unwrap_or_default().extension()
+        };
         let filename = format!("{stem}-{suffix}.{extension}");
         if let Some(src) = self.source.as_deref() {
             if !crate::update::is_path_in_protected_install_dirs(src, &self.protected_install_dirs)
@@ -1398,11 +1418,17 @@ impl Editor {
         (paper, suggested.with_file_name(format!("{name}.pdf")))
     }
 
-    /// The extension of an opened workbook that must never become an Excel file inside.
+    /// A mismatched or recovered file that needs a separate copy.
     fn other_format(&self, path: &Path) -> Option<String> {
-        let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
-        let format = path.extension()?.to_str()?.to_ascii_lowercase();
-        (format == "ods" || ods && self.document.imported()).then(|| "ods".into())
+        // Keep mismatched extensions and recovered copies without their original package safe.
+        let book = self.session.workbook();
+        (self.document.imported()
+            && if is_ods(path) {
+                !book.has_ods_package()
+            } else {
+                book.source_format == jadawel_core::SourceFormat::Ods
+            })
+        .then(|| "ods".into())
     }
 
     /// The file is saved, so what it lost is no news to the user any more.
@@ -1410,6 +1436,11 @@ impl Editor {
         let kind = self.source.as_deref().and_then(ExcelKind::of);
         self.accepted = AcceptedLosses::of(self.session.workbook(), kind.unwrap_or_default());
         self.accepted_stale = self.session.recalc_report().incomplete();
+        self.accepted_ods = if self.source.as_deref().is_some_and(is_ods) {
+            crate::loss_text::for_ods(self.session.workbook(), self.missing(), false)
+        } else {
+            String::new()
+        };
     }
 
     fn overwrite(&mut self, w: &Window, confirmed: bool) -> Result<()> {
@@ -1427,8 +1458,13 @@ impl Editor {
             .source
             .as_deref()
             .filter(|_| w.get_can_replace())
-            .ok_or_else(|| invalid(EXCEL_ONLY))?;
-        let kind = ExcelKind::of(path).ok_or_else(|| invalid(EXCEL_ONLY))?;
+            .ok_or_else(|| invalid(SAVE_FORMATS))?;
+        let ods = is_ods(path);
+        let kind = if ods {
+            ExcelKind::default()
+        } else {
+            ExcelKind::of(path).ok_or_else(|| invalid(SAVE_FORMATS))?
+        };
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
             return Err(JadawelError::SecurityLimit(
                 "refusing to save inside installation directory".into(),
@@ -1437,7 +1473,16 @@ impl Editor {
         let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
         let mut warning = String::new();
-        if !self.accepted.cover(book, kind) {
+        if ods {
+            let losses = crate::loss_text::for_ods(book, self.missing(), false);
+            if losses != self.accepted_ods {
+                warning = if rtl {
+                    crate::loss_text::for_ods(book, self.missing(), true)
+                } else {
+                    losses
+                };
+            }
+        } else if !self.accepted.cover(book, kind) {
             warning = crate::loss_text::for_replacing(book, kind, self.missing(), rtl);
         } else if !self.missing().is_empty() {
             let list = crate::loss_text::kinds(self.missing(), rtl);
@@ -1450,7 +1495,11 @@ impl Editor {
             }
             warning.push_str(crate::save_text::stale(rtl));
         }
-        let bytes = write_excel(book, kind)?;
+        let bytes = if ods {
+            jadawel_core::write_ods(book)?
+        } else {
+            write_excel(book, kind)?
+        };
         let stamp = maktab_kit::recovery::stamp(&bytes);
         let sheets = book.sheets.len();
         let reads_back = |data: &[u8]| {
@@ -1510,8 +1559,12 @@ impl Editor {
         let replace = !name.is_empty() && w.get_replace_path() == name;
         let book = self.session.workbook();
         match ext.as_str() {
-            _ if kind.is_some() && !export => {
-                let bytes = write_excel(book, kind.unwrap_or_default())?;
+            _ if (kind.is_some() || ext == "ods") && !export => {
+                let bytes = if ext == "ods" {
+                    jadawel_core::write_ods(book)?
+                } else {
+                    write_excel(book, kind.unwrap_or_default())?
+                };
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
                 self.put(path, &bytes, replace, w)?;
                 let stamp = maktab_kit::recovery::stamp(&bytes);
@@ -1550,7 +1603,7 @@ impl Editor {
                 return Err(invalid(if export {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
-                    EXCEL_ONLY
+                    SAVE_FORMATS
                 }))
             }
         }

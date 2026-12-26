@@ -215,7 +215,7 @@ impl Editor {
             }
         });
         let more = More {
-            is_ods: format.is_some(),
+            is_ods: format.is_some() || path.is_some_and(is_ods),
             mark: self.mark_of_work().noted(),
             view: self.view_state(w),
             typed,
@@ -503,6 +503,7 @@ impl Editor {
         self.session = session;
         self.accepted = AcceptedLosses::default();
         self.accepted_stale = false;
+        self.accepted_ods.clear();
         self.old_page = 0;
         self.sheet = sheet;
         self.layout = GridLayout::for_editor(self.current());

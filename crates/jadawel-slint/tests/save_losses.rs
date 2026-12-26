@@ -210,7 +210,7 @@ fn only_a_new_loss_is_asked_about_again() {
 }
 
 #[test]
-fn an_ods_file_is_never_written_over() {
+fn excel_disguised_as_ods_is_never_written_over() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     for (extension, rtl) in [("ods", true), ("ODS", false)] {
@@ -374,7 +374,7 @@ fn save_before_closing_names_the_losses_first() {
 }
 
 #[test]
-fn an_ods_file_closes_after_its_copy_is_saved() {
+fn excel_disguised_as_ods_closes_after_its_copy_is_saved() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let before = book();
@@ -434,5 +434,57 @@ fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
         act(&ui, A::Undo, 0);
         saved_silently(&ui);
         assert!(std::fs::read(&path).unwrap() == before);
+    }
+}
+
+#[test]
+fn save_as_ods_describes_losses_in_both_languages() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, _) = open(dir.path(), "source.xlsx", &book());
+    for arabic in [false, true] {
+        ui.set_ui_rtl(arabic);
+        ui.invoke_save_to(
+            dir.path()
+                .join("copy.ods")
+                .to_string_lossy()
+                .as_ref()
+                .into(),
+            false,
+        );
+        assert_eq!(ui.get_dialog(), "save");
+        let warning = ui.get_omissions();
+        assert!(
+            warning.contains("ODS")
+                && warning.contains(if arabic { "???????" } else { "formatting" }),
+            "{warning}"
+        );
+        press(&ui, Key::Escape);
+    }
+}
+
+#[test]
+fn ctrl_s_writes_an_open_ods_twice() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let blank = jadawel_core::EditSession::new_blank(true);
+    let bytes = jadawel_core::write_ods(blank.workbook()).unwrap();
+    let (ui, path) = open(dir.path(), "data.ODS", &bytes);
+    assert!(ui.get_can_replace() && ui.get_save_path().ends_with(".ods"));
+    for value in ["first", "ثانٍ"] {
+        ui.set_draft(value.into());
+        act(&ui, A::Commit, 0);
+        saved_silently(&ui);
+        let saved = jadawel_core::parse_file(&path, &Default::default()).unwrap();
+        assert_eq!(saved.source_format, jadawel_core::SourceFormat::Ods);
+        assert!(saved.sheets[0].right_to_left);
+        assert_eq!(
+            saved.sheets[0]
+                .get_cell(0, 0)
+                .unwrap()
+                .value
+                .to_plain_string(),
+            value
+        );
     }
 }

@@ -108,3 +108,69 @@ fn ods_parses_rtl_merged_formulas_styles_and_recalc_matches_cached() {
     recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
     assert_eq!(wb.sheets[0].get_cell(1, 2).unwrap().value, cached);
 }
+
+#[test]
+fn save_edited_ods_keeps_package_values_openformula_and_direction() {
+    use std::io::{Cursor, Read};
+    let original = build_ods(
+        r#"<office:document-content xmlns:office="o" xmlns:table="t" xmlns:style="s">
+    <style:style style:family="table" style:name="rtl"><style:table-properties style:writing-mode="rl-tb"/></style:style>
+    <table:table table:name="Data" table:style-name="rtl"><table:table-row>
+    <table:table-cell office:value-type="float" office:value="1"/>
+    <table:table-cell office:value-type="date" office:date-value="2025-05-06"/>
+    <table:table-cell office:value-type="string" office:string-value="  two &amp; three"/>
+    <table:table-cell table:formula="of:=SUM([.A1:.A1];2)" office:value-type="float" office:value="5"/>
+    </table:table-row></table:table></office:document-content>"#,
+        None,
+    );
+    let mut source = ZipWriter::new_append(Cursor::new(original)).unwrap();
+    source
+        .start_file("Extras/data.bin", SimpleFileOptions::default())
+        .unwrap();
+    source.write_all(b"\x00extra").unwrap();
+    let mut wb = parse_bytes(
+        &source.finish().unwrap().into_inner(),
+        None,
+        &SecurityLimits::default(),
+    )
+    .unwrap();
+    wb.sheets[0].get_cell_mut(0, 0).unwrap().value = CellValue::Number(3.0);
+    let bytes = jadawel_core::write_ods(&wb).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let first = zip.by_index(0).unwrap();
+    assert_eq!(first.name(), "mimetype");
+    assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+    drop(first);
+    let mut extra = Vec::new();
+    zip.by_name("Extras/data.bin")
+        .unwrap()
+        .read_to_end(&mut extra)
+        .unwrap();
+    assert_eq!(extra, b"\x00extra");
+    for part in [
+        "META-INF/manifest.xml",
+        "styles.xml",
+        "meta.xml",
+        "content.xml",
+    ] {
+        let mut xml = String::new();
+        zip.by_name(part).unwrap().read_to_string(&mut xml).unwrap();
+        roxmltree::Document::parse(&xml).unwrap();
+        if part == "META-INF/manifest.xml" {
+            assert!(xml.contains("Extras/data.bin"));
+        }
+        if part == "content.xml" {
+            assert!(xml.contains("of:=SUM([.A1:.A1];2)"));
+            assert!(xml.contains("2025-05-06"));
+            assert!(xml.contains("style:writing-mode=\"rl-tb\""));
+        }
+    }
+    let saved = parse_bytes(&bytes, None, &SecurityLimits::default()).unwrap();
+    assert!(saved.sheets[0].right_to_left);
+    for col in 0..4 {
+        let a = wb.sheets[0].get_cell(0, col).unwrap();
+        let b = saved.sheets[0].get_cell(0, col).unwrap();
+        assert_eq!(a.value, b.value);
+        assert_eq!(a.formula, b.formula);
+    }
+}
