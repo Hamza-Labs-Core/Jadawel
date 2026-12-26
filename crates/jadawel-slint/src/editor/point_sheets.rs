@@ -73,7 +73,7 @@ impl Editor {
         let is_end = draft
             .get(..target.start)
             .is_some_and(|text| text.trim_end().ends_with(':'));
-        if is_end || !can_stand(&draft, &target) {
+        if is_end || !can_stand(&draft, &target) || self.treats_equals_as_text() {
             return NOT_HERE;
         }
         let sheets = self.session.workbook().sheets.iter().enumerate();

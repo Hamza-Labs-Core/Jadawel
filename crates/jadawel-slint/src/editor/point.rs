@@ -42,7 +42,22 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     win.on_point_key(move |kind, jump, extend, caret, anchor| {
         weak.upgrade().map_or(NOT_HERE, |w| {
             let mut e = model.borrow_mut();
-            e.point_key(&w, &kind, jump, extend, (caret, anchor))
+            let result = e.point_key(&w, &kind, jump, extend, (caret, anchor));
+            // Never log the draft, caret offsets, sheet names or references.
+            let action = match result {
+                LEAVE => "leave",
+                UNFINISHED => "unfinished",
+                NOT_HERE => "caret",
+                _ => "point",
+            };
+            tracing::trace!(
+                action,
+                jump,
+                extend,
+                rtl = e.current().right_to_left,
+                "arrow during entry"
+            );
+            result
         })
     });
     let weak = win.as_weak();
@@ -130,9 +145,10 @@ impl Editor {
             let is_before_sign = draft
                 .get(target.end..)
                 .is_some_and(|rest| rest.trim_start().starts_with(['+', '-']));
-            if is_before_sign || !can_stand(&draft, &target) {
+            let literal = draft.starts_with('=') && self.treats_equals_as_text();
+            if literal || is_before_sign || !can_stand(&draft, &target) {
                 let book = self.session.workbook();
-                if draft.starts_with('=') && !book.reads_as_formula(&draft) {
+                if !literal && draft.starts_with('=') && !book.reads_as_formula(&draft) {
                     return UNFINISHED;
                 }
                 // Somebody who went back in the text is changing it.
@@ -176,7 +192,8 @@ impl Editor {
         }
         let draft = w.get_draft();
         let target = self.target(w, caret);
-        if target.picked.is_none() && !can_stand(&draft, &target) {
+        if target.picked.is_none() && (!can_stand(&draft, &target) || self.treats_equals_as_text())
+        {
             return NOT_HERE;
         }
         let header = self.layout.header_at(at.0, at.1, &self.viewport);
