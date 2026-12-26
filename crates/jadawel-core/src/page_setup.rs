@@ -138,10 +138,10 @@ impl PageParts {
         }
     }
 
-    /// `sheetPr`, which comes first in a worksheet.
+    /// Print settings inside the worksheet properties.
     pub(crate) fn first(&self) -> &'static str {
         if self.fit {
-            r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#
+            r#"<pageSetUpPr fitToPage="1"/>"#
         } else {
             ""
         }

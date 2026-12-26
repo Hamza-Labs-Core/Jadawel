@@ -189,10 +189,10 @@ fn settings_of_sheets_rows_and_columns_are_named() {
     let views: &[(&str, Option<K>)] = &[
         (r#"zoomScale="100" zoomScaleNormal="100""#, None),
         (r#"tabSelected="1" topLeftCell="C5""#, None),
-        (r#"zoomScale="85" zoomScaleNormal="85""#, Some(K::View)),
-        (r#"view="pageLayout""#, Some(K::View)),
-        (r#"showZeros="0""#, Some(K::View)),
-        (r#"showRowColHeaders="false""#, Some(K::View)),
+        (r#"zoomScale="85" zoomScaleNormal="85""#, None),
+        (r#"view="pageLayout""#, None),
+        (r#"showZeros="0""#, None),
+        (r#"showRowColHeaders="false""#, None),
         (r#"invented="1""#, Some(K::Other)),
     ];
     for (attributes, kind) in views {
@@ -202,18 +202,12 @@ fn settings_of_sheets_rows_and_columns_are_named() {
         check(package, &expected, attributes);
     }
     for (xml, kind) in [
-        (
-            r#"<sheetPr><tabColor rgb="FF00FF00"/></sheetPr>"#,
-            Some(K::TabColours),
-        ),
+        (r#"<sheetPr><tabColor rgb="FF00FF00"/></sheetPr>"#, None),
         (
             r#"<sheetPr codeName="Sheet2"><outlinePr summaryBelow="1"/><pageSetUpPr/></sheetPr>"#,
             None,
         ),
-        (
-            r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#,
-            Some(K::Groups),
-        ),
+        (r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#, None),
         (r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#, None),
         (
             r#"<sheetPr><pageSetUpPr autoPageBreaks="0"/></sheetPr>"#,
@@ -227,9 +221,9 @@ fn settings_of_sheets_rows_and_columns_are_named() {
     for (pane, kind) in [
         (
             r#"<pane xSplit="1" topLeftCell="B1" state="frozen"/>"#,
-            None,
+            None::<K>,
         ),
-        (r#"<pane xSplit="2000" topLeftCell="B1"/>"#, Some(K::View)),
+        (r#"<pane xSplit="2000" topLeftCell="B1"/>"#, None),
     ] {
         let package = Package::new().replace(
             ARABIC,

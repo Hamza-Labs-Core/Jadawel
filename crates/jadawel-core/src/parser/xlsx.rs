@@ -1462,11 +1462,18 @@ fn parse_worksheet(
         sheet.page_parts.read(section);
         match section.tag_name().name() {
             "sheetPr" => {
+                if let Some(outline) = section
+                    .children()
+                    .find(|n| n.tag_name().name() == "outlinePr")
+                {
+                    sheet.excel_view.read_outline(outline);
+                }
                 if let Some(tc) = section
                     .children()
                     .find(|n| n.tag_name().name() == "tabColor")
                 {
                     sheet.tab_color = parse_color_node(tc, theme_colors, indexed_colors);
+                    sheet.excel_view.read_color(tc, sheet.tab_color);
                 }
             }
             "sheetProtection" => {
@@ -1523,6 +1530,7 @@ fn parse_worksheet(
                             };
                         }
                     }
+                    sheet.excel_view.read(sv, sheet.freeze_panes);
                 }
             }
             "sheetFormatPr" => {
@@ -1560,31 +1568,29 @@ fn parse_worksheet(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(min_c.saturating_add(1))
                         .saturating_sub(1);
-                    let width_px = col_node
+                    let width = col_node
                         .attribute("width")
-                        .and_then(|s| s.parse::<f32>().ok())
-                        .map(crate::columns::file_width_to_px);
-                    let hidden = is_xml_true(col_node.attribute("hidden"));
-                    let style = col_node
-                        .attribute("style")
-                        .and_then(|s| s.parse::<usize>().ok());
-
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|w| w.is_finite() && *w >= 0.);
+                    let spec = ColumnSpec {
+                        width_px: width.map(|w| crate::columns::file_width_to_px(w as f32)),
+                        excel_width: Some(crate::columns::ExcelWidth {
+                            width,
+                            custom: is_xml_true(col_node.attribute("customWidth")),
+                            best_fit: is_xml_true(col_node.attribute("bestFit")),
+                        }),
+                        fitted: false,
+                        hidden: is_xml_true(col_node.attribute("hidden")),
+                        default_style_id: col_node.attribute("style").and_then(|s| s.parse().ok()),
+                        outline: outline_level(col_node),
+                        collapsed: is_xml_true(col_node.attribute("collapsed")),
+                    };
                     let capped_max = max_c
                         .min(limits.max_col_index)
                         .min(min_c.saturating_add(room));
                     room -= (capped_max + 1).saturating_sub(min_c).min(room);
                     for c in min_c..=capped_max {
-                        sheet.columns.insert(
-                            c,
-                            ColumnSpec {
-                                width_px,
-                                fitted: false,
-                                hidden,
-                                default_style_id: style,
-                                outline: outline_level(col_node),
-                                collapsed: is_xml_true(col_node.attribute("collapsed")),
-                            },
-                        );
+                        sheet.columns.insert(c, spec);
                     }
                 }
             }

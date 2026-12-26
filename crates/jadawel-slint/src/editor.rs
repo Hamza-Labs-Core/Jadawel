@@ -315,6 +315,7 @@ pub(crate) fn bind_editor_inner(
         adds_up: false,
         charts: charts::State::default(),
     };
+    state.apply_opening_view();
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
         FAMILIES
@@ -2204,6 +2205,9 @@ impl Editor {
                 | DeleteSheet
         ) {
             self.layout = GridLayout::for_editor(self.current());
+            if self.sheet != sheet || action == DeleteSheet {
+                self.apply_opening_view();
+            }
             self.normalize_selection();
         }
         self.reveal();
@@ -2211,6 +2215,25 @@ impl Editor {
             self.remember_place(before);
         }
         Ok(())
+    }
+
+    fn apply_opening_view(&mut self) {
+        let (zoom, leading, active) = self.current().opening_view();
+        if let Some(percent) = zoom {
+            self.viewport.zoom = (f32::from(percent) / 100.).clamp(0.5, 2.);
+        }
+        if let Some((row, col)) = active.or(leading) {
+            self.viewport.selection = Some(SelectionRange::single(row, col));
+        }
+        if let Some((row, col)) = leading {
+            // Layout offsets count from the leading edge, including on RTL sheets.
+            self.viewport.scroll_x =
+                (self.layout.col_offset(col) - self.layout.frozen_width()).max(0.);
+            self.viewport.scroll_y =
+                (self.layout.row_offset(row) - self.layout.frozen_height()).max(0.);
+        } else if active.is_some() {
+            self.reveal();
+        }
     }
 
     fn frozen(&self) -> bool {
