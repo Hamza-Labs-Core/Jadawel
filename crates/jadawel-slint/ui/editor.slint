@@ -494,6 +494,10 @@ export component JadawelEditor inherits Window {
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
     /// Why the result in the active cell may be out of date.
+    in property <string> pivot-range;
+    property <string> pivot-note: root.pivot-range == "" ? "" :
+        root.ui-rtl ? "جدول محوري " + root.pivot-range + " للقراءة فقط" :
+        "Pivot table " + root.pivot-range + ", read only";
     in property <string> old-note;
     /// Why the active cell shows `####`.
     in property <string> narrow-note;
@@ -2158,7 +2162,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2495,7 +2499,7 @@ export component JadawelEditor inherits Window {
                         + (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
                         + (root.pick-note == "" ? "" : "\u{2068}" + root.pick-note + "\u{2069}   ·   ")
-                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.pivot-note == "" ? "" : "   ·   " + root.pivot-note) + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :

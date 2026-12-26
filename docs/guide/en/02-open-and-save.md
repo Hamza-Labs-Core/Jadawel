@@ -90,6 +90,12 @@ If the copy does not have everything that was in the workbook, the question name
 
 Jadawel deletes the copy when you save, or when you choose **Discard changes**. The copies are on your computer only, in the `recovery` folder inside the [Jadawel data folder](11-fix-problems.md). On Linux that is `~/.local/state/Jadawel`. They do not replace saving: work from the last few seconds before a power cut can be missing, and so can text that a field does not accept.
 
+## Pivot tables, slicers and timelines
+
+Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. To change a result, edit the source data, save the workbook and refresh the pivot table in Excel.
+
+Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
+
 ## What a saved file loses
 
 Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.

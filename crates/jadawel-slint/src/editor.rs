@@ -1036,6 +1036,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 }
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
+            jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
             "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
@@ -3153,6 +3154,22 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        let pivot = self
+            .viewport
+            .selection
+            .and_then(|_| book.pivot_ranges(sheet).find(|area| area.contains(r, c)));
+        w.set_pivot_range(
+            pivot
+                .map(|area| {
+                    format!(
+                        "{}:{}",
+                        format_cell_ref(area.start_row, area.start_col),
+                        format_cell_ref(area.end_row, area.end_col)
+                    )
+                })
+                .unwrap_or_default()
+                .into(),
+        );
         self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
@@ -3459,6 +3476,10 @@ mod arabic_text_tests {
         let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
         let ar_undo = editor_error(&undo_err, true);
         for (message, arabic) in [
+            (
+                jadawel_core::edit::PIVOT_MESSAGE,
+                "هذه الخلايا جزء من جدول محوري",
+            ),
             (jadawel_core::edit::IN_TABLE_MESSAGE, "لا يوضع المجموع"),
             (jadawel_core::edit::SHEET_END_MESSAGE, "ينتهي الجدول"),
         ] {

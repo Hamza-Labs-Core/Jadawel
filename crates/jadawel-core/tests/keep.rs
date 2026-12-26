@@ -1550,6 +1550,78 @@ fn a_sheet_is_found_when_its_link_is_encoded() {
 }
 
 #[test]
+fn pivot_results_are_read_only_even_in_empty_cells_and_after_undo() {
+    let mut session = open(&sliced(false));
+    let error = session.set_cell_input(1, 2, 4, "4").unwrap_err();
+    assert!(error.to_string().contains("pivot table"));
+    assert!(session.clear_range(1, 0, 0, 0, 3).is_err());
+    let clip = Clip::from_text("1\t2").unwrap();
+    assert!(session
+        .paste(1, MergedRange::clamped(0, 2, 0, 2), &clip, PasteMode::All)
+        .is_err());
+    assert!(session.sort_rows(1, 0, 4, 0, false).is_err());
+    assert!(!session.undo());
+    session.insert_rows(1, 0, 4).unwrap();
+    assert!(session.set_cell_input(1, 4, 3, "4").is_err());
+    assert!(session.undo());
+    assert!(session.set_cell_input(1, 0, 3, "4").is_err());
+    session.set_cell_input(1, 4, 3, "4").unwrap();
+}
+
+#[test]
+fn rtl_pivot_and_timeline_follow_rows_and_columns_on_save() {
+    let pivot = "xl/pivotTables/pivotTable1.xml";
+    let cache = "xl/pivotCache/pivotCacheDefinition1.xml";
+    let records = "xl/pivotCache/pivotCacheRecords1.xml";
+    let time = "xl/timelines/timeline1.xml";
+    let dates = "xl/timelineCaches/timelineCache1.xml";
+    let rel = "http://schemas.microsoft.com/office/2011/relationships";
+    let x15 = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
+    let package = sliced(false)
+        .before(ARABIC, "<sheetViews>", r#"<dimension ref="A1:E10"/>"#)
+        .part(records, "pivotCacheRecords", format!(r#"<pivotCacheRecords xmlns="{MAIN}" count="0"/>"#))
+        .link(cache, "rId1", "pivotCacheRecords", "pivotCacheRecords1.xml")
+        .replace(cache, "<pivotCacheDefinition ", &format!(r#"<pivotCacheDefinition xmlns:r="{REL}" r:id="rId1" "#))
+        .part(time, "application/vnd.ms-excel.timeline+xml", format!(r#"<timelines xmlns="{x15}"/>"#))
+        .part(dates, "application/vnd.ms-excel.timelineCache+xml", format!(r#"<timelineCacheDefinition xmlns="{x15}"/>"#))
+        .link(ARABIC, "rId3", &format!("{rel}/timeline"), "../timelines/timeline1.xml")
+        .link(BOOK, "rId7", &format!("{rel}/timelineCache"), "timelineCaches/timelineCache1.xml")
+        .before(ARABIC, "</extLst>", &format!(r#"<ext uri="{{7E03D99C-DC04-49d9-9315-930204A7B6E9}}" xmlns:x15="{x15}"><x15:timelineRefs><x15:timelineRef r:id="rId3"/></x15:timelineRefs></ext>"#))
+        .before(BOOK, "</extLst>", &format!(r#"<ext uri="{{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}}" xmlns:x15="{x15}"><x15:timelineCacheRefs><x15:timelineCacheRef r:id="rId7"/></x15:timelineCacheRefs></ext>"#));
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 5).unwrap();
+    session.delete_rows(1, 1, 2).unwrap();
+    session.delete_cols(1, 1, 1).unwrap();
+    let saved = save("rtl-pivot", &package, &session);
+    assert!(saved.text(pivot).contains(r#"ref="C4:D6""#));
+    assert!(saved.text(ARABIC).contains(r#"rightToLeft="1""#));
+    assert!(saved.text(ARABIC).contains(r#"<dimension ref="A4:D13"/>"#));
+    assert!(saved.text(ARABIC).contains("timelineRefs"));
+    assert!(saved.text(ARABIC).contains("slicerList"));
+    assert!(saved.text(BOOK).contains("pivotCaches"));
+    assert!(saved.text(BOOK).contains("slicerCaches"));
+    assert!(saved
+        .text("xl/worksheets/_rels/sheet2.xml.rels")
+        .contains("../pivotTables/pivotTable1.xml"));
+    assert!(saved.text(BOOK).contains("timelineCacheRefs"));
+    for path in [
+        records,
+        cache,
+        time,
+        dates,
+        "xl/slicers/slicer1.xml",
+        "xl/slicerCaches/slicerCache1.xml",
+        "xl/pivotTables/_rels/pivotTable1.xml.rels",
+        "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels",
+    ] {
+        assert_eq!(saved.text(path), package.text(path));
+    }
+    let mut again = open(&saved);
+    assert!(again.set_cell_input(1, 5, 3, "4").is_err());
+    again.set_cell_input(1, 0, 3, "4").unwrap();
+}
+
+#[test]
 fn slicers_go_with_their_pivot_table() {
     let package = sliced(false);
     let mut session = open(&package);

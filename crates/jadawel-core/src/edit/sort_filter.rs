@@ -231,6 +231,10 @@ impl EditSession {
             ));
         }
         let sheet = &self.wb.sheets[index];
+        self.check_pivot(
+            sheet,
+            MergedRange::clamped(first, 0, last, MAX_EXCEL_COLS - 1),
+        )?;
         let overlaps = |range: &MergedRange| range.start_row <= last && range.end_row >= first;
         if sheet.auto_filter.as_ref().is_some_and(|f| {
             overlaps(&f.range)

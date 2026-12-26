@@ -43,6 +43,38 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn keyboard_focus_announces_the_read_only_pivot_range_in_both_languages() {
+    let file = package::Package::new()
+        .part("xl/pivotTables/pivotTable1.xml", "pivotTable", format!(
+            r#"<pivotTableDefinition xmlns="{}" name="P" cacheId="1"><location ref="B1:C3" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/></pivotTableDefinition>"#, package::MAIN))
+        .link(package::SALES, "rId1", "pivotTable", "../pivotTables/pivotTable1.xml");
+    let w =
+        editor(EditSession::open(&file.bytes(), Some("report.xlsx"), &Default::default()).unwrap());
+    w.set_ui_rtl(false);
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_pivot_range(), "B1:C3");
+    for (rtl, label) in [
+        (false, "B1 Pivot table B1:C3, read only "),
+        (true, "B1 جدول محوري B1:C3 للقراءة فقط "),
+    ] {
+        w.set_ui_rtl(rtl);
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .next()
+                .is_some()
+        );
+    }
+    press(&w, "9");
+    press(&w, Key::Return);
+    assert!(w.get_message().contains("جدول محوري"));
+    assert!(!w.get_dirty());
+    press(&w, Key::Escape);
+    w.set_ui_rtl(false);
+    press(&w, Key::LeftArrow);
+    assert_eq!(w.get_pivot_range(), "");
+}
+
+#[test]
 fn protected_formula_stays_out_of_the_editor_and_keyboard_edits_are_refused() {
     let file = package::Package::new()
         .format(

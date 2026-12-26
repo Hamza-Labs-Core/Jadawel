@@ -255,8 +255,14 @@ impl Changes<'_, '_> {
     }
 }
 
-fn dimension(sheet: &Sheet) -> String {
-    let mut cells = sheet.cells.keys().copied();
+fn dimension(wb: &crate::model::Workbook, sheet: &Sheet) -> String {
+    let corners = wb.pivot_ranges(sheet).flat_map(|area| {
+        [
+            (area.start_row, area.start_col),
+            (area.end_row, area.end_col),
+        ]
+    });
+    let mut cells = sheet.cells.keys().copied().chain(corners);
     let first = cells.next().unwrap_or((0, 0));
     let mut area = (first, first);
     for (row, column) in cells {
@@ -280,6 +286,7 @@ pub(super) struct Ids {
 /// Write one sheet. `cells` is the XML of the cells in the file, if they are the same, and
 /// `rebuilt` the sheet as the model alone would write it.
 pub(super) fn write(
+    wb: &crate::model::Workbook,
     sheet: &Sheet,
     own: &SheetPlan<'_>,
     cells: Option<&str>,
@@ -337,8 +344,10 @@ pub(super) fn write(
     };
     let rebuilt_part = |name: &str| child(new, name).map_or("", raw);
     changes.properties(old.tab_color, sheet);
-    if cells.is_none() && child(root, "dimension").is_some() {
-        changes.set("dimension", &dimension(sheet));
+    if (cells.is_none() || (sheet.moved && wb.pivot_ranges(sheet).next().is_some()))
+        && child(root, "dimension").is_some()
+    {
+        changes.set("dimension", &dimension(wb, sheet));
     }
     changes.view(old, sheet, own.copy, new);
     changes.sizes(old, sheet, cells.is_none(), new);
