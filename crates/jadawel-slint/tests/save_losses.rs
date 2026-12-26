@@ -490,3 +490,20 @@ fn ctrl_s_writes_an_open_ods_twice() {
         );
     }
 }
+
+#[test]
+fn password_on_an_ods_requires_an_excel_copy() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let blank = jadawel_core::EditSession::new_blank(true);
+    let bytes = jadawel_core::write_ods(blank.workbook()).unwrap();
+    let (ui, path) = open(dir.path(), "original.ods", &bytes);
+    ui.invoke_protect("example".into());
+    assert!(ui.get_save_path().ends_with(".xlsx"));
+    assert!(!ui.get_can_replace());
+    let copy = dir.path().join("copy.ods");
+    ui.set_parameter(copy.to_str().unwrap().into());
+    assert!(!ui.invoke_action(A::Save, 0));
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}

@@ -1,5 +1,6 @@
 // What the library compiles: the editor window, and the types of the embeddable
 // viewer (`viewer.slint`), which a host imports into its own `.slint` files.
+import { Field, DialogButton, Label } from "widgets.slint";
 import { SheetTabItem, JadawelTheme } from "viewer.slint";
 import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer } from "editor.slint";
 import { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit } from "@maktab-kit/kit.slint";
@@ -19,3 +20,43 @@ import { FormulaHelp, HelpLine, HelpPart, HelpCells } from "formula-help.slint";
 export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer, CellFormat, TypedColour, FormatSample, CellSize, FindBar, Places, SheetTools, TableForm, TableTile, OldResults, OldRow, FormulaHelp, HelpLine, HelpPart, HelpCells, RuleForm, RuleRow, RuleField, RulePoint, RuleToggle, EntryForm, EntryRow, EntryPick, EntryCheck, EntryMark, ChartBox, ChartForm, ChartRow, FilterForm, FilterRow }
 // The Settings and help windows of the Kit, and what fills them.
 export { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
+
+export component Unlock inherits Window {
+    in property <bool> ar;
+    in property <bool> wrong;
+    callback answer(string);
+    title: ar ? "فتح مصنف مشفّر" : "Open encrypted workbook";
+    width: 440px; height: 174px; background: Tokens.popover;
+    forward-focus: secret;
+    function submit() {
+        if secret.text != "" { root.answer(secret.text); secret.text = ""; }
+    }
+    FocusScope {
+        width: 100%; height: 100%;
+        capture-key-pressed(ev) => {
+            if ev.text == Key.Escape { secret.text = ""; root.answer(""); return accept; }
+            if ev.text == Key.Return && secret.has-focus { if !ev.repeat { root.submit(); } return accept; }
+            return reject;
+        }
+        hint := Label {
+            x: 20px; y: 12px; width: 400px; height: 46px; wrap: word-wrap;
+            horizontal-alignment: root.ar ? right : left;
+            text: root.wrong ? (root.ar ? "كلمة المرور غير صحيحة. حاول مجددًا." : "Incorrect password. Try again.")
+                : (root.ar ? "أدخل كلمة المرور. الاسترداد التلقائي متوقف." : "Enter the password. Automatic recovery is off.");
+        }
+        Rectangle {
+            x: 20px; y: 62px; width: 400px; height: 34px; background: Tokens.base;
+            border-width: 1px; border-color: Tokens.border-control; border-radius: 6px;
+            secret := Field {
+                x: 8px; width: 384px; height: 100%; input-type: InputType.password;
+                horizontal-alignment: root.ar ? right : left;
+                accessible-label: root.ar ? "كلمة المرور" : "Password";
+                accessible-description: hint.text;
+            }
+        }
+        DialogButton { x: root.ar ? 130px : 210px; y: 118px; width: 100px; ghost: true;
+            label: root.ar ? "إلغاء" : "Cancel"; clicked => { secret.text = ""; root.answer(""); } }
+        DialogButton { x: root.ar ? 20px : 320px; y: 118px; width: 100px; primary: true;
+            label: root.ar ? "فتح" : "Open"; clicked => { root.submit(); } }
+    }
+}

@@ -128,7 +128,15 @@ pub fn bind_editor_with_desktop(
     desktop: crate::print::Desktop,
 ) -> Result<()> {
     let document = crate::store::Document::default();
-    let _ = bind_editor_inner(win, session, source, document, None, clipboard, desktop)?;
+    let _ = bind_editor_inner(
+        win,
+        session,
+        source,
+        (document, None),
+        None,
+        clipboard,
+        desktop,
+    )?;
     Ok(())
 }
 
@@ -137,15 +145,19 @@ pub fn bind_editor_with_desktop(
 pub struct OpenedFile {
     pub(crate) path: PathBuf,
     pub(crate) session: EditSession,
-    pub(crate) document: crate::store::Document,
+    pub(crate) document: (crate::store::Document, Option<crate::password::Password>),
 }
 
 impl OpenedFile {
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_with_csv(path, false)
+        Self::read_with_csv(path, false, None)?.ok_or(JadawelError::UnsupportedFormat)
     }
 
-    pub(crate) fn read_with_csv(path: &Path, decimal_comma: bool) -> Result<Self> {
+    pub(crate) fn read_with_csv(
+        path: &Path,
+        decimal_comma: bool,
+        prompt: Option<bool>,
+    ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
         let limits = jadawel_core::SecurityLimits::default();
@@ -160,16 +172,31 @@ impl OpenedFile {
             )));
         }
         let name = path.file_name().and_then(|n| n.to_str());
-        Ok(Self {
+        let unlocked = if msoffice_crypto::is_cfb_office(&bytes) {
+            let rtl = prompt.ok_or(JadawelError::UnsupportedFormat)?;
+            let Some(pair) = crate::password::prompt(&bytes, rtl)? else {
+                return Ok(None);
+            };
+            Some(pair)
+        } else {
+            None
+        };
+        let input = unlocked
+            .as_ref()
+            .map_or(bytes.as_slice(), |(_, plain)| plain.as_slice());
+        Ok(Some(Self {
             session: EditSession::from_workbook(jadawel_core::parser::parse_bytes_with_csv_region(
-                &bytes,
+                input,
                 name,
                 &limits,
                 decimal_comma.then(crate::region::region),
             )?),
-            document: crate::store::Document::from_input(path, bytes),
+            document: (
+                crate::store::Document::from_input(path, bytes),
+                unlocked.map(|(password, _)| password),
+            ),
             path: path.to_owned(),
-        })
+        }))
     }
 
     pub fn session(&self) -> &EditSession {
@@ -215,7 +242,7 @@ pub fn bind_editor_with_update_backend(
         win,
         session,
         source,
-        document,
+        (document, None),
         Some(UpdateInjection {
             config,
             installed,
@@ -232,7 +259,7 @@ pub(crate) fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
-    document: crate::store::Document,
+    (document, password): (crate::store::Document, Option<crate::password::Password>),
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
     desktop: crate::print::Desktop,
@@ -274,6 +301,7 @@ pub(crate) fn bind_editor_inner(
         mark.add_to(found.path());
     }
     let mut state = Editor {
+        password,
         recovered,
         layout: GridLayout::for_editor(sheet),
         document,
@@ -342,6 +370,21 @@ pub(crate) fn bind_editor_inner(
     let offer = (state.recovered.as_ref()).map(|found| found.message(win.get_ui_rtl()));
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
+    let model = editor.clone();
+    let window = win.as_weak();
+    win.on_protect(move |value| {
+        let mut editor = model.borrow_mut();
+        editor.stop_recovery();
+        editor.password = Some(crate::password::Password::new(value.as_str()));
+        if let Some(w) = window.upgrade() {
+            if is_ods(Path::new(w.get_save_path().as_str())) {
+                w.set_save_path(editor.suggested_path("edited").into());
+            }
+            if editor.source.as_deref().is_some_and(is_ods) {
+                w.set_can_replace(false);
+            }
+        }
+    });
     format::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
@@ -1040,6 +1083,35 @@ const ENTRIES_LEFT: (&str, &str) = (
 
 pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
+    if let MalformedContent(reason) = err {
+        match reason.as_str() {
+            "protected ODS" => {
+                return if arabic {
+                    "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من ODS."
+                } else {
+                    "To save with a password, choose an Excel file instead of ODS."
+                }
+                .into()
+            }
+            "protected export" => {
+                return if arabic {
+                    "لا يمكن حماية ملفات CSV أو TSV. اختر Excel."
+                } else {
+                    "CSV and TSV cannot be protected. Choose Excel."
+                }
+                .into()
+            }
+            "encryption failed" => {
+                return if arabic {
+                    "تعذّر تشفير المصنف."
+                } else {
+                    "Could not encrypt the workbook."
+                }
+                .into()
+            }
+            _ => {}
+        }
+    }
     if let SecurityLimit(reason) = err {
         if reason.starts_with("refusing to save inside installation directory") {
             return if arabic {
@@ -1337,6 +1409,7 @@ enum Cut {
 }
 
 struct Editor {
+    password: Option<crate::password::Password>,
     /// Offered once, until it is answered.
     recovered: Option<crate::store::Recovered>,
     document: crate::store::Document,
@@ -1438,7 +1511,8 @@ impl Editor {
             .unwrap_or_else(|| "Jadawel".to_owned());
         // A workbook with macros stays one, and a template too.
         let kind = self.source.as_deref().and_then(ExcelKind::of);
-        let extension = if suffix == "edited"
+        let extension = if self.password.is_none()
+            && suffix == "edited"
             && self.source.as_deref().is_some_and(is_ods)
             && self.session.workbook().has_ods_package()
         {
@@ -1569,15 +1643,15 @@ impl Editor {
             warning.push_str(crate::save_text::stale(rtl));
         }
         let bytes = if ods {
-            jadawel_core::write_ods(book)?
+            self.ods_bytes()?
         } else {
-            write_excel(book, kind)?
+            self.encode(write_excel(book, kind)?)?
         };
         let stamp = maktab_kit::recovery::stamp(&bytes);
         let sheets = book.sheets.len();
-        let reads_back = |data: &[u8]| {
-            EditSession::open(data, Some("book.xlsx"), &Default::default())
-                .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
+        let reads_back = |data: &[u8]| match &self.password {
+            Some(password) => password.verify(data, sheets),
+            None => crate::password::readable(data, sheets),
         };
         let restored = self.restored_bytes(&bytes);
         let done = self
@@ -1598,6 +1672,20 @@ impl Editor {
             Err(crate::store::Stop::Failed) => return Err(invalid(crate::store::failure(rtl))),
         }
         Ok(())
+    }
+
+    fn ods_bytes(&self) -> Result<Vec<u8>> {
+        if self.password.is_some() {
+            return Err(invalid("protected ODS"));
+        }
+        jadawel_core::write_ods(self.session.workbook())
+    }
+
+    fn encode(&self, plain: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.password {
+            Some(password) => password.seal(plain),
+            None => Ok(plain),
+        }
     }
 
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
@@ -1634,11 +1722,12 @@ impl Editor {
         match ext.as_str() {
             _ if (kind.is_some() || ext == "ods") && !export => {
                 let bytes = if ext == "ods" {
-                    jadawel_core::write_ods(book)?
+                    self.ods_bytes()?
                 } else {
                     write_excel(book, kind.unwrap_or_default())?
                 };
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
+                let bytes = self.encode(bytes)?;
                 self.put(path, &bytes, replace, w)?;
                 let stamp = maktab_kit::recovery::stamp(&bytes);
                 self.document.saved(path.to_owned(), bytes);
@@ -1650,8 +1739,11 @@ impl Editor {
                 w.set_other_format(false);
             }
             _ if kind.is_some() => {
-                let bytes = write_excel(book, kind.unwrap_or_default())?;
+                let bytes = self.encode(write_excel(book, kind.unwrap_or_default())?)?;
                 self.put(path, &bytes, replace, w)?;
+            }
+            "csv" | "tsv" if export && self.password.is_some() => {
+                return Err(JadawelError::MalformedContent("protected export".into()));
             }
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(

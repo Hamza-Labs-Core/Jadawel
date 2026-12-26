@@ -2220,6 +2220,7 @@ fn toolbar_preserves_quick_commands() {
         (49, "New workbook"),
         (0, "Save"),
         (101, "Save as"),
+        (205, "Save with password"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
@@ -2807,4 +2808,26 @@ fn a_column_that_grew_is_drawn_wider_at_once() {
 #[test]
 fn a_frozen_column_that_grew_is_drawn_wider_at_once() {
     grows_at_once(true);
+}
+
+#[test]
+fn protected_save_as_and_overwrite_keep_the_password() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("salary.xlsx");
+    let w = editor(EditSession::new_blank(true));
+    let password = "رواتب-2026";
+    w.invoke_protect(password.into());
+    w.set_parameter(path.to_str().unwrap().into());
+    act(&w, A::Save, 0);
+    let first = std::fs::read(&path).unwrap();
+    assert!(msoffice_crypto::is_cfb_office(&first));
+    input(&w, "1234");
+    w.invoke_quick_save(false);
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(first, saved);
+    let plain = msoffice_crypto::decrypt_ooxml(&saved, password).unwrap();
+    assert!(EditSession::open(&plain, Some("book.xlsx"), &Default::default()).is_ok());
+    w.set_parameter(folder.path().join("salary.csv").to_str().unwrap().into());
+    assert!(!w.invoke_action(A::Export, 0));
+    assert!(!folder.path().join("salary.csv").exists());
 }
