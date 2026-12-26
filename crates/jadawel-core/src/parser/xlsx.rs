@@ -178,6 +178,14 @@ pub fn parse_xlsx_from_zip(
     let mut sheet_index = 0;
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
+            "workbookProtection" if node.parent_element() == Some(wb_doc.root_element()) => {
+                wb.structure_locked = is_xml_true(node.attribute("lockStructure"));
+                wb.workbook_protection = Some(protection_attributes(node));
+                debug!(
+                    structure_locked = wb.structure_locked,
+                    "read workbook protection"
+                );
+            }
             "workbookPr" => {
                 if is_xml_true(node.attribute("date1904")) {
                     wb.date_1904 = true;
@@ -945,6 +953,24 @@ fn parse_styles(
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "cellXfs")
     {
+        let protection = |xf: Node<'_, '_>| {
+            xf.children()
+                .find(|n| n.has_tag_name("protection"))
+                .map(|p| {
+                    (
+                        matches!(p.attribute("locked"), Some("0" | "false" | "FALSE")),
+                        is_xml_true(p.attribute("hidden")),
+                    )
+                })
+        };
+        let named: Vec<_> = root
+            .children()
+            .find(|n| n.has_tag_name("cellStyleXfs"))
+            .into_iter()
+            .flat_map(|n| n.children())
+            .filter(|n| n.has_tag_name("xf"))
+            .map(|n| protection(n).unwrap_or_default())
+            .collect();
         let mut parsed_styles = Vec::new();
         for xf in cell_xfs.children().filter(|n| n.tag_name().name() == "xf") {
             let num_fmt_id = xf
@@ -970,6 +996,20 @@ fn parse_styles(
                 .map(parse_alignment_node)
                 .unwrap_or_default();
 
+            let inherited = xf
+                .attribute("xfId")
+                .and_then(|v| v.parse::<usize>().ok())
+                .and_then(|id| named.get(id))
+                .copied()
+                .unwrap_or_default();
+            let (unlocked, hidden_formula) = if matches!(
+                xf.attribute("applyProtection"),
+                Some("0" | "false" | "FALSE")
+            ) {
+                inherited
+            } else {
+                protection(xf).unwrap_or(inherited)
+            };
             let quote_prefix = matches!(xf.attribute("quotePrefix"), Some("1") | Some("true"));
 
             // FontStyle::clone and Arc<str>::clone are O(1) refcount bumps (zero amplification).
@@ -981,6 +1021,8 @@ fn parse_styles(
                 num_fmt_id,
                 num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
                 quote_prefix,
+                unlocked,
+                hidden_formula,
                 origin: Default::default(),
             };
             parsed_styles.push(style);
@@ -1638,29 +1680,16 @@ fn parse_worksheet(
                     sheet.excel_view.read_color(tc, sheet.tab_color);
                 }
             }
+            "protectedRanges" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture_headers(section);
+                sheet.protected_ranges =
+                    Some(section.document().input_text()[section.range()].into());
+            }
             "sheetProtection" => {
-                let mut attrs = Vec::new();
-                for (i, a) in section.attributes().enumerate() {
-                    let key = if let Some(ns) = a.namespace() {
-                        if ns == "http://www.w3.org/XML/1998/namespace" {
-                            format!("xml:{}", a.name())
-                        } else {
-                            attrs.push((format!("xmlns:p{i}"), ns.to_owned()));
-                            format!("p{i}:{}", a.name())
-                        }
-                    } else {
-                        a.name().to_owned()
-                    };
-                    attrs.push((key, a.value().to_owned()));
-                }
-                sheet.protection = Some(attrs);
-                if section
-                    .attribute("sheet")
-                    .map(|v| v != "0" && v != "false")
-                    .unwrap_or(true)
-                {
-                    sheet.protected = true;
-                }
+                sheet.protection = Some(protection_attributes(section));
+                sheet.protected = is_xml_true(section.attribute("sheet"));
+                debug!(protected = sheet.protected, "read sheet protection");
             }
             "sheetViews" => {
                 if let Some(sv) = section
@@ -1839,6 +1868,9 @@ fn parse_worksheet(
                             total_bytes,
                             limits,
                         )?;
+                        if !c_node.has_attribute("s") {
+                            cell.style_id = sheet.empty_style(r_idx, c_idx).unwrap_or(0);
+                        }
                         if lost_content.spills(c_node) {
                             if let Some(range) = cell.array_range {
                                 cell.spill = Some(Arc::default());
@@ -1863,6 +1895,8 @@ fn parse_worksheet(
                         if !cell.value.is_empty()
                             || cell.formula.is_some()
                             || cell.style_id != 0
+                            || (c_node.has_attribute("s")
+                                && sheet.empty_style(r_idx, c_idx).is_some())
                             || pending_si.is_some()
                         {
                             *total_cells += 1;
@@ -2834,6 +2868,24 @@ fn child_u32(node: Node<'_, '_>, name: &str) -> Option<u32> {
 fn outline_level(node: Node<'_, '_>) -> u8 {
     let level = node.attribute("outlineLevel");
     level.and_then(|v| v.parse().ok()).unwrap_or(0u8).min(7)
+}
+
+fn protection_attributes(section: Node<'_, '_>) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    for (i, a) in section.attributes().enumerate() {
+        let key = if let Some(ns) = a.namespace() {
+            if ns == "http://www.w3.org/XML/1998/namespace" {
+                format!("xml:{}", a.name())
+            } else {
+                attrs.push((format!("xmlns:p{i}"), ns.to_owned()));
+                format!("p{i}:{}", a.name())
+            }
+        } else {
+            a.name().to_owned()
+        };
+        attrs.push((key, a.value().to_owned()));
+    }
+    attrs
 }
 
 fn is_xml_true(val: Option<&str>) -> bool {

@@ -275,13 +275,20 @@ impl FindMatcher {
 
     /// Whether the cell has the text where this search looks.
     pub fn cell_matches(&mut self, cell: &Cell, wb: &Workbook) -> bool {
+        self.matches_visible(cell, wb, false)
+    }
+
+    pub(crate) fn matches_visible(&mut self, cell: &Cell, wb: &Workbook, hidden: bool) -> bool {
+        if hidden && self.look_in == LookIn::Formulas {
+            return false;
+        }
         if self.is_empty() {
             return false;
         }
         if let Some(formula) = cell
             .formula
             .as_ref()
-            .filter(|_| self.look_in != LookIn::Values)
+            .filter(|_| !hidden && self.look_in != LookIn::Values)
         {
             let key = (formula.as_ptr() as usize, formula.len(), usize::MAX);
             let typed = self.look_in == LookIn::Formulas;

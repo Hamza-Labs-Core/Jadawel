@@ -12,6 +12,12 @@ On a right-to-left sheet, the left arrow moves from A1 to B1, even with English 
 
 To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+Z</kbd> does the same: it drops everything you typed since you opened the cell.
 
+## Fill in a protected form
+
+Use the arrow keys to reach an unlocked cell, type your answer and press <kbd>Enter</kbd>. If Jadawel says the cell is locked, press <kbd>Esc</kbd> and choose another cell. A hidden formula shows its result in the grid and leaves the formula bar empty while the sheet is protected.
+
+Saving as `.xlsx` keeps the sheet and workbook protection, unlocked cells, hidden formulas and ranges with special permissions. Use Excel to edit a locked range that requires permission or a password. When the workbook structure is protected, you cannot add, remove, move, rename, copy, hide or show sheets.
+
 ## Select several areas
 
 Cells that are not next to each other can be selected together, to format them, clear them or add them up:

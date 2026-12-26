@@ -267,7 +267,7 @@ const SHEET: Known = Known {
         ("sheetData", Fine),
         ("sheetCalcPr", Child::Known(&SHEET_CALC)),
         ("sheetProtection", Fine),
-        ("protectedRanges", Lost(K::ProtectedRanges)),
+        ("protectedRanges", Fine),
         ("scenarios", Lost(K::Scenarios)),
         ("autoFilter", Fine),
         ("sortState", Fine),
@@ -583,11 +583,8 @@ const ALIGNMENT: Known = Known {
     children: &[],
 };
 const PROTECTION: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("locked", K::CellProtection, ON),
-        ("hidden", K::CellProtection, OFF),
-    ],
+    attributes: &["locked", "hidden"],
+    lost: NO_ATTRIBUTES,
     children: &[],
 };
 
@@ -599,7 +596,7 @@ const WORKBOOK: Known = Known {
         ("fileVersion", Fine),
         ("fileSharing", Lost(K::WorkbookProtection)),
         ("workbookPr", Child::Known(&WORKBOOK_PR)),
-        ("workbookProtection", Child::Known(&BOOK_PROTECTION)),
+        ("workbookProtection", Fine),
         ("bookViews", Child::Known(&BOOK_VIEWS)),
         ("sheets", Child::Known(&SHEETS)),
         ("externalReferences", Lost(K::ExternalLinks)),
@@ -635,27 +632,6 @@ const WORKBOOK_PR: Known = Known {
         "chartTrackingRefBase",
     ],
     lost: &[("showObjects", K::View, &["all"])],
-    children: &[],
-};
-const BOOK_PROTECTION: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("lockStructure", K::WorkbookProtection, OFF),
-        ("lockWindows", K::WorkbookProtection, OFF),
-        ("lockRevision", K::WorkbookProtection, OFF),
-        ("workbookPassword", K::WorkbookProtection, &[]),
-        ("workbookPasswordCharacterSet", K::WorkbookProtection, &[]),
-        ("workbookAlgorithmName", K::WorkbookProtection, &[]),
-        ("workbookHashValue", K::WorkbookProtection, &[]),
-        ("workbookSaltValue", K::WorkbookProtection, &[]),
-        ("workbookSpinCount", K::WorkbookProtection, &[]),
-        ("revisionsPassword", K::WorkbookProtection, &[]),
-        ("revisionsPasswordCharacterSet", K::WorkbookProtection, &[]),
-        ("revisionsAlgorithmName", K::WorkbookProtection, &[]),
-        ("revisionsHashValue", K::WorkbookProtection, &[]),
-        ("revisionsSaltValue", K::WorkbookProtection, &[]),
-        ("revisionsSpinCount", K::WorkbookProtection, &[]),
-    ],
     children: &[],
 };
 const BOOK_VIEWS: Known = Known {
@@ -1378,6 +1354,9 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
+            // Ordinary saves keep these permissions. A sort can drop a range
+            // that covers only some of the rows being rearranged.
+            _ if name == "protectedRanges" => found.insert(K::ProtectedRanges),
             // They are written back, unless they no longer have a place.
             _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}

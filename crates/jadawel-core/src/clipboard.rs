@@ -351,6 +351,7 @@ impl Clip {
             let formula = cell
                 .formula
                 .as_ref()
+                .filter(|_| !sheet.hides_formula(wb, cell))
                 .filter(|_| array.as_ref().is_none_or(whole))
                 .map(|text| ClipFormula {
                     text: text.clone(),
@@ -396,6 +397,9 @@ impl Clip {
                 if !whole(&range) {
                     clip.tear_array(first, last);
                 }
+                continue;
+            }
+            if sheet.hides_formula(wb, cell) {
                 continue;
             }
             // The formula has to come along to fill the cells again.

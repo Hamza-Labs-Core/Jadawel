@@ -885,6 +885,15 @@ impl EditSession {
             .fold(0usize, usize::saturating_add)
     }
 
+    fn check_structure(&self) -> Result<()> {
+        if self.wb.structure_locked {
+            return Err(JadawelError::MalformedContent(
+                "The workbook structure is protected.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_coords(&self, sheet_idx: usize, row: u32, col: u32) -> Result<()> {
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(
@@ -899,15 +908,77 @@ impl EditSession {
         Ok(())
     }
 
+    fn check_unlocked(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        if !sheet.protected {
+            return Ok(());
+        }
+        let locked = |id| !self.wb.style(id).unlocked;
+        let cols = area.start_col..=area.end_col;
+        let rows = area.start_row..=area.end_row;
+        if cols.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        // Count inherited locks by column and row, then account for explicit cells.
+        // A selection of whole columns must never visit every grid coordinate.
+        let width = u64::from(area.end_col - area.start_col + 1);
+        let mut inherited_rows = u64::from(area.end_row - area.start_row + 1);
+        let mut count = 0;
+        for (_, spec) in sheet.rows.range(rows) {
+            if let Some(id) = spec.default_style_id {
+                inherited_rows -= 1;
+                if locked(id) {
+                    count += width;
+                }
+            }
+        }
+        for col in cols {
+            if locked(
+                sheet
+                    .columns
+                    .get(&col)
+                    .and_then(|spec| spec.default_style_id)
+                    .unwrap_or(0),
+            ) {
+                count += inherited_rows;
+            }
+        }
+        let start = (area.start_row, area.start_col);
+        let end = (area.end_row, area.end_col);
+        for (&(row, col), cell) in sheet.cells.range(start..=end) {
+            if !area.contains(row, col) {
+                continue;
+            }
+            if locked(cell.style_id) {
+                count += 1;
+                break;
+            }
+            if locked(sheet.empty_style(row, col).unwrap_or(0)) {
+                count -= 1;
+            }
+        }
+        if count > 0 {
+            tracing::debug!("refused locked cell edit");
+            return Err(JadawelError::MalformedContent(
+                "This cell is locked on a protected sheet.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // All content edits, including paste and fill, must pass both checks before mutation.
     // Followers can be absent from the sparse cell map. Check declared arrays
     // before taking a checkpoint, including on the no-history transaction path.
-    fn check_array_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
-        self.check_array_edits(sheet, &[target])
+    fn check_content_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
+        self.check_content_edits(sheet, &[target])
     }
 
     /// All areas together have to hold all of an array, or none of it.
-    fn check_array_edits(&self, sheet: usize, targets: &[MergedRange]) -> Result<()> {
-        for cell in self.wb.sheets[sheet].cells.values() {
+    fn check_content_edits(&self, sheet: usize, targets: &[MergedRange]) -> Result<()> {
+        let page = &self.wb.sheets[sheet];
+        for area in targets {
+            self.check_unlocked(page, *area)?;
+        }
+        for cell in page.cells.values() {
             // Something typed over a spilled result shows `#SPILL!` at its formula.
             let Some(array) = cell.fixed_array().filter(|_| cell.formula.is_some()) else {
                 continue;
@@ -946,7 +1017,7 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, col)?;
-        self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
+        self.check_content_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
@@ -1208,7 +1279,7 @@ impl EditSession {
             ));
         }
 
-        self.check_array_edit(
+        self.check_content_edit(
             sheet_idx,
             MergedRange::clamped(t_r_lo, t_c_lo, t_r_hi, t_c_hi),
         )?;
@@ -1283,7 +1354,11 @@ impl EditSession {
                         })
                     }
                     Some(src) => {
-                        let shifted_formula = if let Some(ref f) = src.formula {
+                        let shifted_formula = if let Some(f) = src
+                            .formula
+                            .as_ref()
+                            .filter(|_| !sheet.hides_formula(&self.wb, src))
+                        {
                             let shifted = shift_formula_relative(f, dr, dc);
                             check_formula_length(&shifted)?;
                             Some(Arc::<str>::from(shifted))
@@ -1307,6 +1382,15 @@ impl EditSession {
                             picture: src.picture().cloned(),
                         })
                     }
+                };
+                // Filling a form must not overwrite the destination's protection.
+                let next_cell = if sheet.protected {
+                    let id = format::base_style(&self.wb, sheet, r, c);
+                    let mut cell = next_cell.unwrap_or_default();
+                    cell.style_id = id;
+                    Some(cell)
+                } else {
+                    next_cell
                 };
                 let had_existing = sheet.get_cell(r, c).is_some();
                 match (had_existing, next_cell.is_some()) {
@@ -1444,7 +1528,7 @@ impl EditSession {
         for area in areas {
             self.check_coords(sheet_idx, area.end_row, area.end_col)?;
         }
-        self.check_array_edits(sheet_idx, areas)?;
+        self.check_content_edits(sheet_idx, areas)?;
         self.as_one_step(|edit| {
             edit.note_inputs();
             let totals = totals::Totals::of(&edit.wb);
@@ -1480,7 +1564,7 @@ impl EditSession {
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
-        self.check_array_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
+        self.check_content_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
         let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
             t.header_row
                 && t.range.start_row >= r_lo
@@ -2569,6 +2653,7 @@ impl EditSession {
 
     /// Add a new sheet with validated Excel sheet name rules (1..=31 chars, unique case-insensitively).
     pub fn add_sheet(&mut self, name: &str, rtl: bool) -> Result<usize> {
+        self.check_structure()?;
         self.ensure_editable()?;
         if self.wb.sheets.len() >= MAX_SHEETS {
             return Err(JadawelError::SecurityLimit(
@@ -2586,6 +2671,7 @@ impl EditSession {
 
     /// Reveal an ordinarily hidden sheet. Very hidden sheets remain private.
     pub fn show_sheet(&mut self, index: usize) -> Result<()> {
+        self.check_structure()?;
         self.ensure_editable()?;
         if !self.wb.sheets.get(index).is_some_and(|s| s.can_unhide()) {
             return Err(JadawelError::MalformedContent("Invalid sheet".into()));
@@ -2598,6 +2684,7 @@ impl EditSession {
 
     /// Delete a sheet while keeping at least one visible sheet.
     pub fn delete_sheet(&mut self, sheet_idx: usize) -> Result<()> {
+        self.check_structure()?;
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(
@@ -2686,6 +2773,7 @@ impl EditSession {
         sheet_idx: usize,
         new_name: Option<&str>,
     ) -> Result<usize> {
+        self.check_structure()?;
         self.ensure_editable()?;
         let source = foreign
             .unwrap_or(&self.wb)
@@ -2986,6 +3074,7 @@ impl EditSession {
 
     /// Rename sheet `sheet_idx`, updating cross-sheet formula references and recalculating caches.
     pub fn rename_sheet(&mut self, sheet_idx: usize, new_name: &str) -> Result<()> {
+        self.check_structure()?;
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(
@@ -3119,7 +3208,7 @@ impl EditSession {
             ));
         }
         if opts.header_row {
-            self.check_array_edit(
+            self.check_content_edit(
                 sheet_idx,
                 MergedRange::clamped(
                     range.start_row,
@@ -3416,7 +3505,7 @@ impl EditSession {
         }
 
         if sync_headers {
-            self.check_array_edit(
+            self.check_content_edit(
                 sheet_idx,
                 MergedRange::clamped(
                     next.range.start_row,

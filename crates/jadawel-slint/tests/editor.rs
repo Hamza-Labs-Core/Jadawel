@@ -43,6 +43,35 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn protected_formula_stays_out_of_the_editor_and_keyboard_edits_are_refused() {
+    let file = package::Package::new()
+        .format(
+            package::SALES,
+            "",
+            "",
+            "<border/>",
+            r#"<protection hidden="1"/>"#,
+        )
+        .replace(package::SALES, "<v>1</v>", "<f>2+3</f><v>5</v>")
+        .after(
+            package::SALES,
+            "</sheetData>",
+            r#"<sheetProtection sheet="1"/>"#,
+        );
+    let book =
+        jadawel_core::parse_bytes(&file.bytes(), Some("form.xlsx"), &Default::default()).unwrap();
+    let w = editor(EditSession::from_workbook(book));
+    assert_eq!(w.get_draft(), "");
+    assert_eq!(w.get_display_value(), "5");
+    press(&w, "9");
+    press(&w, Key::Return);
+    assert!(w.get_message().contains("مقفلة") || w.get_message().contains("locked"));
+    assert!(!w.get_dirty());
+    press(&w, Key::Escape);
+    assert_eq!(w.get_draft(), "");
+}
+
+#[test]
 fn typing_formula_navigation_recalc_cancel_and_history() {
     let w = editor(EditSession::new_blank(true));
     press(&w, "4");
@@ -747,7 +776,7 @@ fn a_file_with_macros_can_keep_them() {
 
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
-    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><dataConsolidate/><customSheetViews/><cellWatches/><ignoredErrors/><oleObjects/><controls/>"#;
+    let everything = r#"<customProperties/><scenarios/><conditionalFormatting/><dataValidations/><dataConsolidate/><customSheetViews/><cellWatches/><ignoredErrors/><oleObjects/><controls/>"#;
     let mut book = package::Package::new();
     for sheet in [package::SALES, package::ARABIC] {
         book = book.after(sheet, "</sheetData>", everything);

@@ -388,7 +388,12 @@ pub(super) fn extend(
         let new_alignment = child(new, "alignment")?;
         let mut content = adopt(raw(new_alignment), root);
         if let Some((node, old)) = base {
+            let changed_protection =
+                (old.unlocked, old.hidden_formula) != (style.unlocked, style.hidden_formula);
             for attribute in node.attributes().filter(|a| a.namespace().is_none()) {
+                if changed_protection && attribute.name() == "applyProtection" {
+                    continue;
+                }
                 let name = attribute.name();
                 let written = ids
                     .iter()
@@ -400,11 +405,27 @@ pub(super) fn extend(
             if let Some(node) = child(node, "alignment") {
                 content = alignment(node, &old.alignment, &style.alignment, new_alignment);
             }
+            if changed_protection {
+                format += " applyProtection=\"1\"";
+                let protection = child(new, "protection")
+                    .map(raw)
+                    .unwrap_or(r#"<protection locked="1" hidden="0"/>"#);
+                content += &adopt(protection, root);
+            }
             for other in elements(node).filter(|n| n.tag_name().name() != "alignment") {
+                if changed_protection && other.has_tag_name("protection") {
+                    continue;
+                }
                 content += raw(other);
             }
-        } else if has_named_styles {
-            format += " xfId=\"0\"";
+        } else {
+            if has_named_styles {
+                format += " xfId=\"0\"";
+            }
+            if let Some(protection) = child(new, "protection") {
+                format += " applyProtection=\"1\"";
+                content += &adopt(raw(protection), root);
+            }
         }
         if style.quote_prefix {
             format += " quotePrefix=\"1\"";

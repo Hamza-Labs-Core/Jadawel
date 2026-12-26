@@ -453,7 +453,7 @@ impl EditSession {
         }
         let cells = totals.iter();
         let cells = cells.map(|&(row, col, _)| MergedRange::clamped(row, col, row, col));
-        self.check_array_edits(sheet, &cells.collect::<Vec<_>>())?;
+        self.check_content_edits(sheet, &cells.collect::<Vec<_>>())?;
         let page = &self.wb.sheets[sheet];
         let is_new = |&&(row, col, _): &&(u32, u32, MergedRange)| page.get_cell(row, col).is_none();
         if self.total_cells() + totals.iter().filter(is_new).count() > MAX_EDIT_WORKBOOK_CELLS {

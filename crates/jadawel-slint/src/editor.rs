@@ -1036,6 +1036,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 }
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
+            "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
+            "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
             }
@@ -3175,7 +3177,9 @@ impl Editor {
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if let Some(picture) = cell.picture() {
+                if sheet.hides_formula(book, cell) {
+                    String::new()
+                } else if let Some(picture) = cell.picture() {
                     pictures::told(picture, w.get_ui_rtl())
                 } else if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
                     book.input_text(cell)
