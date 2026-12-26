@@ -219,7 +219,12 @@ Three functions look for a pattern, a regular expression:
 
 Excel has more kinds of patterns than Jadawel, such as `(?=a)`. Two groups at once with `REGEXEXTRACT` do not work either. Other results depend on the computer, such as `CODE("é")`, or on a setting of the workbook, such as how many letters an emoji has. In all of these cases the cell shows `#UNKNOWN!`, or keeps the result that Excel saved. Vowel marks in Arabic count as letters. In a text that has them, or signs such as `²`, Jadawel does not guess what `\w` and `\b` mean. Use a list such as `[a-z]` there.
 
-Not there: `DOLLAR`, `BAHTTEXT`, `PHONETIC` and `DBCS`. `TRANSLATE` and `DETECTLANGUAGE` need the internet, so Jadawel leaves them out.
+- `=DOLLAR(1234.567,2)` gives `$1,234.57` with US separators. The dollar sign stays the same when your region changes. Negative amounts use parentheses. For Thai words in baht and satang, use `=BAHTTEXT(42)`.
+- `=DBCS("ABC")` gives `ＡＢＣ`. Use `ASC` to go back. Both work with Japanese kana and leave Arabic letters alone.
+- `=PHONETIC(A2)` reads the pronunciation guide stored in an Excel cell. Without a guide it returns the original text. It does not guess a pronunciation.
+- `=LEFTB("مُدُن",2)` gives `مُ`. For Arabic, `LENB`, `LEFTB`, `RIGHTB`, `MIDB`, `FINDB`, `SEARCHB` and `REPLACEB` count each letter and vowel mark separately. Double-byte counts that depend on the computer's language may give `#UNKNOWN!`.
+
+`TRANSLATE` and `DETECTLANGUAGE` need the internet, so Jadawel leaves them out.
 
 ## Dates, times and working days
 

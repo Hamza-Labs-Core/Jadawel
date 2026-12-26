@@ -139,11 +139,13 @@ pub fn parse_xlsx_from_zip(
         )?;
     }
 
+    let mut readings = crate::keep::Readings::default();
     // 4. Shared strings (`xl/sharedStrings.xml`).
     let shared_strings: Vec<CellValue> =
         if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
             parse_shared_strings(
                 &ss_xml,
+                &mut readings,
                 &wb.theme_colors,
                 &wb.indexed_colors,
                 &mut lost_content,
@@ -328,6 +330,7 @@ pub fn parse_xlsx_from_zip(
             &sheet_xml,
             &sheet_rels,
             &shared_strings,
+            &mut readings,
             &theme_colors,
             &indexed_colors,
             date_1904,
@@ -369,6 +372,7 @@ pub fn parse_xlsx_from_zip(
     if lost_content.only_spills {
         read_sheets.insert("xl/metadata.xml".into());
     }
+    wb.readings = Arc::new(readings);
     wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
@@ -605,6 +609,7 @@ fn parse_theme_colors(xml: &str, limits: &SecurityLimits) -> Result<Vec<Color>> 
 
 fn parse_shared_strings(
     xml: &str,
+    readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
     lost_content: &mut CellContent,
@@ -624,7 +629,14 @@ fn parse_shared_strings(
                 limits.max_shared_strings
             )));
         }
-        let val = parse_si_or_is(node, theme_colors, indexed_colors, total_bytes, limits)?;
+        let val = parse_si_or_is(
+            node,
+            readings,
+            theme_colors,
+            indexed_colors,
+            total_bytes,
+            limits,
+        )?;
         list.push(val);
     }
     Ok(list)
@@ -632,6 +644,7 @@ fn parse_shared_strings(
 
 fn parse_si_or_is(
     node: Node<'_, '_>,
+    readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
     total_bytes: &mut usize,
@@ -682,15 +695,50 @@ fn parse_si_or_is(
         }
     }
 
-    if has_runs {
-        if runs.len() == 1 && runs[0].font.is_none() {
-            Ok(CellValue::Text(runs.remove(0).text))
-        } else {
-            Ok(CellValue::RichText(Arc::from(runs)))
-        }
+    let value = if !has_runs {
+        CellValue::Text(Arc::from(plain))
+    } else if runs.len() == 1 && runs[0].font.is_none() {
+        CellValue::Text(runs.remove(0).text)
     } else {
-        Ok(CellValue::Text(Arc::from(plain)))
+        CellValue::RichText(Arc::from(runs))
+    };
+    if node.children().any(|n| n.has_tag_name("rPh")) {
+        if let Some(text) = phonetic_text(node, &value.to_plain_string()) {
+            account_bytes(total_bytes, text.len(), limits)?;
+            readings.insert(&value, text);
+        }
     }
+    Ok(value)
+}
+
+// SpreadsheetML uses UTF-16 offsets. Walk the base string once, retaining
+// uncovered characters and ignoring malformed or overlapping annotations.
+fn phonetic_text(node: Node<'_, '_>, base: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut chars = base.chars();
+    let mut pos = 0usize;
+    for guide in node.children().filter(|n| n.has_tag_name("rPh")) {
+        let start = guide.attribute("sb")?.parse::<usize>().ok()?;
+        let end = guide.attribute("eb")?.parse::<usize>().ok()?;
+        if start < pos || start >= end {
+            return None;
+        }
+        while pos < end {
+            let c = chars.next()?;
+            let before = pos;
+            pos += c.len_utf16();
+            if pos > end || (before < start && pos > start) {
+                return None;
+            }
+            if before < start {
+                text.push(c);
+            }
+        }
+        let reading = guide.children().find(|n| n.has_tag_name("t"))?.text()?;
+        text.push_str(&from_file(reading));
+    }
+    text.extend(chars);
+    Some(text)
 }
 
 fn parse_styles(
@@ -1375,6 +1423,7 @@ fn parse_worksheet(
     xml: &str,
     rels: &HashMap<String, RelEntry>,
     shared_strings: &[CellValue],
+    readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
     date_1904: bool,
@@ -1614,6 +1663,7 @@ fn parse_worksheet(
                             r_idx,
                             c_idx,
                             shared_strings,
+                            readings,
                             theme_colors,
                             indexed_colors,
                             date_1904,
@@ -2019,6 +2069,7 @@ fn parse_cell_node(
     row: u32,
     col: u32,
     shared_strings: &[CellValue],
+    readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
     date_1904: bool,
@@ -2082,6 +2133,7 @@ fn parse_cell_node(
             "is" => {
                 inline_val = Some(parse_si_or_is(
                     ch,
+                    readings,
                     theme_colors,
                     indexed_colors,
                     total_bytes,

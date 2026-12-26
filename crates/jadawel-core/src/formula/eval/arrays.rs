@@ -70,6 +70,7 @@ const EACH: &[&str] = &[
     "ASC",
     "AVERAGEIF",
     "AVERAGEIFS",
+    "BAHTTEXT",
     "CEILING",
     "CHAR",
     "CHOOSE",
@@ -84,6 +85,8 @@ const EACH: &[&str] = &[
     "DAY",
     "DAYS",
     "DAYS360",
+    "DBCS",
+    "DOLLAR",
     "ERROR.TYPE",
     "EXACT",
     "EXP",
@@ -290,8 +293,8 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "VLOOKUP" | "HLOOKUP" | "MATCH" | "CELL" => index == 1,
         "LOOKUP" => index > 0,
         "TEXTAFTER" | "TEXTBEFORE" => index == 1,
-        "ARRAYTOTEXT" | "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET" | "SHEETS"
-        | "TYPE" => index == 0,
+        "PHONETIC" | "ARRAYTOTEXT" | "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET"
+        | "SHEETS" | "TYPE" => index == 0,
         _ => statistics::takes_whole(name, index),
     }
 }
