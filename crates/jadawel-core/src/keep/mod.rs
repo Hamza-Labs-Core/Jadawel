@@ -41,6 +41,7 @@ use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
 pub(crate) use adjust::part_id;
 use package::Archive;
+pub(crate) use plan::hyperlink;
 pub(crate) use results::{
     add as add_results, own_parts, print as parts_print, read as read_results, List,
 };
@@ -409,6 +410,15 @@ pub(crate) fn comment_cells(
     wb: &Workbook,
     sheet: &Sheet,
 ) -> Option<Vec<crate::model::MergedRange>> {
+    if !sheet.comments.is_empty() {
+        return Some(
+            sheet
+                .comments
+                .keys()
+                .map(|&(r, c)| crate::model::MergedRange::clamped(r, c, r, c))
+                .collect(),
+        );
+    }
     let track = steps::track_of(wb, sheet)?;
     let mut archive = Archive::open(&ready(wb)?.bytes)?;
     let mut cells = Vec::new();

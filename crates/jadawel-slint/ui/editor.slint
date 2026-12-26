@@ -494,6 +494,7 @@ export component JadawelEditor inherits Window {
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
     /// Why the result in the active cell may be out of date.
+    in property <string> imported-note;
     in property <string> old-note;
     /// Why the active cell shows `####`.
     in property <string> narrow-note;
@@ -527,6 +528,7 @@ export component JadawelEditor inherits Window {
             ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
             : (root.ui-rtl ? "للقراءة فقط: هذا المصنف أكبر من أن يُحرَّر في جداول." : "Read only: this workbook is too large to edit in Jadawel."))
         : root.cell-note != "" ? root.cell-note
+        : root.imported-note != "" ? root.imported-note
         : root.old-note != "" ? root.old-note
         : root.narrow-note != "" ? root.narrow-note
         : root.recalc-incomplete ? root.recalc-warning
@@ -2181,7 +2183,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.imported-note == "" ? "" : root.imported-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {

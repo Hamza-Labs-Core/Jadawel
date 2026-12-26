@@ -1834,6 +1834,7 @@ impl EditSession {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_row, count, true, false);
                     sheet.page_parts.shift(at_row, count, true, false);
+                    sheet.shift_comments(at_row, count, true, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2010,6 +2011,7 @@ impl EditSession {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_row, count, true, true);
                     sheet.page_parts.shift(at_row, count, true, true);
+                    sheet.shift_comments(at_row, count, true, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -2200,6 +2202,7 @@ impl EditSession {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_col, count, false, false);
                     sheet.page_parts.shift(at_col, count, false, false);
+                    sheet.shift_comments(at_col, count, false, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2372,6 +2375,7 @@ impl EditSession {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_col, count, false, true);
                     sheet.page_parts.shift(at_col, count, false, true);
+                    sheet.shift_comments(at_col, count, false, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -4303,7 +4307,11 @@ fn preflight_projected_array_budget(
     Ok(())
 }
 
-fn validate_sheet_name(raw: &str, existing: &[Sheet], skip_idx: Option<usize>) -> Result<String> {
+pub(crate) fn validate_sheet_name(
+    raw: &str,
+    existing: &[Sheet],
+    skip_idx: Option<usize>,
+) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 31 {
         return Err(JadawelError::MalformedContent(

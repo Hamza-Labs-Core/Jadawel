@@ -1469,9 +1469,24 @@ impl Editor {
 
     /// The extension of an opened workbook that must never become an Excel file inside.
     fn other_format(&self, path: &Path) -> Option<String> {
-        let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
-        let format = path.extension()?.to_str()?.to_ascii_lowercase();
-        (format == "ods" || ods && self.document.imported()).then(|| "ods".into())
+        use jadawel_core::SourceFormat;
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(format.as_str(), "ods" | "xls" | "xlsb") {
+            return Some(format);
+        }
+        if !self.document.imported() {
+            return None;
+        }
+        match self.session.workbook().source_format {
+            SourceFormat::Ods => Some("ods".into()),
+            SourceFormat::Xls => Some("xls".into()),
+            SourceFormat::Xlsb => Some("xlsb".into()),
+            _ => None,
+        }
     }
 
     /// The file is saved, so what it lost is no news to the user any more.
@@ -3290,6 +3305,19 @@ impl Editor {
             _ => "",
         };
         w.set_cell_error(error.into());
+        let note = self
+            .viewport
+            .selection
+            .and_then(|_| sheet.comments.get(&(r, c)))
+            .map(|text| {
+                if w.get_ui_rtl() {
+                    format!("ملاحظة · {text}")
+                } else {
+                    format!("Note · {text}")
+                }
+            })
+            .unwrap_or_default();
+        w.set_imported_note(note.into());
         w.set_zoom((self.viewport.zoom * 100.).round() as i32);
         let style = self.style();
         w.set_bold(style.font.bold);

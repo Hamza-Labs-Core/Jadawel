@@ -32,7 +32,7 @@ On macOS, the system may warn before the first launch. The archive is not signed
 
 A message box shows **Error opening**, the path of the file and the reason, in English. Jadawel does not open a window.
 
-- Check that the file is a `.xlsx`, `.ods`, `.csv` or `.tsv` file.
+- Check that the file is a `.xls`, `.xlsb`, `.xlsx`, `.ods`, `.csv` or `.tsv` file.
 - A damaged file, or a file larger than 64 MB without its pictures, does not open. Open it in the program that made it and save a new copy.
 
 ## A file opens read only

@@ -211,10 +211,12 @@ fn log_opening(path: &Path) {
 /// The type of a file for the log, which gets neither its name nor its folder.
 fn file_kind(path: &Path) -> &'static str {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    ["xlsx", "xlsm", "xltx", "xltm", "ods", "csv", "tsv"]
-        .into_iter()
-        .find(|kind| extension.eq_ignore_ascii_case(kind))
-        .unwrap_or("other")
+    [
+        "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv",
+    ]
+    .into_iter()
+    .find(|kind| extension.eq_ignore_ascii_case(kind))
+    .unwrap_or("other")
 }
 
 /// The path without the `\\?\` that Windows puts before a resolved path. The
