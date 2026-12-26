@@ -223,6 +223,8 @@ fn the_active_cell_says_what_a_rule_shows() {
     assert_eq!((w.get_rule_icon(), w.get_rule_icons()), (1, 3));
     press(&w, Key::RightArrow);
     assert!(w.get_by_rule() && w.get_rule_icons() == 0);
+    assert!(says(&format!("Data bar {}%", w.get_rule_bar_percent())));
+    press(&w, Key::RightArrow);
     assert!(says("Formatted by a rule"));
 }
 
@@ -443,6 +445,21 @@ fn a_copied_rule_is_not_pasted_after_its_cells_have_moved() {
 }
 
 #[test]
+fn shortcut_opens_the_rule_gallery() {
+    let w = numbers();
+    for key in [Key::Control, Key::Shift] {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    }
+    press(&w, "j");
+    for key in [Key::Shift, Key::Control] {
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert!(w.global::<RuleForm>().get_open());
+}
+
+#[test]
 fn the_pane_works_with_the_keyboard_alone() {
     let w = numbers();
     let form = w.global::<RuleForm>();
@@ -635,6 +652,8 @@ fn limits_and_colors_are_chosen_in_the_form() {
     assert!(form.get_pictures());
     assert_eq!(form.get_choices().row_count(), 8);
     assert_eq!(form.get_points().row_count(), 3);
+    assert!(run(&w, "limit-kind", 5, ""));
+    assert_eq!(form.get_points().row_data(0).unwrap().kind_name, "Formula");
     // The lowest one becomes a number.
     assert!(run(&w, "limit-kind", 2, "") && run(&w, "limit", 0, "x"));
     assert!(!run(&w, "apply", 0, ""));
@@ -655,11 +674,20 @@ fn limits_and_colors_are_chosen_in_the_form() {
     assert!(run(&w, "new", 8, ""));
     assert_eq!(form.get_cells(), "A2:A5");
     assert!(form.get_has_bar());
+    assert!(run(&w, "axis", 0, ""));
+    assert_eq!(form.get_axis_name(), "Middle");
+    assert!(w
+        .global::<CellFormat>()
+        .invoke_apply("rule-negative".into(), "#123456".into()));
+    assert_eq!(
+        form.get_negative_color(),
+        slint::Color::from_rgb_u8(18, 52, 86)
+    );
     assert_eq!(form.get_toggles().row_count(), 2);
     assert!(run(&w, "toggle", 1, "") && run(&w, "apply", 0, ""));
 
     assert!(run(&w, "new", 9, ""));
-    assert_eq!(form.get_choices().row_count(), 17);
+    assert_eq!(form.get_choices().row_count(), 20);
     let first = form.get_points().row_data(0).unwrap();
     assert_eq!((first.value.as_str(), first.or_equal), ("67", true));
     assert!(run(&w, "or-equal", 0, "") && run(&w, "limit", 0, "80"));

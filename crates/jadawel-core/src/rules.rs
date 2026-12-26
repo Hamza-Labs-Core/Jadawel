@@ -180,12 +180,11 @@ enum Point {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Axis {
+pub enum Axis {
     /// The older bars have none.
     Without,
     Automatic,
-    /// In the middle, or none. What that means for negative values is not known for sure.
-    Other,
+    Middle,
 }
 
 #[derive(Debug)]
@@ -1023,7 +1022,7 @@ fn bar(number: f64, (low, high): (f64, f64), rule: &BarRule) -> Option<Bar> {
         return None;
     }
     let bar = |from: f64, to: f64, axis: Option<f64>| {
-        let is_negative = axis.is_some() && number < 0.;
+        let is_negative = number < 0.;
         Bar {
             from: from as f32,
             to: to as f32,
@@ -1042,15 +1041,28 @@ fn bar(number: f64, (low, high): (f64, f64), rule: &BarRule) -> Option<Bar> {
             to_left: rule.to_left,
         }
     };
+    if rule.axis == Axis::Middle {
+        let extent = low.abs().max(high.abs());
+        let length = if number == 0. {
+            0.
+        } else {
+            short + (long - short) * number.abs() / extent
+        };
+        return Some(bar(0.5, 0.5 + 0.5 * length.copysign(number), Some(0.5)));
+    }
     if low >= 0. || rule.axis == Axis::Without {
         let share = (number - low) / (high - low);
         return Some(bar(0., short + (long - short) * share, None));
     }
-    if rule.axis != Axis::Automatic || (short, long) != (0., 1.) || high < 0. {
-        return None;
-    }
-    let place = |number: f64| (number - low) / (high - low);
-    Some(bar(place(0.), place(number), Some(place(0.))))
+    let zero = (-low / (high - low)).min(1.);
+    let span = if number < 0. { zero } else { 1. - zero };
+    let distance = (number - low) / (high - low) - zero;
+    let length = if number == 0. {
+        0.
+    } else {
+        short * span + (long - short) * distance.abs()
+    };
+    Some(bar(zero, zero + length.copysign(number), Some(zero)))
 }
 
 #[test]

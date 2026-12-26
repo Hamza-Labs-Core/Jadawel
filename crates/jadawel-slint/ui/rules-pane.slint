@@ -51,6 +51,8 @@ export global RuleForm {
     in property <[RuleToggle]> toggles;
     in property <bool> has-bar;
     in property <color> bar-color;
+    in property <color> negative-color;
+    in property <string> axis-name;
 
     in property <bool> has-format;
     in property <[TableTile]> looks;
@@ -312,6 +314,18 @@ export component RulesPane inherits VerticalLayout {
             enabled: root.enabled; custom: true; colour: RuleForm.bar-color;
             more => { root.more-colors("rule-bar", RuleForm.bar-color); }
         }
+        if RuleForm.has-bar: ColourCaption {
+            title: Tokens.rtl ? "لون القيم السالبة" : "Negative color";
+            button: Tokens.rtl ? "اختيار لون القيم السالبة" : "Choose negative bar color";
+            enabled: root.enabled; custom: true; colour: RuleForm.negative-color;
+            more => { root.more-colors("rule-negative", RuleForm.negative-color); }
+        }
+        if RuleForm.has-bar: DialogButton {
+            width: 216px; ghost: true; available: root.enabled;
+            label: (Tokens.rtl ? "المحور: " : "Axis: ") + RuleForm.axis-name;
+            description: Tokens.rtl ? "تغيير موضع المحور" : "Change axis position";
+            clicked => { RuleForm.run("axis", 0, ""); }
+        }
         for point[i] in RuleForm.points: VerticalLayout {
             spacing: 4px;
             Caption { height: 16px; text: point.name; }
@@ -343,7 +357,7 @@ export component RulesPane inherits VerticalLayout {
                 }
             }
             if root.open-point == i: VerticalLayout {
-                for name[k] in [point.first, point.second, Tokens.rtl ? "رقم" : "Number", Tokens.rtl ? "نسبة مئوية" : "Percent", Tokens.rtl ? "مئين" : "Percentile"]: DialogButton {
+                for name[k] in [point.first, point.second, Tokens.rtl ? "رقم" : "Number", Tokens.rtl ? "نسبة مئوية" : "Percent", Tokens.rtl ? "مئين" : "Percentile", Tokens.rtl ? "صيغة" : "Formula"]: DialogButton {
                     width: 216px; height: name == "" ? 0px : 28px; visible: name != ""; list-item: true;
                     label: name; active: k == point.kind; available: root.enabled;
                     clicked => { RuleForm.run("limit-kind", i * 10 + k, ""); if (root.keys) { limit-button.focus(); } root.open-point = -1; }
