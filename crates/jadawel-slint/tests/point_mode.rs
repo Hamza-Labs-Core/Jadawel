@@ -867,8 +867,9 @@ fn dragging_on_a_third_sheet_replaces_the_previous_pick() {
         let mut session = numbers(rtl);
         session.add_sheet("My Sheet", rtl).unwrap();
         let w = window(session, rtl, 1.);
-        let b2 = middle(&w, 1, 1);
-        let c4 = middle(&w, 3, 2);
+        // Start below the SUM help card, which takes pointer events over the top rows.
+        let b12 = middle(&w, 11, 1);
+        let c14 = middle(&w, 13, 2);
         other_sheet(&w, rtl);
         press(&w, &[Key::Control, Key::PageDown]);
         assert_eq!(w.get_sheet_name(), "My Sheet");
@@ -880,14 +881,15 @@ fn dragging_on_a_third_sheet_replaces_the_previous_pick() {
                 "Cells picked: 'ورقة'!A2:B3"
             }
         );
-        down(&w, b2);
-        up(&w, c4);
-        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B2:C4");
-        assert_eq!(w.get_pointed(), "'My Sheet'!B2:C4");
+        down(&w, b12);
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12");
+        up(&w, c14);
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12:C14");
+        assert_eq!(w.get_pointed(), "'My Sheet'!B12:C14");
         assert!(w.get_home_cell().contains("!B6"));
         if jadawel_slint::ui_has_debug_info() {
             let note = w.get_pick_note();
-            assert!(note.ends_with("'My Sheet'!B2:C4"));
+            assert!(note.ends_with("'My Sheet'!B12:C14"));
             assert!(ElementHandle::find_by_accessible_label(&w, note.as_str())
                 .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
         }
@@ -895,7 +897,7 @@ fn dragging_on_a_third_sheet_replaces_the_previous_pick() {
         assert_eq!(w.get_pick_note(), "");
         press(&w, &[Key::Control, Key::PageUp]);
         press(&w, &[Key::DownArrow]);
-        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B2:C4+'ورقة'!A2");
+        assert_eq!(w.get_draft(), "=SUM('My Sheet'!B12:C14+'ورقة'!A2");
         press(&w, &[Key::Escape]);
         assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B6".into()));
         assert_eq!(w.get_pick_note(), "");
