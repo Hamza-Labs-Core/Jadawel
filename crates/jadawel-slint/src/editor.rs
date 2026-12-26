@@ -344,6 +344,75 @@ pub(crate) fn bind_editor_inner(
     brush::bind(win, &editor);
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
+    let model = editor.clone();
+    win.on_linked_files(move |rtl| {
+        let files = model.borrow().session.workbook().linked_files();
+        if files.is_empty() {
+            return (if rtl {
+                "لا توجد مصنفات مرتبطة."
+            } else {
+                "No linked workbooks."
+            })
+            .into();
+        }
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("\u{2066}[{}] \u{2068}{name}\u{2069}\u{2069}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    });
+    let model = editor.clone();
+    let weak = win.as_weak();
+    win.on_update_link(move |typed| {
+        use std::io::Read;
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let mut refresh = || -> Result<()> {
+            let bad = || invalid("Cannot update workbook link");
+            let (number, path) = typed
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(bad)?;
+            let index = number
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(bad)?;
+            let path = Path::new(path.trim());
+            if index >= e.session.workbook().linked_files().len()
+                || !path.is_absolute()
+                || !path.is_file()
+            {
+                return Err(bad());
+            }
+            let limits = jadawel_core::SecurityLimits::default();
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(limits.max_package_bytes() + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limits.max_package_bytes() {
+                return Err(bad());
+            }
+            let source = EditSession::open(&bytes, Some("source.xlsx"), &limits)?;
+            e.session.update_link(index, source.workbook())
+        };
+        let result = refresh();
+        if result.is_err() {
+            e.told = Some(
+                if w.get_ui_rtl() {
+                    "تعذر التحديث. تحقق من الرقم والمسار وأسماء الأوراق والخلايا المحفوظة."
+                } else {
+                    "Could not update. Check the number, path, sheet names and cached cells."
+                }
+                .to_owned(),
+            );
+        }
+        e.finish(&w, result)
+    });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);

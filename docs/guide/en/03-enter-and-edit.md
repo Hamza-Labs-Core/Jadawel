@@ -149,7 +149,9 @@ Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same 
 - `=INDIRECT("'"&A1&"'!B2")`: cell B2 of the sheet whose name is in A1. Sheet names in Arabic work too.
 - `=SUM(OFFSET(B1,1,0,COUNT(B:B)))`: a total that grows with the list in column B.
 
-Jadawel does not read other workbooks. A formula with a link to one, such as `=[Prices.xlsx]Data!B2*A1`, keeps the result that Excel saved in the file, also after you change other cells. In a file from Excel, the formula bar shows a number in place of the name of the workbook: `[1]Data!B2`. The same goes for `INDIRECT` when it names another workbook. The formula stays in the file you save, and Excel works it out when you open it there. If the file has no result, or you type such a formula yourself, the cell shows `#UNKNOWN!`.
+A formula such as `=[1]Data!B2*A1` uses the value stored for B2 in the first linked workbook’s cache. Changing A1 recalculates the result without opening another file. If a value is missing or the reference is unsupported, Jadawel keeps the saved result or shows `#UNKNOWN!` when there is none.
+
+Press **Ctrl+K** and choose **Linked workbooks** to see the numbered files. Use **Page Up** and **Page Down** to read the list or **Esc** to close it. To refresh existing cached cells, type the number, a space and the full path of the source workbook, then press **Enter**. Choose a trusted file with matching sheet names. Saving keeps the original link destination, even when you refresh from a local copy.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
 

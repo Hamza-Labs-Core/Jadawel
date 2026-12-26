@@ -23,6 +23,7 @@ mod drawing_shift;
 pub mod edit;
 pub mod error;
 mod excel_kind;
+mod external;
 pub mod filter;
 mod fit;
 pub mod formula;
