@@ -187,7 +187,7 @@ All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
 - `=RANK.EQ(B2,B$2:B$20)`: the place of B2 in the list, the largest number first. Add `,1` for the smallest first. Equal numbers get the same place. With `RANK.AVG` they share the average of their places.
 - `=STDEV.S(B2:B20)`: how far the numbers are spread around their average, for a sample. Use `STDEV.P` when the list has everything. `VAR.S` and `VAR.P` give the variance.
 - `=PERCENTILE.INC(B2:B20,0.9)`: the number that 90% of the list does not go above. `=QUARTILE.INC(B2:B20,1)` does this for a quarter, and `=PERCENTRANK.INC(B2:B20,B2)` tells how high B2 is in the list, from 0 to 1.
-- `=MODE.SNGL(B2:B20)`: the number that is there most often. `=MODE.MULT(B2:B20)` lists all of them if there are several. With several, `MODE.SNGL` has a result only if the smallest one comes first in your list, and `MODE.MULT` only if they come from small to large. Otherwise the cell shows `#UNKNOWN!`, or keeps the result that Excel saved.
+- `=MODE.SNGL(B2:B20)`: the number that is there most often. When numbers tie, `MODE.SNGL` returns the first one in the list. `MODE.MULT` lists them in order of first appearance.
 - `=FREQUENCY(B2:B20,D2:D5)`: how many numbers there are up to each limit in D2:D5. One more cell counts those above the last limit.
 - `=TRIMMEAN(B2:B20,0.2)`: the average without the highest and lowest 10%.
 - `=CORREL(A2:A20,B2:B20)`: how closely two lists go together, from -1 to 1. `SLOPE`, `INTERCEPT` and `RSQ` describe the straight line through them.
@@ -195,7 +195,7 @@ All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
 
 There are also `AVERAGEA`, `MAXA`, `MINA`, `AVEDEV`, `DEVSQ`, `GEOMEAN`, `HARMEAN`, `COVARIANCE.S`, `COVARIANCE.P`, `PERCENTILE.EXC`, `QUARTILE.EXC` and `PERCENTRANK.EXC`. Older names such as `RANK`, `STDEV`, `STDEVP`, `PERCENTILE`, `QUARTILE`, `MODE` and `FORECAST` work too.
 
-Jadawel cannot work out `TREND` with several columns of known x values. The cell keeps the result of the file, or shows `#UNKNOWN!`.
+To forecast sales from both price and advertising spend, put past sales in C2:C13 and the two inputs in A2:B13. Enter the next three pairs in A14:B16 and type `=TREND(C2:C13,A2:B13,A14:B16)` in C14. Leave C15 and C16 empty for the other two forecasts.
 
 ## Work with text
 
