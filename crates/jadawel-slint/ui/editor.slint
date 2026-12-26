@@ -472,9 +472,11 @@ export component JadawelEditor inherits Window {
     // values, or only colors.
     in property <int> rule-icon;
     in property <int> rule-icons;
+    in property <int> rule-bar-percent: -1;
     in property <bool> by-rule;
     property <string> rule-note: root.rule-icons > 0
         ? (root.ui-rtl ? "أيقونة " + root.rule-icon + " من " + root.rule-icons : "Icon " + root.rule-icon + " of " + root.rule-icons)
+        : root.rule-bar-percent >= 0 ? (root.ui-rtl ? "شريط بيانات " + root.rule-bar-percent + "٪" : "Data bar " + root.rule-bar-percent + "%")
         : root.by-rule ? (root.ui-rtl ? "منسقة بقاعدة" : "Formatted by a rule") : "";
     // What data validation says about the active cell.
     property <string> entry-note: EntryCheck.misfit ? (root.ui-rtl ? "لا توافق قاعدتها" : "Does not fit its rule")
@@ -1245,7 +1247,7 @@ export component JadawelEditor inherits Window {
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
-        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
+        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "Ctrl+Shift+J" },
         { id: 113, ar: "التحقق من صحة البيانات", en: "Data validation", keys: "" },
         { id: 114, ar: "وضع دوائر حول القيم المخالفة", en: "Circle values that do not fit", keys: "" },
         { id: 115, ar: "القيمة المخالفة التالية", en: "Next value that does not fit", keys: "" },
@@ -1702,6 +1704,10 @@ export component JadawelEditor inherits Window {
             if (root.in-pane) {
                 if (ev.text == Key.Escape) { root.formats-open = false; root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"j","ت")) {
+                root.open-rules();
+                return accept;
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }

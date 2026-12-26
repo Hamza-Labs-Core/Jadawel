@@ -56,6 +56,51 @@ fn spec(test: RuleTest) -> RuleSpec {
     }
 }
 
+#[test]
+fn comparisons_keep_both_xml_forms_and_one_editable_rule_each() {
+    let mut s = book();
+    s.set_cell_input(0, 0, 0, "-5").unwrap();
+    let ink = Color::rgb(12, 34, 56);
+    let mut test = RuleTest::bar(Color::rgb(8, 90, 20));
+    let RuleTest::Bar {
+        axis,
+        negative,
+        fades,
+        ..
+    } = &mut test
+    else {
+        unreachable!()
+    };
+    *axis = Axis::Middle;
+    *negative = ink;
+    *fades = true;
+    add(&mut s, "A1:A10", test);
+    add(&mut s, "B1:B10", RuleTest::icons("3Stars"));
+    add(
+        &mut s,
+        "C1:C10",
+        RuleTest::Scale(vec![
+            (Limit::Lowest, ink),
+            (Limit::Number("=$B$1".into()), Color::rgb(255, 255, 255)),
+        ]),
+    );
+    assert!(s.undo() && s.redo());
+    let (mut read, package) = again("comparisons", &s);
+    let xml = package.text(SALES);
+    for kind in ["dataBar", "iconSet", "colorScale"] {
+        assert!(xml.contains(&format!("<{kind}")) && xml.contains(&format!("<x14:{kind}")));
+    }
+    assert!(xml.contains(r#"iconSet="3Stars""#));
+    assert!(xml.contains(r#"<cfvo type="formula" val="$B$1"/>"#));
+    assert!(xml.contains(r#"<x14:cfvo type="formula"><xm:f>$B$1</xm:f>"#));
+    assert_eq!(told(&read), told(&s));
+    assert_eq!(told(&read).len(), 3);
+    let bar = look(&mut read, 1, 0).bar.unwrap();
+    assert_eq!((bar.from, bar.to, bar.color), (0.5, 0.25, ink));
+    assert_eq!(bar.axis.unwrap().0, 0.5);
+    assert_eq!(look(&mut read, 10, 1).icon.unwrap().shape, Shape::Star(2));
+}
+
 fn greater(than: &str) -> RuleTest {
     RuleTest::Compare(Compare::Greater, than.into(), String::new())
 }
@@ -155,6 +200,8 @@ fn every_kind_of_rule_can_be_added_and_read_again() {
             color: Color::rgb(99, 142, 198),
             fades: true,
             hides_value: true,
+            negative: Color::rgb(255, 0, 0),
+            axis: Axis::Automatic,
             is_older: false,
         },
         RuleTest::Icons {

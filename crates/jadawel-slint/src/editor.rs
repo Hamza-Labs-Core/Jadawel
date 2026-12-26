@@ -3220,6 +3220,10 @@ impl Editor {
         let (place, count) = icon.map_or((0, 0), |icon| icon.place);
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
+        let bar = look.as_ref().and_then(|look| look.bar);
+        w.set_rule_bar_percent(
+            bar.map_or(-1, |bar| ((bar.to - bar.from).abs() * 100.).round() as i32),
+        );
         w.set_by_rule(look.is_some());
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
