@@ -963,6 +963,11 @@ export component JadawelEditor inherits Window {
     function jump-cell(kind: string, extend: bool) {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
+    callback protect(string);
+    function focus-parameter() {
+        if root.dialog == "protect" { secret.focus(); }
+        else { parameter-field.focus(); }
+    }
     public function open-dialog(kind: string, value: string) {
         if (root.update-installing || (root.update-asking && kind != "save")) { return; }
         if (root.closing && kind != "save" && kind != "discard") { return; }
@@ -978,6 +983,10 @@ export component JadawelEditor inherits Window {
             root.formats-open = false;
             if (kind == "discard") {
                 unsaved.ask();
+            } else if (kind == "protect") {
+                root.message = "";
+                secret.text = "";
+                secret.focus();
             } else if (kind == "delete") {
                 cancel-button.focus();
             } else {
@@ -1014,11 +1023,11 @@ export component JadawelEditor inherits Window {
     }
     function cycle-dialog(backwards: bool) {
         if (cancel-button.has-focus) {
-            if (backwards && !root.buttons-only) { parameter-field.focus(); }
+            if (backwards && !root.buttons-only) { root.focus-parameter(); }
             else { confirm-button.focus(); }
         } else if (confirm-button.has-focus) {
             if (backwards || root.buttons-only) { cancel-button.focus(); }
-            else { parameter-field.focus(); }
+            else { root.focus-parameter(); }
         } else if (backwards) { confirm-button.focus(); }
         else { cancel-button.focus(); }
     }
@@ -1040,6 +1049,7 @@ export component JadawelEditor inherits Window {
         } else { root.focus-grid(); }
     }
     public function dismiss() {
+        secret.text = "";
         unsaved.open = false;
         if (root.dialog == "recover") {
             recovered.open = false;
@@ -1062,6 +1072,13 @@ export component JadawelEditor inherits Window {
         root.focus-work(online);
     }
     public function confirm() {
+        if root.dialog == "protect" && !root.update-installing {
+            if secret.text == "" { secret.focus(); return; }
+            root.protect(secret.text);
+            root.dismiss();
+            root.save-as();
+            return;
+        }
         if (root.update-installing) { return; }
         if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
             root.confirming-stale = true;
@@ -1144,6 +1161,7 @@ export component JadawelEditor inherits Window {
         { id: 200, ar: "فتح ملف", en: "Open a file", keys: "Ctrl+O" },
         { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
         { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
+        { id: 205, ar: "حفظ بكلمة مرور", en: "Save with password", keys: "Shift+F12" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
@@ -1413,6 +1431,7 @@ export component JadawelEditor inherits Window {
         if (id == 0) { root.quick-save(false); }
         else if (id == 49) { root.start-new(); }
         else if (id == 200) { root.start-open(); }
+        else if id == 205 { root.open-dialog("protect",""); }
         else if id == 101 { root.save-as(); }
         else if (id == 1) { root.export(); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
@@ -1671,7 +1690,7 @@ export component JadawelEditor inherits Window {
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 // A key that is held down answers nothing.
-                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
+                if (ev.text == Key.Return && (parameter-field.has-focus || secret.has-focus) && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
@@ -1688,7 +1707,7 @@ export component JadawelEditor inherits Window {
             if (EntryPick.open) { return reject; }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus) && root.open-list()) { return accept; }
-            if ev.text == Key.F12 { root.save-as(); return accept; }
+            if ev.text == Key.F12 { if ev.modifiers.shift { root.open-dialog("protect",""); } else { root.save-as(); } return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
                 && Keyboard.is(ev.text,"p","ح")) { root.print(); return accept; }
@@ -2739,7 +2758,8 @@ export component JadawelEditor inherits Window {
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
+                    text: root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
+                        : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
@@ -2750,7 +2770,15 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    secret := Field {
+                        visible: root.dialog == "protect"; x: 8px; width: 424px; height: 100%;
+                        input-type: InputType.password;
+                        horizontal-alignment: root.ui-rtl ? right : left;
+                        accessible-label: root.ui-rtl ? "كلمة المرور" : "Password";
+                        accessible-description: message-label.text;
+                    }
                     parameter-field := Field {
+                        visible: root.dialog != "protect";
                         accessible-label: root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
                         accessible-description: root.dialog == "links" ? message-label.text + "\n" + root.omissions : "";
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
@@ -2765,7 +2793,9 @@ export component JadawelEditor inherits Window {
                 }
                 message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
-                    text: root.message != "" ? root.message : root.dialog == "links"
+                    text: root.dialog == "protect"
+                        ? (root.ui-rtl ? "تُطبّق كلمة المرور على عمليات الحفظ التالية ويتوقف الاسترداد التلقائي." : "Applies to all subsequent saves. Automatic recovery will turn off.")
+                        : root.message != "" ? root.message : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")

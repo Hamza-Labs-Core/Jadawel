@@ -51,8 +51,10 @@ impl Opening {
             return Ok(None);
         };
         log_opening(path);
-        OpenedFile::read_with_csv(path, self.csv_comma)
-            .map(Some)
+        let rtl = self
+            .rtl
+            .unwrap_or_else(|| settings::look().is_some_and(|look| look.rtl));
+        OpenedFile::read_with_csv(path, self.csv_comma, Some(rtl))
             .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
 
@@ -182,8 +184,8 @@ fn window_after_update(
             }
             Ok(win)
         }
-        Err(error) => {
-            tracing::warn!(error, "a workbook did not come back after the update");
+        Err(_) => {
+            tracing::warn!("a workbook did not come back after the update");
             let win = Opening::default().window_on(None, updates)?;
             if let Some(view) = view {
                 view.restore_panes(&win);

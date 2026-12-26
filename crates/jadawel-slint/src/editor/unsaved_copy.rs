@@ -146,7 +146,15 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 }
 
 impl Editor {
+    pub(super) fn stop_recovery(&mut self) {
+        self.drop_copy();
+        self.copies.recovery = None;
+    }
+
     fn start_copies(&mut self, folder: Option<PathBuf>) {
+        if self.password.is_some() {
+            return;
+        }
         let copies = &mut self.copies;
         copies.stamp = self.document.input().map(recovery::stamp);
         if let Some(folder) = &folder {
