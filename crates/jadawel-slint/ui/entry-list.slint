@@ -159,6 +159,9 @@ export component EntryListCard inherits Rectangle {
                 if (ev.text == Key.Backtab) { return accept; }
                 if (ev.text == Key.DownArrow) { root.step(1); return accept; }
                 if (ev.text == Key.UpArrow) { root.step(-1); return accept; }
+                // Leave the caret keys to the search field while editing a query.
+                if (field.text == "" && ev.text == Key.Home) { root.step(0 - root.count); return accept; }
+                if (field.text == "" && ev.text == Key.End) { root.step(root.count); return accept; }
                 if (ev.text == Key.PageDown) { root.step(8); return accept; }
                 if (ev.text == Key.PageUp) { root.step(-8); return accept; }
                 reject

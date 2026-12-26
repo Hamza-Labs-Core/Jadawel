@@ -327,6 +327,13 @@ fn the_list_opens_with_the_keyboard_and_finds_an_item() {
         assert_eq!(items(&w), cities);
         assert_eq!(pick.get_chosen(), 1, "the item that the cell has");
         assert!(says(&w, cities[1]));
+        key(&w, Key::End);
+        assert_eq!(pick.get_chosen(), 5);
+        assert!(says(&w, cities[5]));
+        key(&w, Key::Home);
+        assert_eq!(pick.get_chosen(), 0);
+        assert!(says(&w, cities[0]));
+        key(&w, Key::DownArrow);
         key(&w, Key::DownArrow);
         key(&w, Key::Return);
         assert!(!pick.get_open() && w.get_grid_has_focus());

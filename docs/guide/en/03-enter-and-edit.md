@@ -312,6 +312,7 @@ A cell with a list has a button beside it when you select it. Click the button, 
 
 - Type to look for an item. Items that begin with your text come first.
 - Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose, and <kbd>Enter</kbd> or <kbd>Tab</kbd> to take the item. <kbd>Esc</kbd> closes the list, and the cell stays as it was.
+- With the search box empty, press <kbd>Home</kbd> for the first item or <kbd>End</kbd> for the last. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to move eight items at a time.
 - If you type a part of an item in the cell and then press <kbd>Alt+↓</kbd>, the list looks for it.
 
 ### When a value does not fit
@@ -337,7 +338,7 @@ When you paste or fill, Jadawel looks at all the new values first. If a rule ref
 | Allowed | What the cells take |
 | --- | --- |
 | **Any value** | Everything. Use it to show only a hint |
-| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Or type the cells that have them, such as `=$F$1:$F$9` |
+| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Quote a label that starts with an equals sign too, as in `"=A1", Other`. Picking it stores the text `=A1`. Or type the cells that have them, such as `=$F$1:$F$9` |
 | **Whole number** | Numbers without decimals |
 | **Number** | All numbers |
 | **Date** | Dates. Type the year first, such as `2026-12-31` |
