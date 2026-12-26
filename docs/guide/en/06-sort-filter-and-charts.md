@@ -220,3 +220,12 @@ Some pictures have a frame in their place, with their name:
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 
 An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown, and neither are pictures in a group. A formula that brings a picture from another cell shows `#VALUE!`.
+
+## Sparklines
+
+Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and tab to the sparkline range.
+
+- Enter `A1:C1` for one row or `A1:A6` for one column. Enter `A1:C6` to place six sparklines in D1 through D6. Choose Shared axis to compare rows on the same scale.
+- Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.
+- Choose Line, Column or Win/loss to apply. Win/loss shows the sign only. Right to left places the first value on the right, as on an RTL sheet.
+- To edit, reopen the dialog on a sparkline. Keeping the range applies the style to its group. Clear removes only the active sparkline. Undo and Redo work for both changes.

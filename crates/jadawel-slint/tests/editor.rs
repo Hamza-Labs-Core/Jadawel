@@ -43,6 +43,22 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn sparkline_controls_announce_edits_and_undo() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_spark_range("B1:D1".into());
+    w.set_spark_high(true);
+    act(&w, A::Sparkline, 0);
+    assert!(w.get_spark_note().contains("B1:D1"));
+    assert!(w.get_spark_high());
+    act(&w, A::Sparkline, 3);
+    assert!(w.get_spark_note().is_empty());
+    act(&w, A::Undo, 0);
+    assert!(w.get_spark_note().contains("B1:D1"));
+    act(&w, A::Redo, 0);
+    assert!(w.get_spark_note().is_empty());
+}
+
+#[test]
 fn protected_formula_stays_out_of_the_editor_and_keyboard_edits_are_refused() {
     let file = package::Package::new()
         .format(

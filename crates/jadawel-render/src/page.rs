@@ -307,6 +307,12 @@ impl Renderer {
                 Command::CellFill { rect, fill } => {
                     fills::draw(&mut Target::Page(page), *rect, full, fill, 1.)
                 }
+                Command::SparkSegment {
+                    from,
+                    to,
+                    width,
+                    color,
+                } => Target::Page(page).line(*from, *to, *width, *color, 1.),
                 Command::StrokeLine {
                     x1,
                     y1,

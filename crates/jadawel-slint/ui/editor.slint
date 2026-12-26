@@ -34,7 +34,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart,
+    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart, sparkline,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
@@ -424,9 +424,24 @@ export component JadawelEditor inherits Window {
     in property <bool> next-column;
     in property <int> filter-column;
     in property <string> filter-heading;
+    in-out property <string> spark-range;
+    in-out property <string> spark-weight;
+    in-out property <string> spark-color;
+    in-out property <string> spark-mark;
+    in-out property <bool> spark-high;
+    in-out property <bool> spark-low;
+    in-out property <bool> spark-first;
+    in-out property <bool> spark-last;
+    in-out property <bool> spark-negative;
+    in-out property <bool> spark-all;
+    in-out property <bool> spark-shared;
+    in-out property <bool> spark-rtl;
+    in property <string> spark-note;
+    callback prepare-sparkline();
     function show-chart() {
         if (root.update-asking) { return; }
         root.message = "";
+        root.prepare-sparkline();
         root.dialog = "chart";
         columns-chart.focus();
     }
@@ -1592,6 +1607,7 @@ export component JadawelEditor inherits Window {
             if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
+                if ev.modifiers.alt && ev.text == Key.F1 { spark-range-field.focus(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
                     if ev.modifiers.shift || ev.text == Key.Backtab {
                         if columns-chart.has-focus { cancel-chart.focus(); return accept; }
@@ -1599,7 +1615,7 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
-            if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart();return accept;}
+            if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart(); if ev.modifiers.shift { spark-range-field.focus(); } return accept;}
             // On a Mac, Option with this key is an ellipsis.
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
@@ -2181,7 +2197,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.spark-note + " " + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2586,7 +2602,7 @@ export component JadawelEditor inherits Window {
             visible: root.dialog == "chart"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => {accept} }
             Rectangle {
-                width: 480px; height: 260px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                width: 480px; height: 436px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
                 accessible-role: groupbox; accessible-label: root.ui-rtl ? "إدراج مخطط" : "Insert chart";
                 Label { x: 18px; y: 10px; width: 444px; height: 32px; font-weight: 600; text: root.ui-rtl ? "إدراج مخطط" : "Insert chart"; }
@@ -2612,8 +2628,94 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "مساحي" : "Area";
                     clicked => { root.apply-data(EditAction.insert-chart,3); }
                 }
-                Label { x: 18px; y: 152px; height: 58px; width: 444px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; }
-                cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 212px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
+                Label { x: 18px; y: 155px; width: 444px; height: 26px; font-weight: 600;
+                    text: root.ui-rtl ? "خط المؤشر في الخلية النشطة" : "Sparkline in the active cell"; }
+                Label { x: root.ui-rtl ? 300px : 18px; y: 181px; width: 162px; height: 26px; text: root.ui-rtl ? "النطاق مثل A1:C1" : "Range e.g. A1:C1"; }
+                Rectangle { x: root.ui-rtl ? 300px : 18px; y: 208px; width: 162px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-range-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-range;
+                        accessible-label: root.ui-rtl ? "النطاق مثل A1:C1" : "Range e.g. A1:C1";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 200px : 184px; y: 181px; width: 96px; height: 26px; text: root.ui-rtl ? "لون الخط" : "Series RGB"; }
+                Rectangle { x: root.ui-rtl ? 200px : 184px; y: 208px; width: 96px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-color-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-color;
+                        accessible-label: root.ui-rtl ? "لون الخط" : "Series RGB";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 100px : 284px; y: 181px; width: 96px; height: 26px; text: root.ui-rtl ? "لون العلامات" : "Marker RGB"; }
+                Rectangle { x: root.ui-rtl ? 100px : 284px; y: 208px; width: 96px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-mark-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-mark;
+                        accessible-label: root.ui-rtl ? "لون العلامات" : "Marker RGB";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 18px : 384px; y: 181px; width: 78px; height: 26px; text: root.ui-rtl ? "السُمك" : "Weight (pt)"; }
+                Rectangle { x: root.ui-rtl ? 18px : 384px; y: 208px; width: 78px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-weight-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-weight;
+                        accessible-label: root.ui-rtl ? "السُمك" : "Weight (pt)";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-high ? "✓ " : "") + (root.ui-rtl ? "الأعلى" : "High");
+                    clicked => { root.spark-high = !root.spark-high; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-low ? "✓ " : "") + (root.ui-rtl ? "الأدنى" : "Low");
+                    clicked => { root.spark-low = !root.spark-low; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-first ? "✓ " : "") + (root.ui-rtl ? "الأول" : "First");
+                    clicked => { root.spark-first = !root.spark-first; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-last ? "✓ " : "") + (root.ui-rtl ? "الأخير" : "Last");
+                    clicked => { root.spark-last = !root.spark-last; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-negative ? "✓ " : "") + (root.ui-rtl ? "السالب" : "Negative");
+                    clicked => { root.spark-negative = !root.spark-negative; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-all ? "✓ " : "") + (root.ui-rtl ? "الكل" : "All");
+                    clicked => { root.spark-all = !root.spark-all; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-shared ? "✓ " : "") + (root.ui-rtl ? "محور مشترك" : "Shared axis");
+                    clicked => { root.spark-shared = !root.spark-shared; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-rtl ? "✓ " : "") + (root.ui-rtl ? "يمين إلى يسار" : "Right to left");
+                    clicked => { root.spark-rtl = !root.spark-rtl; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "خطي" : "Line";
+                    clicked => { root.apply-data(EditAction.sparkline,0); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "أعمدة" : "Column";
+                    clicked => { root.apply-data(EditAction.sparkline,1); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "ربح وخسارة" : "Win/loss";
+                    clicked => { root.apply-data(EditAction.sparkline,2); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "مسح" : "Clear";
+                    clicked => { root.apply-data(EditAction.sparkline,3); }
+                }
+                Label { x: 18px; y: 354px; height: 36px; width: 444px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; }
+                cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 392px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
         filters := FilterDialog {
