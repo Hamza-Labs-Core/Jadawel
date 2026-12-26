@@ -141,6 +141,8 @@ Limits of printing:
 
 To always print the same cells, select them and run **Set print area** from the command field. **Clear print area** removes it. Jadawel follows the page setup, the print area and the page breaks of an `.xlsx` file, and keeps them in the copy you save.
 
+When you save an `.xlsx` file, Jadawel keeps the paper size, orientation, margins, scaling, centring, gridlines and headings, along with the rows and columns repeated on each page. It also keeps separate headers and footers for the first, odd and even pages. A manual page break moves with the row or column that starts the next page. Deleting that row or column removes the break.
+
 ## Close with unsaved changes
 
 When you close the window with changes that are not saved, Jadawel asks whether to save them first.

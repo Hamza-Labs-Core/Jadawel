@@ -1631,7 +1631,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.attributes(&view.outline)?;
                 w.push_str("/>")?;
             }
-            w.push_str(page)?;
+            w.push_str(&page)?;
             w.push_str("</sheetPr>")?;
         }
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;

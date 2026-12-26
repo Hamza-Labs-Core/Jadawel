@@ -329,8 +329,8 @@ const OUTLINE: Known = Known {
     children: &[],
 };
 const FIT_TO_PAGE: Known = Known {
-    attributes: &["fitToPage"],
-    lost: &[("autoPageBreaks", K::View, ON)],
+    attributes: &["fitToPage", "autoPageBreaks"],
+    lost: NO_ATTRIBUTES,
     children: &[],
 };
 const SHEET_VIEWS: Known = Known {
