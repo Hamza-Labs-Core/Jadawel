@@ -171,6 +171,7 @@ pub(super) fn take_away(
     node: Node<'_, '_>,
     cells: &[crate::model::MergedRange],
     edits: &mut Edits<'_>,
+    movement: Option<Track<'_>>,
 ) -> Result<(), ()> {
     if is_on(node.attribute("pivot")) {
         return Ok(());
@@ -187,6 +188,15 @@ pub(super) fn take_away(
             .collect();
     }
     if left == areas {
+        if let Some(track) = movement {
+            // Keep the original block if one formula cannot describe every cell.
+            let adjusted = element(track, node);
+            if !adjusted.lost && !adjusted.gone {
+                for (range, text) in adjusted.edits {
+                    edits.replace(range, text);
+                }
+            }
+        }
         return Ok(());
     }
     if left.is_empty() {

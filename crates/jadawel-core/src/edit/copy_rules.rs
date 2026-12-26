@@ -522,6 +522,141 @@ impl Plan {
     }
 }
 
+/// Sheet snapshots to install after the move, so it is not applied to them twice.
+#[derive(Default)]
+pub(super) struct CutRules {
+    sheets: Vec<(usize, String, bool)>,
+    formats: Vec<DxfStyle>,
+}
+
+impl CutRules {
+    pub fn put(self, wb: &mut Workbook) {
+        if self.sheets.is_empty() {
+            return;
+        }
+        tracing::debug!(sheets = self.sheets.len(), "applied cut formatting rules");
+        wb.dxf_styles.extend(self.formats);
+        wb.dxfs.resize(wb.dxf_styles.len(), CellStyle::default());
+        for (sheet, xml, lost) in self.sheets {
+            crate::keep::set_with_loss(wb, sheet, xml, crate::keep::Family::Formats, lost);
+        }
+    }
+}
+
+impl EditSession {
+    pub(super) fn cut_rules(
+        &mut self,
+        from: usize,
+        source: MergedRange,
+        to: usize,
+        target: MergedRange,
+        step: &crate::keep::Step,
+    ) -> CutRules {
+        let mut plan = CutRules::default();
+        if ![from, to]
+            .iter()
+            .any(|&i| crate::keep::sheet_with_rules(&self.wb, i).is_some())
+        {
+            return plan;
+        }
+        let mut copied = CopiedRules::of(&self.wb, from, source, |a, b| {
+            Some((a - source.start_row, b - source.start_row))
+        });
+        let lines = |first, last| (0..).zip(first..=last).collect();
+        let landing = Landing {
+            rows: lines(target.start_row, target.end_row),
+            cols: lines(target.start_col, target.end_col),
+            height: target.end_row - target.start_row + 1,
+            width: target.end_col - target.start_col + 1,
+        };
+        // Leave a block in place if any of its rules cannot be rewritten. Several
+        // rules can share one sqref, including linked extension records.
+        let unwritable: HashSet<_> = copied
+            .rules
+            .iter()
+            .filter(|rule| rule.ready(&self.wb, &landing).is_none())
+            .map(|rule| rule.info.id)
+            .collect();
+        let mut cleared = Vec::new();
+        for sheet in std::iter::once(from).chain((from != to).then_some(to)) {
+            let mut holes = Vec::new();
+            if sheet == from {
+                holes.push(source);
+            }
+            if sheet == to {
+                holes.push(target);
+            }
+            let xml = crate::keep::alone(&self.wb, sheet);
+            let texts = in_text(&xml, SOMEWHERE);
+            let mut protected = HashSet::new();
+            let mut touches = false;
+            for (_, info) in rules_of(&self.wb, sheet, &xml) {
+                if !info
+                    .areas
+                    .iter()
+                    .any(|a| holes.iter().any(|h| ranges_intersect(*a, *h)))
+                {
+                    continue;
+                }
+                touches = true;
+                if info.is_pivot
+                    || !can_write(&self.wb, &info.spec, first_cell(&info.areas))
+                    || (sheet == from && unwritable.contains(&info.id))
+                {
+                    if let Some(text) = texts.get(info.id) {
+                        protected.extend(text.blocks.iter().copied());
+                    }
+                }
+            }
+            if sheet == from {
+                copied.rules.retain(|r| {
+                    texts
+                        .get(r.info.id)
+                        .is_some_and(|t| !t.blocks.iter().any(|block| protected.contains(block)))
+                });
+            }
+            // Unrelated rules still follow references through the ordinary move step.
+            if !touches && (sheet != to || copied.rules.is_empty()) {
+                continue;
+            }
+            let lost = crate::keep::has_lost_rules(&self.wb, sheet, crate::keep::Family::Formats);
+            let next = crate::keep::clear_for_move(
+                &xml,
+                &holes,
+                &protected,
+                &self.wb.sheets[sheet].name,
+                step,
+            )
+            .ok();
+            plan.sheets.push((sheet, xml, lost));
+            cleared.push(next);
+        }
+        let Some(mut cleared) = cleared.into_iter().collect::<Option<Vec<_>>>() else {
+            tracing::debug!("kept formatting rules because a cut could not split their ranges");
+            return plan;
+        };
+        if !copied.rules.is_empty() {
+            // The destination is last, also when it is the source.
+            let Some(xml) = cleared.last_mut() else {
+                return plan;
+            };
+            let next = self.plan_on(to, &copied, &landing, xml.clone(), true);
+            if next.kept || next.left != 0 {
+                tracing::debug!("kept formatting rules because a cut could not write them");
+                return plan;
+            }
+            if let Some(new) = next.xml {
+                *xml = new;
+            }
+            plan.formats = next.formats;
+        }
+        for ((_, old, _), xml) in plan.sheets.iter_mut().zip(cleared) {
+            *old = xml;
+        }
+        plan
+    }
+}
+
 impl NewRules {
     fn none(left: usize, kept: bool) -> Self {
         Self {
@@ -533,6 +668,12 @@ impl NewRules {
     }
 
     pub fn put(self, wb: &mut Workbook, sheet: usize) {
+        tracing::debug!(
+            left = self.left,
+            kept = self.kept,
+            changed = self.xml.is_some(),
+            "applied copied formatting rules"
+        );
         let Some(xml) = self.xml else { return };
         wb.dxf_styles.extend(self.formats);
         // The two lists go together.
@@ -559,6 +700,17 @@ impl EditSession {
             return NewRules::none(0, false);
         }
         let old = crate::keep::alone(&self.wb, sheet);
+        self.plan_on(sheet, copied, landing, old, false)
+    }
+
+    fn plan_on(
+        &mut self,
+        sheet: usize,
+        copied: &CopiedRules,
+        landing: &Landing,
+        old: String,
+        cleared_for_cut: bool,
+    ) -> NewRules {
         let is_home = *self.wb.sheets[sheet].name == *copied.sheet;
         let cells = landing.all();
         let ready = copied.rules.iter();
@@ -602,11 +754,12 @@ impl EditSession {
             is_in(&landing.rows, area.start_row, area.end_row)
                 && is_in(&landing.cols, area.start_col, area.end_col)
         };
-        let cleared = if there.iter().flat_map(|(_, info)| &info.areas).any(is_there) {
-            cells.and_then(|cells| crate::keep::clear_rules(&old, &cells, &spared).ok())
-        } else {
-            Some(old.clone())
-        };
+        let cleared =
+            if !cleared_for_cut && there.iter().flat_map(|(_, info)| &info.areas).any(is_there) {
+                cells.and_then(|cells| crate::keep::clear_rules(&old, &cells, &spared).ok())
+            } else {
+                Some(old.clone())
+            };
         // The rules stay as they are if these cells cannot be taken out of them.
         let Some(cleared) = cleared else {
             return NewRules::none(copied.rules.len(), true);

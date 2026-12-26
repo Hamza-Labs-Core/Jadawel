@@ -317,6 +317,18 @@ pub(crate) fn set(wb: &mut Workbook, index: usize, xml: String) {
 /// The same for either family.
 pub(crate) fn set_of(wb: &mut Workbook, index: usize, xml: String, family: Family) {
     let lost = has_lost(wb, index, family);
+    set_with_loss(wb, index, xml, family, lost);
+}
+
+/// A cut computes both sheets before recording the move. Carry forward only losses
+/// from before that step, since the new rules already account for it.
+pub(crate) fn set_with_loss(
+    wb: &mut Workbook,
+    index: usize,
+    xml: String,
+    family: Family,
+    lost: bool,
+) {
     let own = own(wb, &wb.sheets[index].name, xml, lost);
     let sheet = &mut wb.sheets[index];
     match family {
@@ -494,15 +506,43 @@ pub(crate) fn clear_of(
     spared: &[(usize, Vec<MergedRange>)],
     family: Family,
 ) -> Result<String, ()> {
-    let doc = Document::parse(xml).map_err(|_| ())?;
-    let take_away = |block: Node<'_, '_>, edits: &mut Edits<'_>| {
+    clear_blocks(xml, family, |block, edits| {
         let start = block.range().start;
         let mut own = Cow::Borrowed(cells);
         for (_, spared) in spared.iter().filter(|(at, _)| *at == start) {
             own = Cow::Owned(all_without(&own, spared));
         }
-        adjust::take_away(block, &own, edits)
+        adjust::take_away(block, &own, edits, None)
+    })
+}
+
+/// The untouched blocks still need to follow references to the cells being cut.
+pub(crate) fn clear_for_move(
+    xml: &str,
+    cells: &[MergedRange],
+    protected: &std::collections::HashSet<usize>,
+    home: &str,
+    step: &steps::Step,
+) -> Result<String, ()> {
+    let track = Track {
+        before: &[],
+        steps: &[Arc::new(step.clone())],
+        home,
     };
+    clear_blocks(xml, Family::Formats, |block, edits| {
+        if protected.contains(&block.range().start) {
+            return Ok(());
+        }
+        adjust::take_away(block, cells, edits, Some(track))
+    })
+}
+
+fn clear_blocks<'a>(
+    xml: &'a str,
+    family: Family,
+    take_away: impl Fn(Node<'_, 'a>, &mut Edits<'a>) -> Result<(), ()>,
+) -> Result<String, ()> {
+    let doc = Document::parse(xml).map_err(|_| ())?;
     let mut edits = Edits::new(xml);
     let mut nodes = Vec::new();
     for node in rules_in(doc.root_element(), family) {
