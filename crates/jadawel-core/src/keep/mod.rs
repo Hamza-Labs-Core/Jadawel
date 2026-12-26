@@ -46,7 +46,7 @@ pub(crate) use results::{
 };
 pub(crate) use rules::{
     all_without, alone, alone_of, can_sort, clear as clear_rules, clear_for_move, clear_of,
-    for_copy as rules_for_copy, has_lost as has_lost_rules, set as set_rules, set_of,
+    for_copy as rules_for_copy, for_transfer, has_lost as has_lost_rules, set as set_rules, set_of,
     set_with_loss, sheet_with, sheet_with_rules, tidy as tidy_rules, written, Basis, Family,
     OwnRules,
 };
@@ -55,6 +55,23 @@ pub(crate) use xml::{child, declares, elements, is_on, raw, tag_len, tag_name, E
 
 pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// The same spelling can have different readings. Keep the original Arc alive
+/// so its address cannot be reused after an edit or undo.
+#[derive(Default, Debug)]
+pub(crate) struct Readings(BTreeMap<usize, (CellValue, String)>);
+
+impl Readings {
+    pub(crate) fn insert(&mut self, value: &CellValue, reading: String) {
+        if let Some(key) = address(value) {
+            self.0.insert(key, (value.clone(), reading));
+        }
+    }
+
+    pub(crate) fn get(&self, value: &CellValue) -> Option<&str> {
+        self.0.get(&address(value)?).map(|(_, text)| text.as_str())
+    }
+}
 
 /// The opened file. Undo steps share it.
 pub(crate) struct Source {

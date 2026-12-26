@@ -19,6 +19,49 @@ impl EditSession {
         }
     }
 
+    /// Serialize only the selected worksheet, never the source archive or its other sheets.
+    pub fn export_sheet(&self, index: usize) -> Result<Vec<u8>> {
+        self.ensure_editable()?;
+        let mut book = Workbook::new("Sheet", SourceFormat::Xlsx);
+        book.date_1904 = self.wb.date_1904;
+        let mut target = Self::from_workbook(book);
+        target.import_sheet(&self.wb, index)?;
+        crate::write::write_xlsx(target.workbook())
+    }
+
+    /// Import from another workbook, retaining its name when available.
+    pub fn import_sheet(&mut self, book: &Workbook, index: usize) -> Result<usize> {
+        let sheet = book
+            .sheets
+            .get(index)
+            .ok_or_else(|| JadawelError::MalformedContent("Invalid sheet".into()))?;
+        if !sheet.is_visible()
+            || sheet.has_comments
+            || sheet.truncated
+            || sheet.is_unread
+            || sheet.has_conditional_formats
+            || sheet.rules.is_some()
+            || book.date_1904 != self.wb.date_1904
+            || !book.external_references.is_empty()
+            || sheet.has_undrawn()
+        {
+            return Err(JadawelError::MalformedContent(
+                "This sheet cannot be transferred safely.".into(),
+            ));
+        }
+        let name = self
+            .wb
+            .sheet_index_by_name(&sheet.name)
+            .is_none()
+            .then_some(sheet.name.as_str());
+        let before = self.wb.styles.len();
+        self.as_one_step(|session| {
+            let at = session.copy_from(Some(book), index, name)?;
+            session.check_formats(before)?;
+            Ok(at)
+        })
+    }
+
     /// Move a sheet to the place `to`. The others keep their order.
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<()> {
         self.check_sheet(from)?;
@@ -52,7 +95,7 @@ impl EditSession {
         })
     }
 
-    /// What a copy of a sheet does not have, such as notes. The original can lack some of it
+    /// What a copy of a sheet does not have, such as threaded comments. The original can lack some of it
     /// too, after rows have moved. Saving names it again.
     pub fn missing_on_copy(&self, copy: usize) -> Vec<LossKind> {
         let losses = losses_on_save(&self.wb).into_iter();
@@ -86,6 +129,42 @@ impl EditSession {
             self.wb.sheets[sheet_idx].tab_color = color;
         }
         Ok(())
+    }
+}
+
+/// Sheet XML, style indices and drawing relationships belong to the source package.
+pub(super) fn detach(sheet: &mut Sheet, source: &Workbook, target: &mut Workbook) {
+    sheet.kept = None;
+    sheet.copied = None;
+    sheet.special = Default::default();
+    sheet.moved = false;
+    let mut styles = std::collections::HashMap::new();
+    let mut remap = |id: &mut usize| {
+        *id = *styles.entry(*id).or_insert_with(|| {
+            let mut style = source.style(*id).clone();
+            style.origin = Default::default();
+            if style.num_fmt_id >= 164 {
+                style.num_fmt_code = source.format_code_for(*id).map(Arc::from);
+                style.num_fmt_id = 0;
+            }
+            intern_style_in(target, style)
+        });
+    };
+    for cell in sheet.cells.values_mut() {
+        remap(&mut cell.style_id);
+    }
+    for id in sheet
+        .rows
+        .values_mut()
+        .filter_map(|row| row.default_style_id.as_mut())
+        .chain(
+            sheet
+                .columns
+                .values_mut()
+                .filter_map(|col| col.default_style_id.as_mut()),
+        )
+    {
+        remap(id);
     }
 }
 
@@ -237,6 +316,51 @@ mod tests {
         assert_eq!(number(&s, "Jan", 0, 0), 3.);
         assert!(s.undo() && s.undo());
         assert_eq!(names(&s).len(), 5, "one step");
+    }
+
+    #[test]
+    fn explicit_self_references_follow_the_duplicate_only() {
+        let mut s = book();
+        s.set_cell_input(1, 0, 0, "=Jan!B2+Feb!B2").unwrap();
+        let copy = s.duplicate_sheet(1).unwrap();
+        s.set_cell_input(copy, 1, 1, "10").unwrap();
+        assert_eq!(number(&s, "Jan (2)", 0, 0), 12.);
+        assert_eq!(number(&s, "Jan", 0, 0), 3.);
+    }
+
+    #[test]
+    fn transfer_is_one_sheet_and_one_undo_step() {
+        let mut source = book();
+        source.set_cell_input(1, 0, 0, "=Jan!B2+1").unwrap();
+        source
+            .set_range_style(
+                1,
+                0,
+                0,
+                0,
+                0,
+                &StylePatch {
+                    bold: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let bytes = source.export_sheet(1).unwrap();
+        let wire =
+            EditSession::open(&bytes, Some("sheet.xlsx"), &SecurityLimits::default()).unwrap();
+        assert_eq!(names(&wire), ["Jan"]);
+        let mut dest = book();
+        let i = dest.import_sheet(wire.workbook(), 0).unwrap();
+        assert_eq!(i, 5);
+        let cell = dest.wb.sheets[i].get_cell(0, 0).unwrap();
+        assert!(dest.wb.style(cell.style_id).font.bold);
+        assert_eq!(number(&dest, "Jan (2)", 0, 0), 2.);
+        assert!(dest.undo());
+        assert_eq!(dest.wb.sheets.len(), 5);
+        assert!(dest.redo());
+        assert_eq!(dest.wb.sheets.len(), 6);
+        source.hide_sheet(1).unwrap();
+        assert!(source.export_sheet(1).is_err());
     }
 
     #[test]

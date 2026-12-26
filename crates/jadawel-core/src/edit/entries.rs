@@ -137,6 +137,13 @@ impl EditSession {
     /// Put an item of a list in a cell, with the value that it has in the list.
     pub fn pick_entry(&mut self, sheet: usize, row: u32, col: u32, item: &ListItem) -> Result<()> {
         let Picked::Of(value, code) = &item.value else {
+            // An inline list contains labels, even when one starts with an input prefix.
+            // Keep ordinary numbers and dates on the usual typing path.
+            if item.text.starts_with(['=', '\'']) {
+                return self
+                    .set_cell_input(sheet, row, col, &format!("'{}", item.text))
+                    .map(drop);
+            }
             return self.set_cell_input(sheet, row, col, &item.text).map(drop);
         };
         let raw = match value {
@@ -293,6 +300,7 @@ impl EditSession {
     }
 
     fn keep_entries(&mut self, sheet: usize, xml: String) {
+        tracing::debug!("updated data validation rules");
         self.push_undo_checkpoint();
         crate::keep::set_of(&mut self.wb, sheet, xml, Family::Entries);
     }

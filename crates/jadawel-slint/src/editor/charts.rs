@@ -7,7 +7,7 @@ use crate::{ChartBox, ChartForm, ChartRow};
 use jadawel_core::chart_edit::*;
 use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
-use jadawel_core::layout::Rect;
+use jadawel_core::layout::{ChartPreview, Rect};
 use jadawel_core::model::ChartKind;
 use jadawel_core::rules::typed_number;
 use jadawel_core::Workbook;
@@ -135,8 +135,8 @@ impl Waiting {
             .map(|(chart, change)| session.change_chart(sheet, chart, &change));
         let mut is_all = true;
         for done in [placed, changed].into_iter().flatten() {
-            if let Err(error) = done {
-                tracing::info!(%error, "a chart in the copy is as it was before");
+            if done.is_err() {
+                tracing::info!("a chart in the copy is as it was before");
                 is_all = false;
             }
         }
@@ -229,7 +229,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         if let Some(w) = weak.upgrade() {
             let mut e = e.borrow_mut();
             e.charts.moving = None;
-            e.sync_chart_box(&w);
+            e.paint(&w);
         }
     });
     let e = editor.clone();
@@ -258,7 +258,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let mut e = e.borrow_mut();
         // An arrow only shows where the chart goes. It is there when the key is let go.
         if e.nudge_chart(&kind) {
-            e.sync_chart_box(&w);
+            e.paint(&w);
             return true;
         }
         let result = e.commit_here(&w);
@@ -283,7 +283,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let mut e = e.borrow_mut();
         let form = w.global::<ChartForm>();
         if let Some(field) = kind.strip_prefix("type-") {
-            // A letter in a field changes nothing else.
+            // Repaint the draft without resetting the field or recording an edit.
             form.set_message("".into());
             let is_other = |typed: &(String, i32, String)| typed.0 != field || typed.1 != index;
             if e.charts.typed.as_ref().is_some_and(is_other) {
@@ -297,6 +297,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
                 ("new-values", Some((_, values))) => *values = value.into(),
                 _ => charts.typed = Some((field.to_owned(), index, value.into())),
             }
+            e.paint(&w);
             return true;
         }
         if kind == "close" {
@@ -421,7 +422,7 @@ impl Editor {
         let dx = if rtl { -dx } else { dx };
         let by = (f64::from(dx / zoom), f64::from(dy / zoom));
         moving.now = moved(moving.was, moving.grip, by);
-        self.sync_chart_box(w);
+        self.paint(w);
     }
 
     /// Move or size the selected chart with a key. `false` for other commands.
@@ -566,6 +567,22 @@ impl Editor {
             place: moving.map(|m| (m.chart, m.now)),
             change,
         }
+    }
+
+    pub(super) fn chart_preview(&self) -> Option<ChartPreview> {
+        let waiting = self.waiting_in_charts();
+        if let Some((chart, place)) = waiting.place {
+            return Some(ChartPreview::Place(chart, place));
+        }
+        let (chart, change) = waiting.change.or_else(|| {
+            if !self.charts.has_new() || self.charts.typed.is_some() {
+                return None;
+            }
+            let (name, values) = self.charts.new.clone()?;
+            Some((self.charts.shown?, ChartChange::AddSeries { name, values }))
+        })?;
+        // Incomplete ranges and numbers display the last committed chart.
+        self.session.preview_chart(self.sheet, chart, &change).ok()
     }
 
     /// A number for what waits, or 0 if nothing does.
@@ -778,8 +795,8 @@ impl Editor {
                 }
             }
         }
-        if let Err(error) = self.clipboard.set_text(&text) {
-            tracing::warn!(%error, "could not copy the chart");
+        if self.clipboard.set_text(&text).is_err() {
+            tracing::warn!("could not copy the chart");
             // It is still copied for this window, but not over what is on the clipboard.
             return Err(invalid(match ar {
                 true => "تعذّر النسخ. الحافظة غير متاحة الآن.",
@@ -1035,15 +1052,23 @@ impl Editor {
         let title = chart.display_title(self.session.workbook(), sheet);
         let title = title.map_or_else(String::new, |t| format!(" \u{2068}{t}\u{2069}"));
         let (at, all) = (at + 1, sheet.charts.len());
-        chart_box.set_name(match ar {
-            true => slint::format!("{kind}{title}، {at} من {all}"),
-            false => slint::format!("{kind}{title}, {at} of {all}"),
-        });
+        let mut name = match ar {
+            true => format!("{kind}{title}، {at} من {all}"),
+            false => format!("{kind}{title}, {at} of {all}"),
+        };
         let note = self.charts.moving.filter(|m| m.has_moved).map(|moving| {
             let [x, y, width, height] = moving.now;
             let cell = format_cell_ref(self.layout.row_at_y(y), self.layout.col_at_x(x));
-            format!("\u{2066}{cell} · {width:.0} × {height:.0}\u{2069}")
+            let size = format!("\u{2066}{cell} · {width:.0} × {height:.0}\u{2069}");
+            name.push_str(if ar {
+                "، الموضع والحجم بالبكسل "
+            } else {
+                ", position and size in pixels "
+            });
+            name.push_str(&size);
+            size
         });
+        chart_box.set_name(name.into());
         chart_box.set_note(note.unwrap_or_default().into());
         chart_box.set_selected(true);
     }

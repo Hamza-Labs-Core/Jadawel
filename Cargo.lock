@@ -2822,6 +2822,7 @@ name = "jadawel-slint"
 version = "0.1.88"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "clipboard-win",
  "guide-build",
  "i-slint-backend-testing",

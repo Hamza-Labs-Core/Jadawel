@@ -34,6 +34,8 @@ The toolbar button stays highlighted while a filter is on. To end the filter, op
 
 Type in the field above the list. The search does not tell apart letters with and without Arabic marks, or the forms of alef: `احمد` also finds `أحمد`. Months are found by their names. What is found is ticked, and **Apply** shows only that.
 
+In the values list, use the up and down arrows to move and <kbd>Space</kbd> to tick or untick a value. In English, press the right arrow to open a year or month and the left arrow to close it. In Arabic, the arrows work in reverse. The screen reader announces whether the group is expanded or collapsed and whether all, some or none of its dates are selected. Press <kbd>Enter</kbd> to apply the selection.
+
 ### Bring a filter up to date
 
 After an edit, a hidden row appears if it now matches the filter. A visible row that no longer matches stays until you choose **Reapply** in the dialog, or run **Reapply filter** from the command field. Inserting or deleting rows or columns also looks at all rows again. With a heavy filter, such as one over very many rows or long texts, a hidden row may stay hidden until you choose **Reapply**.
@@ -188,7 +190,7 @@ Double-click a chart, or select it and press <kbd>Enter</kbd>. You can also run 
 | **Start from the right** | Puts the first category on the right, as in a new chart on a right-to-left sheet |
 | **Number format** | How the numbers of the axis look. The last choice writes Arabic digits |
 
-What you type is in the chart when you press <kbd>Enter</kbd> or leave the field. If Jadawel does not know whether the comma in a number like `1,500` separates thousands, it asks you to write the number without it.
+The chart previews valid entries as you type. An incomplete range or invalid number shows the last applied setting. Press <kbd>Enter</kbd> or leave the field to apply the edit. **Undo** reverses the whole edit in one step, and **Redo** restores it. While dragging a chart or a resize handle, press <kbd>Esc</kbd> before releasing the mouse to cancel. If Jadawel does not know whether the comma in a number like `1,500` separates thousands, it asks you to write the number without it.
 
 The name of a series is a text or a cell. For a cell, start with an equal sign: `=B1`.
 

@@ -140,6 +140,11 @@ fn describe(test: &EntryTest, ar: bool) -> String {
 /// What can be between items. An item that has one itself is in quotes.
 const MARKS: [char; 4] = [',', '،', ';', '؛'];
 
+fn editable_items(items: &[String]) -> String {
+    // A leading equals sign otherwise turns the whole list into a range reference.
+    items_text(items, ", ", &[',', '،', ';', '؛', '='])
+}
+
 /// The items of a list as somebody types them. A comma always parts them. Where there is
 /// none, a semicolon or an Arabic comma does.
 fn read_items(typed: &str) -> ListSource {
@@ -337,22 +342,28 @@ fn count_text(cells: &[&Misfit], is_cut: bool, ar: bool) -> String {
 impl Editor {
     /// Look at what is typed before it is stored. If it does not fit the rule of the cell, a
     /// question opens and nothing is stored yet.
-    pub(super) fn check_typed(&mut self, w: &Window, (row, col): (u32, u32)) -> Result<()> {
-        if self.entries.is_kept {
-            return Ok(());
-        }
+    pub(super) fn check_typed(
+        &mut self,
+        w: &Window,
+        sheet: usize,
+        (row, col): (u32, u32),
+    ) -> Result<()> {
         let draft = w.get_draft();
         // What cannot be stored at all is told when it is stored.
-        let found = self.session.check_entry(self.sheet, row, col, &draft);
+        let found = self.session.check_entry(sheet, row, col, &draft);
         let Ok(Some(severity)) = found.map(|found| found.and_then(|cell| cell.severity)) else {
             return Ok(());
         };
+        if self.entries.is_kept && !matches!(severity, Severity::Stop) {
+            return Ok(());
+        }
         let ar = w.get_ui_rtl();
-        let rules = self.session.entry_rules(self.sheet);
+        let rules = self.session.entry_rules(sheet);
         let rule = rules.as_ref().and_then(|rules| rules.at((row, col)));
         let Some(rule) = rule.map(|info| &info.rule) else {
             return Ok(());
         };
+        tracing::debug!(?severity, "showing data validation alert");
         let title = match (severity, ar) {
             _ if !rule.error.title.is_empty() => rule.error.title.clone(),
             (Severity::Stop, false) => "This value is not allowed here".into(),
@@ -443,6 +454,11 @@ impl Editor {
         let Some(list) = self.session.entry_list(self.sheet, row, col) else {
             return false;
         };
+        tracing::debug!(
+            items = list.items.len(),
+            unresolved = list.is_unknown,
+            "opened data validation list"
+        );
         self.entries.list = list;
         self.search_list(w, typed);
         if typed.trim().is_empty() {
@@ -516,6 +532,7 @@ impl Editor {
         let before = self.place();
         let (row, col) = self.active();
         self.session.pick_entry(self.sheet, row, col, &item)?;
+        tracing::debug!("picked data validation item");
         self.remember_place(before);
         self.lay_out();
         Ok(())
@@ -742,6 +759,11 @@ impl Editor {
         let whole = MergedRange::clamped(0, 0, MAX_EXCEL_ROWS - 1, MAX_EXCEL_COLS - 1);
         let start = Instant::now();
         let found = self.session.misfits(self.sheet, &[whole]);
+        tracing::debug!(
+            invalid = found.cells.len(),
+            truncated = found.is_cut,
+            "checked data validation rules"
+        );
         self.entries.is_slow = start.elapsed() > PATIENCE;
         self.entries.found = Some((now, found));
     }
@@ -1008,7 +1030,7 @@ fn show_form(pane: &EntryForm<'_>, form: &Form, ar: bool) {
             names[0] = pick("Items", "العناصر");
             values[0] = match (&form.items, source) {
                 (Some(typed), _) => typed.clone(),
-                (None, ListSource::Items(items)) => items_text(items, ", ", &MARKS),
+                (None, ListSource::Items(items)) => editable_items(items),
                 (None, ListSource::Cells(typed)) => typed.clone(),
             };
             help = pick(
@@ -1101,9 +1123,14 @@ mod tests {
         assert_eq!(items(r#"نعم، "a, b""#), ["نعم", "a, b"]);
         assert_eq!(items(r#""a, ""b""",c"#), [r#"a, "b""#, "c"]);
         assert_eq!(items(r#"5" pipe, 6"#), [r#"5" pipe"#, "6"]);
-        for all in [vec!["Yes", "No, thanks"], vec!["a;b"], vec![r#""x""#, "y"]] {
+        for all in [
+            vec!["=1+1", "نعم"],
+            vec!["Yes", "No, thanks"],
+            vec!["a;b"],
+            vec![r#""x""#, "y"],
+        ] {
             let all: Vec<String> = all.into_iter().map(Into::into).collect();
-            assert_eq!(items(&items_text(&all, ", ", &MARKS)), all);
+            assert_eq!(items(&editable_items(&all)), all);
         }
     }
 }

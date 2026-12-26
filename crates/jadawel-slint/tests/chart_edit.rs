@@ -177,6 +177,39 @@ fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
     (x + w / 2., y + h / 2.)
 }
 
+fn pixels(w: &JadawelEditor) -> Vec<u8> {
+    w.get_grid_image().to_rgba8().unwrap().as_bytes().to_vec()
+}
+
+#[test]
+fn typing_previews_without_dirtying_or_splitting_undo() {
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        w.invoke_run_command(CHANGE);
+        let form = w.global::<ChartForm>();
+        let run = |action: &str, value: &str| form.invoke_run(action.into(), 0, value.into());
+        assert!(run("type-title", TITLE[usize::from(rtl)]));
+        let original = pixels(&w);
+        assert!(run("type-title", "Q"));
+        assert!(pixels(&w) != original);
+        let title = if rtl {
+            "الربع الأول"
+        } else {
+            "First quarter"
+        };
+        assert!(run("type-title", title));
+        let preview = pixels(&w);
+        assert!(preview != original);
+        assert!(!w.get_dirty() && !w.get_can_undo());
+        assert!(run("apply", ""));
+        assert!(preview == pixels(&w));
+        act(&w, A::Undo);
+        assert!(!w.get_can_undo());
+        act(&w, A::Redo);
+        assert_eq!(stored(&w)[0].title.as_deref(), Some(title));
+    }
+}
+
 #[test]
 fn the_mouse_selects_moves_and_resizes_a_chart() {
     for rtl in [false, true] {
@@ -213,10 +246,14 @@ fn the_mouse_selects_moves_and_resizes_a_chart() {
         // Esc while the button is down leaves it where it was.
         let (x, y) = middle(third);
         pointer.down(x, y);
+        let before_drag = pixels(&w);
         pointer.to(x + 50., y + 50.);
+        assert!(pixels(&w) != before_drag);
+        assert!(chart.get_name().contains(chart.get_note().as_str()));
         assert!(!chart.get_note().is_empty());
         key(&w, Key::Escape);
         pointer.up(x + 50., y + 50.);
+        assert!(pixels(&w) == before_drag);
         assert_near(outline(&w), third);
 
         for _ in 0..3 {

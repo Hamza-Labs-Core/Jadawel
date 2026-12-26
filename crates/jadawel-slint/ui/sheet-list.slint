@@ -6,6 +6,8 @@ import { Tool } from "widgets.slint";
 export global SheetTools {
     /// The color of each visible sheet, transparent if it has none.
     in property <[color]> colors;
+    in property <[bool]> marked;
+    in property <string> group-status;
     /// The words for these colors: three for each name, plain, light and dark. -1 for none.
     in property <[int]> color-words;
     /// The color of the sheet that is open.
@@ -81,7 +83,9 @@ export component SheetList inherits Rectangle {
     for sheet[i] in root.sheets: Tool {
         x: 0px; y: i * root.step; width: root.width; height: 34px; size: 12px;
         private property <int> word: i < SheetTools.color-words.length ? SheetTools.color-words[i] : -1;
-        label: sheet; description: self.word < 0 ? sheet : sheet + (Tokens.rtl ? "، " : ", ") + SheetTools.words(self.word); list-item: true; active: i == root.active; available: root.enabled;
+        private property <bool> marked: i < SheetTools.marked.length && SheetTools.marked[i];
+        label: (self.marked ? "✓ " : "") + sheet;
+        description: sheet + (self.marked ? (Tokens.rtl ? "، محددة" : ", selected") : "") + (self.word < 0 ? "" : (Tokens.rtl ? "، " : ", ") + SheetTools.words(self.word)); list-item: true; active: i == root.active; available: root.enabled;
         opacity: SheetTools.dragging && i == SheetTools.held ? 0.5 : self.available ? 1 : 0.38;
         clicked => { root.open(i); }
         if i < SheetTools.colors.length && SheetTools.colors[i].alpha > 0: Rectangle {

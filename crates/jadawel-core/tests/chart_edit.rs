@@ -968,3 +968,61 @@ fn series_in_rows_follow_the_columns() {
     assert_eq!(shown(&again), [12., 15.]);
     saved(&again);
 }
+
+#[test]
+fn preview_matches_commit_and_leaves_the_source_and_history_untouched() {
+    use jadawel_core::layout::ChartPreview;
+    for rtl in [false, true] {
+        let mut session = open(&write_xlsx(goods(rtl).workbook()).unwrap());
+        let initial = info(&session);
+        let invalid = C::Range {
+            cells: "A1:A4".into(),
+            in_rows: false,
+        };
+        assert!(session.preview_chart(0, 0, &invalid).is_err());
+        assert!(!session.can_undo());
+        assert_eq!(info(&session), initial);
+        for edit in [
+            C::Range {
+                cells: "A1:B4".into(),
+                in_rows: false,
+            },
+            C::Kind(ChartKind::Line),
+            C::Title(Some("المبيعات & sales".into())),
+            C::Legend(LegendPlace::Left),
+            C::AxisTitle(true, Some("Total".into())),
+            C::Scale {
+                min: Some(0.),
+                max: Some(50.),
+                step: Some(10.),
+            },
+            C::Grid(false),
+            C::Format(Some("[$-2000401]#,##0".into())),
+            C::Labels(true),
+            C::Color(0, Color::rgb(20, 90, 150)),
+        ] {
+            let before = info(&session);
+            let ChartPreview::Content(0, draft, colors) =
+                session.preview_chart(0, 0, &edit).unwrap()
+            else {
+                panic!("missing chart draft")
+            };
+            assert_eq!(info(&session), before);
+            change(&mut session, &edit).unwrap();
+            let sheet = &session.workbook().sheets[0];
+            assert_eq!(*draft, sheet.charts[0]);
+            let after = info(&session);
+            if let C::Color(0, expected) = edit {
+                assert_eq!(colors.first(), Some(&Some(expected)));
+                assert_eq!(after.series[0].color, expected);
+            }
+            if before != after {
+                assert!(session.undo());
+                assert_eq!(info(&session), before);
+                assert!(session.redo());
+                assert_eq!(info(&session), after);
+            }
+        }
+        saved(&session);
+    }
+}

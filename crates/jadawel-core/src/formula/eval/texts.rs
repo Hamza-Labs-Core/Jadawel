@@ -6,12 +6,17 @@ use super::lookup::Attempt;
 use super::patterns::Pattern;
 use super::*;
 
+mod local;
+
 const FUNCTIONS: &[&str] = &[
     "ARRAYTOTEXT",
     "ASC",
+    "BAHTTEXT",
     "CHAR",
     "CLEAN",
     "CODE",
+    "DBCS",
+    "DOLLAR",
     "EXACT",
     "FIND",
     "FINDB",
@@ -24,6 +29,7 @@ const FUNCTIONS: &[&str] = &[
     "MID",
     "MIDB",
     "NUMBERVALUE",
+    "PHONETIC",
     "PROPER",
     "REGEXEXTRACT",
     "REGEXREPLACE",
@@ -76,6 +82,20 @@ fn without_bytes(name: &str) -> Option<&'static str> {
         "SEARCHB" => "SEARCH",
         _ => return None,
     })
+}
+
+/// Arabic (including marks and presentation forms) and Latin text in
+/// single-byte workbooks. Keep the cached result for ambiguous DBCS text.
+fn single_byte(c: char) -> bool {
+    matches!(c,
+        '\0'..='\u{024f}'
+        | '\u{0600}'..='\u{06ff}'
+        | '\u{0750}'..='\u{077f}'
+        | '\u{0870}'..='\u{08ff}'
+        | '\u{200c}'..='\u{200f}'
+        | '\u{fb50}'..='\u{fdff}'
+        | '\u{fe70}'..='\u{feff}'
+    )
 }
 
 /// Whether a workbook decides if this is one letter or two, as with an emoji.
@@ -262,6 +282,7 @@ impl EvalCtx<'_, '_> {
         name: &str,
         args: &[Expr],
     ) -> CellValue {
+        tracing::trace!(function = name, arguments = args.len(), "text calculation");
         self.text_result(wb, at, name, args)
             .unwrap_or_else(CellValue::Error)
     }
@@ -322,7 +343,7 @@ impl EvalCtx<'_, '_> {
         let name = match without_bytes(name) {
             Some(plain) => {
                 for arg in args {
-                    if !self.text_arg(wb, at, arg)?.is_ascii() {
+                    if !self.text_arg(wb, at, arg)?.chars().all(single_byte) {
                         return self.not_described();
                     }
                 }
@@ -406,13 +427,42 @@ impl EvalCtx<'_, '_> {
                 }
                 _ => bounded_text(String::new()),
             }),
-            ("ASC", [text]) => {
+            ("ASC" | "DBCS", [text]) => {
                 let text = self.text_arg(wb, at, text)?;
-                let is_wide = |c: char| {
-                    ('\u{3000}'..='\u{30FF}').contains(&c) || ('\u{FF00}'..='\u{FFEF}').contains(&c)
-                };
-                if text.contains(is_wide) {
-                    return self.not_described();
+                Ok(bounded_text(local::width(&text, name == "DBCS")))
+            }
+            ("BAHTTEXT", [number]) => {
+                let number = self.single_number(wb, at, number)?;
+                Ok(bounded_text(local::baht(number)))
+            }
+            ("PHONETIC", [reference]) => {
+                let grid = self.grid(wb, at, reference);
+                if self.limit_hit {
+                    return Err(CellError::Limit);
+                }
+                if grid.place.is_none() {
+                    return Err(CellError::Value);
+                }
+                let mut text = String::new();
+                for value in &grid.cells {
+                    if let CellValue::Error(error) = value {
+                        return Err(*error);
+                    }
+                    if !matches!(value, CellValue::Text(_) | CellValue::RichText(_)) {
+                        continue;
+                    }
+                    let reading = wb.readings.get(value);
+                    let part = reading.map_or_else(|| value.to_plain_string(), str::to_owned);
+                    if let Some(error) = self.charge_work(part.len() as u64 + 1) {
+                        return Err(error);
+                    }
+                    if !text.is_empty() && !part.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&part);
+                    if text.len() > 4 * MAX_CELL_TEXT_CHARS {
+                        return Err(CellError::Value);
+                    }
                 }
                 Ok(bounded_text(text))
             }
@@ -587,10 +637,10 @@ impl EvalCtx<'_, '_> {
                     None => self.not_described(),
                 }
             }
-            ("FIXED", [number] | [number, _] | [number, _, _]) => {
+            ("FIXED" | "DOLLAR", [number] | [number, _]) | ("FIXED", [number, _, _]) => {
                 let number = self.single_number(wb, at, number)?;
                 let places = match args.get(1) {
-                    Some(places) => self.single_number(wb, at, places)?,
+                    Some(places) => self.single_number(wb, at, places)?.trunc(),
                     None => 2.,
                 };
                 let is_plain = match args.get(2) {
@@ -600,12 +650,11 @@ impl EvalCtx<'_, '_> {
                 if places > 127. {
                     return Err(CellError::Value);
                 }
-                if places.fract() != 0. || !(-20. ..=20.).contains(&places) || number.abs() >= 1e15
-                {
+                if !(-20. ..=20.).contains(&places) || number.abs() >= 1e15 {
                     return self.not_described();
                 }
                 let rounded = decimal::round(number, places as i32, Rounding::Nearest);
-                if rounded == 0. && number < 0. {
+                if name == "FIXED" && rounded == 0. && number < 0. {
                     // Whether the minus stays is not described.
                     return self.not_described();
                 }
@@ -615,7 +664,10 @@ impl EvalCtx<'_, '_> {
                     format.push_str(&"0".repeat(places as usize));
                 }
                 // The signs are those of the computer, not of the file.
-                let [decimal, thousands] = own_signs(wb);
+                let [decimal, thousands] = match own_signs(wb) {
+                    [None, None] if name == "DOLLAR" => [Some('.'), Some(',')],
+                    signs => signs,
+                };
                 let has_group = !is_plain && rounded.abs() >= 1_000.;
                 if (places >= 1. && decimal.is_none()) || (has_group && thousands.is_none()) {
                     return self.not_described();
@@ -625,8 +677,21 @@ impl EvalCtx<'_, '_> {
                     decimal: decimal.unwrap_or(usual.decimal),
                     thousands: thousands.unwrap_or(usual.thousands),
                 };
-                let rounded = CellValue::Number(rounded);
+                let negative = rounded < 0.;
+                let rounded = CellValue::Number(if name == "DOLLAR" {
+                    rounded.abs()
+                } else {
+                    rounded
+                });
                 let shown = numfmt::format_value_with(&rounded, Some(&format), wb.date_1904, signs);
+                if name == "DOLLAR" {
+                    let amount = format!("${}", shown.text);
+                    return Ok(bounded_text(if negative {
+                        format!("({amount})")
+                    } else {
+                        amount
+                    }));
+                }
                 Ok(bounded_text(shown.text))
             }
             ("TEXT", [value, format]) => {

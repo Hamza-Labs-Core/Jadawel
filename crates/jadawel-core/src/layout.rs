@@ -229,6 +229,12 @@ impl Viewport {
 /// Around the cells that are picked for a formula. It is seen on white and on dark pages.
 const POINTED: Color = Color::rgb(38, 134, 235);
 
+/// A transient override for one chart, indexed in sheet drawing order.
+pub enum ChartPreview {
+    Place(usize, [f64; 4]),
+    Content(usize, Box<ChartModel>, Vec<Option<Color>>),
+}
+
 /// Renderer-agnostic drawing command emitted by [`GridLayout::build_display_list`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
@@ -778,7 +784,7 @@ impl GridLayout {
     }
 
     /// Builds a virtualized layout index for `sheet` in `O(custom_rows + custom_cols)` time.
-    #[tracing::instrument(skip(sheet), fields(sheet = %sheet.name, custom_rows = sheet.rows.len(), custom_cols = sheet.columns.len()))]
+    #[tracing::instrument(skip(sheet), fields(custom_rows = sheet.rows.len(), custom_cols = sheet.columns.len()))]
     pub fn for_sheet(sheet: &Sheet) -> Self {
         Self::with_extent(sheet, sheet.extent_rows(), sheet.extent_cols())
     }
@@ -1127,13 +1133,25 @@ impl GridLayout {
     }
 
     /// Builds the virtualized [`DisplayList`] for only the visible cells in `vp`.
-    #[tracing::instrument(skip(self, wb, sheet, vp, measurer), fields(sheet = %sheet.name, w = vp.width, h = vp.height, zoom = vp.zoom))]
     pub fn build_display_list(
         &self,
         wb: &Workbook,
         sheet: &Sheet,
         vp: &Viewport,
         measurer: &dyn TextMeasurer,
+    ) -> DisplayList {
+        self.build_display_list_with_preview(wb, sheet, vp, measurer, None)
+    }
+
+    /// Render a draft in place of the saved chart, including clipping and RTL placement.
+    #[tracing::instrument(skip_all, fields(w = vp.width, h = vp.height, zoom = vp.zoom))]
+    pub fn build_display_list_with_preview(
+        &self,
+        wb: &Workbook,
+        sheet: &Sheet,
+        vp: &Viewport,
+        measurer: &dyn TextMeasurer,
+        preview: Option<&ChartPreview>,
     ) -> DisplayList {
         let zoom = vp.zoom.clamp(0.25, 4.0);
         let z = zoom as f64;
@@ -1332,7 +1350,16 @@ impl GridLayout {
                 (vp.height - hdr_h).max(0.0),
             );
             cmds.push(DisplayCommand::PushClip(full_grid_clip));
-            self.emit_drawings(wb, sheet, vp, scroll_x, scroll_y, full_grid_clip, &mut cmds);
+            self.emit_drawings(
+                wb,
+                sheet,
+                vp,
+                scroll_x,
+                scroll_y,
+                full_grid_clip,
+                &mut cmds,
+                preview,
+            );
             cmds.push(DisplayCommand::PopClip);
         }
 
@@ -2386,6 +2413,7 @@ impl GridLayout {
         scroll_y: f64,
         clip: Rect,
         cmds: &mut Vec<DisplayCommand>,
+        preview: Option<&ChartPreview>,
     ) {
         let anchor_to_rect = |a: &crate::model::DrawingAnchor| -> Rect {
             self.scrolled(self.place_of(a), (scroll_x, scroll_y), vp)
@@ -2426,12 +2454,26 @@ impl GridLayout {
             }
         }
         for (ordinal, ch) in sheet.charts.iter().enumerate() {
-            let rect = anchor_to_rect(&ch.anchor);
+            let rect = match preview {
+                Some(ChartPreview::Place(at, place)) if *at == ordinal => {
+                    self.scrolled(*place, (scroll_x, scroll_y), vp)
+                }
+                _ => anchor_to_rect(&ch.anchor),
+            };
             if rect.w >= 0.1 && rect.h >= 0.1 && rect.intersects(clip) {
+                let (ch, colors) = match preview {
+                    Some(ChartPreview::Content(at, draft, colors)) if *at == ordinal => {
+                        (draft.as_ref(), colors.clone())
+                    }
+                    _ => (
+                        ch,
+                        sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
+                    ),
+                };
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
                     chart: ch.resolved(wb, sheet),
-                    colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
+                    colors,
                     date_1904: wb.date_1904,
                     signs: wb.region.signs(),
                     number_format: ch.number_format(wb, sheet).map(str::to_owned),

@@ -458,7 +458,12 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     };
 
     // The sheets, with the links that the model has for them.
-    let mut names: HashSet<String> = plan.source.part_names().iter().cloned().collect();
+    let mut names: HashSet<String> = plan
+        .source
+        .part_names()
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     let mut book_ids: HashSet<String> = old_book
         .iter()
         .map(|link| link.id.to_ascii_lowercase())
@@ -466,6 +471,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let mut sheets = Vec::new();
     let mut own_parts = HashSet::new();
     let mut renamed_drawings = Vec::new();
+    let mut notes = Vec::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
         let own = &plan.sheets[index];
         let new_path = format!("xl/worksheets/sheet{}.xml", index + 1);
@@ -493,6 +499,22 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
             .is_some_and(|old| directory(old) != directory(&path));
         let mut links: Vec<Link> = own.links.clone();
         for link in &mut links {
+            if let Some(xml) = own.notes.get(&link.id) {
+                let (stem, ext, mime) = if link.is("comments") {
+                    ("xl/comments", "xml", format!("{SHEET_TYPE}.comments+xml"))
+                } else {
+                    (
+                        "xl/drawings/vmlDrawing",
+                        "vml",
+                        "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
+                    )
+                };
+                let path = (1..)
+                    .map(|n| format!("{stem}{n}.{ext}"))
+                    .find(|p| names.insert(p.to_ascii_lowercase()))?;
+                link.part = Some(path.clone());
+                notes.push((path, xml.clone(), mime));
+            }
             if let Some(part) = link.part.as_ref().filter(|_| moved || own.copy) {
                 link.target = format!("/{part}");
             }
@@ -702,6 +724,10 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     } else if package.plan.archive.has(&metadata_path) {
         // The rebuilt file may have one too, which knows less.
         package.copy(&metadata_path);
+    }
+    for (path, xml, mime) in notes {
+        package.add(&path, Body::New(xml.into_bytes()));
+        package.types.insert(path.to_ascii_lowercase(), mime);
     }
     for sheet in &mut sheets {
         let body = std::mem::replace(&mut sheet.body, Body::Source);

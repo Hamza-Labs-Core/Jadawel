@@ -170,6 +170,7 @@ impl EditSession {
         let mut clip = Clip::copy_rows(&self.wb, &self.wb.sheets[index], &rows, cols);
         clip.keep_values();
         self.paste(index, target, &clip, PasteMode::All)?;
+        tracing::debug!(target: "jadawel_core::filter", unique, copied = rows.len() - 1, "copy matching rows");
         Ok(rows.len() - 1)
     }
 

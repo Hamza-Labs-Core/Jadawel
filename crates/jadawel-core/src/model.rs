@@ -1373,6 +1373,7 @@ pub struct Workbook {
     pub omitted_names: bool,
     /// What the file had outside its sheets that saving leaves out.
     pub(crate) unkept: crate::losses::Unkept,
+    pub(crate) readings: Arc<crate::keep::Readings>,
     /// The opened file, which a save starts from.
     pub(crate) source: Option<Arc<crate::keep::Source>>,
     /// Functions of its macros that must not be taken for those of Excel.
@@ -1467,6 +1468,7 @@ impl Workbook {
             truncation_warnings: Vec::new(),
             omitted_names: false,
             unkept: Default::default(),
+            readings: Arc::default(),
             source: None,
             own_functions: Default::default(),
             steps: Vec::new(),

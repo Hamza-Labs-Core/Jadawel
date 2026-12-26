@@ -301,6 +301,7 @@ pub(crate) fn bind_editor_inner(
         told: None,
         used: None,
         held: None,
+        group: Vec::new(),
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
         entries: entry_rules::State::default(),
@@ -1288,6 +1289,7 @@ struct Editor {
     /// The header, or its edge, that the pointer holds.
     held: Option<size::Held>,
     /// The selections that undo (first) and redo (second) go back to, by revision.
+    group: Vec<usize>,
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
@@ -1698,18 +1700,28 @@ impl Editor {
             self.finish_formula(w)?;
             let draft = w.get_draft();
             let (row, col) = self.active();
-            self.check_typed(w, (row, col))?;
+            let targets = if self.group.contains(&self.sheet) {
+                self.group.clone()
+            } else {
+                vec![self.sheet]
+            };
+            for &sheet in &targets {
+                self.check_typed(w, sheet, (row, col))?;
+            }
             self.stop_adding();
             let before = self.place();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
-            if self.adds_up {
-                self.session
-                    .set_total_input(self.sheet, row, col, draft.as_str())?;
-            } else {
-                self.session
-                    .set_cell_input(self.sheet, row, col, draft.as_str())?;
-            }
+            let total = self.adds_up;
+            self.session.for_each(&targets, |session, sheet| {
+                if total {
+                    session.set_total_input(sheet, row, col, draft.as_str())?;
+                } else {
+                    session.set_cell_input(sheet, row, col, draft.as_str())?;
+                }
+                Ok(())
+            })?;
+            tracing::debug!(sheets = targets.len(), "committed cell input");
             self.adds_up = false;
             self.remember_place(before);
             if size(self.current()) != before_size {
@@ -2133,6 +2145,9 @@ impl Editor {
                     session.set_range_style(sheet, r, c, r2, c2, &patch)
                 })?;
             }
+        }
+        if matches!(action, DeleteSheet | AddSheet | ShowSheet | Undo | Redo) {
+            self.group.clear();
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
         if !self.current().is_visible() {
@@ -3231,6 +3246,7 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         let old = &self.session.recalc_report().old_results;
         self.layout.set_old_results(self.sheet, old);
+        let preview = self.chart_preview();
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));
@@ -3293,7 +3309,13 @@ impl Editor {
             x
         });
         w.set_cell_y(y);
-        let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
+        let dl = l.build_display_list_with_preview(
+            book,
+            sheet,
+            v,
+            self.renderer.shaper(),
+            preview.as_ref(),
+        );
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);

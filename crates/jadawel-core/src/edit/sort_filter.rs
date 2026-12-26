@@ -52,6 +52,19 @@ impl EditSession {
         column: u32,
         rule: FilterRule,
     ) -> Result<()> {
+        // Only log fixed categories. Rules can contain cell values and raw file XML.
+        let kind = match &rule {
+            FilterRule::Values(_) => "values",
+            FilterRule::Dates { .. } => "date_groups",
+            FilterRule::Conditions { .. } => "conditions",
+            FilterRule::Top(_) => "top",
+            FilterRule::Moving(rule) if rule.kind.is_average() => "average",
+            FilterRule::Moving(_) => "period",
+            FilterRule::Color(rule) if rule.font => "font",
+            FilterRule::Color(_) => "fill",
+            FilterRule::Preserved(_) => "preserved",
+        };
+        tracing::debug!(target: "jadawel_core::filter", kind, "apply filter");
         let mut rule = rule.settled();
         self.ensure_editable()?;
         self.check_coords(index, range.end_row, range.end_col)?;
@@ -152,6 +165,7 @@ impl EditSession {
 
     /// Look at all rows again, with the numbers, the colors and the day of now.
     pub fn reapply_filter(&mut self, index: usize) -> Result<()> {
+        tracing::debug!(target: "jadawel_core::filter", "reapply filter");
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
         let sheet = &self.wb.sheets[index];
@@ -171,6 +185,13 @@ impl EditSession {
             let before = rule.clone();
             let column = filter.range.start_col + offset;
             rule.find_limits(&self.wb, sheet, filter.range, column, today);
+            // Keep the previous thresholds and hidden rows together if a
+            // column no longer has any numbers to rank or average.
+            let numeric = matches!(rule, FilterRule::Top(_))
+                || matches!(rule, FilterRule::Moving(period) if period.kind.is_average());
+            if numeric && !rule.has_limits() {
+                return Err(invalid(FILTER_NUMBERS_MESSAGE));
+            }
             if *rule != before {
                 change_parts(&mut parts, offset, rule)?;
             }
@@ -179,6 +200,7 @@ impl EditSession {
     }
 
     pub fn clear_filter(&mut self, index: usize) -> Result<()> {
+        tracing::debug!(target: "jadawel_core::filter", "clear filter");
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
         if self.wb.sheets[index].auto_filter.is_some() {

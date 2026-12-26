@@ -219,7 +219,12 @@ Three functions look for a pattern, a regular expression:
 
 Excel has more kinds of patterns than Jadawel, such as `(?=a)`. Two groups at once with `REGEXEXTRACT` do not work either. Other results depend on the computer, such as `CODE("é")`, or on a setting of the workbook, such as how many letters an emoji has. In all of these cases the cell shows `#UNKNOWN!`, or keeps the result that Excel saved. Vowel marks in Arabic count as letters. In a text that has them, or signs such as `²`, Jadawel does not guess what `\w` and `\b` mean. Use a list such as `[a-z]` there.
 
-Not there: `DOLLAR`, `BAHTTEXT`, `PHONETIC` and `DBCS`. `TRANSLATE` and `DETECTLANGUAGE` need the internet, so Jadawel leaves them out.
+- `=DOLLAR(1234.567,2)` gives `$1,234.57` with US separators. The dollar sign stays the same when your region changes. Negative amounts use parentheses. For Thai words in baht and satang, use `=BAHTTEXT(42)`.
+- `=DBCS("ABC")` gives `ＡＢＣ`. Use `ASC` to go back. Both work with Japanese kana and leave Arabic letters alone.
+- `=PHONETIC(A2)` reads the pronunciation guide stored in an Excel cell. Without a guide it returns the original text. It does not guess a pronunciation.
+- `=LEFTB("مُدُن",2)` gives `مُ`. For Arabic, `LENB`, `LEFTB`, `RIGHTB`, `MIDB`, `FINDB`, `SEARCHB` and `REPLACEB` count each letter and vowel mark separately. Double-byte counts that depend on the computer's language may give `#UNKNOWN!`.
+
+`TRANSLATE` and `DETECTLANGUAGE` need the internet, so Jadawel leaves them out.
 
 ## Dates, times and working days
 
@@ -312,6 +317,7 @@ A cell with a list has a button beside it when you select it. Click the button, 
 
 - Type to look for an item. Items that begin with your text come first.
 - Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose, and <kbd>Enter</kbd> or <kbd>Tab</kbd> to take the item. <kbd>Esc</kbd> closes the list, and the cell stays as it was.
+- With the search box empty, press <kbd>Home</kbd> for the first item or <kbd>End</kbd> for the last. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to move eight items at a time.
 - If you type a part of an item in the cell and then press <kbd>Alt+↓</kbd>, the list looks for it.
 
 ### When a value does not fit
@@ -337,7 +343,7 @@ When you paste or fill, Jadawel looks at all the new values first. If a rule ref
 | Allowed | What the cells take |
 | --- | --- |
 | **Any value** | Everything. Use it to show only a hint |
-| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Or type the cells that have them, such as `=$F$1:$F$9` |
+| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Quote a label that starts with an equals sign too, as in `"=A1", Other`. Picking it stores the text `=A1`. Or type the cells that have them, such as `=$F$1:$F$9` |
 | **Whole number** | Numbers without decimals |
 | **Number** | All numbers |
 | **Date** | Dates. Type the year first, such as `2026-12-31` |

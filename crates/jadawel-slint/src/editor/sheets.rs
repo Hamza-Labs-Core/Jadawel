@@ -3,10 +3,17 @@
 use super::format::{parse_colour, shown, COLOUR_MESSAGE};
 use super::*;
 use crate::SheetTools;
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+const SHEET_PREFIX: &str = "Jadawel-sheet-v1:";
+const TRANSFER_ERROR: &str = "This sheet cannot be transferred safely.";
+const CLIPBOARD_ERROR: &str = "Copy a sheet in Jadawel first, then try again.";
 use jadawel_core::edit::HIDE_LAST_SHEET_MESSAGE;
 
 pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     Some(match message {
+        TRANSFER_ERROR => "لا يمكن نقل هذه الورقة بأمان.",
+        CLIPBOARD_ERROR => "انسخ ورقة في جداول أولًا ثم أعد المحاولة.",
         HIDE_LAST_SHEET_MESSAGE => {
             "اترك ورقة واحدة ظاهرة على الأقل. أظهر ورقة أخرى قبل إخفاء هذه الورقة."
         }
@@ -95,6 +102,60 @@ impl Editor {
         let shown = self.shown_sheets();
         let at = shown.iter().position(|&place| place == sheet);
         match kind {
+            "copy-sheet" => {
+                let bytes = self.session.export_sheet(sheet)?;
+                if bytes.len() > COPY_BYTES * 3 / 4 - SHEET_PREFIX.len() {
+                    return Err(invalid(TRANSFER_ERROR));
+                }
+                let payload = format!("{SHEET_PREFIX}{}", STANDARD.encode(bytes));
+                self.clipboard.set_text(&payload).map_err(|_| {
+                    invalid("Could not copy. The clipboard is not available right now.")
+                })?;
+                self.notice = Some(
+                    if w.get_ui_rtl() {
+                        "نُسخت الورقة. اختر لصق ورقة في المصنف الآخر."
+                    } else {
+                        "Sheet copied. Choose Paste sheet in the other workbook."
+                    }
+                    .to_owned(),
+                );
+            }
+            "paste-sheet" => {
+                let bad = || invalid(CLIPBOARD_ERROR);
+                let text = self
+                    .clipboard
+                    .read()
+                    .ok()
+                    .and_then(|data| data.text)
+                    .filter(|text| text.len() <= COPY_BYTES)
+                    .ok_or_else(bad)?;
+                let bytes = STANDARD
+                    .decode(text.strip_prefix(SHEET_PREFIX).ok_or_else(bad)?)
+                    .map_err(|_| bad())?;
+                if !bytes.starts_with(b"PK") {
+                    return Err(bad());
+                }
+                let other = EditSession::open(
+                    &bytes,
+                    Some("sheet.xlsx"),
+                    &jadawel_core::SecurityLimits::default(),
+                )
+                .map_err(|_| bad())?;
+                other.ensure_editable()?;
+                if other.workbook().sheets.len() != 1 {
+                    return Err(bad());
+                }
+                let copy = self.session.import_sheet(other.workbook(), 0)?;
+                self.open_sheet(copy);
+            }
+            "group" => {
+                if self.group.contains(&sheet) {
+                    self.group.retain(|&i| i != sheet);
+                } else {
+                    self.group.push(sheet);
+                }
+            }
+            "ungroup" => self.group.clear(),
             "duplicate" => {
                 let copy = self.session.duplicate_sheet(sheet)?;
                 let missing = self.session.missing_on_copy(copy);
@@ -132,6 +193,10 @@ impl Editor {
             }
             _ => return Err(invalid("Invalid sheet")),
         }
+        if matches!(kind, "duplicate" | "up" | "down" | "hide" | "paste-sheet") {
+            self.group.clear();
+        }
+        tracing::debug!(sheet, grouped = self.group.len(), "completed sheet command");
         self.remember_place(before);
         Ok(())
     }
@@ -148,6 +213,8 @@ impl Editor {
         };
         let (from, to) = (place(from)?, place(to)?);
         self.session.move_sheet(from, to)?;
+        self.group.clear();
+        tracing::debug!(from, to, "moved sheet");
         self.sheet = match self.sheet {
             open if open == from => to,
             open if from < open && open <= to => open - 1,
@@ -181,6 +248,23 @@ impl Editor {
             .map(|sheet| sheet.tab_color.map_or(-1, words))
             .collect();
         let tools = w.global::<SheetTools>();
+        let marks: Vec<bool> = self
+            .shown_sheets()
+            .into_iter()
+            .map(|i| self.group.contains(&i))
+            .collect();
+        if !tools.get_marked().iter().eq(marks.iter().copied()) {
+            tools.set_marked(ModelRc::from(Rc::new(VecModel::from(marks))));
+        }
+        let count = self.group.len();
+        let status = match (count, self.group.contains(&self.sheet), w.get_ui_rtl()) {
+            (0, _, _) => String::new(),
+            (2.., true, true) => format!("الكتابة في {count} أوراق"),
+            (2.., true, false) => format!("Typing on {count} sheets"),
+            (_, _, true) => format!("أوراق محددة: {count} · الكتابة هنا فقط"),
+            (_, _, false) => format!("{count} selected · Typing here only"),
+        };
+        tools.set_group_status(status.into());
         let old = tools.get_color_words();
         if !old.iter().eq(words.iter().copied()) {
             tools.set_color_words(ModelRc::from(Rc::new(VecModel::from(words))));

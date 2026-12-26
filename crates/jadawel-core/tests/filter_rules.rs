@@ -285,6 +285,55 @@ fn orders_over_a_thousand_from_last_month() {
 }
 
 #[test]
+fn combined_filters_survive_clear_undo_and_reopening() {
+    let mut s = orders();
+    let cities = conditions(&s, false, &[(T::Is, "Cairo"), (T::Is, "Riyadh")]);
+    s.filter_column(0, all(), CITY, cities).unwrap();
+    s.filter_column(0, all(), DATE, dates(&[], &[(2026, Some(11), None)]))
+        .unwrap();
+    assert_eq!(shown(&s), [1, 2]);
+    s.filter_column(0, all(), TONS, top(2., false, false))
+        .unwrap();
+    assert_eq!(shown(&s), [2]);
+    let mut read = open(&write_xlsx(s.workbook()).unwrap());
+    assert_eq!(shown(&read), [2]);
+    read.reapply_filter(0).unwrap();
+    assert_eq!(shown(&read), [2]);
+    read.clear_filter(0).unwrap();
+    assert_eq!(shown(&read), [1, 2, 3, 4, 5, 6]);
+    assert!(read.undo());
+    assert_eq!(shown(&read), [2]);
+    let restored = open(&write_xlsx(read.workbook()).unwrap());
+    assert_eq!(
+        restored.workbook().sheets[0].auto_filter,
+        s.workbook().sheets[0].auto_filter
+    );
+    assert!(read.redo());
+    assert!(read.workbook().sheets[0].auto_filter.is_none());
+    assert_eq!(shown(&read), [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn reapply_without_numbers_preserves_the_previous_limits_and_history() {
+    for rule in [top(2., false, false), moving(M::AboveAverage)] {
+        let mut s = orders();
+        s.filter_column(0, all(), TONS, rule).unwrap();
+        for row in 1..=5 {
+            put(&mut s, row, TONS, "pending");
+        }
+        let before = s.workbook().sheets[0].auto_filter.clone();
+        let visible = shown(&s);
+        let error = s.reapply_filter(0).unwrap_err();
+        assert!(error.to_string().contains(FILTER_NUMBERS_MESSAGE));
+        assert_eq!(s.workbook().sheets[0].auto_filter, before);
+        assert_eq!(shown(&s), visible);
+        assert!(s.undo());
+        assert_eq!(text(&s, 5, TONS), "1200");
+        s.reapply_filter(0).unwrap();
+    }
+}
+
+#[test]
 fn a_filter_is_applied_again_with_new_numbers_and_on_another_day() {
     let mut s = orders();
     s.filter_column(0, all(), TONS, moving(M::AboveAverage))
@@ -354,6 +403,16 @@ fn rows_are_shown_by_the_color_of_a_cell_or_its_text() {
     s.clear_filter(0).unwrap();
     s.filter_color(0, all(), TONS, red, true).unwrap();
     assert_eq!(shown(&s), [5]);
+    let mut read = open(&write_xlsx(s.workbook()).unwrap());
+    read.reapply_filter(0).unwrap();
+    assert_eq!(shown(&read), [5]);
+    let book = read.workbook();
+    let filter = book.sheets[0].auto_filter.as_ref().unwrap();
+    let FilterRule::Color(rule) = &filter.columns[&TONS] else {
+        panic!("expected a font color filter");
+    };
+    assert!(rule.font);
+    assert_eq!(rule.color(book), Some(Some(red)));
 }
 
 #[test]
@@ -863,4 +922,58 @@ fn titles_in_a_hidden_row_are_copied_too() {
     assert_eq!(count.unwrap(), 2);
     let cities = [10, 11, 12, 13].map(|row| text(&s, row, CITY));
     assert_eq!(cities, ["City", "Cairo", "cairo north", ""]);
+}
+
+#[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
+#[test]
+fn filter_traces_describe_operations_without_cell_contents() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("jadawel_core::filter=debug")
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let mut s = orders();
+    let private = "private-customer-name";
+    put(&mut s, 1, CITY, private);
+    put(&mut s, 0, 4, "City");
+    put(&mut s, 1, 4, private);
+    let rule = conditions(&s, true, &[(T::Contains, private)]);
+    tracing::subscriber::with_default(subscriber, || {
+        s.filter_column(0, all(), CITY, rule).unwrap();
+        s.reapply_filter(0).unwrap();
+        s.clear_filter(0).unwrap();
+        let criteria = MergedRange::clamped(0, 4, 1, 4);
+        assert_eq!(
+            s.copy_matching(0, all(), criteria, (0, 7), true).unwrap(),
+            1
+        );
+    });
+    let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for marker in [
+        "conditions",
+        "reapply filter",
+        "clear filter",
+        "copy matching rows",
+    ] {
+        assert!(output.contains(marker), "missing {marker}");
+    }
+    assert!(!output.contains(private));
+    assert!(!output.contains("City"));
 }
