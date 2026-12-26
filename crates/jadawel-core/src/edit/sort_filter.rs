@@ -265,8 +265,8 @@ impl EditSession {
                 "Cannot sort merged cells, array formulas or hidden row runs.",
             ));
         }
-        if sheet.has_comments || sheet.cells.values().any(|c| c.hyperlink.is_some()) {
-            return Err(invalid("Sorting cannot preserve comments or hyperlinks."));
+        if sheet.cells.values().any(|c| c.hyperlink.is_some()) {
+            return Err(invalid("Sorting cannot preserve hyperlinks."));
         }
         if !crate::keep::can_sort(&self.wb, index, first, last) {
             return Err(invalid(SORT_RULES_MESSAGE));
