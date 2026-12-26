@@ -13,6 +13,8 @@ description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and
 winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
 
 [dependencies]
+msoffice-crypto = { version = "0.1.1", features = ["crypto-ops"] }
+zeroize = "1"
 arboard.workspace = true
 base64 = "0.22.1"
 jadawel-core = { workspace = true, features = ["complete-tables"] }
@@ -45,6 +47,7 @@ name = "windows"
 harness = false
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tempfile = "3"
 i-slint-backend-testing = { workspace = true, features = ["renderer-software"] }
 tiny-skia.workspace = true

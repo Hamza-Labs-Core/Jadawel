@@ -29,6 +29,7 @@ use crate::table::{
 use crate::xml_text::from_file;
 
 mod cell_pictures;
+mod comments;
 mod previews;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -414,6 +415,7 @@ pub fn parse_xlsx_from_zip(
         theme: wb.theme_colors.clone(),
         ..PreservedParts::default()
     };
+    let people = comments::people(zip, &wb_rels, limits, &mut preserved.extras);
     let mut read_sheets = HashSet::new();
 
     // The charts of all sheets come before the first picture. Pictures may use up what is left
@@ -480,6 +482,15 @@ pub fn parse_xlsx_from_zip(
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
             kept.position = index;
+            comments::read(
+                zip,
+                &sheet_path,
+                &sheet_rels,
+                &people,
+                limits,
+                &mut preserved.extras,
+                &mut kept.comments,
+            );
         }
         if sheet.truncated {
             wb.truncation_warnings.push(format!(
@@ -488,7 +499,7 @@ pub fn parse_xlsx_from_zip(
             ));
         }
         debug!(
-            sheet = %sheet.name,
+            sheet_index = index,
             cells = sheet.cells.len(),
             rtl = sheet.right_to_left,
             merged = sheet.merged_cells.len(),
@@ -1827,9 +1838,7 @@ fn parse_worksheet(
     sheet.unkept.sheet(root, links, lost_content);
     sheet.kept = Some(Arc::new(crate::keep::Kept::new(part_path, root)));
     let mut special = crate::keep::Special::new();
-    sheet.has_comments = rels
-        .values()
-        .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
+    sheet.has_comments = rels.values().any(|r| comments::kind(r).is_some());
     sheet.has_conditional_formats = root
         .descendants()
         .any(|n| n.has_tag_name("conditionalFormatting"));

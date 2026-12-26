@@ -18,6 +18,7 @@ mod editor;
 #[cfg(feature = "winit")]
 pub mod leaving;
 mod loss_text;
+mod password;
 pub mod print;
 pub mod recent;
 pub mod region;
