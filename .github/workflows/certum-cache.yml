@@ -12,4 +12,4 @@ permissions:
   contents: read
 jobs:
   keep:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v0.9.42
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v0.9.44

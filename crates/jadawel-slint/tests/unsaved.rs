@@ -370,6 +370,113 @@ fn a_dialog_that_cannot_be_used_keeps_the_window_and_says_why() {
     assert!(!ui.window().is_visible());
 }
 
+/// What the end of the session hears; src/recent.rs has the window that asks where to save.
+/// tests/session_end of the app has the messages of the
+/// system for some of these.
+#[cfg(feature = "winit")]
+mod end {
+    use super::*;
+    use jadawel_slint::leaving::{is_closing, unsaved};
+    use maktab_kit::session::Unsaved;
+
+    const CHANGES: Unsaved = Unsaved::of(true, false);
+    const RUNS: Unsaved = Unsaved::of(false, true);
+
+    /// Whether something is unsaved, and whether the window is on its way to close. The copy
+    /// comes first, as there.
+    fn heard(ui: &JadawelEditor) -> (Unsaved, bool) {
+        ui.invoke_keep_now(3_000);
+        (unsaved(ui), is_closing(ui))
+    }
+
+    #[test]
+    fn it_hears_what_is_unsaved() {
+        let (_dir, _, ui) = list();
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        // A dialog that is only looked at has nothing, and one with a value that cannot be
+        // used has something.
+        bring(&ui, "size", false);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        write(&ui, "9999");
+        assert_eq!(heard(&ui), (CHANGES, false));
+        assert!(!ui.get_dirty() && ui.get_dialog() == "size");
+        press(&ui, Key::Escape);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        // A job on its way to the printer.
+        ui.global::<PrintState>().set_open(true);
+        ui.global::<PrintState>().set_printing(true);
+        assert_eq!(heard(&ui), (RUNS, true));
+        ui.global::<PrintState>().set_printing(false);
+        ui.global::<PrintState>().set_open(false);
+        // What the copy brought into the workbook is news in the question after it.
+        bring(&ui, "rename", true);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        close(&ui);
+        assert!(ui.get_brought_in());
+        assert_eq!(heard(&ui), (CHANGES, true));
+        press(&ui, Key::Escape);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        close(&ui);
+        assert!(!ui.get_brought_in());
+        press(&ui, Key::Escape);
+        // The question is over once the window agreed to an update.
+        ui.set_update_installing(true);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        ui.set_update_installing(false);
+    }
+
+    /// The copy for a shutdown tries a value that cannot be used, and the request to close
+    /// comes after it. The value and the reason stay, however often that happens.
+    #[test]
+    fn a_refused_value_stays_after_the_copy_for_a_shutdown() {
+        for what in ["size", "rule"] {
+            let (_dir, _, ui) = list();
+            bring(&ui, what, false);
+            let form = ui.global::<RuleForm>();
+            if what == "size" {
+                write(&ui, "9999");
+            } else {
+                assert!(form.invoke_run("cells".into(), 0, "no cells".into()));
+            }
+            for _ in 0..3 {
+                assert_eq!(heard(&ui), (CHANGES, false), "{what}");
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                wait(1);
+                assert!(ui.window().is_visible() && !ui.get_unsaved_open(), "{what}");
+                if what == "size" {
+                    assert!(ui.get_dialog() == "size" && !ui.get_message().is_empty());
+                } else {
+                    assert!(form.get_editing() && !form.get_message().is_empty());
+                }
+            }
+            if what == "size" {
+                press(&ui, Key::Escape);
+            } else {
+                form.invoke_run("cancel".into(), 0, "".into());
+            }
+            assert_eq!(heard(&ui), (Unsaved::NOTHING, false), "{what}");
+        }
+    }
+
+    /// What the copy for a shutdown brought in was saved. The next question is about something
+    /// else.
+    #[test]
+    fn what_was_brought_in_and_saved_is_no_news() {
+        let (_dir, _, ui) = list();
+        bring(&ui, "size", true);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        let file = ui.get_workbook_path();
+        let book = PathBuf::from(file.as_str()).with_extension("xlsx");
+        ui.set_parameter(book.to_string_lossy().as_ref().into());
+        assert!(ui.invoke_action(A::Save, 0), "{}", ui.get_message());
+        assert!(!ui.get_dirty());
+        ui.set_draft("typed".into());
+        assert!(ui.invoke_action(A::Commit, 0) && ui.get_dirty());
+        close(&ui);
+        assert!(!ui.get_brought_in() && !says_applied(&ui));
+    }
+}
+
 const APPLIED: [&str; 2] = [
     "This includes what you entered or chose but had not applied yet.",
     "يشمل ذلك ما أدخلته أو اخترته ولم تطبّقه بعد.",

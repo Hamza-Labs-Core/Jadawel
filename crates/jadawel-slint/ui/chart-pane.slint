@@ -134,7 +134,13 @@ component TextLine inherits VerticalLayout {
             horizontal-alignment: !root.cells && (self.text == "" ? Tokens.rtl : CellFormat.reads-right(self.text)) ? right : left;
             changed has-focus => {
                 CellFormat.typing = self.has-focus;
-                if (self.has-focus) { self.select-all(); root.entered(); } else { ChartForm.run("apply", 0, ""); }
+                if (self.has-focus) {
+                    // After another window it goes on as it was, with what is typed.
+                    if (self.text == root.value) { self.select-all(); }
+                    root.entered();
+                }
+                // Another program in front, or the screen of a shutdown, does not end the typing.
+                else if (!CellFormat.is-away()) { ChartForm.run("apply", 0, ""); }
             }
             edited => { ChartForm.run("type-" + root.field, root.index, self.text); }
             accepted => { if (root.confirms) { root.confirmed(); } else { ChartForm.run("apply", 0, ""); } }

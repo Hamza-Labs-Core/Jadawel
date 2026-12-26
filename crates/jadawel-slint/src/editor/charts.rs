@@ -491,12 +491,23 @@ impl Editor {
         self.tell_chart_pane(w, result)
     }
 
-    /// The same when the window closes, also with a series that was typed and not added yet.
+    /// The same when the pane gives way, also with a series that was typed and not added yet.
     pub(super) fn close_chart_pane(&mut self, w: &Window) -> bool {
-        if self.charts.typed.is_some() || self.charts.has_new() {
+        self.tell_brought_in(w);
+        self.commit_chart_pane(w) && self.add_typed_series(w)
+    }
+
+    /// The question says that something from the pane is in it. A text that is what the chart
+    /// has already is not.
+    fn tell_brought_in(&self, w: &Window) {
+        let typed = self.charts.typed.as_ref().zip(self.charts.shown);
+        let is_new = typed.is_some_and(|((field, index, text), chart)| {
+            let change = self.typed_change(chart, field, *index as usize, text);
+            !matches!(change, Ok(None))
+        });
+        if is_new || self.charts.has_new() {
             w.set_brought_in(true);
         }
-        self.commit_chart_pane(w) && self.add_typed_series(w)
     }
 
     fn add_typed_series(&mut self, w: &Window) -> bool {
@@ -525,9 +536,10 @@ impl Editor {
         is_done
     }
 
-    /// The same when the session ends. A text that does not fit stays, also in its field: the
-    /// window can go on, and says why when it is asked to close.
+    /// The same when the session ends or the window is asked to close. A text that does not fit
+    /// stays, also in its field, and the pane says why.
     pub(super) fn commit_last_chart(&mut self, w: &Window) -> bool {
+        self.tell_brought_in(w);
         if self.charts.typed.is_none() && self.charts.moving.is_none() {
             return self.add_typed_series(w);
         }

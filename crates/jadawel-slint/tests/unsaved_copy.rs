@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unsaved work is there again after the app or the computer stopped, once, and only until
 //! it is saved or discarded.
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::chart_edit::ChartInfo;
 use jadawel_core::model::{ChartKind, MergedRange};
 use jadawel_core::EditSession;
@@ -8,8 +9,8 @@ use jadawel_slint::{
     keep_last_copy, keep_unsaved_work_in, open_editor_file, ChartBox, ChartForm, EditAction as A,
     JadawelEditor, PrintState, RecoveredAnswer,
 };
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, LogicalSize, SharedString};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -376,8 +377,13 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert_eq!(form.get_turns(), turns, "the text stays in its field");
     let kept = chart_in_copy(&folder.path());
     assert_eq!(kept.title.as_deref(), Some("Harvest in tons"));
-    ui.window().dispatch_event(WindowEvent::CloseRequested);
-    assert!(ui.window().is_visible());
+    // The window is asked to close after the copy, and once more. Both times it says why it stays.
+    for _ in 0..2 {
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!form.get_message().is_empty());
+        assert_eq!(form.get_turns(), turns, "the text stays in its field");
+    }
     ui.invoke_discard();
 
     let ui = window(&left.path(), None);
@@ -385,6 +391,123 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert!(ui.get_dirty());
     ui.invoke_run_command(120);
     assert_eq!(ui.global::<ChartForm>().get_title(), "Harvest");
+}
+
+/// A text that does not fit is all there is to lose. The window never closes over it, also not
+/// after the copy for a shutdown, and closes once the user has taken it out.
+#[test]
+fn a_chart_text_that_does_not_fit_keeps_the_window_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let folder = Folder::new();
+    let ui = window(&folder.path(), Some(&file));
+    ui.invoke_run_command(120);
+    let form = ui.global::<ChartForm>();
+    assert!(form.get_open() && form.get_min().is_empty());
+    assert!(form.invoke_run("type-min".into(), 0, "many".into()));
+    let turns = form.get_turns();
+    for _ in 0..3 {
+        assert!(!ui.invoke_keep_now(60_000) && ui.invoke_has_unsaved());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!form.get_message().is_empty() && !ui.get_dirty());
+        assert_eq!(form.get_turns(), turns, "the text stays in its field");
+    }
+    assert!(form.invoke_run("type-min".into(), 0, "".into()));
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(!ui.window().is_visible());
+}
+
+/// The same with the real field, while the window goes to the back and comes to the front again,
+/// as it does for the screen of a shutdown.
+#[test]
+fn a_chart_text_that_does_not_fit_stays_while_another_window_is_in_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let folder = Folder::new();
+    let ui = window(&folder.path(), Some(&file));
+    // High enough for the whole pane, so that the field is on screen.
+    ui.window().set_size(LogicalSize::new(1200., 2000.));
+    ui.invoke_run_command(120);
+    wait(1);
+    let form = ui.global::<ChartForm>();
+    let field = || {
+        ElementHandle::find_by_accessible_label(&ui, "Smallest value")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput) && e.size().width > 0.)
+            .expect("the field for the smallest value")
+    };
+    let text = || field().accessible_value().unwrap_or_default();
+    let write = |letters: &str| {
+        for letter in letters.chars() {
+            let text = SharedString::from(letter);
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        wait(1);
+    };
+    let (at, size) = (field().absolute_position(), field().size());
+    let position = LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    wait(1);
+    write("many");
+    assert_eq!(text(), "many");
+    let mut typed = "many".to_owned();
+    for _ in 0..3 {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(1);
+        assert_eq!(text(), typed);
+        assert!(!ui.invoke_keep_now(60_000) && ui.invoke_has_unsaved());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!form.get_message().is_empty() && !ui.get_dirty());
+        assert_eq!(text(), typed);
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(1);
+        // The typing goes on where it was.
+        write("x");
+        typed.push('x');
+        assert_eq!(text(), typed);
+    }
+    for _ in 0..typed.len() {
+        press(&ui, Key::Backspace);
+    }
+    assert_eq!(text(), "");
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(!ui.window().is_visible());
+}
+
+/// A field of the pane that says again what the chart has is nothing new in the question.
+#[test]
+fn a_chart_text_that_was_put_back_is_not_mentioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let folder = Folder::new();
+    for puts_back in [true, false] {
+        let ui = window(&folder.path(), Some(&file));
+        type_in_cell(&ui, "changed");
+        ui.invoke_run_command(120);
+        let form = ui.global::<ChartForm>();
+        assert!(form.get_open());
+        let title = form.get_title();
+        assert!(form.invoke_run("type-title".into(), 0, "Harvest".into()));
+        if puts_back {
+            assert!(form.invoke_run("type-title".into(), 0, title));
+        }
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(ui.get_unsaved_open());
+        assert_eq!(ui.get_brought_in(), !puts_back);
+        ui.invoke_discard();
+    }
 }
 
 /// A chart that is moved with the keys is in its place when the key is let go.
