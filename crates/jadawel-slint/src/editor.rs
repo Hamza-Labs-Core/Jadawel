@@ -415,6 +415,36 @@ pub(crate) fn bind_editor_inner(
         }
         e.finish(&w, result)
     });
+    let model = editor.clone();
+    let weak = win.as_weak();
+    win.on_pivot(move |command| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let sheet = e.sheet;
+        let rtl = w.get_ui_rtl();
+        let details = command.as_str() == "details";
+        let result = if details {
+            let (row, col) = e.active();
+            e.session.pivot_details(sheet, row, col)
+        } else {
+            let (r, c, end, right) = e.selected_cells();
+            let area = jadawel_core::model::MergedRange::clamped(r, c, end, right);
+            e.session.create_pivot(sheet, area, command.as_str(), rtl)
+        };
+        if result.is_err() {
+            let message = match (details, rtl) {
+                (true, true) => "حدّد خلية قيمة في جدول محوري أنشأه جداول.",
+                (true, false) => "Select a value in a pivot created by Jadawel.",
+                (false, true) => "تحقق من العناوين والبيانات وأرقام الحقول والتجميع.",
+                (false, false) => "Check headings, data, field numbers and grouping.",
+            };
+            e.told = Some(message.into());
+        }
+        let result = result.map(|index| e.open_sheet(index));
+        e.finish(&w, result)
+    });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
