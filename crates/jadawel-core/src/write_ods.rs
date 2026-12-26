@@ -228,7 +228,8 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
         }
         for i in 0..old.len() {
             let entry = old.by_index_raw(i).map_err(failed)?;
-            match entry.name() {
+            let Ok(name) = entry.name() else { continue };
+            match name.as_ref() {
                 "mimetype" | "content.xml" | MANIFEST => continue,
                 "styles.xml" => has_styles = true,
                 "meta.xml" => has_meta = true,

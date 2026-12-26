@@ -138,7 +138,7 @@ fn save_edited_ods_keeps_package_values_openformula_and_direction() {
     let bytes = jadawel_core::write_ods(&wb).unwrap();
     let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let first = zip.by_index(0).unwrap();
-    assert_eq!(first.name(), "mimetype");
+    assert_eq!(first.name().unwrap(), "mimetype");
     assert_eq!(first.compression(), zip::CompressionMethod::Stored);
     drop(first);
     let mut extra = Vec::new();
