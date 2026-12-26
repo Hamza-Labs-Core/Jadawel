@@ -599,6 +599,8 @@ impl MergedRange {
 /// Column width / visibility override.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColumnSpec {
+    /// Original Excel width and flags, before rounding to screen pixels.
+    pub excel_width: Option<crate::columns::ExcelWidth>,
     pub width_px: Option<f32>,
     /// The width came from a number that was typed, not from the user, and can still grow.
     pub fitted: bool,
@@ -799,6 +801,7 @@ pub struct Sheet {
     /// to warn that the sheet is incomplete.
     pub formatting_truncated: bool,
     pub tab_color: Option<Color>,
+    pub(crate) excel_view: crate::sheet_view::ExcelView,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
     pub columns: Columns,
@@ -883,6 +886,7 @@ impl Sheet {
             is_unread: false,
             formatting_truncated: false,
             tab_color: None,
+            excel_view: Default::default(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
             columns: Columns::default(),
