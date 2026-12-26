@@ -2092,3 +2092,20 @@ fn small_charts_stay_beside_a_filter() {
         }
     }
 }
+
+#[test]
+fn phonetic_uses_the_guide_of_the_referenced_string() {
+    let package = with_strings().replace(ARABIC,r#"<c r="A1" t="s"><v>0</v></c>"#,r#"<c r="A1" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></is></c>"#);
+    let mut session = open(&package);
+    session.set_cell_input(1, 0, 5, "=PHONETIC(A1)").unwrap();
+    session.set_cell_input(1, 1, 5, "=PHONETIC(A3)").unwrap();
+    let reading = |s: &EditSession, row| {
+        s.workbook().sheets[1].cells[&(row, 5)]
+            .value
+            .to_plain_string()
+    };
+    assert_eq!(reading(&session, 0), "トウキョウ");
+    assert_eq!(reading(&session, 1), "とうきょう");
+    session.set_cell_input(1, 2, 0, "大阪").unwrap();
+    assert_eq!(reading(&session, 1), "大阪");
+}

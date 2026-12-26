@@ -432,7 +432,6 @@ fn what_is_not_described_is_not_known() {
         "CODE(\"é\")",
         "CHAR(200)",
         "UPPER(\"straße\")",
-        "LENB(\"é\")",
         "VALUE(\"$5\")",
         "VALUE(\"1,2\")",
         "FIXED(-0.001)",
@@ -440,7 +439,6 @@ fn what_is_not_described_is_not_known() {
         "TEXTSPLIT(\"a, b\",{\",\",\", \"})",
         "TEXTSPLIT(\"\",\",\")",
         "TEXTBEFORE(\"\",\",\")",
-        "ASC(\"Ａ\")",
     ] {
         assert_eq!(result(&[], formula), "#UNKNOWN!", "{formula}");
     }
@@ -535,4 +533,82 @@ fn a_list_of_texts_gives_a_list_of_results() {
     ]);
     assert_eq!(region(&s, "C1:E2"), "ab,1,xb-1;cd,2,xd-2");
     assert_eq!(value(&s, "F1"), CellValue::Number(8.));
+}
+
+#[test]
+fn width_currency_and_arabic_byte_functions() {
+    check(&[
+        ("DBCS(\"A1! س\")", "Ａ１！　س"),
+        ("ASC(\"Ａ１！　س\")", "A1! س"),
+        ("DBCS(\"ｶﾞｯﾂﾎﾟｰｽﾞ\")", "ガッツポーズ"),
+        ("ASC(\"ガッツポーズ\")", "ｶﾞｯﾂﾎﾟｰｽﾞ"),
+        ("ASC(DBCS(\"أَهْلًا 123\"))", "أَهْلًا 123"),
+        ("DBCS(1/0)", "#DIV/0!"),
+        ("DOLLAR(-1234.567)", "($1,234.57)"),
+        ("DOLLAR(1250,-2)", "$1,300"),
+        ("DOLLAR(1,128)", "#VALUE!"),
+        ("DOLLAR(1/0)", "#DIV/0!"),
+        ("BAHTTEXT(0)", "ศูนย์บาทถ้วน"),
+        ("BAHTTEXT(0.05)", "ห้าสตางค์"),
+        ("BAHTTEXT(-21.11)", "ลบยี่สิบเอ็ดบาทสิบเอ็ดสตางค์"),
+        ("BAHTTEXT(1234)", "หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน"),
+        ("BAHTTEXT(999999.999)", "หนึ่งล้านบาทถ้วน"),
+        ("BAHTTEXT(1/0)", "#DIV/0!"),
+        ("LENB(\"é\")", "1"),
+        ("LENB(\"مُدُن\")", "5"),
+        ("LEFTB(\"مُدُن\",2)", "مُ"),
+        ("RIGHTB(\"مُدُن\",1)", "ن"),
+        ("MIDB(\"مُدُن\",3,2)", "دُ"),
+        ("REPLACEB(\"مُدُن\",3,2,\"ز\")", "مُزن"),
+        ("FINDB(\"د\",\"مُدُن\")", "3"),
+        ("SEARCHB(\"ن\",\"مُدُن\")", "5"),
+        ("PHONETIC(\"abc\")", "#VALUE!"),
+    ]);
+    assert_eq!(result_in(COMMA, &[], "DOLLAR(1234.56)"), "$1.234,56");
+    assert_eq!(result(&["علي", "Mona"], "PHONETIC(A1:A2)"), "علي Mona");
+}
+
+#[test]
+fn modern_and_legacy_text_calls_survive_xlsx() {
+    let mut s = session(&[("A1", "س:ABC")]);
+    s.set_region(POINT);
+    let cases = [
+        ("B1", "=DBCS(TEXTAFTER(A1,\":\"))", "ＡＢＣ"),
+        ("B2", "=ASC(B1)", "ABC"),
+        ("B3", "=PHONETIC(A1)", "س:ABC"),
+        ("B4", "=BAHTTEXT(11)", "สิบเอ็ดบาทถ้วน"),
+        ("B5", "=DOLLAR(12,0)", "$12"),
+        ("B6", "=TEXTBEFORE(A1,\":\")", "س"),
+        ("B7", "=UNICHAR(1580)", "ج"),
+    ];
+    for (cell, formula, expected) in cases {
+        put(&mut s, cell, formula);
+        assert_eq!(shown(&s, cell), expected, "{formula}");
+    }
+    let bytes = saved(&s);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(),
+        &mut xml,
+    )
+    .unwrap();
+    for name in ["TEXTBEFORE", "TEXTAFTER", "UNICHAR"] {
+        assert!(xml.contains(&format!("_xlfn.{name}(")), "{xml}");
+    }
+    for name in ["PHONETIC", "BAHTTEXT", "DOLLAR", "ASC"] {
+        assert!(
+            xml.contains(&format!("{name}(")) && !xml.contains(&format!("_xlfn.{name}(")),
+            "{xml}"
+        );
+    }
+    let wb = parse_bytes(&bytes, Some("text.xlsx"), &SecurityLimits::default()).unwrap();
+    let mut again = EditSession::from_workbook(wb);
+    again.set_region(POINT);
+    for (cell, _, expected) in cases {
+        assert_eq!(shown(&again, cell), expected, "{cell}");
+    }
+    put(&mut again, "A1", "ج:XYZ");
+    assert_eq!(shown(&again, "B1"), "ＸＹＺ");
+    assert_eq!(shown(&again, "B3"), "ج:XYZ");
 }
