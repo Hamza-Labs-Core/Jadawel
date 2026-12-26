@@ -17,6 +17,17 @@ pub fn parse_bytes(
     filename_hint: Option<&str>,
     limits: &SecurityLimits,
 ) -> Result<Workbook> {
+    parse_bytes_with_csv_region(bytes, filename_hint, limits, None)
+}
+
+/// A region is an explicit choice of semicolon CSV (or tab-separated TSV)
+/// with decimal commas. Package detection and file limits stay the same.
+pub fn parse_bytes_with_csv_region(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    limits: &SecurityLimits,
+    csv_region: Option<crate::typing::Region>,
+) -> Result<Workbook> {
     // ZIP magic bytes (`PK\x03\x04` or `PK\x05\x06` for empty zip).
     let is_zip = matches!(bytes, [b'P', b'K', 3 | 5, _, ..]);
     // Only a package can hold drawings, which have their own allowance.
@@ -62,6 +73,22 @@ pub fn parse_bytes(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
+    if let (Some(region), Some(ext @ ("csv" | "tsv" | "tab"))) = (csv_region, ext_lower.as_deref())
+    {
+        let (delimiter, format) = if ext == "csv" {
+            (b';', SourceFormat::Csv)
+        } else {
+            (b'\t', SourceFormat::Tsv)
+        };
+        return csv::parse_with_region(
+            bytes,
+            &title,
+            Some(delimiter),
+            format,
+            limits,
+            Some(region.for_decimal_csv()),
+        );
+    }
     match ext_lower.as_deref() {
         Some("xlsx" | "xlsm" | "xltx" | "xltm") => {
             return Err(JadawelError::MalformedArchive(
@@ -93,6 +120,16 @@ pub fn parse_bytes(
 /// Parses a spreadsheet file from disk using [`SecurityLimits`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
+    parse_file_with_csv_region(path, limits, None)
+}
+
+/// File counterpart of [parse_bytes_with_csv_region].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn parse_file_with_csv_region(
+    path: &Path,
+    limits: &SecurityLimits,
+    csv_region: Option<crate::typing::Region>,
+) -> Result<Workbook> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.max_package_bytes() {
         return Err(JadawelError::SecurityLimit(format!(
@@ -103,5 +140,5 @@ pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
     }
     let bytes = std::fs::read(path)?;
     let hint = path.file_name().and_then(|s| s.to_str());
-    parse_bytes(&bytes, hint, limits)
+    parse_bytes_with_csv_region(&bytes, hint, limits, csv_region)
 }

@@ -188,11 +188,12 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     }
 }
 
-const EDIT_USAGE: &str = "usage: jadawel edit [FILE] [--rtl|--ltr] [--dark] [--sheet N]";
+const EDIT_USAGE: &str =
+    "usage: jadawel edit [FILE] [--rtl|--ltr] [--dark] [--csv-comma] [--sheet N]";
 const HELP: &str = "Jadawel (جداول) — Arabic-native spreadsheet editor
 
 USAGE:
-  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--rtl|--ltr] [--dark] [--sheet N]
+  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--rtl|--ltr] [--dark] [--csv-comma] [--sheet N]
   jadawel [FILE] --render-png OUT.png [--sheet N] [--dark]
   jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
   jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
@@ -223,6 +224,7 @@ impl Start {
             let mut value = args.clone();
             match arg.as_str() {
                 "--dark" => start.opening.dark = true,
+                "--csv-comma" => start.opening.csv_comma = true,
                 "--rtl" => start.opening.rtl = Some(true),
                 "--ltr" => start.opening.rtl = Some(false),
                 "--help" | "-h" => return Ok(None),

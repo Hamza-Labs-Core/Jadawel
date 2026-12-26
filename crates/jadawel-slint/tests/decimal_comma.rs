@@ -52,6 +52,11 @@ fn the_window_shows_the_signs_of_the_region() {
     let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     for rtl in [false, true] {
         let w = window(rtl);
+        assert!(!w.get_csv_comma());
+        w.invoke_run_command(201);
+        assert!(w.get_csv_comma());
+        w.invoke_run_command(201);
+        assert!(!w.get_csv_comma());
         for (text, shown, draft) in [
             (["Price", "السعر"][usize::from(rtl)], None, None),
             ("1,5", Some("1,5"), Some("1,5")),

@@ -113,7 +113,7 @@ In many regions `1,5` is one and a half, for example in Morocco, Algeria, Tunisi
 - In a condition in quotes, write a point: `=COUNTIF(A1:A9;">1.5")`. Or use a cell: `">"&B1`. With `">1,5"` the formula shows `#UNKNOWN!`.
 - Number format codes stay the same everywhere: `#,##0.00` shows `1.234,50`.
 - The file does not change. Somebody in another region sees `1.5` and `=ROUND(1.25,1)`.
-- A text that a formula makes, such as `=A1&" kg"` or `=TEXT(A1,"0.0")`, still has a point. So do CSV and TSV files that you open or export.
+- A text that a formula makes, such as `=A1&" kg"` or `=TEXT(A1,"0.0")`, still has a point. CSV and TSV use a point by default. For decimal commas, turn on **Decimal comma in CSV and TSV** in the File menu before opening or exporting a file.
 
 ## Formulas that fill more than one cell
 

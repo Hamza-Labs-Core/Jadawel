@@ -142,6 +142,10 @@ pub struct OpenedFile {
 
 impl OpenedFile {
     pub fn read(path: &Path) -> Result<Self> {
+        Self::read_with_csv(path, false)
+    }
+
+    pub(crate) fn read_with_csv(path: &Path, decimal_comma: bool) -> Result<Self> {
         use std::io::Read;
         crate::store::restore_missing(path);
         let limits = jadawel_core::SecurityLimits::default();
@@ -157,7 +161,12 @@ impl OpenedFile {
         }
         let name = path.file_name().and_then(|n| n.to_str());
         Ok(Self {
-            session: EditSession::open(&bytes, name, &limits)?,
+            session: EditSession::from_workbook(jadawel_core::parser::parse_bytes_with_csv_region(
+                &bytes,
+                name,
+                &limits,
+                decimal_comma.then(crate::region::region),
+            )?),
             document: crate::store::Document::from_input(path, bytes),
             path: path.to_owned(),
         })
@@ -1516,7 +1525,14 @@ impl Editor {
                     book,
                     self.sheet,
                     CsvExportOptions {
-                        delimiter: if ext == "tsv" { b'\t' } else { b',' },
+                        decimal_comma: w.get_csv_comma(),
+                        delimiter: if ext == "tsv" {
+                            b'\t'
+                        } else if w.get_csv_comma() {
+                            b';'
+                        } else {
+                            b','
+                        },
                         neutralize_formula_injection: true,
                         ..Default::default()
                     },

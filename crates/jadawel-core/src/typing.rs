@@ -118,6 +118,14 @@ pub struct Region {
 }
 
 impl Region {
+    /// Semicolon CSV uses a decimal comma even on a point-decimal computer.
+    pub(crate) fn for_decimal_csv(self) -> Self {
+        Self {
+            has_decimal_comma: Some(true),
+            ..self
+        }
+    }
+
     /// The signs of the numbers that are shown.
     pub fn signs(self) -> Signs {
         let Some(is_comma) = self.has_decimal_comma else {
@@ -210,7 +218,7 @@ impl Region {
         let is_number = number.contains(|c: char| c.is_ascii_digit())
             && number
                 .chars()
-                .all(|c| c.is_ascii_digit() || " +-.,'’eE".contains(c));
+                .all(|c| c.is_ascii_digit() || c == own || " +-.,'’eE".contains(c));
         if !is_number || !number.contains(['.', ',', ' ', '\'', '’']) {
             return Some(plain.into());
         }

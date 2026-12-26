@@ -277,3 +277,95 @@ fn a_filter_keeps_the_values_of_the_file() {
     assert_eq!(shown(&s, "A2"), "1.5");
     assert!(!hidden(&s, 1) && hidden(&s, 2));
 }
+
+#[test]
+fn custom_grouping_is_read_in_numbers_and_percentages() {
+    let mut s = EditSession::new_blank(true);
+    s.set_region(Region {
+        thousands: Some('_'),
+        ..german()
+    });
+    put(&mut s, "A1", "1_234,5");
+    assert_eq!(value(&s, "A1"), CellValue::Number(1234.5));
+    put(&mut s, "A2", "1_250,5%");
+    assert_eq!(value(&s, "A2"), CellValue::Number(12.505));
+}
+
+#[test]
+fn comma_csv_is_explicit_and_preserves_identifiers_and_text() {
+    use jadawel_core::parser::parse_bytes_with_csv_region;
+    let read = |bytes: &[u8], name: &str, region| {
+        let wb =
+            parse_bytes_with_csv_region(bytes, Some(name), &Default::default(), region).unwrap();
+        EditSession::from_workbook(wb)
+    };
+    let standard = read(b"1.234,5", "data.csv", None);
+    assert_eq!(value(&standard, "A1"), CellValue::Number(1.234));
+    assert_eq!(value(&standard, "B1"), CellValue::Number(5.));
+    let local = read(
+        "1.234,5;١٢٫٥٪;0012;9007199254740993;1.5;\"a;b\";=1+1;1,5e2".as_bytes(),
+        "data.CSV",
+        Some(german()),
+    );
+    assert_eq!(value(&local, "A1"), CellValue::Number(1234.5));
+    assert_eq!(value(&local, "B1"), CellValue::Number(0.125));
+    for (cell, text) in [
+        ("C1", "0012"),
+        ("D1", "9007199254740993"),
+        ("E1", "1.5"),
+        ("F1", "a;b"),
+        ("G1", "=1+1"),
+    ] {
+        assert_eq!(value(&local, cell), CellValue::Text(text.into()));
+    }
+    assert_eq!(value(&local, "H1"), CellValue::Number(150.));
+    let french = Region {
+        thousands: Some('\u{202f}'),
+        ..german()
+    };
+    let tsv = read("1\u{202f}234,5\t-0,5".as_bytes(), "data.tsv", Some(french));
+    assert_eq!(value(&tsv, "A1"), CellValue::Number(1234.5));
+    assert_eq!(value(&tsv, "B1"), CellValue::Number(-0.5));
+}
+
+#[test]
+fn comma_export_round_trips_without_changing_the_standard_export() {
+    use jadawel_core::{write_delimited, CsvExportOptions};
+    let s = book(&[
+        ("A1", "-1,5"),
+        ("B1", "12,5%"),
+        ("C1", "'=1+1"),
+        ("D1", "a;b"),
+    ]);
+    for (name, delimiter) in [("data.csv", b';'), ("data.tsv", b'\t')] {
+        let output = write_delimited(
+            s.workbook(),
+            0,
+            CsvExportOptions {
+                delimiter,
+                decimal_comma: true,
+                neutralize_formula_injection: true,
+                utf8_bom: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(text.starts_with("-1,5"));
+        assert!(text.contains("12,50%"));
+        assert!(text.contains("'=1+1"));
+        let wb = jadawel_core::parser::parse_bytes_with_csv_region(
+            &output,
+            Some(name),
+            &Default::default(),
+            Some(german()),
+        )
+        .unwrap();
+        let again = EditSession::from_workbook(wb);
+        for cell in ["A1", "B1", "D1"] {
+            assert_eq!(value(&again, cell), value(&s, cell));
+        }
+    }
+    let bytes = write_delimited(s.workbook(), 0, CsvExportOptions::default()).unwrap();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("-1.5,12.50%"));
+}

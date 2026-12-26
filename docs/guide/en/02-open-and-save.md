@@ -115,6 +115,8 @@ Export writes a file and leaves the saved state of the workbook as it was.
 - **Excel** files (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) hold the whole workbook, with the same limits as a save. See [What a saved file loses](02-open-and-save.md#what-a-saved-file-loses).
 - **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. A CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.
 
+In the File menu, turn on **Decimal comma in CSV and TSV** for files such as `1.234,50;12,5%`. CSV then uses semicolons between columns and TSV still uses tabs. Use the grouping sign set on your computer. The check mark applies to files you open or export from this window. Changing it leaves the current sheet alone. Turn it off before opening a comma-separated CSV. Files opened directly from the desktop use the default settings.
+
 ## Print or save as PDF
 
 1. Press <kbd>Ctrl+P</kbd>, click **Print** on the side rail, or press <kbd>Ctrl+K</kbd> and run **Print or save as PDF…**.
