@@ -30,7 +30,7 @@ pub(crate) fn draw(
         );
         return;
     }
-    bars(ends, style, one, &mut |rect| {
+    bars(ends, style, one, size, &mut |rect| {
         pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
     });
 }
