@@ -2468,6 +2468,7 @@ impl EditSession {
         } else {
             entry.hidden = false;
             // Excel max column width is 255 characters = 255 * 7 + 5 = 1790 logical px.
+            entry.excel_width = None;
             entry.width_px = Some(width_px.clamp(MIN_CELL_SIZE_PX, 1790.0));
             entry.fitted = false;
         }
@@ -2724,6 +2725,7 @@ impl EditSession {
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let mut dup = foreign.unwrap_or(wb).sheets[sheet_idx].clone();
+            dup.excel_view.view.remove("tabSelected");
             if let Some(other) = foreign {
                 sheets::detach(&mut dup, other, wb);
             }
@@ -3014,8 +3016,25 @@ impl EditSession {
     ) -> Result<()> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, frozen_rows, frozen_cols)?;
+        let sheet = &self.wb.sheets[sheet_idx];
+        if sheet.freeze_panes.frozen_rows == frozen_rows
+            && sheet.freeze_panes.frozen_cols == frozen_cols
+            && (frozen_rows > 0 || frozen_cols > 0)
+        {
+            return Ok(());
+        }
         self.push_undo_checkpoint();
-        self.wb.sheets[sheet_idx].freeze_panes = FreezePanes {
+        let sheet = &mut self.wb.sheets[sheet_idx];
+        // A split window must not return when a new freeze is later removed.
+        sheet.excel_view.pane = None;
+        sheet.excel_view.selections = sheet
+            .excel_view
+            .selections
+            .iter()
+            .filter(|s| !s.contains_key("pane"))
+            .cloned()
+            .collect();
+        sheet.freeze_panes = FreezePanes {
             frozen_rows,
             frozen_cols,
         };

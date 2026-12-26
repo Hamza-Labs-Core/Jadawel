@@ -318,19 +318,14 @@ const SHEET_PR: Known = Known {
         ("transitionEntry", K::CalcSettings, OFF),
     ],
     children: &[
-        ("tabColor", Lost(K::TabColours)),
+        ("tabColor", Fine),
         ("outlinePr", Child::Known(&OUTLINE)),
         ("pageSetUpPr", Child::Known(&FIT_TO_PAGE)),
     ],
 };
 const OUTLINE: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("applyStyles", K::Groups, OFF),
-        ("summaryBelow", K::Groups, ON),
-        ("summaryRight", K::Groups, ON),
-        ("showOutlineSymbols", K::Groups, ON),
-    ],
+    attributes: crate::sheet_view::OUTLINE,
+    lost: NO_ATTRIBUTES,
     children: &[],
 };
 const FIT_TO_PAGE: Known = Known {
@@ -344,39 +339,16 @@ const SHEET_VIEWS: Known = Known {
     children: &[("sheetView", Child::Known(&SHEET_VIEW))],
 };
 const SHEET_VIEW: Known = Known {
-    // The scroll position and the selected cell are not worth a question.
-    attributes: &[
-        "rightToLeft",
-        "showGridLines",
-        "workbookViewId",
-        "tabSelected",
-        "topLeftCell",
-        "colorId",
-    ],
-    lost: &[
-        ("showFormulas", K::View, OFF),
-        ("showRowColHeaders", K::View, ON),
-        ("showZeros", K::View, ON),
-        ("showRuler", K::View, ON),
-        ("showOutlineSymbols", K::View, ON),
-        ("showWhiteSpace", K::View, ON),
-        ("defaultGridColor", K::View, ON),
-        ("windowProtection", K::WorkbookProtection, OFF),
-        ("view", K::View, &["normal"]),
-        ("zoomScale", K::View, &["100"]),
-        ("zoomScaleNormal", K::View, &["100", "0"]),
-        ("zoomScaleSheetLayoutView", K::View, &["100", "0"]),
-        ("zoomScalePageLayoutView", K::View, &["100", "0"]),
-    ],
+    attributes: crate::sheet_view::VIEW,
+    lost: &[("windowProtection", K::WorkbookProtection, OFF)],
     children: &[
-        // `sheet` looks at the state.
         ("pane", Child::Known(&PANE)),
         ("selection", Fine),
         ("pivotSelection", Fine),
     ],
 };
 const PANE: Known = Known {
-    attributes: &["xSplit", "ySplit", "topLeftCell", "activePane", "state"],
+    attributes: crate::sheet_view::PANE,
     lost: NO_ATTRIBUTES,
     children: &[],
 };
@@ -1084,20 +1056,7 @@ impl Unkept {
         }
         walk(root, &SHEET, found);
         let mut views = child(root, "sheetViews").into_iter().flat_map(elements);
-        let split = views
-            .next()
-            .and_then(|v| child(v, "pane"))
-            .is_some_and(|p| {
-                // A split at zero is no split.
-                let moved = |name| {
-                    p.attribute(name)
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .is_some_and(|v| v > 0.0)
-                };
-                !matches!(p.attribute("state"), Some("frozen" | "frozenSplit"))
-                    && (moved("xSplit") || moved("ySplit"))
-            });
-        if split || views.next().is_some() {
+        if views.nth(1).is_some() {
             found.insert(K::View);
         }
         for col in child(root, "cols").into_iter().flat_map(elements) {

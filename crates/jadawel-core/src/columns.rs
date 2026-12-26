@@ -5,6 +5,14 @@ use std::collections::{btree_map, BTreeMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+/// Width before conversion to pixels and its independent Excel flags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExcelWidth {
+    pub width: Option<f64>,
+    pub custom: bool,
+    pub best_fit: bool,
+}
+
 /// Width of a digit in the usual font, Calibri 11.
 const DIGIT_PX: f64 = 7.0;
 

@@ -261,6 +261,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             Ok(())
         }
+        fn attributes(&mut self, attrs: &crate::sheet_view::Attributes) -> Result<()> {
+            for (name, value) in attrs {
+                self.push_str(&format!(" {name}=\""))?;
+                self.write_escaped_attr(value)?;
+                self.push_str("\"")?;
+            }
+            Ok(())
+        }
         fn write_escaped_attr(&mut self, text: &str) -> Result<()> {
             let mut buf = String::with_capacity(text.len().min(4096));
             for ch in text.chars() {
@@ -1461,8 +1469,39 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("\"")?;
         }
         w.push_str(">")?;
-        w.push_str(&sheet.page_parts.first())?;
+        let view = &sheet.excel_view;
+        let page = sheet.page_parts.first();
+        let original = view
+            .color
+            .as_ref()
+            .filter(|(color, _)| *color == sheet.tab_color);
+        if original.is_some()
+            || sheet.tab_color.is_some()
+            || !view.outline.is_empty()
+            || !page.is_empty()
+        {
+            w.charge_nodes(4)?;
+            w.push_str("<sheetPr>")?;
+            if let Some((_, attrs)) = original {
+                w.push_str("<tabColor")?;
+                w.attributes(attrs)?;
+                w.push_str("/>")?;
+            } else if let Some(c) = sheet.tab_color {
+                w.push_str(&format!(
+                    "<tabColor rgb=\"{:02X}{:02X}{:02X}{:02X}\"/>",
+                    c.a, c.r, c.g, c.b
+                ))?;
+            }
+            if !view.outline.is_empty() {
+                w.push_str("<outlinePr")?;
+                w.attributes(&view.outline)?;
+                w.push_str("/>")?;
+            }
+            w.push_str(&page)?;
+            w.push_str("</sheetPr>")?;
+        }
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
+        w.attributes(&view.view)?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
         }
@@ -1470,11 +1509,21 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(" showGridLines=\"0\"")?;
         }
         w.push_str(">")?;
-        if sheet.freeze_panes.frozen_rows > 0 || sheet.freeze_panes.frozen_cols > 0 {
+        let unchanged = view.freeze == sheet.freeze_panes;
+        if let Some(pane) = view.pane.as_ref().filter(|_| unchanged) {
+            w.push_str("<pane")?;
+            w.attributes(pane)?;
+            w.push_str("/>")?;
+        } else if sheet.freeze_panes.frozen_rows > 0 || sheet.freeze_panes.frozen_cols > 0 {
             let fr = sheet.freeze_panes.frozen_rows;
             let fc = sheet.freeze_panes.frozen_cols;
             let top_left = cell_ref_a1(fr, fc);
-            w.push_str("<pane state=\"frozen\"")?;
+            let active = match (fc > 0, fr > 0) {
+                (true, true) => "bottomRight",
+                (true, false) => "topRight",
+                _ => "bottomLeft",
+            };
+            w.push_str(&format!("<pane state=\"frozen\" activePane=\"{active}\""))?;
             if fc > 0 {
                 w.push_str(&format!(" xSplit=\"{fc}\""))?;
             }
@@ -1484,6 +1533,22 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(&format!(" topLeftCell=\"{top_left}\"/>"))?;
         }
         w.charge_nodes(16)?;
+        for selection in view.selections.iter() {
+            if !unchanged && selection.contains_key("pane") {
+                continue;
+            }
+            w.charge_nodes(1)?;
+            w.push_str("<selection")?;
+            w.attributes(selection)?;
+            w.push_str("/>")?;
+        }
+        tracing::debug!(
+            pane = view.pane.is_some(),
+            selections = view.selections.len(),
+            columns = sheet.columns.len(),
+            outline = !view.outline.is_empty(),
+            "writing worksheet view"
+        );
         w.push_str("</sheetView></sheetViews>")?;
 
         // Default row height & column width (`<sheetFormatPr>`).
@@ -1555,7 +1620,23 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 }
                 let (c1, c2) = (col + 1, last + 1);
                 w.push_str(&format!("<col min=\"{c1}\" max=\"{c2}\""))?;
-                if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(original) = spec.excel_width.filter(|o| {
+                    o.width
+                        .map(|width| crate::columns::file_width_to_px(width as f32))
+                        == spec.width_px
+                }) {
+                    if let Some(width) = original.width {
+                        w.push_str(&format!(" width=\"{width}\""))?;
+                    }
+                    w.push_str(if original.custom {
+                        " customWidth=\"1\""
+                    } else {
+                        " customWidth=\"0\""
+                    })?;
+                    if original.best_fit {
+                        w.push_str(" bestFit=\"1\"")?;
+                    }
+                } else if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let width = crate::columns::px_to_file_width(w_px);
                     w.push_str(&format!(" width=\"{width}\" customWidth=\"1\""))?;
                 }

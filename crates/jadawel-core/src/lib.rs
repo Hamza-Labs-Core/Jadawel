@@ -45,6 +45,7 @@ pub mod recovery;
 pub mod rules;
 mod search;
 pub mod security;
+mod sheet_view;
 mod shown;
 mod special;
 pub mod table;

@@ -392,6 +392,98 @@ fn sheets_that_hide_missing_rows_open_the_same() {
 }
 
 #[test]
+fn saved_panes_follow_freeze_edits_without_reviving_a_split() {
+    for state in ["split", "frozenSplit"] {
+        let xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><tabColor theme="4" tint="0.25"/></sheetPr><sheetViews><sheetView workbookViewId="0" zoomScale="120" topLeftCell="C3"><pane state="{state}" xSplit="2" ySplit="1" activePane="bottomRight" topLeftCell="F7"/><selection pane="bottomRight" activeCell="G8" sqref="G8:H9"/></sheetView></sheetViews><sheetData/></worksheet>"#
+        );
+        let file = with_sheet(&save(session().workbook()), &xml);
+        for rebuild in [false, true] {
+            let mut book = open(&file);
+            if rebuild {
+                book.forget_source();
+            }
+            let mut s = EditSession::from_workbook(book);
+            let text = part(&save(s.workbook()), "xl/worksheets/sheet1.xml");
+            assert!(text.contains(&format!("state=\"{state}\"")));
+            for attr in [
+                r#"theme="4""#,
+                r#"tint="0.25""#,
+                r#"sqref="G8:H9""#,
+                r#"topLeftCell="F7""#,
+            ] {
+                assert!(text.contains(attr));
+            }
+            s.set_freeze_panes(0, 3, 0).unwrap();
+            let frozen = open(&save(s.workbook()));
+            assert_eq!(frozen.sheets[0].freeze_panes.frozen_rows, 3);
+            s.set_freeze_panes(0, 0, 0).unwrap();
+            let text = part(&save(s.workbook()), "xl/worksheets/sheet1.xml");
+            assert!(!text.contains("<pane") && !text.contains("G8:H9"));
+            assert!(text.contains(r#"zoomScale="120""#));
+        }
+    }
+}
+
+#[test]
+fn excel_view_and_groups_survive_both_save_paths() {
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><tabColor rgb="FF226688"/><outlinePr summaryBelow="0" summaryRight="0"/><pageSetUpPr fitToPage="1" autoPageBreaks="0"/></sheetPr><sheetViews><sheetView workbookViewId="0" rightToLeft="1" view="pageLayout" showRowColHeaders="0" showZeros="0" zoomScale="85" zoomScalePageLayoutView="85"><pane state="split" xSplit="2010.5" ySplit="900" activePane="bottomRight" topLeftCell="D8"/><selection pane="topLeft" activeCell="A1" sqref="A1"/><selection pane="bottomRight" activeCell="E9" sqref="E9:F10"/></sheetView></sheetViews><cols><col min="1" max="1" collapsed="1"/><col min="2" max="16384" width="12.345" customWidth="0" bestFit="1" style="0" hidden="1" outlineLevel="2"/></cols><sheetData><row r="1" collapsed="1"/><row r="2" hidden="1" outlineLevel="1"/></sheetData></worksheet>"#;
+    let file = with_sheet(&save(session().workbook()), xml);
+    for rebuild in [false, true] {
+        let mut book = open(&file);
+        if rebuild {
+            book.forget_source();
+        }
+        let mut s = EditSession::from_workbook(book);
+        s.set_cell_input(0, 0, 0, "changed").unwrap();
+        s.set_col_widths(0, 1025..=1025, 140.).unwrap();
+        let bytes = save(s.workbook());
+        let text = part(&bytes, "xl/worksheets/sheet1.xml");
+        let doc = roxmltree::Document::parse(&text).unwrap();
+        let node = |name: &str| doc.descendants().find(|n| n.has_tag_name(name)).unwrap();
+        for (tag, name, value) in [
+            ("tabColor", "rgb", "FF226688"),
+            ("outlinePr", "summaryBelow", "0"),
+            ("pageSetUpPr", "fitToPage", "1"),
+            ("pageSetUpPr", "autoPageBreaks", "0"),
+            ("sheetView", "showZeros", "0"),
+            ("sheetView", "showRowColHeaders", "0"),
+            ("sheetView", "view", "pageLayout"),
+            ("sheetView", "zoomScalePageLayoutView", "85"),
+            ("pane", "xSplit", "2010.5"),
+        ] {
+            assert_eq!(node(tag).attribute(name), Some(value));
+        }
+        let changed = doc
+            .descendants()
+            .find(|n| n.attribute("min") == Some("1026"))
+            .unwrap();
+        assert_eq!(changed.attribute("customWidth"), Some("1"));
+        assert!(!changed.has_attribute("bestFit"));
+        let end = doc
+            .descendants()
+            .find(|n| n.attribute("max") == Some("16384"))
+            .unwrap();
+        for (name, value) in [
+            ("width", "12.345"),
+            ("customWidth", "0"),
+            ("bestFit", "1"),
+            ("style", "0"),
+        ] {
+            assert_eq!(end.attribute(name), Some(value));
+        }
+        let saved = open(&bytes);
+        let sh = &saved.sheets[0];
+        assert!(sh.right_to_left && sh.tab_color.is_some());
+        assert_eq!(sh.opening_view(), (Some(85), Some((7, 3)), Some((8, 4))));
+        assert!(sh.columns[&LAST_COL].hidden && sh.columns[&0].collapsed);
+        assert_eq!(sh.columns[&LAST_COL].outline, 2);
+        assert!(sh.rows[&0].collapsed && sh.rows[&1].hidden);
+        assert_eq!(sh.rows[&1].outline, 1);
+    }
+}
+
+#[test]
 fn sizes_are_changed_in_the_opened_file() {
     let base = save(session().workbook());
     let xml = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="15" thickBottom="1" zeroHeight="1"/><cols><col min="1" max="16384" width="20" customWidth="1" bestFit="1"/></cols><sheetData><row r="1"/><row r="3"><c r="A3"><v>1</v></c></row></sheetData></worksheet>"#;

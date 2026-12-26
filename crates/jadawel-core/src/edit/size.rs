@@ -439,6 +439,7 @@ impl EditSession {
         let sheet = &mut self.wb.sheets[sheet_idx];
         for col in cols {
             let spec = sheet.columns.entry(col).or_default();
+            spec.excel_width = None;
             spec.width_px = Some(width);
             spec.fitted = false;
             spec.hidden = false;
@@ -547,7 +548,9 @@ impl EditSession {
         self.push_undo_checkpoint();
         let sheet = &mut self.wb.sheets[sheet_idx];
         for (col, width) in widths {
-            sheet.columns.entry(col).or_default().width_px = Some(width);
+            let spec = sheet.columns.entry(col).or_default();
+            spec.excel_width = None;
+            spec.width_px = Some(width);
         }
         Ok(())
     }

@@ -189,12 +189,11 @@ impl PageParts {
         }
     }
 
-    /// `sheetPr`, which comes first in a worksheet.
+    /// Print settings inside the worksheet properties.
     pub(crate) fn first(&self) -> String {
         let mut out = String::new();
         if !self.properties.is_empty() {
-            out.push_str("<sheetPr>");
-            start("pageSetUpPr", &self.properties, "/></sheetPr>", &mut out);
+            start("pageSetUpPr", &self.properties, "/>", &mut out);
         }
         out
     }
