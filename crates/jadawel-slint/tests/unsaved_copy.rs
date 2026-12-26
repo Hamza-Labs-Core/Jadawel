@@ -376,8 +376,13 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert_eq!(form.get_turns(), turns, "the text stays in its field");
     let kept = chart_in_copy(&folder.path());
     assert_eq!(kept.title.as_deref(), Some("Harvest in tons"));
-    ui.window().dispatch_event(WindowEvent::CloseRequested);
-    assert!(ui.window().is_visible());
+    // The window is asked to close after the copy, and once more. Both times it says why it stays.
+    for _ in 0..2 {
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!form.get_message().is_empty());
+        assert_eq!(form.get_turns(), turns, "the text stays in its field");
+    }
     ui.invoke_discard();
 
     let ui = window(&left.path(), None);
@@ -385,6 +390,31 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert!(ui.get_dirty());
     ui.invoke_run_command(120);
     assert_eq!(ui.global::<ChartForm>().get_title(), "Harvest");
+}
+
+/// A text that does not fit is all there is to lose. The window never closes over it, also not
+/// after the copy for a shutdown, and closes once the user has taken it out.
+#[test]
+fn a_chart_text_that_does_not_fit_keeps_the_window_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let folder = Folder::new();
+    let ui = window(&folder.path(), Some(&file));
+    ui.invoke_run_command(120);
+    let form = ui.global::<ChartForm>();
+    assert!(form.get_open() && form.get_min().is_empty());
+    assert!(form.invoke_run("type-min".into(), 0, "many".into()));
+    let turns = form.get_turns();
+    for _ in 0..3 {
+        assert!(!ui.invoke_keep_now(60_000) && ui.invoke_has_unsaved());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible() && !ui.get_unsaved_open());
+        assert!(!form.get_message().is_empty() && !ui.get_dirty());
+        assert_eq!(form.get_turns(), turns, "the text stays in its field");
+    }
+    assert!(form.invoke_run("type-min".into(), 0, "".into()));
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(!ui.window().is_visible());
 }
 
 /// A field of the pane that says again what the chart has is nothing new in the question.

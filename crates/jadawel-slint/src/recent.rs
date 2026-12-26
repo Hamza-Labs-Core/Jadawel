@@ -147,7 +147,7 @@ fn ask_save(win: &JadawelEditor, export: bool) {
     if !files::asking() {
         win.set_choosing_place(true);
     }
-    files::save(win.window(), question, move |answer| {
+    let is_asked = files::save(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
         win.set_choosing_place(false);
         match answer {
@@ -168,6 +168,23 @@ fn ask_save(win: &JadawelEditor, export: bool) {
     });
     // Answered already, or another one is open.
     win.set_choosing(files::asking());
+    if !is_asked {
+        not_asked(win, export);
+    }
+}
+
+/// Another window for files is open. Nobody will answer this question, so nothing may wait for
+/// the answer: a window that waited to close would hold up every shutdown after that.
+fn not_asked(win: &JadawelEditor, export: bool) {
+    if !export {
+        win.invoke_save_cancelled();
+    }
+    let text = if win.get_ui_rtl() {
+        "نافذة اختيار الملفات مفتوحة. أكمل فيها أو أغلقها أولًا."
+    } else {
+        "The window for choosing files is already open. Finish there or close it first."
+    };
+    win.set_message(text.into());
 }
 
 fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {
@@ -625,6 +642,78 @@ mod tests {
         press(&win, Key::Return);
         assert!(!win.window().is_visible(), "{}", win.get_message());
         assert!(typed.exists());
+    }
+
+    /// Save is answered while another window for files is open. The window stays, says why and
+    /// waits for nothing, and the next request to close asks again.
+    #[test]
+    fn a_save_that_nobody_is_asked_about_does_not_leave_the_window_closing() {
+        let folder = Folder::new("not-asked");
+        let (win, _) = folder.window(None);
+        // As `ask_save` goes on when the Kit says that it did not ask.
+        let (weak, waited) = (win.as_weak(), Rc::new(Slot::new(0)));
+        let count = waited.clone();
+        win.on_ask_save(move |export| {
+            let win = weak.unwrap();
+            assert!(win.get_closing());
+            count.set(count.get() + 1);
+            not_asked(&win, export);
+            true
+        });
+        win.set_draft("typed".into());
+        for round in 1..=2 {
+            close(&win);
+            press(&win, Key::Return);
+            assert_eq!(waited.get(), round);
+            assert!(win.window().is_visible() && win.get_dirty());
+            assert!(!win.get_closing() && !win.get_unsaved_open());
+            assert!(win.get_message().contains("already open"));
+            #[cfg(feature = "winit")]
+            assert!(!crate::leaving::is_closing(&win));
+        }
+    }
+
+    /// What the end of the session hears while the system's window asks where to save, by itself
+    /// or for the answer Save.
+    #[cfg(feature = "winit")]
+    #[test]
+    fn the_end_of_the_session_hears_of_an_open_save_as() {
+        use crate::leaving::{is_closing, unsaved};
+        use maktab_kit::session::Unsaved;
+        const CHANGES: Unsaved = Unsaved::of(true, false);
+        const BOTH: Unsaved = Unsaved::of(true, true);
+        // The copy comes first, as there.
+        fn heard(win: &JadawelEditor) -> (Unsaved, bool) {
+            win.invoke_keep_now(3_000);
+            (unsaved(win), is_closing(win))
+        }
+        let folder = Folder::new("session");
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let change = |win: &JadawelEditor| {
+            win.set_draft("typed".into());
+            assert!(win.invoke_action(EditAction::Commit, 0) && win.get_dirty());
+            let (weak, list) = (win.as_weak(), seen.clone());
+            files::stand_in_save(move |_| {
+                let heard = heard(&weak.unwrap());
+                list.borrow_mut().push(heard);
+                Answer::Cancelled
+            });
+        };
+        let (win, _) = folder.window(Some(&folder.file("plan.csv")));
+        change(&win);
+        win.invoke_save_as();
+        assert_eq!(*seen.borrow(), [(BOTH, false)]);
+        assert_eq!(heard(&win), (CHANGES, false));
+        win.hide().unwrap();
+        // One without a file asks for its place.
+        let (win, _) = folder.window(None);
+        change(&win);
+        close(&win);
+        press(&win, Key::Return);
+        assert_eq!(*seen.borrow(), [(BOTH, false), (BOTH, true)]);
+        // Cancelled, the window stays, with its changes.
+        assert!(win.window().is_visible());
+        assert_eq!(heard(&win), (CHANGES, false));
     }
 
     #[test]

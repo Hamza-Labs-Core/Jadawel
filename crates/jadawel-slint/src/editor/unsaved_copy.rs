@@ -365,6 +365,8 @@ impl Editor {
         self.copies.missing.clear();
         self.copies.restored = false;
         self.copies.in_file = true;
+        // What was brought in is in the file too, and no news any more.
+        self.copies.brought = false;
     }
 
     /// The bytes that restored work puts in its own file, for [`give_mark`](Self::give_mark)

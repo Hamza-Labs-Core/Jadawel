@@ -8,7 +8,12 @@ use jadawel_slint::{
     keep_unsaved_work_in, leaving::hear_the_end, open_editor_file, EditAction, JadawelEditor,
     PrintState,
 };
-use slint::ComponentHandle;
+use maktab_kit::settings;
+use maktab_kit::shared::{Choices, Language};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, SharedString,
+};
 use std::path::{Path, PathBuf};
 use system::{end, has_copy, later, log};
 
@@ -20,13 +25,21 @@ fn child(case: &str, folder: &Path) {
     // No display there. The signal needs none.
     #[cfg(target_os = "linux")]
     i_slint_backend_testing::init_integration_test_with_system_time();
+    // In English, whatever the system speaks, and kept nowhere. The reason on
+    // the screen of the system is in the language of these settings.
+    settings::start_in(
+        None,
+        Choices {
+            language: Some(Language::English),
+            ..Choices::default()
+        },
+    );
     let file = folder.join("plan.csv");
     std::fs::write(&file, "a,1\n").unwrap();
     let copies = copies(folder);
     keep_unsaved_work_in(Some(copies.clone()));
     let ui = JadawelEditor::new().unwrap();
     open_editor_file(&ui, file).unwrap();
-    ui.set_ui_rtl(false);
     // As the app does it.
     hear_the_end(&ui);
     ui.show().unwrap();
@@ -35,8 +48,9 @@ fn child(case: &str, folder: &Path) {
     let (weak, case) = (ui.as_weak(), case.to_owned());
     later(3000, move || {
         let ui = weak.unwrap();
+        let changes = matches!(case.as_str(), "changed" | "arabic" | "kept");
         match case.as_str() {
-            "changed" => {
+            _ if changes => {
                 ui.set_draft("typed".into());
                 assert!(ui.invoke_action(EditAction::Commit, 0));
             }
@@ -52,14 +66,20 @@ fn child(case: &str, folder: &Path) {
             }
             _ => {}
         }
-        assert_eq!(ui.get_dirty(), case == "changed");
+        assert_eq!(ui.get_dirty(), changes);
+        // Chosen while the window is open: the reason has to follow.
+        if case == "arabic" {
+            settings::toggle_language();
+        }
+        assert_eq!(ui.get_ui_rtl(), case == "arabic", "the language");
         log("ready");
         let weak = ui.as_weak();
-        later(2500, move || see(&weak.unwrap(), &copies));
-        let reason = if case == "job" {
-            "being printed"
-        } else {
-            "unsaved changes"
+        let keeps = case == "kept";
+        later(2500, move || see(&weak.unwrap(), &copies, keeps));
+        let reason = match case.as_str() {
+            "job" => "being printed",
+            "arabic" => "تغييرات غير محفوظة",
+            _ => "unsaved changes",
         };
         end(ui.window(), reason);
     });
@@ -68,11 +88,14 @@ fn child(case: &str, folder: &Path) {
 }
 
 /// What is on screen some time later, for a program that is still there.
-fn see(ui: &JadawelEditor, copies: &Path) {
+fn see(ui: &JadawelEditor, copies: &Path, keeps: bool) {
     assert!(ui.window().is_visible());
     if ui.get_unsaved_open() {
         assert!(has_copy(copies, "xlsx"), "no recovery copy");
         log("asks");
+        if keeps {
+            return keep_editing(ui, copies.to_owned());
+        }
         // Closed by the answer, the last window ends the loop.
         return ui.invoke_discard();
     }
@@ -86,6 +109,25 @@ fn see(ui: &JadawelEditor, copies: &Path) {
     slint::quit_event_loop().unwrap();
 }
 
+/// The other answer, with Escape. The session goes on, and so does the work,
+/// and the next shutdown asks again.
+fn keep_editing(ui: &JadawelEditor, copies: PathBuf) {
+    let text = SharedString::from(Key::Escape);
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+    let weak = ui.as_weak();
+    later(1500, move || {
+        let ui = weak.unwrap();
+        assert!(ui.window().is_visible() && ui.get_dirty());
+        assert!(!ui.get_unsaved_open());
+        log("goes on");
+        let weak = ui.as_weak();
+        later(2500, move || see(&weak.unwrap(), &copies, false));
+        end(ui.window(), "unsaved changes");
+    });
+}
+
 fn main() {
     if let Some((case, folder)) = system::case() {
         return child(&case, &folder);
@@ -94,6 +136,13 @@ fn main() {
         &[
             ("clean", &["ready", "may end", "goes on", "left"]),
             ("changed", &["ready", "not yet", "asks", "left"]),
+            ("arabic", &["ready", "not yet", "asks", "left"]),
+            (
+                "kept",
+                &[
+                    "ready", "not yet", "asks", "goes on", "not yet", "asks", "left",
+                ],
+            ),
             (
                 "refused",
                 &["ready", "not yet", "says what is wrong", "left"],
@@ -108,6 +157,7 @@ fn main() {
         &[
             ("clean", &["ready"]),
             ("changed", &["ready", "asks", "left"]),
+            ("kept", &["ready", "asks", "goes on", "asks", "left"]),
             ("refused", &["ready", "says what is wrong", "left"]),
             ("job", &["ready", "asks about the print job", "left"]),
         ]

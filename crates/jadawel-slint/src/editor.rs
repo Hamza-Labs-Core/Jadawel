@@ -639,10 +639,11 @@ pub(crate) fn bind_editor_inner(
                 crate::chrome::raise(w.window());
                 return CloseRequestResponse::KeepWindowShown;
             }
-            // What was typed in the chart pane is a change like any other.
+            // What was typed in the chart pane is a change like any other. One that does not
+            // fit stays in its field: gone from there, nobody would be asked the next time.
             let is_stored = match model.try_borrow_mut() {
                 Ok(mut e) => {
-                    let is_stored = e.close_chart_pane(&w);
+                    let is_stored = e.commit_last_chart(&w);
                     e.tell_refused(!is_stored);
                     is_stored
                 }

@@ -370,20 +370,17 @@ fn a_dialog_that_cannot_be_used_keeps_the_window_and_says_why() {
     assert!(!ui.window().is_visible());
 }
 
-/// What the end of the session hears. tests/session_end of the app has the messages of the
+/// What the end of the session hears; src/recent.rs has the window that asks where to save.
+/// tests/session_end of the app has the messages of the
 /// system for some of these.
 #[cfg(feature = "winit")]
 mod end {
     use super::*;
     use jadawel_slint::leaving::{is_closing, unsaved};
-    use maktab_kit::files::{self, Answer};
     use maktab_kit::session::Unsaved;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     const CHANGES: Unsaved = Unsaved::of(true, false);
     const RUNS: Unsaved = Unsaved::of(false, true);
-    const BOTH: Unsaved = Unsaved::of(true, true);
 
     /// Whether something is unsaved, and whether the window is on its way to close. The copy
     /// comes first, as there.
@@ -428,40 +425,55 @@ mod end {
         ui.set_update_installing(false);
     }
 
-    /// The system's window asks where to save, by itself or for the answer Save.
+    /// The copy for a shutdown tries a value that cannot be used, and the request to close
+    /// comes after it. The value and the reason stay, however often that happens.
     #[test]
-    fn it_hears_of_an_open_save_as() {
-        let (_dir, _, ui) = changed("plan.csv");
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let answers = |ui: &JadawelEditor| {
-            let (weak, list) = (ui.as_weak(), seen.clone());
-            files::stand_in_save(move |_| {
-                let heard = heard(&weak.unwrap());
-                list.borrow_mut().push(heard);
-                Answer::Cancelled
-            });
-        };
-        answers(&ui);
-        ui.invoke_save_as();
-        assert_eq!(*seen.borrow(), [(BOTH, false)]);
+    fn a_refused_value_stays_after_the_copy_for_a_shutdown() {
+        for what in ["size", "rule"] {
+            let (_dir, _, ui) = list();
+            bring(&ui, what, false);
+            let form = ui.global::<RuleForm>();
+            if what == "size" {
+                write(&ui, "9999");
+            } else {
+                assert!(form.invoke_run("cells".into(), 0, "no cells".into()));
+            }
+            for _ in 0..3 {
+                assert_eq!(heard(&ui), (CHANGES, false), "{what}");
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                wait(1);
+                assert!(ui.window().is_visible() && !ui.get_unsaved_open(), "{what}");
+                if what == "size" {
+                    assert!(ui.get_dialog() == "size" && !ui.get_message().is_empty());
+                } else {
+                    assert!(form.get_editing() && !form.get_message().is_empty());
+                }
+            }
+            if what == "size" {
+                press(&ui, Key::Escape);
+            } else {
+                form.invoke_run("cancel".into(), 0, "".into());
+            }
+            assert_eq!(heard(&ui), (Unsaved::NOTHING, false), "{what}");
+        }
+    }
+
+    /// What the copy for a shutdown brought in was saved. The next question is about something
+    /// else.
+    #[test]
+    fn what_was_brought_in_and_saved_is_no_news() {
+        let (_dir, _, ui) = list();
+        bring(&ui, "size", true);
         assert_eq!(heard(&ui), (CHANGES, false));
-        ui.hide().unwrap();
-        // One without a file asks for its place.
-        let ui = JadawelEditor::new().unwrap();
-        jadawel_slint::bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
-        ui.set_ui_rtl(false);
-        ui.window().set_size(LogicalSize::new(1200., 760.));
-        ui.show().unwrap();
+        let file = ui.get_workbook_path();
+        let book = PathBuf::from(file.as_str()).with_extension("xlsx");
+        ui.set_parameter(book.to_string_lossy().as_ref().into());
+        assert!(ui.invoke_action(A::Save, 0), "{}", ui.get_message());
+        assert!(!ui.get_dirty());
         ui.set_draft("typed".into());
         assert!(ui.invoke_action(A::Commit, 0) && ui.get_dirty());
-        answers(&ui);
         close(&ui);
-        wait(600);
-        click(&ui, answer(&ui, "Save"));
-        assert_eq!(*seen.borrow(), [(BOTH, false), (BOTH, true)]);
-        // Cancelled, the window stays, with its changes.
-        assert!(ui.window().is_visible());
-        assert_eq!(heard(&ui), (CHANGES, false));
+        assert!(!ui.get_brought_in() && !says_applied(&ui));
     }
 }
 

@@ -149,9 +149,9 @@ What you changed in an open box or in a form beside the sheet, such as a formatt
 
 On a Mac, **Quit Jadawel** (<kbd>Cmd</kbd>+<kbd>Q</kbd>) and **Quit** in the Dock ask the same question.
 
-When the computer shuts down or restarts, or when you sign out, Jadawel asks about unsaved changes as it does when you close it, on Windows and on a Mac. An installer that closes open apps on Windows waits for the same question. Without unsaved changes nothing is asked.
+When the computer shuts down or restarts, or when you sign out, Jadawel asks about unsaved changes as it does when you close it, on Windows and on a Mac. An installer that closes open apps on Windows waits for the same question. A print job or a save that is still running holds up the shutdown too. Otherwise nothing is held up.
 
-- On Windows, the shutdown screen says that Jadawel has unsaved changes. Choose Cancel there to get to the question.
+- On Windows, the shutdown screen says that Jadawel has unsaved changes. Choose Cancel there to get to the question. If you choose “Shut down anyway” instead, Jadawel closes without an answer and offers a copy of your work the next time.
 - A Mac stops the shutdown. Answer the question, then shut down again.
 
 On Linux there is no question at a shutdown, only the copy of your work that comes back the next time.
