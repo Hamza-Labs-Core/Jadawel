@@ -1375,6 +1375,9 @@ pub(crate) fn inline(node: Node<'_, '_>) -> KindSet {
 /// `written` does not accept. Call it once all sheets were read.
 pub(crate) fn parts<'n>(wb: &mut Workbook, names: impl Iterator<Item = &'n str>) {
     let mut lost = wb.unkept.kinds;
+    if !wb.links.is_empty() {
+        lost.remove(K::ExternalLinks);
+    }
     let mut on_sheets = KindSet::default();
     for sheet in &wb.sheets {
         on_sheets.add(sheet.unkept.kinds);

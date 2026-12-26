@@ -171,6 +171,89 @@ pub fn parse_xlsx_from_zip(
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
     wb.unkept.workbook(wb_doc.root_element());
+    // Formula indexes follow manifest order, regardless of part numbers or relationship IDs.
+    let mut seen = HashSet::new();
+    for node in wb_doc
+        .descendants()
+        .filter(|n| n.has_tag_name("externalReference"))
+    {
+        let Some(rel) = attr_any_ns(node, "id")
+            .and_then(|id| wb_rels.get(id))
+            .filter(|r| !r.external && r.rel_type.ends_with("/externalLink"))
+        else {
+            break;
+        };
+        let Ok(path) = resolve_ooxml_target("xl", &rel.target) else {
+            break;
+        };
+        let Some(file) = path.strip_prefix("xl/externalLinks/") else {
+            break;
+        };
+        if !file.ends_with(".xml") || file.contains('/') || !seen.insert(path.to_ascii_lowercase())
+        {
+            break;
+        }
+        let rels_path = rels_path_of(&path);
+        let (Some(xml), Some(rels)) = (zip.read_utf8(&path)?, zip.read_utf8(&rels_path)?) else {
+            break;
+        };
+        account_bytes(&mut total_bytes, xml.len() + rels.len(), limits)?;
+        let doc = parse_xml_safe(&path, &xml, limits)?;
+        let links = parse_rels(&rels, limits)?;
+        let Some(book) = doc.descendants().find(|n| n.has_tag_name("externalBook")) else {
+            break;
+        };
+        let Some(source) = attr_any_ns(book, "id")
+            .and_then(|id| links.get(id))
+            .filter(|r| r.rel_type.ends_with("/externalLinkPath"))
+        else {
+            break;
+        };
+        let sheets = book
+            .descendants()
+            .filter(|n| n.has_tag_name("sheetName"))
+            .map(|n| from_file(n.attribute("val").unwrap_or_default()).into_owned())
+            .collect();
+        let mut cells = HashMap::new();
+        for data in book.descendants().filter(|n| n.has_tag_name("sheetData")) {
+            let Some(id) = data
+                .attribute("sheetId")
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            for cell in data.descendants().filter(|n| n.has_tag_name("cell")) {
+                let Some((r, c)) = cell.attribute("r").and_then(parse_cell_ref) else {
+                    continue;
+                };
+                let text = cell
+                    .children()
+                    .find(|n| n.has_tag_name("v"))
+                    .and_then(|n| n.text());
+                let value = match text {
+                    None => CellValue::Empty,
+                    Some(t) => {
+                        match crate::external::value(cell.attribute("t").unwrap_or("n"), t) {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    }
+                };
+                account_bytes(&mut total_bytes, 96, limits)?;
+                cells.insert((id, r, c), value);
+            }
+        }
+        wb.links.push(Arc::new(crate::external::Link {
+            path,
+            rels_path,
+            xml,
+            rels,
+            target: source.target.clone(),
+            sheets,
+            cells,
+        }));
+    }
+    tracing::debug!(count = wb.links.len(), "read workbook link caches");
 
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
@@ -436,6 +519,10 @@ fn note_unkept_parts(
         held.insert(path.trim_start_matches('/').to_ascii_lowercase());
     };
     preserved.drawings.keys().for_each(|path| hold(path));
+    for link in &wb.links {
+        hold(&link.path);
+        hold(&link.rels_path);
+    }
     for sheet in &wb.sheets {
         sheet.chart_paths.iter().for_each(|path| hold(path));
         let drawing = sheet.drawing_parts.iter();
