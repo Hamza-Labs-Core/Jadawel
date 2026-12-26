@@ -253,6 +253,17 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         fn write_cell_text(&mut self, text: &str) -> Result<()> {
             self.write_escaped_text(&crate::xml_text::to_file(text))
         }
+        fn write_protection(&mut self, tag: &str, attrs: &[(String, String)]) -> Result<()> {
+            self.charge_nodes(1)?;
+            self.push_str(tag)?;
+            for (key, value) in attrs {
+                self.push_str(&format!(" {key}=\""))?;
+                self.write_escaped_attr(value)?;
+                self.push_str("\"")?;
+            }
+            self.push_str("/>")
+        }
+
         fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
             for (prefix, uri) in raw.namespaces.iter() {
                 self.push_str(&format!(" xmlns:{prefix}=\""))?;
@@ -1150,7 +1161,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             };
             w.push_str(&format!(
                 "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
-                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"{qp}>"
+                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\" applyProtection=\"1\"{qp}>"
             ))?;
             let h_str = match st.alignment.horizontal {
                 HorizontalAlign::General => "general",
@@ -1188,7 +1199,16 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
             }
             w.charge_nodes(2)?;
-            w.push_str("/></xf>")?;
+            w.push_str("/>")?;
+            if st.unlocked || st.hidden_formula {
+                w.charge_nodes(1)?;
+                w.push_str(&format!(
+                    r#"<protection locked="{}" hidden="{}"/>"#,
+                    u8::from(!st.unlocked),
+                    u8::from(st.hidden_formula)
+                ))?;
+            }
+            w.push_str("</xf>")?;
         }
         w.push_str("</cellXfs>")?;
 
@@ -1667,7 +1687,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 };
                 let aref = cell_ref_a1(r, c);
                 let style_id = cell_opt.map_or(0, |cell| cell.style_id);
-                let style_attr = if style_id > 0 && style_id < wb.styles.len() {
+                let style_attr = if (style_id > 0 || sheet.empty_style(r, c).is_some())
+                    && style_id < wb.styles.len()
+                {
                     format!(" s=\"{style_id}\"")
                 } else {
                     String::new()
@@ -1809,17 +1831,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         w.push_str("</sheetData>")?;
 
         if let Some(attrs) = &sheet.protection {
-            w.charge_nodes(1)?;
-            w.push_str("<sheetProtection")?;
-            for (key, value) in attrs {
-                w.push_str(&format!(" {key}=\""))?;
-                w.write_escaped_attr(value)?;
-                w.push_str("\"")?;
-            }
-            w.push_str("/>")?;
+            w.write_protection("<sheetProtection", attrs)?;
         } else if sheet.protected {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
+        }
+        if let Some(raw) = &sheet.protected_ranges {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
         }
         if let Some(raw) = &sheet.filter_parts.filter {
             w.charge_nodes(raw.matches('<').count())?;
@@ -2329,6 +2348,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         ))?;
         if wb.date_1904 {
             w.push_str("<workbookPr date1904=\"1\"/>")?;
+        }
+        if let Some(attrs) = &wb.workbook_protection {
+            w.write_protection("<workbookProtection", attrs)?;
         }
         let active = wb
             .sheets

@@ -183,11 +183,11 @@ impl EditSession {
             end_row: rows[rows.len() - 1],
             end_col: cols.end - 1,
         };
-        self.check_array_edit(sheet_idx, target)?;
+        self.check_content_edit(sheet_idx, target)?;
 
         // A single cell pasted on a merged one takes its place and leaves it merged.
         let on_merge = (clip.rows, clip.cols, rows.len(), cols.len()) == (1, 1, 1, 1);
-        let formatted = clip.formatted && mode == PasteMode::All;
+        let formatted = clip.formatted && mode == PasteMode::All && !sheet.protected;
         let merges = if formatted && !on_merge {
             Some(plan_merges(sheet, clip, &rows, &cols, target)?)
         } else {

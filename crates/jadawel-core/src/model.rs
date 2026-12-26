@@ -335,6 +335,10 @@ pub struct CellStyle {
     pub num_fmt_code: Option<Arc<str>>,
     /// Excel OOXML `xf/@quotePrefix`: leading apostrophe text marker (prefix hidden in grid).
     pub quote_prefix: bool,
+    /// Editable even when the sheet is protected. Excel locks cells by default.
+    pub unlocked: bool,
+    /// Hide the formula in the editor while sheet protection is active.
+    pub hidden_formula: bool,
     /// The format of the opened file that this one was made from.
     #[doc(hidden)]
     pub origin: crate::keep::Origin,
@@ -785,6 +789,7 @@ pub struct Sheet {
     pub protected: bool,
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
+    pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
     /// Those of them that the file keeps out of lists, in small letters.
@@ -876,6 +881,7 @@ impl Sheet {
             protected: false,
             visibility: None,
             protection: None,
+            protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
             hidden_names: Default::default(),
@@ -995,6 +1001,11 @@ impl Sheet {
             let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
             (range.contains(row, col) && !one).then_some(range)
         })
+    }
+
+    /// Whether the editor must suppress this formula and expose only its result.
+    pub fn hides_formula(&self, wb: &Workbook, cell: &Cell) -> bool {
+        self.protected && cell.formula.is_some() && wb.style(cell.style_id).hidden_formula
     }
 
     /// The style that an empty cell has from its row, or else from its column.
@@ -1167,7 +1178,9 @@ impl Sheet {
             return hits;
         }
         for (&(r, c), cell) in &self.cells {
-            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r)
+                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+            {
                 hits.push((r, c));
             }
         }
@@ -1215,7 +1228,9 @@ impl Sheet {
         };
 
         for (&(r, c), cell) in range_iter {
-            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r)
+                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+            {
                 hits.push((r, c));
             }
             scanned += 1;
@@ -1269,6 +1284,8 @@ pub struct Workbook {
     pub title: String,
     pub source_format: SourceFormat,
     pub date_1904: bool,
+    pub(crate) workbook_protection: Option<Vec<(String, String)>>,
+    pub(crate) structure_locked: bool,
     pub sheets: Vec<Sheet>,
     pub styles: Vec<CellStyle>,
     /// Differential formatting records (`<dxfs>` from `xl/styles.xml`).
@@ -1369,6 +1386,8 @@ impl Workbook {
             title: title.into(),
             source_format,
             date_1904: false,
+            workbook_protection: None,
+            structure_locked: false,
             sheets: Vec::new(),
             styles: vec![CellStyle::default()],
             dxfs: Vec::new(),
