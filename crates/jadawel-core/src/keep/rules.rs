@@ -296,6 +296,21 @@ pub(crate) fn for_copy(
 ) -> Option<Arc<OwnRules>> {
     let sheet = &wb.sheets[index];
     family.own(sheet)?;
+    for_transfer(wb, index, new, family, wb.steps.len())
+}
+
+/// Rebase the copied rules on the destination workbook's edit history.
+pub(crate) fn for_transfer(
+    wb: &Workbook,
+    index: usize,
+    new: &str,
+    family: Family,
+    since: usize,
+) -> Option<Arc<OwnRules>> {
+    let sheet = wb.sheets.get(index)?;
+    if family.own(sheet).is_none() {
+        sheet_with(wb, index, family)?;
+    }
     let name = steps::Step::Rename {
         old: sheet.name.clone(),
         new: new.to_owned(),
@@ -303,7 +318,7 @@ pub(crate) fn for_copy(
     Some(Arc::new(OwnRules {
         xml: alone_of(wb, index, family),
         home: sheet.name.clone(),
-        since: wb.steps.len(),
+        since,
         copied: vec![Arc::new(name)],
         lost: has_lost(wb, index, family),
     }))

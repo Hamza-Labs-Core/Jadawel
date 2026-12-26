@@ -337,18 +337,23 @@ fn count_text(cells: &[&Misfit], is_cut: bool, ar: bool) -> String {
 impl Editor {
     /// Look at what is typed before it is stored. If it does not fit the rule of the cell, a
     /// question opens and nothing is stored yet.
-    pub(super) fn check_typed(&mut self, w: &Window, (row, col): (u32, u32)) -> Result<()> {
-        if self.entries.is_kept {
-            return Ok(());
-        }
+    pub(super) fn check_typed(
+        &mut self,
+        w: &Window,
+        sheet: usize,
+        (row, col): (u32, u32),
+    ) -> Result<()> {
         let draft = w.get_draft();
         // What cannot be stored at all is told when it is stored.
-        let found = self.session.check_entry(self.sheet, row, col, &draft);
+        let found = self.session.check_entry(sheet, row, col, &draft);
         let Ok(Some(severity)) = found.map(|found| found.and_then(|cell| cell.severity)) else {
             return Ok(());
         };
+        if self.entries.is_kept && !matches!(severity, Severity::Stop) {
+            return Ok(());
+        }
         let ar = w.get_ui_rtl();
-        let rules = self.session.entry_rules(self.sheet);
+        let rules = self.session.entry_rules(sheet);
         let rule = rules.as_ref().and_then(|rules| rules.at((row, col)));
         let Some(rule) = rule.map(|info| &info.rule) else {
             return Ok(());

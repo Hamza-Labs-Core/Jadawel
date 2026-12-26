@@ -39,6 +39,8 @@ pub(super) struct SheetPlan<'a> {
     pub kept: Option<&'a Kept>,
     /// Another sheet has the part of the file already.
     pub copy: bool,
+    /// Private copies of classic note parts, keyed by worksheet relationship ID.
+    pub notes: HashMap<String, String>,
     /// The cells and rows are the ones in the file.
     pub same_cells: bool,
     /// Nothing about the sheet has changed.
@@ -593,9 +595,7 @@ impl<'a> Plan<'a> {
                 true => adjust::notes(track, &xml)?,
                 false => adjust::comments(track, &xml)?,
             };
-            if new != xml {
-                edited.insert(part, new);
-            }
+            edited.insert(part, new);
         }
         Some(edited)
     }
@@ -661,11 +661,33 @@ impl<'a> Plan<'a> {
         let list = child(root, "extLst").into_iter().flat_map(elements);
         // Notes and controls are drawn by an old kind of drawing, and go with it.
         let drawing = child(root, "legacyDrawing").and_then(|node| node.attribute((R, "id")));
-        let mut undrawn = drawing
-            .is_some_and(|id| own.copy || links.iter().any(|l| l.id == id && self.is_dropped(l)));
-        if sheet.moved {
-            // A copy has none, and the parts are those of its original.
-            let notes = track.filter(|_| !undrawn && !own.copy);
+        let mut undrawn =
+            drawing.is_some_and(|id| links.iter().any(|l| l.id == id && self.is_dropped(l)));
+        if own.copy {
+            // Threaded discussions carry workbook-wide identities. Only clone standalone
+            // notes, with no controls or dependent parts in their VML.
+            let classic = links.iter().any(|l| kind_of(l) == "comments")
+                && !links.iter().any(|l| kind_of(l) == "threadedcomment");
+            if let Some(track) = track.filter(|_| classic && !undrawn) {
+                if let Some(parts) = self.notes(track, &links, drawing) {
+                    let mut notes = HashMap::new();
+                    for link in &links {
+                        if kind_of(link) != "comments" && Some(link.id.as_str()) != drawing {
+                            continue;
+                        }
+                        let path = link.part.as_ref()?.to_ascii_lowercase();
+                        if self.is_dropped(link) || !self.archive.links(&path).is_empty() {
+                            notes.clear();
+                            break;
+                        }
+                        notes.insert(link.id.clone(), parts.get(&path)?.clone());
+                    }
+                    own.notes = notes;
+                }
+            }
+            undrawn |= drawing.is_some() && own.notes.is_empty();
+        } else if sheet.moved {
+            let notes = track.filter(|_| !undrawn);
             match notes.and_then(|track| self.notes(track, &links, drawing)) {
                 Some(edited) => self.edited.extend(edited),
                 None => undrawn = true,
@@ -688,7 +710,10 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let missing = |id: &&str| match by_id.get(*id) {
-                Some(link) => self.is_dropped(link) || (own.copy && is_own(&kind_of(link))),
+                Some(link) => {
+                    self.is_dropped(link)
+                        || (own.copy && !own.notes.contains_key(*id) && is_own(&kind_of(link)))
+                }
                 None => false,
             };
             if name == "sheetViews" {
@@ -776,7 +801,7 @@ impl<'a> Plan<'a> {
             if matches!(kind.as_str(), "table" | "drawing" | "hyperlink") {
                 continue;
             }
-            let homeless = (own.copy && is_own(&kind))
+            let homeless = (own.copy && !own.notes.contains_key(&link.id) && is_own(&kind))
                 || (sheet.moved
                     && belongs_to_cells(&kind)
                     && !matches!(kind.as_str(), "comments" | "threadedcomment" | "pivottable"))

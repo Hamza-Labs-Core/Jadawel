@@ -1151,6 +1151,11 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
+        { id: 125, ar: "نسخ ورقة إلى مصنف آخر", en: "Copy sheet to another workbook", keys: "" },
+        { id: 126, ar: "لصق ورقة", en: "Paste sheet", keys: "" },
+        { id: 123, ar: "تحديد الورقة للكتابة الجماعية أو إلغاء تحديدها", en: "Toggle sheet for group typing", keys: "" },
+        { id: 124, ar: "إلغاء تجميع الأوراق", en: "Ungroup sheets", keys: "" },
         { id: 94, ar: "لون الورقة", en: "Sheet color", keys: "" },
         { id: 21, ar: "حذف الورقة", en: "Delete sheet", keys: "" },
         { id: 22, ar: "تكبير العرض", en: "Zoom in", keys: "" },
@@ -1313,6 +1318,14 @@ export component JadawelEditor inherits Window {
         if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id == 127 {
+            if (root.sheets.length <= 1 || SheetTools.run("copy-sheet","")) { root.request-sheet-deletion(); }
+            return;
+        }
+        if id == 125 { root.run-sheet-tool("copy-sheet"); return; }
+        if id == 126 { root.run-sheet-tool("paste-sheet"); return; }
+        if id == 123 { root.run-sheet-tool("group"); return; }
+        if id == 124 { root.run-sheet-tool("ungroup"); return; }
         if id == 121 { root.run-action(EditAction.reapply-filter,0); return; }
         if id == 122 {
             root.show-filter(0);
@@ -2140,7 +2153,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2366,6 +2379,12 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: SheetTools.group-status;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: root.warning != "" ? root.warning : root.cut-note;
                     accessible-live-region: AccessibleLiveness.polite;
                 }
@@ -2461,7 +2480,8 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
+                    text: (SheetTools.group-status == "" ? "" : SheetTools.group-status + "   ·   ")
+                        + (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
                         + (root.pick-note == "" ? "" : "\u{2068}" + root.pick-note + "\u{2069}   ·   ")
                         + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)

@@ -77,6 +77,82 @@ fn drag(w: &JadawelEditor, from: LogicalPosition, to: LogicalPosition) {
 }
 
 #[test]
+fn typing_on_nonadjacent_sheets_is_one_edit_in_both_languages() {
+    for rtl in [false, true] {
+        let w = editor(rtl);
+        w.invoke_run_command(123);
+        assert!(w.invoke_action(A::SelectSheet, 2));
+        w.invoke_run_command(123);
+        let tools = w.global::<SheetTools>();
+        assert_eq!(
+            tools.get_marked().iter().collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(tools.get_group_status().contains('2'));
+        w.set_draft("42".into());
+        assert!(w.invoke_action(A::SelectSheet, 1));
+        is_open(&w, "Feb", "2");
+        assert!(w.invoke_action(A::SelectSheet, 0));
+        is_open(&w, "Jan", "42");
+        w.invoke_run_command(124);
+        assert_eq!(tools.get_group_status(), "");
+        assert!(w.invoke_action(A::Undo, 0));
+        is_open(&w, "Mar", "3");
+        assert!(w.invoke_action(A::SelectSheet, 0));
+        is_open(&w, "Jan", "1");
+        assert!(w.invoke_action(A::Redo, 0));
+        is_open(&w, "Mar", "42");
+    }
+}
+
+#[test]
+fn transfer_between_windows_validates_the_clipboard_before_editing() {
+    use jadawel_slint::{bind_editor_with_clipboard, ClipboardContent, ClipboardProvider};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Clipboard(Mutex<String>);
+    impl ClipboardProvider for Clipboard {
+        fn set_text(&self, text: &str) -> Result<(), String> {
+            *self.0.lock().unwrap() = text.into();
+            Ok(())
+        }
+        fn read(&self) -> Result<ClipboardContent, String> {
+            Ok(ClipboardContent {
+                text: Some(self.0.lock().unwrap().clone()),
+                ..Default::default()
+            })
+        }
+    }
+    i_slint_backend_testing::init_no_event_loop();
+    let clipboard = Arc::new(Clipboard::default());
+    let window = |rtl| {
+        let w = JadawelEditor::new().unwrap();
+        let mut book = EditSession::new_blank(rtl);
+        book.rename_sheet(0, "Jan").unwrap();
+        if rtl {
+            book.set_cell_input(0, 0, 0, "17").unwrap();
+        }
+        bind_editor_with_clipboard(&w, book, None, clipboard.clone()).unwrap();
+        w.set_ui_rtl(rtl);
+        w.show().unwrap();
+        w
+    };
+    let source = window(true);
+    let destination = window(false);
+    clipboard.set_text("Jadawel-sheet-v1:invalid").unwrap();
+    destination.invoke_run_command(126);
+    assert_eq!(sheets(&destination), ["Jan"]);
+    assert!(!destination.get_message().is_empty());
+    source.invoke_run_command(125);
+    destination.invoke_run_command(126);
+    is_open(&destination, "Jan (2)", "17");
+    assert!(destination.invoke_action(A::Undo, 0));
+    assert_eq!(sheets(&destination), ["Jan"]);
+    is_open(&source, "Jan", "17");
+}
+
+#[test]
 fn commands_work_on_the_open_sheet() {
     for rtl in [false, true] {
         let w = editor(rtl);
