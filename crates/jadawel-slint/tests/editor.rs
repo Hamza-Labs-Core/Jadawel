@@ -768,6 +768,7 @@ fn a_file_with_macros_can_keep_them() {
         text
     };
     assert!(text(false, "a.xlsx").contains("• Macros"));
+    assert!(text(true, "a.xlsx").contains("• وحدات الماكرو"));
     let kept = text(false, "a.XLSM");
     assert!(!kept.contains("• Macros") && kept.contains("• The digital signature"));
     assert!(kept.contains("The macros stay") && kept.contains("Sales"));
@@ -2198,6 +2199,21 @@ fn hidden_sheet_navigation_and_exports() {
 }
 
 #[test]
+fn linked_workbooks_command_lists_files_in_both_languages() {
+    let w = editor(EditSession::new_blank(false));
+    for (rtl, empty) in [
+        (false, "No linked workbooks."),
+        (true, "لا توجد مصنفات مرتبطة."),
+    ] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(128);
+        assert_eq!(w.get_omissions().as_str(), empty);
+        assert!(!w.invoke_update_link("1".into()));
+        w.invoke_dismiss();
+    }
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
@@ -2234,6 +2250,7 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (128, "Linked workbooks"),
         (21, "Delete sheet"),
         (22, "Zoom in"),
         (23, "Zoom out"),
@@ -2304,6 +2321,10 @@ fn toolbar_preserves_quick_commands() {
         (87, "Go to special: errors"),
         (88, "Go to special: visible cells only"),
         (89, "Go to special: last cell"),
+        (151, "Go to special: comments and notes"),
+        (152, "Go to special: conditional formats"),
+        (153, "Go to special: data validation"),
+        (154, "Go to special: current region"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),

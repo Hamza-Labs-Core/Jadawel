@@ -314,3 +314,48 @@ fn f5_works_in_the_font_field() {
     go(&w, "D4");
     assert_eq!(w.get_address(), "D4");
 }
+
+#[test]
+fn recent_destinations_are_qualified_deduplicated_and_local_to_the_window() {
+    for rtl in [false, true] {
+        let w = window(book(rtl), rtl);
+        go(&w, "الأسعار!C٥");
+        go(&w, "C5");
+        assert!(w.invoke_action(A::SelectSheet, 0));
+        press(&w, &[Key::F5.into()]);
+        let recent = w.global::<Places>().get_recent();
+        assert_eq!(recent.row_count(), 1);
+        assert_eq!(recent.row_data(0).unwrap(), "'الأسعار'!C5");
+        press(&w, &[Key::Tab.into()]);
+        press(&w, &[Key::Tab.into()]);
+        press(&w, &[Key::Return.into()]);
+        assert_eq!((w.get_active_sheet(), w.get_address()), (1, "C5".into()));
+        assert!(!w.get_dirty());
+        let other = window(book(rtl), rtl);
+        press(&other, &[Key::F5.into()]);
+        assert_eq!(other.global::<Places>().get_recent().row_count(), 0);
+    }
+}
+
+#[test]
+fn special_is_announced_and_uses_the_active_region() {
+    for rtl in [false, true] {
+        let w = window(book(rtl), rtl);
+        go(&w, "الأسعار!B4");
+        press(&w, &[Key::F5.into()]);
+        press(&w, &[Key::Tab.into()]);
+        press(&w, &[Key::UpArrow.into()]);
+        let label = if rtl {
+            "المنطقة الحالية"
+        } else {
+            "Current region"
+        };
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
+        press(&w, &[Key::Return.into()]);
+        assert_eq!(w.get_address(), "B2");
+        assert!(!w.get_dirty());
+        assert!(!w.global::<Places>().invoke_special("comments".into()));
+        assert_eq!(w.get_address(), "B2");
+    }
+}

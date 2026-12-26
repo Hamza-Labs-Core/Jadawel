@@ -50,7 +50,9 @@ pub(crate) use rules::{
     set_with_loss, sheet_with, sheet_with_rules, tidy as tidy_rules, written, Basis, Family,
     OwnRules,
 };
-pub(crate) use steps::{anchor, read_areas, relative, write_areas, Copied, Step};
+pub(crate) use steps::{
+    anchor, read_areas, relative, shift_break, shift_range, write_areas, Copied, Step,
+};
 pub(crate) use xml::{child, declares, elements, is_on, raw, tag_len, tag_name, Edits};
 
 pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -460,6 +462,35 @@ fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
 
 fn ready(wb: &Workbook) -> Option<&Source> {
     wb.source.as_deref().filter(|s| !s.bytes.is_empty())
+}
+
+/// Resolve original notes and threaded comments through the same edits as saving.
+pub(crate) fn comment_cells(
+    wb: &Workbook,
+    sheet: &Sheet,
+) -> Option<Vec<crate::model::MergedRange>> {
+    let track = steps::track_of(wb, sheet)?;
+    let mut archive = Archive::open(&ready(wb)?.bytes)?;
+    let mut cells = Vec::new();
+    for link in archive.links(sheet.kept.as_ref()?.part()) {
+        if link.external || !(link.is("comments") || link.is("threadedComment")) {
+            continue;
+        }
+        let xml = archive.text(&link.part?.to_ascii_lowercase())?;
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        for node in doc
+            .descendants()
+            .filter(|n| matches!(n.tag_name().name(), "comment" | "threadedComment"))
+        {
+            let Some((r, c)) = node.attribute("ref").and_then(crate::model::parse_cell_ref) else {
+                continue;
+            };
+            if let steps::Fate::Stays((r, c)) = track.cell(r, c) {
+                cells.push(crate::model::MergedRange::clamped(r, c, r, c));
+            }
+        }
+    }
+    Some(cells)
 }
 
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.

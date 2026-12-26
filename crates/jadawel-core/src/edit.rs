@@ -365,6 +365,23 @@ impl EditSession {
         crate::formula::note_inputs(&mut self.wb, |at| old.contains_key(&at));
     }
 
+    /// Refresh only from a workbook the caller explicitly supplied.
+    pub fn update_link(&mut self, index: usize, source: &Workbook) -> Result<()> {
+        let link = self
+            .wb
+            .links
+            .get(index)
+            .and_then(|link| link.updated(source))
+            .ok_or_else(|| {
+                JadawelError::MalformedContent("Cannot update this workbook link".into())
+            })?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            wb.links[index] = link.into()
+        })?;
+        tracing::info!(index, "updated workbook link");
+        Ok(())
+    }
+
     fn recalculate(&mut self) -> Result<RecalcReport> {
         let report = self.calculate_values()?;
         // Filter keys can depend on cells anywhere in the workbook. Check the
@@ -4625,6 +4642,12 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
     total = total
         .saturating_add(wb.theme_colors.len().saturating_mul(4))
         .saturating_add(wb.indexed_colors.len().saturating_mul(4));
+    for link in &wb.links {
+        total = total
+            .saturating_add(link.xml.len())
+            .saturating_add(link.rels.len())
+            .saturating_add(link.cells.len().saturating_mul(96));
+    }
     for er in &wb.external_references {
         total = total
             .saturating_add(64)

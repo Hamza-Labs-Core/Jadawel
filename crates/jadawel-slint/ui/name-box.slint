@@ -5,14 +5,14 @@ import { Field } from "widgets.slint";
 export global Places {
     /// Names, tables and sheets that go with what is typed.
     in property <[string]> names;
+    in property <[string]> recent;
     /// The one that the arrows are on, or -1.
     in-out property <int> chosen: -1;
     /// List the names that have this text in them. All of them for an empty one.
     callback refresh(string);
     /// Go there. `false` when there is no such place.
     callback go(string) -> bool;
-    /// Select all cells of a kind: "blanks", "constants", "formulas", "errors", "visible", or
-    /// the "last" cell. `false` when there are none.
+    /// Select all cells of a kind. `false` when there are none.
     callback special(string) -> bool;
 }
 
@@ -25,7 +25,17 @@ export component NameBox inherits Rectangle {
     callback open();
     callback go();
 
+    in-out property <int> page: 0;
+    out property <[string]> rows: root.page == 0 ? Places.names : root.page == 1 ? root.specials : Places.recent;
+    private property <[string]> specials: Tokens.rtl
+        ? ["الخلايا الفارغة","القيم المكتوبة","الصيغ","الأخطاء","الخلايا الظاهرة فقط","آخر خلية","التعليقات والملاحظات","التنسيق الشرطي","التحقق من صحة البيانات","المنطقة الحالية"]
+        : ["Blanks","Constants","Formulas","Errors","Visible cells only","Last cell","Comments and notes","Conditional formats","Data validation","Current region"];
+    public function show-page(index: int) {
+        root.page = index;
+        Places.chosen = index == 0 || (index == 2 && Places.recent.length == 0) ? -1 : 0;
+    }
     public function start() {
+        root.page = 0;
         field.text = root.address;
         Places.chosen = -1;
         Places.refresh("");
@@ -34,12 +44,12 @@ export component NameBox inherits Rectangle {
     }
     /// The place to go to.
     public function typed() -> string {
-        return Places.chosen >= 0 && Places.chosen < Places.names.length ? Places.names[Places.chosen] : field.text;
+        return Places.chosen >= 0 && Places.chosen < root.rows.length ? root.rows[Places.chosen] : field.text;
     }
     public function choose(step: int) {
-        if (Places.names.length > 0) {
-            Places.chosen = Places.chosen < 0 ? (step > 0 ? 0 : Places.names.length - 1)
-                : mod(Places.chosen + step, Places.names.length);
+        if (root.rows.length > 0) {
+            Places.chosen = Places.chosen < 0 ? (step > 0 ? 0 : root.rows.length - 1)
+                : mod(Places.chosen + root.rows.length + step, root.rows.length);
         }
     }
     changed address => { if (!field.has-focus) { field.text = root.address; } }
@@ -53,7 +63,7 @@ export component NameBox inherits Rectangle {
         font-weight: 600;
         color: root.has-focus ? Tokens.ink : transparent;
         accessible-label: Tokens.rtl ? "مربع الاسم" : "Name box";
-        edited => { Places.chosen = -1; Places.refresh(self.text); }
+        edited => { root.page = 0; Places.chosen = -1; Places.refresh(self.text); }
     }
     // Always the cell of now, also right after it changed.
     if !root.has-focus: Text {
@@ -70,35 +80,61 @@ export component NameBox inherits Rectangle {
 /// The names under the box.
 export component PlaceList inherits Rectangle {
     callback pick(int);
+    callback switch-page(int);
+    in property <int> page;
+    in property <[string]> rows;
+    private property <[string]> tabs: Tokens.rtl ? ["الأسماء","تحديد خاص","الأخيرة"] : ["Names","Special","Recent"];
+    TouchArea { scroll-event(ev) => { accept } }
+    for title[index] in root.tabs: Rectangle {
+        width: parent.width / 3; height: 32px;
+        x: (Tokens.rtl ? 2 - index : index) * self.width;
+        background: root.page == index ? Tokens.control : transparent;
+        accessible-role: button;
+        accessible-label: title;
+        accessible-action-default => { root.switch-page(index); }
+        Text {
+            text: title; color: Tokens.ink; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center;
+            width: 100%; height: 100%; accessible-role: none;
+        }
+        TouchArea { clicked => { root.switch-page(index); } }
+    }
+    if root.shown == 0: Text {
+        y: 32px; width: 100%; height: 28px; color: Tokens.ink;
+        horizontal-alignment: center; vertical-alignment: center;
+        text: Tokens.rtl ? "لا توجد نتائج" : "No results";
+    }
     private property <length> line: 28px;
-    private property <int> shown: min(8, Places.names.length);
-    width: 232px; height: root.shown * root.line + 8px;
+    private property <int> shown: min(8, root.rows.length);
+    width: 232px; height: max(1, root.shown) * root.line + 40px;
     background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
     drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
-    accessible-role: list; accessible-item-count: Places.names.length;
-    accessible-label: Tokens.rtl ? "الأسماء والأوراق" : "Names and sheets";
-    TouchArea { scroll-event(ev) => { accept } }
+    accessible-role: list; accessible-item-count: root.rows.length;
+    accessible-label: root.tabs[root.page];
+    accessible-live-region: polite;
     property <int> chosen: Places.chosen;
-    property <int> count: Places.names.length;
+    property <int> count: root.rows.length;
     // The chosen one stays in view.
     changed chosen => {
         if (root.chosen >= 0) {
             scroller.content-y = min(0px, min(0px - (root.chosen + 1 - root.shown) * root.line, max(0px - root.chosen * root.line, scroller.content-y)));
         }
     }
+    changed page => { scroller.content-y = 0px; }
     changed count => { if (root.chosen < 0) { scroller.content-y = 0px; } }
     scroller := Flickable {
-        x: 4px; y: 4px; width: parent.width - 8px; height: root.shown * root.line;
+        x: 4px; y: 36px; width: parent.width - 8px; height: root.shown * root.line;
         content-height: root.count * root.line;
         // Only the lines that show, because there can be thousands of names.
         for slot in root.shown + 1: Rectangle {
             property <int> i: slot + max(0, floor(-1 * scroller.content-y / root.line));
-            property <string> name: self.i < root.count ? Places.names[self.i] : "";
+            property <string> name: self.i < root.count ? root.rows[self.i] : "";
             visible: self.i < root.count;
             y: self.i * root.line; height: root.line; border-radius: 4px;
             background: self.i == Places.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
             accessible-role: list-item;
             accessible-label: self.name;
+            accessible-action-default => { root.pick(self.i); }
             accessible-item-index: self.i;
             accessible-item-selected: self.i == Places.chosen;
             Text {

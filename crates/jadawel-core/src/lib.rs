@@ -23,6 +23,7 @@ mod drawing_shift;
 pub mod edit;
 pub mod error;
 mod excel_kind;
+mod external;
 pub mod filter;
 mod fit;
 pub mod formula;
@@ -82,7 +83,7 @@ pub use parser::parse_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub use parser::parse_file;
 pub use security::SecurityLimits;
-pub use special::{special_cells, NoSpecial, Special};
+pub use special::{special_cells, NoSpecial, Special, SpecialMetadata};
 pub use table::{
     effective_cell_style, ods_table_loss_warning, resolve_builtin_excel_table_style,
     validate_table_name, wcag_contrast_ratio, workbook_has_tables, DxfStyle, OpaqueTablePart,

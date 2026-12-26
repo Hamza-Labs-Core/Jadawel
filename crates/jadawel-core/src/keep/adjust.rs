@@ -343,7 +343,9 @@ fn breaks(track: Track<'_>, node: Node<'_, '_>, is_row: bool) -> Outcome {
             _ => return Fate::Gone,
         };
         // How far the break goes across the sheet.
-        if let (Some(min), Some(max)) = (number("min"), number("max")) {
+        {
+            let min = number("min").unwrap_or(0);
+            let max = number("max").unwrap_or(0);
             let across = match is_row {
                 true => crate::model::MergedRange::clamped(0, min, u32::MAX, max),
                 false => crate::model::MergedRange::clamped(min, 0, max, u32::MAX),
@@ -355,9 +357,13 @@ fn breaks(track: Track<'_>, node: Node<'_, '_>, is_row: bool) -> Outcome {
                 true => (new.start_col, new.end_col),
                 false => (new.start_row, new.end_row),
             };
-            if (first, last) != (min, max) && new != across {
-                edits.attribute(part, "min", Some(&first.to_string()));
-                edits.attribute(part, "max", Some(&last.to_string()));
+            if new != across {
+                if first != min {
+                    edits.attribute(part, "min", Some(&first.to_string()));
+                }
+                if last != max {
+                    edits.attribute(part, "max", Some(&last.to_string()));
+                }
             }
         }
         edits.attribute(part, "id", Some(&id.to_string()));
