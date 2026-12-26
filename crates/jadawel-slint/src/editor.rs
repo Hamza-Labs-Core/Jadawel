@@ -637,6 +637,10 @@ pub(crate) fn bind_editor_inner(
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
             let notes = [
+                editor
+                    .session
+                    .workbook()
+                    .cell_comment(editor.sheet, row, col),
                 editor.narrow_note(row, col, ar),
                 editor.old_note(row, col, ar),
             ];
@@ -1126,8 +1130,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve comments or hyperlinks." => {
-                "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
+            "Sorting cannot preserve hyperlinks." => {
+                "يتعذر الحفاظ على الارتباطات التشعبية عند الفرز."
             }
             r if entry_rules::is_said(r) => return r.to_owned(),
             r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
@@ -3235,10 +3239,21 @@ impl Editor {
         let (place, count) = icon.map_or((0, 0), |icon| icon.place);
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
+        let bar = look.as_ref().and_then(|look| look.bar);
+        w.set_rule_bar_percent(
+            bar.map_or(-1, |bar| ((bar.to - bar.from).abs() * 100.).round() as i32),
+        );
         w.set_by_rule(look.is_some());
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        w.set_discussion(
+            self.viewport
+                .selection
+                .and_then(|_| book.cell_comment(self.sheet, r, c))
+                .unwrap_or_default()
+                .into(),
+        );
         self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
@@ -3305,19 +3320,6 @@ impl Editor {
             _ => "",
         };
         w.set_cell_error(error.into());
-        let note = self
-            .viewport
-            .selection
-            .and_then(|_| sheet.comments.get(&(r, c)))
-            .map(|text| {
-                if w.get_ui_rtl() {
-                    format!("ملاحظة · {text}")
-                } else {
-                    format!("Note · {text}")
-                }
-            })
-            .unwrap_or_default();
-        w.set_imported_note(note.into());
         w.set_zoom((self.viewport.zoom * 100.).round() as i32);
         let style = self.style();
         w.set_bold(style.font.bold);

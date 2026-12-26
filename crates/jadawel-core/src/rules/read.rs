@@ -57,6 +57,10 @@ pub(super) fn read(wb: &Workbook, index: usize) -> Vec<Rule> {
             if let Some((_, old)) = old {
                 if let Some(bar) = child(node, "dataBar") {
                     old.test = data_bar(wb, bar, Some(&old.test));
+                } else if matches!(node.attribute("type"), Some("iconSet" | "colorScale")) {
+                    if let Some(extended) = test(wb, node, &[]) {
+                        old.test = extended;
+                    }
                 }
             } else if let Some(areas) = &areas {
                 rules.push((None, rule(wb, node, areas)));
@@ -226,7 +230,8 @@ fn data_bar(wb: &Workbook, node: Node<'_, '_>, old: Option<&Test>) -> Test {
             axis: match node.attribute("axisPosition") {
                 _ if !is_new => Axis::Without,
                 None | Some("automatic") => Axis::Automatic,
-                Some("none" | "middle") => Axis::Other,
+                Some("none") => Axis::Without,
+                Some("middle") => Axis::Middle,
                 Some(_) => return None,
             },
             axis_color: color_of(node, "axisColor", wb).unwrap_or(Color::rgb(0, 0, 0)),

@@ -167,6 +167,8 @@ pub enum RuleTest {
         low: Limit,
         high: Limit,
         color: Color,
+        negative: Color,
+        axis: super::Axis,
         fades: bool,
         hides_value: bool,
         /// From an older version of Excel: from 10 to 90 percent of the cell, with no border
@@ -210,6 +212,8 @@ impl RuleTest {
             low: Limit::Automatic,
             high: Limit::Automatic,
             color,
+            negative: Color::rgb(255, 0, 0),
+            axis: super::Axis::Automatic,
             fades: false,
             hides_value: false,
             is_older: false,

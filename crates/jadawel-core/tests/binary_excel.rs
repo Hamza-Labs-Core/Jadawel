@@ -25,6 +25,9 @@ fn binary_to_excel() {
             let sheet = &book.sheets[0];
             assert!(sheet.right_to_left);
             assert!(sheet.has_comments);
+            assert!(book
+                .cell_comment(0, 0, 0)
+                .is_some_and(|note| note.contains("Note")));
             assert_eq!(
                 sheet
                     .get_cell(0, 0)
