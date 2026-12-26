@@ -2380,7 +2380,7 @@ export component JadawelEditor inherits Window {
                     width: 1px; height: 1px;
                     accessible-role: text;
                     accessible-label: SheetTools.group-status;
-                    accessible-live-region: AccessibleLiveness.polite;
+                    accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
                 Rectangle {
                     width: 1px; height: 1px;

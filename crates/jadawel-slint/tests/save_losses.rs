@@ -90,7 +90,7 @@ fn the_save_starts_from_the_opened_file() {
 }
 
 #[test]
-fn a_copy_of_a_sheet_says_what_it_does_not_have() {
+fn a_copy_keeps_classic_notes_without_a_warning() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let notes = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Team</author></authors><commentList><comment ref="A1" authorId="0"><text><t>x</t></text></comment></commentList></comments>"#;
@@ -99,9 +99,39 @@ fn a_copy_of_a_sheet_says_what_it_does_not_have() {
         .part("xl/comments1.xml", "comments", notes)
         .link(SALES, "rId30", "comments", "../comments1.xml")
         .bytes();
+    for rtl in [false, true] {
+        let (ui, path) = open(dir.path(), "notes.xlsx", &noted);
+        ui.set_ui_rtl(rtl);
+        ui.invoke_run_command(90);
+        assert_eq!(ui.get_message(), "");
+        assert!(ui.get_can_undo());
+        saved_silently(&ui);
+        for part in ["xl/comments1.xml", "xl/comments2.xml"] {
+            assert!(has(&path, part, notes), "{part}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_warns_about_threaded_comments_in_both_languages() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let threaded = Package::new()
+        .part(
+            "xl/threadedComments/threadedComment1.xml",
+            "application/vnd.ms-excel.threadedcomments+xml",
+            r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="A1" personId="{00000000-0000-0000-0000-000000000001}" id="{00000000-0000-0000-0000-000000000002}"><text>x</text></threadedComment></ThreadedComments>"#,
+        )
+        .link(
+            SALES,
+            "rId30",
+            "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+            "../threadedComments/threadedComment1.xml",
+        )
+        .bytes();
     for (rtl, name) in [(false, "Notes and comments"), (true, "الملاحظات والتعليقات")]
     {
-        let (ui, _) = open(dir.path(), "notes.xlsx", &noted);
+        let (ui, _) = open(dir.path(), "threaded.xlsx", &threaded);
         ui.set_ui_rtl(rtl);
         ui.invoke_run_command(90);
         let text = ui.get_message();
