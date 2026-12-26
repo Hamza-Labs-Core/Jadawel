@@ -289,10 +289,6 @@ fn what_cells_lose_is_named() {
             r#"<c r="A2" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>とうきょう</t></rPh></is></c>"#,
             K::Phonetic,
         ),
-        (
-            r#"<c r="A2" t="inlineStr"><is><r><t>m</t></r><r><rPr><vertAlign val="superscript"/><sz val="11"/><rFont val="Calibri"/></rPr><t>2</t></r></is></c>"#,
-            K::TextEffects,
-        ),
         (r#"<c r="A2"><v>2</v><extLst/></c>"#, K::Other),
     ] {
         check(
@@ -329,28 +325,16 @@ fn formats_are_named_for_the_sheets_that_use_them() {
             None,
             "centre",
         ),
-        (
-            protect(r#"<alignment shrinkToFit="1"/>"#),
-            Some(K::Alignment),
-            "shrink",
-        ),
+        (protect(r#"<alignment shrinkToFit="1"/>"#), None, "shrink"),
         (
             protect(r#"<alignment horizontal="centerContinuous"/>"#),
-            Some(K::Alignment),
+            None,
             "centre across",
         ),
         (font("<b/><u/>"), None, "underline"),
-        (
-            font(r#"<u val="double"/>"#),
-            Some(K::TextEffects),
-            "double underline",
-        ),
-        (
-            font(r#"<vertAlign val="subscript"/>"#),
-            Some(K::TextEffects),
-            "subscript",
-        ),
-        (font("<shadow/>"), Some(K::TextEffects), "shadow"),
+        (font(r#"<u val="double"/>"#), None, "double underline"),
+        (font(r#"<vertAlign val="subscript"/>"#), None, "subscript"),
+        (font("<shadow/>"), None, "shadow"),
         (font(r#"<shadow val="0"/>"#), None, "no shadow"),
         (font("<invented/>"), Some(K::Other), "unknown font element"),
         (
@@ -360,14 +344,10 @@ fn formats_are_named_for_the_sheets_that_use_them() {
         ),
         (
             fill(r#"<patternFill patternType="darkGrid"/>"#),
-            Some(K::Fills),
+            None,
             "pattern",
         ),
-        (
-            fill(r#"<gradientFill degree="90"/>"#),
-            Some(K::Fills),
-            "gradient",
-        ),
+        (fill(r#"<gradientFill degree="90"/>"#), None, "gradient"),
         (
             border(r#"<border><left style="thin"/><diagonal style="thin"/></border>"#),
             None,
@@ -375,12 +355,12 @@ fn formats_are_named_for_the_sheets_that_use_them() {
         ),
         (
             border(r#"<border diagonalUp="1"><left/><diagonal style="thin"/></border>"#),
-            Some(K::Borders),
+            None,
             "diagonal",
         ),
         (
             border(r#"<border><left style="mediumDashDot"/></border>"#),
-            Some(K::Borders),
+            None,
             "dash dot",
         ),
     ] {

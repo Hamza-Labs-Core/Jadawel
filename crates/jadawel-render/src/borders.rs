@@ -18,13 +18,28 @@ pub(crate) fn draw(
     paint.set_color(crate::to_skia(color));
     paint.anti_alias = false;
     let size = (pixmap.width() as f32, pixmap.height() as f32);
-    bars(ends, style, scale.round().max(1.0), size, &mut |rect| {
+    let one = scale.round().max(1.);
+    if let Some(path) = diagonal(ends, style, one, size) {
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            mask,
+        );
+        return;
+    }
+    bars(ends, style, one, &mut |rect| {
         pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
     });
 }
 
 /// The same line as shapes, for a page of this size.
 pub(crate) fn shape(ends: [f32; 4], style: BorderLineStyle, size: (f32, f32)) -> Option<Path> {
+    if ends[0] != ends[2] && ends[1] != ends[3] {
+        return diagonal(ends, style, 1., size);
+    }
     let mut path = PathBuilder::new();
     bars(ends, style, 1.0, size, &mut |rect| path.push_rect(rect));
     path.finish()
@@ -51,21 +66,46 @@ fn bars(
             out(rect);
         }
     };
-    let dashes = match style {
-        BorderLineStyle::Hair => Some((1.0, 2.0)),
-        BorderLineStyle::Dotted => Some((2.0, 2.0)),
-        BorderLineStyle::Dashed => Some((5.0, 3.0)),
-        _ => None,
+    use BorderLineStyle::{
+        DashDot, DashDotDot, Dashed, Dotted, Hair, MediumDashDot, MediumDashDotDot, MediumDashed,
+        SlantDashDot,
     };
-    if let Some((on, off)) = dashes {
-        // From a fixed grid, so that the pattern goes on into the next cell. What the
-        // mask cuts off needs no drawing: a merged cell can be a million pixels long.
-        let (on, step) = (on * one, (on + off) * one);
+    let pattern: &[f32] = match style {
+        Hair => &[1., 2.],
+        Dotted => &[2., 2.],
+        Dashed | MediumDashed => &[5., 3.],
+        SlantDashDot => &[8., 2., 2., 2.],
+        DashDot | MediumDashDot => &[6., 2., 1., 2.],
+        DashDotDot | MediumDashDotDot => &[6., 2., 1., 2., 1., 2.],
+        _ => &[],
+    };
+    if !pattern.is_empty() {
+        let step = pattern.iter().sum::<f32>() * one;
+        let width = style.width_px().round() * one;
         let end = to.min(visible);
-        let mut at = (from.max(0.0) / step).floor() * step;
+        let mut at = (from.max(0.) / step).floor() * step;
         while at < end {
-            bar(at.max(from), (at + on).min(end), across, one);
-            at += step;
+            for pair in pattern.chunks_exact(2) {
+                if style == SlantDashDot {
+                    for row in 0..2 {
+                        let offset = row as f32 * one;
+                        bar(
+                            (at + offset).max(from),
+                            (at + offset + pair[0] * one).min(end),
+                            across - offset,
+                            one,
+                        );
+                    }
+                } else {
+                    bar(
+                        at.max(from),
+                        (at + pair[0] * one).min(end),
+                        across - (width - one),
+                        width,
+                    );
+                }
+                at += (pair[0] + pair[1]) * one;
+            }
         }
         return;
     }
@@ -79,4 +119,37 @@ fn bars(
     } else {
         bar(start, stop, across - before, width);
     }
+}
+
+// Rotate the same bars as a horizontal edge. Bound the generated dashes to the
+// projection of the viewport, even for a very large merged range.
+fn diagonal(
+    [x, y, x2, y2]: [f32; 4],
+    style: BorderLineStyle,
+    one: f32,
+    size: (f32, f32),
+) -> Option<Path> {
+    if x == x2 || y == y2 {
+        return None;
+    }
+    let length = (x2 - x).hypot(y2 - y);
+    let (c, s) = ((x2 - x) / length, (y2 - y) / length);
+    let start = (-x * c - y * s + (size.0 * c).min(0.) + (size.1 * s).min(0.) - 4. * one).max(0.);
+    let limit = size.0.hypot(size.1) + 8. * one;
+    let mut path = PathBuilder::new();
+    bars(
+        [0., 0., (length - start).min(limit), 0.],
+        style,
+        one,
+        (limit, limit),
+        &mut |r| path.push_rect(r),
+    );
+    path.finish()?.transform(Transform::from_row(
+        c,
+        s,
+        -s,
+        c,
+        x + c * start,
+        y + s * start,
+    ))
 }

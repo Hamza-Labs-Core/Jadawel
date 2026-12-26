@@ -155,12 +155,18 @@ impl StylePatch {
         }
         if let Some(u) = self.underline {
             style.font.underline = u;
+            if !u {
+                style.font.effects.underline = Default::default();
+            }
         }
         if let Some(s) = self.strikethrough {
             style.font.strikethrough = s;
         }
         if let Some(ref fam) = self.font_family {
             style.font.family = Arc::clone(fam);
+            style.font.effects.scheme = None;
+            style.font.effects.charset = None;
+            style.font.effects.family_class = None;
         }
         if let Some(sz) = self.font_size_pt {
             if sz.is_finite() {

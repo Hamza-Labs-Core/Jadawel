@@ -503,12 +503,26 @@ const FONT: Known = Known {
 };
 const UNDERLINE: Known = Known {
     attributes: &[],
-    lost: &[("val", K::TextEffects, &["single", "none"])],
+    lost: &[(
+        "val",
+        K::TextEffects,
+        &[
+            "single",
+            "none",
+            "double",
+            "singleAccounting",
+            "doubleAccounting",
+        ],
+    )],
     children: &[],
 };
 const RAISED: Known = Known {
     attributes: &[],
-    lost: &[("val", K::TextEffects, &["baseline"])],
+    lost: &[(
+        "val",
+        K::TextEffects,
+        &["baseline", "superscript", "subscript"],
+    )],
     children: &[],
 };
 /// On without a value, so `font` looks at it.
@@ -563,18 +577,36 @@ const XF: Known = Known {
     ],
 };
 const ALIGNMENT: Known = Known {
-    attributes: &["wrapText", "textRotation", "readingOrder", "indent"],
+    attributes: &[
+        "wrapText",
+        "textRotation",
+        "readingOrder",
+        "indent",
+        "shrinkToFit",
+        "justifyLastLine",
+        "relativeIndent",
+        "mergeCell",
+    ],
     lost: &[
         (
             "horizontal",
             K::Alignment,
-            &["general", "left", "center", "right", "justify", "fill"],
+            &[
+                "general",
+                "left",
+                "center",
+                "right",
+                "justify",
+                "fill",
+                "distributed",
+                "centerContinuous",
+            ],
         ),
-        ("vertical", K::Alignment, &["top", "center", "bottom"]),
-        ("shrinkToFit", K::Alignment, OFF),
-        ("justifyLastLine", K::Alignment, OFF),
-        ("relativeIndent", K::Alignment, &["0"]),
-        ("mergeCell", K::Alignment, &[]),
+        (
+            "vertical",
+            K::Alignment,
+            &["top", "center", "bottom", "justify", "distributed"],
+        ),
     ],
     children: &[],
 };
@@ -908,10 +940,13 @@ pub(crate) struct CellContent {
 fn font(node: Node<'_, '_>) -> KindSet {
     let mut found = KindSet::default();
     walk(node, &FONT, &mut found);
+    let differential = node.parent_element().is_some_and(|n| n.has_tag_name("dxf"));
     for part in elements(node) {
         let value = part.attribute("val");
         let lost = match part.tag_name().name() {
-            "outline" | "shadow" | "condense" | "extend" => is_on(value),
+            "outline" | "shadow" | "condense" | "extend" => differential && is_on(value),
+            "u" => differential && !matches!(value, None | Some("none" | "single")),
+            "vertAlign" => differential && value != Some("baseline"),
             // The range `parse_font_node` accepts.
             "sz" => value
                 .and_then(|v| v.parse::<f32>().ok())
@@ -930,7 +965,10 @@ fn fill(node: Node<'_, '_>) -> KindSet {
     for part in elements(node) {
         let plain = part.tag_name().name() == "patternFill"
             && matches!(part.attribute("patternType"), None | Some("none" | "solid"));
-        if !plain {
+        if !plain
+            && (node.parent_element().is_some_and(|n| n.has_tag_name("dxf"))
+                || !matches!(part.tag_name().name(), "patternFill" | "gradientFill"))
+        {
             found.insert(K::Fills);
         }
     }
@@ -939,17 +977,32 @@ fn fill(node: Node<'_, '_>) -> KindSet {
 
 fn border(node: Node<'_, '_>) -> KindSet {
     let mut found = KindSet::default();
-    let diagonal = ["diagonalUp", "diagonalDown"]
-        .iter()
-        .any(|name| node.attribute(*name).is_some_and(|v| !OFF.contains(&v)));
+    let diagonal = node.parent_element().is_some_and(|n| n.has_tag_name("dxf"))
+        && ["diagonalUp", "diagonalDown"]
+            .iter()
+            .any(|name| node.attribute(*name).is_some_and(|v| !OFF.contains(&v)));
     for edge in elements(node) {
         let style = edge.attribute("style").unwrap_or("none");
         let kept = match edge.tag_name().name() {
-            "diagonal" => style == "none" || !diagonal,
-            "left" | "right" | "start" | "end" | "top" | "bottom" | "vertical" | "horizontal" => {
+            "diagonal" if diagonal => style == "none",
+            "diagonal" | "left" | "right" | "start" | "end" | "top" | "bottom" | "vertical"
+            | "horizontal" => {
                 matches!(
                     style,
-                    "none" | "hair" | "thin" | "medium" | "thick" | "dashed" | "dotted" | "double"
+                    "none"
+                        | "hair"
+                        | "thin"
+                        | "medium"
+                        | "thick"
+                        | "dashed"
+                        | "dotted"
+                        | "double"
+                        | "mediumDashed"
+                        | "dashDot"
+                        | "dashDotDot"
+                        | "mediumDashDot"
+                        | "mediumDashDotDot"
+                        | "slantDashDot"
                 )
             }
             _ => false,

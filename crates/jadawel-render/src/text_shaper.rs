@@ -1,6 +1,7 @@
 //! Pure-Rust Arabic + Latin text shaper and glyph outline rasterizer backed by
 //! `nosos-text` (`rustybuzz` + `unicode-bidi` + `ttf-parser`) and `tiny-skia`.
 
+use jadawel_core::model::{FontEffects, ScriptPosition, Underline};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -48,6 +49,10 @@ impl OutlineBuilder for SkiaOutline {
 
 #[derive(Clone, Copy)]
 struct RunVisual {
+    kind: Underline,
+    position: ScriptPosition,
+    shadow: bool,
+    outline: bool,
     color: Color,
     underline: bool,
     strikethrough: bool,
@@ -253,6 +258,7 @@ impl NososShaper {
             h_align,
             v_align,
             wrap,
+            &FontEffects::default(),
             underline,
             strikethrough,
             rotation_deg,
@@ -275,6 +281,7 @@ impl NososShaper {
         h_align: HorizontalAlign,
         v_align: VerticalAlign,
         wrap: bool,
+        effects: &FontEffects,
         underline: bool,
         strikethrough: bool,
         rotation_deg: i16,
@@ -379,11 +386,16 @@ impl NososShaper {
                         strikethrough,
                     ),
                 };
+                let effect = run.font.as_ref().map_or(effects, |f| &f.effects);
                 spans.push(Span {
                     range: start..end,
                     style: Style {
                         font: Self::resolve_font(rfam, rbold, ritalic),
-                        size: rsize,
+                        size: if effect.position == ScriptPosition::Baseline {
+                            rsize
+                        } else {
+                            rsize * 0.67
+                        },
                         rtl: false,
                         object_width: 0.0,
                         ..Style::default()
@@ -391,6 +403,10 @@ impl NososShaper {
                 });
                 visuals.push(RunVisual {
                     color: rcolor,
+                    kind: effect.underline,
+                    position: effect.position,
+                    shadow: effect.shadow,
+                    outline: effect.outline,
                     underline: runder,
                     strikethrough: rstrike,
                 });
@@ -402,13 +418,21 @@ impl NososShaper {
                 range: 0..truncated.len(),
                 style: Style {
                     font: Self::resolve_font(&style.font_family, style.bold, style.italic),
-                    size: font_px,
+                    size: if effects.position == ScriptPosition::Baseline {
+                        font_px
+                    } else {
+                        font_px * 0.67
+                    },
                     rtl: false,
                     object_width: 0.0,
                     ..Style::default()
                 },
             });
             visuals.push(RunVisual {
+                kind: effects.underline,
+                position: effects.position,
+                shadow: effects.shadow,
+                outline: effects.outline,
                 color,
                 underline,
                 strikethrough,
@@ -433,7 +457,30 @@ impl NososShaper {
             ..Options::default()
         };
 
-        let lines = self.shape_cached(shaped_slice, &spans, options, !wrap);
+        let mut lines = self.shape_cached(shaped_slice, &spans, options, !wrap);
+        if h_align == HorizontalAlign::Distributed
+            || visuals
+                .iter()
+                .any(|v| v.position != ScriptPosition::Baseline)
+        {
+            for line in Arc::make_mut(&mut lines) {
+                let space = if h_align == HorizontalAlign::Distributed {
+                    (inner_w - line.width).max(0.) / line.glyphs.len().max(1) as f32
+                } else {
+                    0.
+                };
+                for (i, g) in line.glyphs.iter_mut().enumerate() {
+                    g.x += space * (i as f32 + 0.5);
+                    if let Some(v) = g.span.and_then(|i| visuals.get(i)) {
+                        g.y += match v.position {
+                            ScriptPosition::Baseline => 0.,
+                            ScriptPosition::Superscript => -0.48 * g.size,
+                            ScriptPosition::Subscript => 0.22 * g.size,
+                        };
+                    }
+                }
+            }
+        }
         if lines.is_empty() {
             return;
         }
@@ -480,7 +527,7 @@ impl NososShaper {
         };
         let first_baseline_y = match v_align {
             VerticalAlign::Top => rect.y * scale + pad_y + ref_ascent,
-            VerticalAlign::Center => {
+            VerticalAlign::Center | VerticalAlign::Distributed | VerticalAlign::Justify => {
                 let block_h = ref_ascent + baseline_span + ref_descent;
                 rect.y * scale + (rect.h * scale - block_h) * 0.5 + ref_ascent
             }
@@ -495,10 +542,19 @@ impl NososShaper {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut line_origins: Vec<(f32, f32)> = Vec::with_capacity(lines.len());
-        let mut baseline_y = first_baseline_y;
+        let extra =
+            (rect.h * scale - 2. * pad_y - ref_ascent - ref_descent - baseline_span).max(0.);
+        let gap = match v_align {
+            VerticalAlign::Distributed => extra / lines.len() as f32,
+            VerticalAlign::Justify if lines.len() > 1 => extra / (lines.len() - 1) as f32,
+            _ => 0.,
+        };
+        let mut baseline_y = first_baseline_y - gap * (lines.len() - 1) as f32 * 0.5;
         for (line, &lh) in lines.iter().zip(&line_heights) {
             let ox = match h_align {
-                HorizontalAlign::Center => rect.x * scale + pad_x + (inner_w - line.width) * 0.5,
+                HorizontalAlign::Center | HorizontalAlign::CenterContinuous => {
+                    rect.x * scale + pad_x + (inner_w - line.width) * 0.5
+                }
                 HorizontalAlign::Right => rect.x * scale + pad_x + (inner_w - line.width),
                 _ => rect.x * scale + pad_x,
             };
@@ -507,7 +563,7 @@ impl NososShaper {
             min_y = min_y.min(baseline_y - line.metrics.ascent);
             max_y = max_y.max(baseline_y + line.metrics.descent);
             line_origins.push((ox, baseline_y));
-            baseline_y += lh;
+            baseline_y += lh + gap;
         }
 
         let needs_clip = min_x < eff_clip.x
@@ -719,6 +775,18 @@ fn page_lines(
             if let Some((from, to, color)) = span {
                 let rect = Rect::new(from, at, (to - from).max(0.5), thick);
                 Target::Page(page).fill_rect(rect, color, 1.0);
+                if under
+                    && visuals.iter().any(|v| {
+                        v.underline
+                            && matches!(v.kind, Underline::Double | Underline::DoubleAccounting)
+                    })
+                {
+                    Target::Page(page).fill_rect(
+                        Rect::new(from, at - 2. * thick, rect.w, thick),
+                        color,
+                        1.,
+                    );
+                }
             }
         }
     }
@@ -756,6 +824,10 @@ fn render_lines_direct(
                 .copied()
                 .unwrap_or(RunVisual {
                     color: default_color,
+                    kind: Underline::Single,
+                    position: ScriptPosition::Baseline,
+                    shadow: false,
+                    outline: false,
                     underline: false,
                     strikethrough: false,
                 });
@@ -801,17 +873,56 @@ fn render_lines_direct(
                         vis.color.a,
                     ));
                     let tf = Transform::from_row(k, 0.0, 0.0, -k, gx + dx, baseline_y + g.y + dy);
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+                    if vis.shadow {
+                        pixmap.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            tf.post_translate(1., 1.),
+                            None,
+                        );
+                    }
+                    if vis.outline {
+                        let stroke = tiny_skia::Stroke {
+                            width: 1. / k,
+                            ..Default::default()
+                        };
+                        pixmap.stroke_path(&path, &paint, &stroke, tf, None);
+                    } else {
+                        pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+                    }
                 }
             }
         }
 
         let ul_thick = line.metrics.underline_thickness.max(1.0);
         if let Some((x0, x1, c)) = ul_start {
-            let uy = baseline_y + line.metrics.underline.max(1.5) + dy;
+            let kind = visuals
+                .iter()
+                .find(|v| v.underline)
+                .map_or(Underline::Single, |v| v.kind);
+            let uy = baseline_y
+                + line.metrics.underline.max(1.5)
+                + dy
+                + if matches!(
+                    kind,
+                    Underline::SingleAccounting | Underline::DoubleAccounting
+                ) {
+                    ul_thick
+                } else {
+                    0.
+                };
             if let Some(sr) = SkiaRect::from_xywh(x0 + dx, uy, (x1 - x0).max(0.5), ul_thick) {
                 paint.set_color(SkiaColor::from_rgba8(c.r, c.g, c.b, c.a));
                 pixmap.fill_rect(sr, &paint, Transform::identity(), None);
+                if matches!(kind, Underline::Double | Underline::DoubleAccounting) {
+                    pixmap.fill_rect(
+                        sr,
+                        &paint,
+                        Transform::from_translate(0., -2. * ul_thick),
+                        None,
+                    );
+                }
             }
         }
         if let Some((x0, x1, c)) = st_start {

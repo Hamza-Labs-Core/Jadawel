@@ -234,6 +234,10 @@ const POINTED: Color = Color::rgb(38, 134, 235);
 pub enum DisplayCommand {
     PushClip(Rect),
     PopClip,
+    CellFill {
+        rect: Rect,
+        fill: Arc<crate::model::ImportedFill>,
+    },
     FillRect {
         rect: Rect,
         color: Color,
@@ -303,6 +307,7 @@ pub enum DisplayCommand {
         h_align: HorizontalAlign,
         v_align: VerticalAlign,
         wrap: bool,
+        effects: crate::model::FontEffects,
         underline: bool,
         strikethrough: bool,
         rotation_deg: i16,
@@ -1807,7 +1812,16 @@ impl GridLayout {
                     }
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
-                    if let Some(bg) = style.fill.background.filter(|_| !is_outside) {
+                    if let Some(fill) = style.fill.imported.as_ref().filter(|f| {
+                        !is_outside
+                            && style.fill.has_other_fill
+                            && style.fill.background == f.background
+                    }) {
+                        cmds.push(DisplayCommand::CellFill {
+                            rect,
+                            fill: fill.clone(),
+                        });
+                    } else if let Some(bg) = style.fill.background.filter(|_| !is_outside) {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
                     }
                     if let Some(bar) = look.and_then(|look| look.bar).filter(|_| !is_outside) {
@@ -1845,6 +1859,28 @@ impl GridLayout {
                     };
                     let fill = style.fill.background;
                     let cmds = &mut border_cmds;
+                    if borders.diagonal_up {
+                        emit_border_edge(
+                            cmds,
+                            borders.diagonal,
+                            fill,
+                            rect.x,
+                            rect.bottom(),
+                            rect.right(),
+                            rect.y,
+                        );
+                    }
+                    if borders.diagonal_down {
+                        emit_border_edge(
+                            cmds,
+                            borders.diagonal,
+                            fill,
+                            rect.x,
+                            rect.y,
+                            rect.right(),
+                            rect.bottom(),
+                        );
+                    }
                     emit_border_edge(cmds, left_edge, fill, rect.x, rect.y, rect.x, rect.bottom());
                     emit_border_edge(
                         cmds,
@@ -1960,7 +1996,27 @@ impl GridLayout {
                                 CellValue::Number(number) => Some(number),
                                 _ => None,
                             };
+                            if h_align == HorizontalAlign::CenterContinuous && merge.is_none() {
+                                for next in anchor_c + 1..=pane_col_max {
+                                    if self.merges.get(anchor_r, next).is_some()
+                                        || !cell_at(next).is_some_and(|c| {
+                                            c.value.is_empty()
+                                                && wb.style(c.style_id).alignment.horizontal
+                                                    == HorizontalAlign::CenterContinuous
+                                        })
+                                    {
+                                        break;
+                                    }
+                                    let w = sheet.col_width_px(next) * zoom;
+                                    rect.w += w;
+                                    if self.right_to_left {
+                                        rect.x -= w;
+                                    }
+                                }
+                            }
                             let clip_rect = if number.is_none()
+                                && !style.alignment.shrink_to_fit
+                                && h_align != HorizontalAlign::CenterContinuous
                                 && !style.alignment.wrap_text
                                 && style.alignment.text_rotation == 0
                                 && merge.is_none()
@@ -1982,7 +2038,6 @@ impl GridLayout {
                             };
 
                             // Room between the text and the side it is aligned to.
-                            let mut rect = rect;
                             let indent = f32::from(style.alignment.indent) * INDENT_PX * zoom;
                             let indent = indent.min((rect.w - 12.0 * zoom).max(0.0));
                             match h_align {
@@ -2002,7 +2057,25 @@ impl GridLayout {
                                 rtl: text_is_rtl,
                             };
                             let mut wrap = style.alignment.wrap_text;
-                            if let Some(number) = number {
+                            if style.alignment.text_rotation == 255 {
+                                wrap = true;
+                                let mut stacked = String::with_capacity(text.len());
+                                for c in text.chars() {
+                                    if !stacked.is_empty() {
+                                        stacked.push('\n');
+                                    }
+                                    stacked.push(c);
+                                }
+                                text = stacked;
+                            }
+                            if style.alignment.shrink_to_fit && !wrap {
+                                let width = measurer.measure(&text, &font, None).width;
+                                if width > 0. {
+                                    font.font_size_pt *= ((rect.w - TEXT_PADDING_PX)
+                                        / (width * zoom))
+                                        .clamp(0.01, 1.);
+                                }
+                            } else if let Some(number) = number {
                                 wrap &= text.contains('\n');
                                 let room = Room {
                                     measurer,
@@ -2053,6 +2126,7 @@ impl GridLayout {
                                 h_align,
                                 v_align: style.alignment.vertical,
                                 wrap,
+                                effects: style.font.effects.clone(),
                                 underline: style.font.underline || cell.hyperlink.is_some(),
                                 strikethrough: style.font.strikethrough,
                                 rotation_deg: style.alignment.text_rotation,
@@ -2165,7 +2239,9 @@ impl GridLayout {
         let (from, to) = (self.col_offset(col), self.col_offset(col + 1));
         let start = match h_align {
             // Half of what does not fit is on the other side.
-            HorizontalAlign::Center => (from + to - width) / 2.0,
+            HorizontalAlign::Center | HorizontalAlign::CenterContinuous => {
+                (from + to - width) / 2.0
+            }
             _ => from + f64::from(f32::from(alignment.indent) * INDENT_PX),
         };
         Some(start + width + 8.0)
@@ -2529,10 +2605,12 @@ fn resolve_base_rtl(value: &CellValue, text: &str, reading_order: u8) -> bool {
 /// Whether a text that is too long goes on over the cells to its left and to its right.
 fn goes_on(h_align: HorizontalAlign) -> (bool, bool) {
     match h_align {
-        HorizontalAlign::Center => (true, true),
+        HorizontalAlign::Center | HorizontalAlign::CenterContinuous => (true, true),
         HorizontalAlign::Right => (true, false),
         HorizontalAlign::Left | HorizontalAlign::General => (false, true),
-        HorizontalAlign::Justify | HorizontalAlign::Fill => (false, false),
+        HorizontalAlign::Distributed | HorizontalAlign::Justify | HorizontalAlign::Fill => {
+            (false, false)
+        }
     }
 }
 

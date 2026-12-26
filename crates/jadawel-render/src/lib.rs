@@ -5,6 +5,7 @@
 
 mod borders;
 mod charts;
+mod fills;
 pub use charts::{category_hints, CategoryHint};
 mod metafile;
 mod page;
@@ -211,6 +212,13 @@ impl Renderer {
                         clip_stack.pop();
                     }
                 }
+                DisplayCommand::CellFill { rect, fill } => fills::draw(
+                    &mut Target::Pixels(&mut pixmap, None),
+                    *rect,
+                    cur_clip,
+                    fill,
+                    scale,
+                ),
                 DisplayCommand::FillRect { rect, color } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     // Cell borders snap to rounded device coordinates. Snap both
@@ -331,6 +339,7 @@ impl Renderer {
                     h_align,
                     v_align,
                     wrap,
+                    effects,
                     underline,
                     strikethrough,
                     rotation_deg,
@@ -364,6 +373,7 @@ impl Renderer {
                         *h_align,
                         *v_align,
                         *wrap,
+                        effects,
                         *underline,
                         *strikethrough,
                         *rotation_deg,
