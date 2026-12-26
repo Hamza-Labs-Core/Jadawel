@@ -448,6 +448,14 @@ impl EditSession {
             .map(|(&place, cell)| (place, cell.clone()))
             .collect();
 
+        let step = Step::Move {
+            from: from_name.clone(),
+            to: to_name.clone(),
+            source,
+            target,
+            makes_room,
+        };
+        let rules = (!makes_room).then(|| self.cut_rules(from, source, to, target, &step));
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             for (idx, range) in [(from, source), (to, target)] {
                 let sheet = &mut wb.sheets[idx];
@@ -473,13 +481,10 @@ impl EditSession {
                 recompute_sheet_extents(&mut wb.sheets[idx]);
                 wb.sheets[idx].moved = true;
             }
-            wb.record(Step::Move {
-                from: from_name.clone(),
-                to: to_name.clone(),
-                source,
-                target,
-                makes_room,
-            });
+            wb.record(step);
+            if let Some(rules) = rules {
+                rules.put(wb);
+            }
         })?;
         Ok(target)
     }

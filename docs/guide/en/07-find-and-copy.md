@@ -47,7 +47,7 @@ The second row of the box has five options:
 
 Values, formulas, formats, merged cells and the rules of conditional formatting are pasted together. References such as `A1` in a formula move with the cells. References with `$` stay. One undo takes the whole paste back.
 
-- To paste values without formulas or formats, press <kbd>Ctrl+Shift+V</kbd>.
+- Press <kbd>Ctrl+Shift+V</kbd> to paste values only. The destination keeps its formatting rules.
 - To copy only the formats, see [Copy formatting to other cells](04-format-cells.md#copy-formatting-to-other-cells).
 - To repeat the copy, select an area that is a whole number of times larger, such as four rows for a copy of two.
 - The cells get the rules of the copied cells and lose their own. A copy from another window or program brings no rules, and the cells keep theirs. See [Change or remove rules](06-sort-filter-and-charts.md#change-or-remove-rules).
@@ -74,6 +74,8 @@ If a formula cannot work in its new place, its result is pasted instead, and a l
 
 1. Select the cells and press <kbd>Ctrl+X</kbd>. The status bar shows which cells are cut.
 2. Select the cell where they go, and press <kbd>Ctrl+V</kbd>.
+
+Within the same workbook, editable conditional formatting rules move with the cut cells, even to another sheet. The rest of each range keeps its rule. Rules that Jadawel cannot edit stay in place. One undo restores the cells and their rules.
 
 Formulas, names and charts that use the cells follow them. Press <kbd>Esc</kbd> before you paste to cancel. If you change the workbook in between, the cells are copied instead and the originals stay.
 

@@ -460,3 +460,89 @@ fn several_areas_bring_their_rules_in_order() {
     ];
     assert_eq!(rules, expected);
 }
+
+#[test]
+fn cut_across_sheets_moves_only_the_selected_part_in_one_step() {
+    let mut s = book();
+    add(&mut s, "A1:A10", formula("=A1>$B$1"));
+    s.add_format_rule(1, &[at("D4:D6")], &spec(greater("3")))
+        .unwrap();
+    let before = saved(&s);
+    s.move_range(0, at("A3:A5"), 1, (3, 3)).unwrap();
+    let check = |s: &EditSession| {
+        assert_eq!(told(s), [one(formula("=A1>$B$1"), "A1:A2, A6:A10")]);
+        assert_eq!(on(s, 1), [one(formula("=D4>$B$1"), "D4:D6")]);
+        assert!(jadawel_core::losses::losses_on_save(s.workbook()).is_empty());
+    };
+    check(&s);
+    check(&again(&s));
+    assert!(s.undo());
+    assert!(before == saved(&s));
+    assert!(s.redo());
+    check(&s);
+}
+
+#[test]
+fn cut_can_overlap_the_source_and_move_a_scale_again() {
+    let mut s = book();
+    add(&mut s, "A2:A5", scale());
+    s.move_range(0, at("A2:A5"), 0, (2, 0)).unwrap();
+    assert_eq!(told(&s), [one(scale(), "A3:A6")]);
+    s.move_range(0, at("A3:A6"), 1, (0, 3)).unwrap();
+    assert!(told(&s).is_empty());
+    assert_eq!(on(&again(&s), 1), [one(scale(), "D1:D4")]);
+}
+
+#[test]
+fn cut_keeps_unknown_rules_on_both_sides() {
+    let rule = block(
+        "B2:B4",
+        r#"<cfRule type="somethingNew" priority="4" text="a"/>"#,
+    );
+    for (from, to, source, target) in [
+        (0, 1, "B2", (1, 3)),
+        (1, 0, "D2", (1, 1)),
+        (0, 0, "B2", (1, 3)),
+    ] {
+        let mut s = with_rules(&rule);
+        s.move_range(from, at(source), to, target).unwrap();
+        assert!(sheet_text(&s).contains(&rule));
+        assert!(on(&s, 1).is_empty());
+    }
+}
+
+#[test]
+fn a_native_clip_can_take_rules_to_another_workbook() {
+    let mut from = book();
+    add(&mut from, "A1:A10", greater("7"));
+    let clip = copy(&from, "A7:A9");
+    let mut to = book();
+    to.paste(0, at("D1"), &clip, PasteMode::Values).unwrap();
+    assert!(told(&to).is_empty());
+    paste(&mut to, "D1", &clip);
+    assert_eq!(told(&to), [one(greater("7"), "D1:D3")]);
+    assert_eq!(filled(&mut again(&to), 0, 3), [2, 3]);
+}
+
+#[test]
+fn an_html_clip_leaves_the_destinations_rules_alone() {
+    let mut s = book();
+    add(&mut s, "A1:A10", greater("7"));
+    add(&mut s, "D1:D3", greater("1"));
+    let before = told(&s);
+    let html = copy(&s, "A7:A9").to_html(s.workbook(), "other-window");
+    let clip = Clip::from_html(&html, None).unwrap();
+    paste(&mut s, "D1", &clip);
+    assert_eq!(told(&s), before);
+}
+
+#[test]
+fn other_rules_follow_references_to_the_cut_cells() {
+    let mut s = book();
+    add(&mut s, "A1", greater("7"));
+    add(&mut s, "C1", formula("=$A$1>0"));
+    s.move_range(0, at("A1"), 0, (1, 3)).unwrap();
+    let after = told(&again(&s));
+    assert!(after.contains(&one(formula("=$D$2>0"), "C1")));
+    assert!(after.contains(&one(greater("7"), "D2")));
+}

@@ -45,9 +45,10 @@ pub(crate) use results::{
     add as add_results, own_parts, print as parts_print, read as read_results, List,
 };
 pub(crate) use rules::{
-    all_without, alone, alone_of, can_sort, clear as clear_rules, clear_of,
-    for_copy as rules_for_copy, has_lost as has_lost_rules, set as set_rules, set_of, sheet_with,
-    sheet_with_rules, tidy as tidy_rules, written, Basis, Family, OwnRules,
+    all_without, alone, alone_of, can_sort, clear as clear_rules, clear_for_move, clear_of,
+    for_copy as rules_for_copy, has_lost as has_lost_rules, set as set_rules, set_of,
+    set_with_loss, sheet_with, sheet_with_rules, tidy as tidy_rules, written, Basis, Family,
+    OwnRules,
 };
 pub(crate) use steps::{anchor, read_areas, relative, write_areas, Copied, Step};
 pub(crate) use xml::{child, declares, elements, is_on, raw, tag_len, tag_name, Edits};

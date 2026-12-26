@@ -630,7 +630,8 @@ fn other_programs_write_named_rules_in_their_own_way() {
 fn a_lost_rule_is_still_named_after_another_is_added() {
     let rule = r#"<conditionalFormatting sqref="A1:A10"><cfRule type="expression" priority="1"><formula>$B1&gt;5</formula></cfRule></conditionalFormatting>"#;
     let mut s = with_rules(rule);
-    s.move_range(0, areas("A1:A2")[0], 1, (20, 5)).unwrap();
+    // Only some references leave the sheet, so one formula cannot describe all rows.
+    s.move_range(0, areas("B1:B2")[0], 1, (20, 5)).unwrap();
     let named = |s: &EditSession| {
         let losses = losses_on_save(s.workbook());
         losses.iter().map(|loss| loss.sheets.len()).sum::<usize>()
@@ -655,7 +656,8 @@ fn a_lost_rule_is_named_in_a_workbook_that_was_never_a_file() {
     s.add_sheet("Two", false).unwrap();
     add(&mut s, "A1:A10", RuleTest::Formula("=$B1>5".into()));
     assert!(losses_on_save(s.workbook()).is_empty());
-    s.move_range(0, areas("A1:A2")[0], 1, (20, 5)).unwrap();
+    // Only some references leave the sheet, so one formula cannot describe all rows.
+    s.move_range(0, areas("B1:B2")[0], 1, (20, 5)).unwrap();
     assert!(!losses_on_save(s.workbook()).is_empty());
     add(&mut s, "B1:B10", greater("7"));
     assert!(!losses_on_save(s.workbook()).is_empty());
