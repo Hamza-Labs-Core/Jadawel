@@ -199,6 +199,8 @@ export component JadawelEditor inherits Window {
     }
     /// The session ends: have a copy of the unsaved work when this returns.
     callback keep-now(duration) -> bool;
+    /// Whether the window has changes, or a value that was typed and could not be used.
+    callback has-unsaved() -> bool;
     /// The window may close with what is not saved, so no copy of it stays.
     callback let-work-go();
     /// The copy of unsaved work that is on offer: its file, its age and what it lacks.
@@ -974,6 +976,8 @@ export component JadawelEditor inherits Window {
     private property <string> online-later;
     /// The system's window asks for a file, or where to save.
     in property <bool> choosing;
+    /// That window asks where to save or export.
+    in-out property <bool> choosing-place;
     /// Nothing is open that waits for an answer, or for the print window.
     out property <bool> no-question: !root.choosing && root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
         && !root.update-asking && !root.update-installing && !PrintState.open;

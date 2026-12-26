@@ -641,7 +641,11 @@ pub(crate) fn bind_editor_inner(
             }
             // What was typed in the chart pane is a change like any other.
             let is_stored = match model.try_borrow_mut() {
-                Ok(mut e) => e.close_chart_pane(&w),
+                Ok(mut e) => {
+                    let is_stored = e.close_chart_pane(&w);
+                    e.tell_refused(!is_stored);
+                    is_stored
+                }
                 Err(_) => true,
             };
             if !is_stored {
@@ -700,13 +704,19 @@ fn set_up(session: &mut EditSession) {
 /// when it cannot be used. It stays then, with the reason. What is only open does nothing.
 fn settle_open(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
     // In the middle of a command nobody can answer.
-    if model.try_borrow_mut().is_err() {
+    let Ok(brought) = model.try_borrow_mut().map(|mut e| e.take_brought()) else {
         return true;
-    }
+    };
     // The question that is open already goes on saying what it counts.
     if !w.get_unsaved_open() {
-        w.set_brought_in(false);
+        w.set_brought_in(brought);
     }
+    let is_done = bring_in(w, model);
+    model.borrow_mut().tell_refused(!is_done);
+    is_done
+}
+
+fn bring_in(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
     // The question would drop a word that an input method has not finished.
     crate::composing::finish(w.window());
     if !w.invoke_settle_dialogs() {

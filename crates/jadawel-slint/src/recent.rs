@@ -143,8 +143,13 @@ fn ask_save(win: &JadawelEditor, export: bool) {
     };
     let weak = win.as_weak();
     win.set_choosing(true);
+    // With another one open, this one does not come up.
+    if !files::asking() {
+        win.set_choosing_place(true);
+    }
     files::save(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
+        win.set_choosing_place(false);
         match answer {
             Answer::Files(paths) => {
                 if let Some(path) = paths.first() {

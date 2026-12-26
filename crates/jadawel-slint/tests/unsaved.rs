@@ -370,6 +370,101 @@ fn a_dialog_that_cannot_be_used_keeps_the_window_and_says_why() {
     assert!(!ui.window().is_visible());
 }
 
+/// What the end of the session hears. tests/session_end of the app has the messages of the
+/// system for some of these.
+#[cfg(feature = "winit")]
+mod end {
+    use super::*;
+    use jadawel_slint::leaving::{is_closing, unsaved};
+    use maktab_kit::files::{self, Answer};
+    use maktab_kit::session::Unsaved;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const CHANGES: Unsaved = Unsaved::of(true, false);
+    const RUNS: Unsaved = Unsaved::of(false, true);
+    const BOTH: Unsaved = Unsaved::of(true, true);
+
+    /// Whether something is unsaved, and whether the window is on its way to close. The copy
+    /// comes first, as there.
+    fn heard(ui: &JadawelEditor) -> (Unsaved, bool) {
+        ui.invoke_keep_now(3_000);
+        (unsaved(ui), is_closing(ui))
+    }
+
+    #[test]
+    fn it_hears_what_is_unsaved() {
+        let (_dir, _, ui) = list();
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        // A dialog that is only looked at has nothing, and one with a value that cannot be
+        // used has something.
+        bring(&ui, "size", false);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        write(&ui, "9999");
+        assert_eq!(heard(&ui), (CHANGES, false));
+        assert!(!ui.get_dirty() && ui.get_dialog() == "size");
+        press(&ui, Key::Escape);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        // A job on its way to the printer.
+        ui.global::<PrintState>().set_open(true);
+        ui.global::<PrintState>().set_printing(true);
+        assert_eq!(heard(&ui), (RUNS, true));
+        ui.global::<PrintState>().set_printing(false);
+        ui.global::<PrintState>().set_open(false);
+        // What the copy brought into the workbook is news in the question after it.
+        bring(&ui, "rename", true);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        close(&ui);
+        assert!(ui.get_brought_in());
+        assert_eq!(heard(&ui), (CHANGES, true));
+        press(&ui, Key::Escape);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        close(&ui);
+        assert!(!ui.get_brought_in());
+        press(&ui, Key::Escape);
+        // The question is over once the window agreed to an update.
+        ui.set_update_installing(true);
+        assert_eq!(heard(&ui), (Unsaved::NOTHING, false));
+        ui.set_update_installing(false);
+    }
+
+    /// The system's window asks where to save, by itself or for the answer Save.
+    #[test]
+    fn it_hears_of_an_open_save_as() {
+        let (_dir, _, ui) = changed("plan.csv");
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let answers = |ui: &JadawelEditor| {
+            let (weak, list) = (ui.as_weak(), seen.clone());
+            files::stand_in_save(move |_| {
+                let heard = heard(&weak.unwrap());
+                list.borrow_mut().push(heard);
+                Answer::Cancelled
+            });
+        };
+        answers(&ui);
+        ui.invoke_save_as();
+        assert_eq!(*seen.borrow(), [(BOTH, false)]);
+        assert_eq!(heard(&ui), (CHANGES, false));
+        ui.hide().unwrap();
+        // One without a file asks for its place.
+        let ui = JadawelEditor::new().unwrap();
+        jadawel_slint::bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
+        ui.set_ui_rtl(false);
+        ui.window().set_size(LogicalSize::new(1200., 760.));
+        ui.show().unwrap();
+        ui.set_draft("typed".into());
+        assert!(ui.invoke_action(A::Commit, 0) && ui.get_dirty());
+        answers(&ui);
+        close(&ui);
+        wait(600);
+        click(&ui, answer(&ui, "Save"));
+        assert_eq!(*seen.borrow(), [(BOTH, false), (BOTH, true)]);
+        // Cancelled, the window stays, with its changes.
+        assert!(ui.window().is_visible());
+        assert_eq!(heard(&ui), (CHANGES, false));
+    }
+}
+
 const APPLIED: [&str; 2] = [
     "This includes what you entered or chose but had not applied yet.",
     "يشمل ذلك ما أدخلته أو اخترته ولم تطبّقه بعد.",

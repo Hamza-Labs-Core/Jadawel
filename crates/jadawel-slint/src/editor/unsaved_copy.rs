@@ -75,6 +75,11 @@ pub(super) struct Copies {
     in_file: bool,
     /// The window was closed, and its changes are saved or discarded.
     closed: bool,
+    /// Something typed could not be used when the window was asked to close.
+    refused: bool,
+    /// The copy for the end of the session brought something typed into the workbook. The
+    /// question that comes next says so.
+    brought: bool,
 }
 
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
@@ -92,6 +97,13 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             }
             _ => false,
         }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_has_unsaved(move || match (weak.upgrade(), model.try_borrow()) {
+        (Some(w), Ok(e)) => e.copies.refused || e.has_unsaved_work(&w),
+        // In the middle of a command nobody can tell.
+        _ => true,
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -159,6 +171,14 @@ impl Editor {
     /// Something would be lost if the window went away now.
     fn has_unsaved_work(&self, w: &Window) -> bool {
         self.session.is_dirty() || w.get_draft() != w.get_original() || self.chart_state() != 0
+    }
+
+    pub(super) fn tell_refused(&mut self, is_refused: bool) {
+        self.copies.refused = is_refused;
+    }
+
+    pub(super) fn take_brought(&mut self) -> bool {
+        std::mem::take(&mut self.copies.brought)
     }
 
     /// The cell that is being typed in.
@@ -291,6 +311,10 @@ impl Editor {
         }
         let start = Instant::now();
         let is_stored = self.commit_last_chart(w);
+        self.copies.refused |= !is_stored;
+        if !w.get_unsaved_open() {
+            self.copies.brought = w.get_brought_in();
+        }
         self.copy_now(w, left.saturating_sub(start.elapsed())) && is_stored
     }
 

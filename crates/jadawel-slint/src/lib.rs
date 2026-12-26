@@ -15,6 +15,8 @@ mod composing;
 pub mod data;
 mod download_mark;
 mod editor;
+#[cfg(feature = "winit")]
+pub mod leaving;
 mod loss_text;
 pub mod print;
 pub mod recent;

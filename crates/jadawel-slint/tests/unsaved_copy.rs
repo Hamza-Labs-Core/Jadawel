@@ -387,6 +387,31 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert_eq!(ui.global::<ChartForm>().get_title(), "Harvest");
 }
 
+/// A field of the pane that says again what the chart has is nothing new in the question.
+#[test]
+fn a_chart_text_that_was_put_back_is_not_mentioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let folder = Folder::new();
+    for puts_back in [true, false] {
+        let ui = window(&folder.path(), Some(&file));
+        type_in_cell(&ui, "changed");
+        ui.invoke_run_command(120);
+        let form = ui.global::<ChartForm>();
+        assert!(form.get_open());
+        let title = form.get_title();
+        assert!(form.invoke_run("type-title".into(), 0, "Harvest".into()));
+        if puts_back {
+            assert!(form.invoke_run("type-title".into(), 0, title));
+        }
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(ui.get_unsaved_open());
+        assert_eq!(ui.get_brought_in(), !puts_back);
+        ui.invoke_discard();
+    }
+}
+
 /// A chart that is moved with the keys is in its place when the key is let go.
 #[test]
 fn a_chart_on_its_way_is_in_the_copy() {
