@@ -204,10 +204,40 @@ pub fn default_indexed_colors() -> Vec<Color> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Underline {
+    #[default]
+    Single,
+    Double,
+    SingleAccounting,
+    DoubleAccounting,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScriptPosition {
+    #[default]
+    Baseline,
+    Superscript,
+    Subscript,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FontEffects {
+    pub underline: Underline,
+    pub position: ScriptPosition,
+    pub outline: bool,
+    pub shadow: bool,
+    pub condense: bool,
+    pub extend: bool,
+    pub charset: Option<u8>,
+    pub family_class: Option<u8>,
+    pub scheme: Option<Arc<str>>,
+}
+
 /// Font styling for a cell or rich-text run.
 /// Uses `Arc<str>` for `family` to prevent O(fonts × xfs) memory amplification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontStyle {
+    pub effects: FontEffects,
     pub family: Arc<str>,
     pub size_pt: f32,
     pub bold: bool,
@@ -222,6 +252,7 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
+            effects: Default::default(),
             family: Arc::from("Carlito"),
             size_pt: 11.0,
             bold: false,
@@ -234,11 +265,35 @@ impl Default for FontStyle {
     }
 }
 
-/// Background fill style.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FillStyle {
+/// Shared between all formats using a fill. Only the parser builds the XML.
+#[derive(Clone, PartialEq)]
+pub struct ImportedFill {
+    pub(crate) xml: Arc<str>,
+    pub(crate) nodes: usize,
     pub background: Option<Color>,
-    /// The file has a gradient or a pattern here, which is not drawn as it is.
+    pub pattern: Option<Arc<str>>,
+    pub foreground: Option<Color>,
+    pub stops: Vec<(f32, Color)>,
+    pub geometry: [f32; 5],
+    pub path: bool,
+}
+
+// A style index formats this value for every cell. Do not expand shared XML or stops.
+impl std::fmt::Debug for ImportedFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedFill")
+            .field("nodes", &self.nodes)
+            .field("stops", &self.stops.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Background fill style.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FillStyle {
+    pub imported: Option<Arc<ImportedFill>>,
+    pub background: Option<Color>,
+    /// The fill cannot be described by a single background color.
     pub has_other_fill: bool,
 }
 
@@ -254,6 +309,12 @@ pub enum BorderLineStyle {
     Dashed,
     Dotted,
     Double,
+    MediumDashed,
+    DashDot,
+    DashDotDot,
+    MediumDashDot,
+    MediumDashDotDot,
+    SlantDashDot,
 }
 
 impl BorderLineStyle {
@@ -261,8 +322,12 @@ impl BorderLineStyle {
         match self {
             Self::None => 0.0,
             Self::Hair => 0.75,
-            Self::Thin | Self::Dashed | Self::Dotted => 1.0,
-            Self::Medium => 2.0,
+            Self::DashDot | Self::DashDotDot | Self::Thin | Self::Dashed | Self::Dotted => 1.0,
+            Self::MediumDashed
+            | Self::MediumDashDot
+            | Self::MediumDashDotDot
+            | Self::SlantDashDot
+            | Self::Medium => 2.0,
             Self::Thick | Self::Double => 3.0,
         }
     }
@@ -275,9 +340,16 @@ pub struct BorderEdge {
     pub color: Option<Color>,
 }
 
-/// Four-sided cell border definition.
+/// Cell edges, diagonals and interior grid lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Borders {
+    pub diagonal: BorderEdge,
+    pub diagonal_up: bool,
+    pub diagonal_down: bool,
+    pub vertical: BorderEdge,
+    pub horizontal: BorderEdge,
+    pub no_outline: bool,
+
     pub left: BorderEdge,
     pub right: BorderEdge,
     pub top: BorderEdge,
@@ -299,12 +371,16 @@ pub enum HorizontalAlign {
     Center,
     Right,
     Justify,
+    Distributed,
+    CenterContinuous,
     Fill,
 }
 
 /// Vertical text alignment within a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
+    Justify,
+    Distributed,
     Top,
     Center,
     #[default]
@@ -314,6 +390,10 @@ pub enum VerticalAlign {
 /// Text alignment, wrapping, and rotation for a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Alignment {
+    pub shrink_to_fit: bool,
+    pub justify_last_line: bool,
+    pub relative_indent: i32,
+    pub merge_cell: bool,
     pub horizontal: HorizontalAlign,
     pub vertical: VerticalAlign,
     pub wrap_text: bool,

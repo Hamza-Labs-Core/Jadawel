@@ -123,6 +123,12 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
         BorderLineStyle::Dashed => Some("dashed"),
         BorderLineStyle::Dotted => Some("dotted"),
         BorderLineStyle::Double => Some("double"),
+        BorderLineStyle::MediumDashed => Some("mediumDashed"),
+        BorderLineStyle::DashDot => Some("dashDot"),
+        BorderLineStyle::DashDotDot => Some("dashDotDot"),
+        BorderLineStyle::MediumDashDot => Some("mediumDashDot"),
+        BorderLineStyle::MediumDashDotDot => Some("mediumDashDotDot"),
+        BorderLineStyle::SlantDashDot => Some("slantDashDot"),
     }
 }
 
@@ -199,6 +205,53 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 part_nodes: 0,
                 total_written,
             }
+        }
+        fn effects(&mut self, f: &crate::model::FontStyle) -> Result<()> {
+            use crate::model::{ScriptPosition, Underline};
+            let e = &f.effects;
+            for (key, on) in [
+                ("outline", e.outline),
+                ("shadow", e.shadow),
+                ("condense", e.condense),
+                ("extend", e.extend),
+            ] {
+                if on {
+                    self.charge_nodes(1)?;
+                    self.push_str(&format!("<{key}/>"))?;
+                }
+            }
+            if f.underline {
+                self.push_str(match e.underline {
+                    Underline::Single => "<u/>",
+                    Underline::Double => r#"<u val="double"/>"#,
+                    Underline::SingleAccounting => r#"<u val="singleAccounting"/>"#,
+                    Underline::DoubleAccounting => r#"<u val="doubleAccounting"/>"#,
+                })?;
+            }
+            if e.position != ScriptPosition::Baseline {
+                self.charge_nodes(1)?;
+                self.push_str(if e.position == ScriptPosition::Superscript {
+                    r#"<vertAlign val="superscript"/>"#
+                } else {
+                    r#"<vertAlign val="subscript"/>"#
+                })?;
+            }
+            Ok(())
+        }
+        fn font_hints(&mut self, e: &crate::model::FontEffects) -> Result<()> {
+            for (key, value) in [("family", e.family_class), ("charset", e.charset)] {
+                if let Some(v) = value {
+                    self.charge_nodes(1)?;
+                    self.push_str(&format!(r#"<{key} val="{v}"/>"#))?;
+                }
+            }
+            if let Some(s) = &e.scheme {
+                self.charge_nodes(1)?;
+                self.push_str("<scheme val=\"")?;
+                self.write_escaped_attr(s)?;
+                self.push_str("\"/>")?;
+            }
+            Ok(())
         }
         fn charge_nodes(&mut self, count: usize) -> Result<()> {
             let next_nodes = self.part_nodes.saturating_add(count);
@@ -800,6 +853,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         bold: bool,
         italic: bool,
         underline: bool,
+        effects: &'a crate::model::FontEffects,
         strikethrough: bool,
         color: Option<(u8, u8, u8, u8)>,
     }
@@ -883,6 +937,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         bold: f.bold,
                         italic: f.italic,
                         underline: f.underline,
+                        effects: &f.effects,
                         strikethrough: f.strikethrough,
                         color: f.color.map(|c| (c.a, c.r, c.g, c.b)),
                     }),
@@ -1071,9 +1126,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             if st.font.strikethrough {
                 w.push_str("<strike/>")?;
             }
-            if st.font.underline {
-                w.push_str("<u/>")?;
-            }
+            w.effects(&st.font)?;
             let sz = if st.font.size_pt.is_finite() {
                 st.font.size_pt.clamp(
                     crate::model::MIN_FONT_SIZE_PT,
@@ -1088,61 +1141,103 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("<name val=\"")?;
             w.write_escaped_attr(&st.font.family)?;
-            w.push_str("\"/></font>")?;
+            w.push_str("\"/>")?;
+            w.font_hints(&st.font.effects)?;
+            w.push_str("</font>")?;
         }
         w.push_str("</fonts>")?;
 
         let mut fill_ids: Vec<usize> = Vec::with_capacity(wb.styles.len());
-        let mut custom_fills: Vec<Color> = Vec::new();
+        // One record per shared imported fill or distinct solid colour.
+        let mut custom_fills = Vec::new();
+        let mut ids = std::collections::HashMap::new();
         for st in &wb.styles {
-            if let Some(bg) = st.fill.background {
-                let pos = match custom_fills.iter().position(|&c| c == bg) {
-                    Some(i) => i,
-                    None => {
-                        custom_fills.push(bg);
-                        custom_fills.len() - 1
-                    }
-                };
-                fill_ids.push(pos + 2);
-            } else {
+            let fill = &st.fill;
+            let imported = fill
+                .imported
+                .as_deref()
+                .filter(|f| f.background == fill.background);
+            if imported.is_none() && fill.background.is_none() {
                 fill_ids.push(0);
+                continue;
             }
+            let key = (imported.map(std::ptr::from_ref), fill.background);
+            let id = ids.entry(key).or_insert_with(|| {
+                custom_fills.push((imported, fill.background));
+                custom_fills.len() + 1
+            });
+            fill_ids.push(*id);
         }
+        tracing::trace!(
+            formats = wb.styles.len(),
+            fills = custom_fills.len(),
+            "writing cell formats"
+        );
         w.charge_nodes(5)?;
         w.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()))?;
-        w.push_str("<fill><patternFill patternType=\"none\"/></fill>")?;
-        w.push_str("<fill><patternFill patternType=\"gray125\"/></fill>")?;
-        for bg in &custom_fills {
-            w.charge_nodes(3)?;
-            w.push_str(&format!(
-                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/></patternFill></fill>",
-                argb_hex(*bg)
-            ))?;
+        w.push_str(r#"<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#)?;
+        for (imported, bg) in custom_fills {
+            w.push_str("<fill>")?;
+            if let Some(fill) = imported {
+                w.charge_nodes(1 + fill.nodes)?;
+                w.push_str(&fill.xml)?;
+            } else if let Some(bg) = bg {
+                w.charge_nodes(3)?;
+                w.push_str(&format!(
+                    r#"<patternFill patternType="solid"><fgColor rgb="{}"/></patternFill>"#,
+                    argb_hex(bg)
+                ))?;
+            }
+            w.push_str("</fill>")?;
         }
         w.push_str("</fills>")?;
 
         w.charge_nodes(1)?;
         w.push_str(&format!("<borders count=\"{}\">", wb.styles.len()))?;
         for st in &wb.styles {
-            w.charge_nodes(10)?;
-            w.push_str("<border>")?;
+            w.charge_nodes(11)?;
+            w.push_str("<border")?;
+            if st.borders.diagonal_up {
+                w.push_str(" diagonalUp=\"1\"")?;
+            }
+            if st.borders.diagonal_down {
+                w.push_str(" diagonalDown=\"1\"")?;
+            }
+            if st.borders.no_outline {
+                w.push_str(" outline=\"0\"")?;
+            }
+            w.push_str(">")?;
             for (tag, edge) in [
                 ("left", st.borders.left),
                 ("right", st.borders.right),
                 ("top", st.borders.top),
                 ("bottom", st.borders.bottom),
+                ("diagonal", st.borders.diagonal),
+                ("vertical", st.borders.vertical),
+                ("horizontal", st.borders.horizontal),
             ] {
+                if matches!(tag, "vertical" | "horizontal") {
+                    if edge == Default::default() {
+                        continue;
+                    }
+                    w.charge_nodes(2)?;
+                }
                 if let Some(name) = border_style_str(edge.style) {
                     w.push_str(&format!("<{tag} style=\"{name}\">"))?;
                     if let Some(col) = edge.color {
                         w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(col)))?;
                     }
                     w.push_str(&format!("</{tag}>"))?;
+                } else if let Some(col) = edge.color {
+                    w.push_str(&format!(
+                        r#"<{tag}><color rgb="{}"/></{tag}>"#,
+                        argb_hex(col)
+                    ))?;
                 } else {
                     w.push_str(&format!("<{tag}/>"))?;
                 }
             }
-            w.push_str("<diagonal/></border>")?;
+            w.push_str("</border>")?;
         }
         w.push_str("</borders>")?;
 
@@ -1167,15 +1262,34 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 HorizontalAlign::Right => "right",
                 HorizontalAlign::Justify => "justify",
                 HorizontalAlign::Fill => "fill",
+                HorizontalAlign::Distributed => "distributed",
+                HorizontalAlign::CenterContinuous => "centerContinuous",
             };
             let v_str = match st.alignment.vertical {
                 VerticalAlign::Top => "top",
                 VerticalAlign::Center => "center",
                 VerticalAlign::Bottom => "bottom",
+                VerticalAlign::Distributed => "distributed",
+                VerticalAlign::Justify => "justify",
             };
             w.push_str(&format!(
                 "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
             ))?;
+            for (name, enabled) in [
+                ("shrinkToFit", st.alignment.shrink_to_fit),
+                ("justifyLastLine", st.alignment.justify_last_line),
+                ("mergeCell", st.alignment.merge_cell),
+            ] {
+                if enabled {
+                    w.push_str(&format!(" {name}=\"1\""))?;
+                }
+            }
+            if st.alignment.relative_indent != 0 {
+                w.push_str(&format!(
+                    " relativeIndent=\"{}\"",
+                    st.alignment.relative_indent
+                ))?;
+            }
             if st.alignment.wrap_text {
                 w.push_str(" wrapText=\"1\"")?;
             }
@@ -2368,9 +2482,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             if f.strikethrough {
                                 w.push_str("<strike/>")?;
                             }
-                            if f.underline {
-                                w.push_str("<u/>")?;
-                            }
+                            w.effects(f)?;
                             if f.size_pt.is_finite() && f.size_pt > 0.0 {
                                 w.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt))?;
                             }
@@ -2385,6 +2497,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                                 w.write_escaped_attr(&f.family)?;
                                 w.push_str("\"/>")?;
                             }
+                            w.font_hints(&f.effects)?;
                             w.push_str("</rPr>")?;
                         }
                         w.push_str("<t xml:space=\"preserve\">")?;

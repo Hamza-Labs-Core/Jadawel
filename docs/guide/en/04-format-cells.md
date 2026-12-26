@@ -98,6 +98,12 @@ Run **Go to the format pane** from the command field. Press <kbd>Tab</kbd> to mo
 
 When a filter is on, a format changes only the rows that you see.
 
+## Formatting in an Excel file
+
+Press <kbd>Ctrl+S</kbd> to save the workbook as an Excel file. Changing a value or making text bold keeps the cell’s pattern or gradient, diagonal borders, dash styles, double or accounting underline, and raised or lowered text.
+
+Jadawel also keeps the font, reading direction, rotation, vertical text, indent, shrink to fit, center across selection and distributed alignment. Use the arrow keys to move between cells. A screen reader announces special formatting with the cell address. Some effects can look different in Excel, especially if a font is missing.
+
 ## Undo a format
 
 Press <kbd>Ctrl+Z</kbd>. Formatting steps are in the same history as edits.

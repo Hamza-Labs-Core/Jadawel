@@ -1339,6 +1339,7 @@ pub fn demo_workbook() -> Workbook {
             right: e,
             top: e,
             bottom: e,
+            ..Default::default()
         }
     };
 

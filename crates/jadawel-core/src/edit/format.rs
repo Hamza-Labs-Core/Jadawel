@@ -566,6 +566,7 @@ pub fn shown_borders(wb: &Workbook, sheet: &Sheet, row: u32, col: u32) -> Border
         top: own.top,
         right: or(end.right, own.right),
         bottom: or(end.bottom, own.bottom),
+        ..own
     };
     if area.start_row > 0 {
         shown.top = or(

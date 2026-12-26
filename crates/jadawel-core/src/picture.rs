@@ -131,7 +131,9 @@ impl InCell {
         };
         let y = match self.down {
             VerticalAlign::Top => 0.,
-            VerticalAlign::Center => (cell.h - h) / 2.,
+            VerticalAlign::Center | VerticalAlign::Distributed | VerticalAlign::Justify => {
+                (cell.h - h) / 2.
+            }
             VerticalAlign::Bottom => cell.h - h,
         };
         Rect::new(cell.x + x, cell.y + y, w, h)

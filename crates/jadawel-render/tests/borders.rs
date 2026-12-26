@@ -67,6 +67,12 @@ fn every_line_has_its_own_look() {
         (BorderLineStyle::Medium, 2),
         (BorderLineStyle::Thick, 3),
         (BorderLineStyle::Double, 2),
+        (BorderLineStyle::MediumDashed, 2),
+        (BorderLineStyle::DashDot, 1),
+        (BorderLineStyle::DashDotDot, 1),
+        (BorderLineStyle::MediumDashDot, 2),
+        (BorderLineStyle::MediumDashDotDot, 2),
+        (BorderLineStyle::SlantDashDot, 2),
     ] {
         let s = boxed(style, blue);
         let picture = draw(&s, &theme);

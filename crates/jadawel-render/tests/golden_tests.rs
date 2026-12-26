@@ -23,6 +23,7 @@ fn thin_border(c: Color) -> Borders {
         right: e,
         top: e,
         bottom: e,
+        ..Default::default()
     }
 }
 
@@ -137,6 +138,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
                 style: BorderLineStyle::Thin,
                 color: Some(Color::rgb(188, 182, 200)),
             },
+            ..Default::default()
         },
         alignment: Alignment {
             vertical: VerticalAlign::Center,
@@ -560,6 +562,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
                 style: BorderLineStyle::Thin,
                 color: Some(Color::rgb(188, 182, 200)),
             },
+            ..Default::default()
         },
         alignment: Alignment {
             vertical: VerticalAlign::Center,

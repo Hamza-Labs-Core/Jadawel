@@ -16,6 +16,7 @@ use crate::model::{
     RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::model::{ImportedFill, ScriptPosition, Underline};
 use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
@@ -985,6 +986,13 @@ fn parse_styles(
             parsed_styles.push(style);
         }
         if !parsed_styles.is_empty() {
+            trace!(
+                formats = parsed_styles.len(),
+                fills = fills.len(),
+                borders = borders.len(),
+                fonts = fonts.len(),
+                "parsed cell formats"
+            );
             wb.styles = parsed_styles;
         }
     }
@@ -1230,7 +1238,34 @@ fn parse_font_node(
                     .map(|v| v != "0" && v != "false")
                     .unwrap_or(true)
             }
-            "u" => f.underline = ch.attribute("val").map(|v| v != "none").unwrap_or(true),
+            "u" => {
+                f.underline = ch.attribute("val") != Some("none");
+                f.effects.underline = match ch.attribute("val") {
+                    Some("double") => Underline::Double,
+                    Some("singleAccounting") => Underline::SingleAccounting,
+                    Some("doubleAccounting") => Underline::DoubleAccounting,
+                    _ => Underline::Single,
+                };
+            }
+            "vertAlign" => {
+                f.effects.position = match ch.attribute("val") {
+                    Some("superscript") => ScriptPosition::Superscript,
+                    Some("subscript") => ScriptPosition::Subscript,
+                    _ => ScriptPosition::Baseline,
+                }
+            }
+            "outline" => f.effects.outline = is_xml_true(ch.attribute("val").or(Some("1"))),
+            "shadow" => f.effects.shadow = is_xml_true(ch.attribute("val").or(Some("1"))),
+            "condense" => f.effects.condense = is_xml_true(ch.attribute("val").or(Some("1"))),
+            "extend" => f.effects.extend = is_xml_true(ch.attribute("val").or(Some("1"))),
+            "family" => f.effects.family_class = ch.attribute("val").and_then(|v| v.parse().ok()),
+            "charset" => f.effects.charset = ch.attribute("val").and_then(|v| v.parse().ok()),
+            "scheme" => {
+                f.effects.scheme = ch
+                    .attribute("val")
+                    .filter(|v| matches!(*v, "major" | "minor" | "none"))
+                    .map(Arc::from)
+            }
             "strike" => {
                 f.strikethrough = ch
                     .attribute("val")
@@ -1276,14 +1311,116 @@ fn parse_fill_node(
                 parse_color_node(color, theme_colors, indexed_colors)
             });
             fill.has_other_fill |= !is_dxf && fill.background.is_none();
-        } else if ptype != "none" && ptype != "gray125" {
+        } else if ptype != "none" {
             if let Some(bg) = pf.children().find(|n| n.tag_name().name() == "bgColor") {
                 fill.background = parse_color_node(bg, theme_colors, indexed_colors);
             }
         }
         fill.has_other_fill |= !matches!(ptype, "solid" | "none");
     }
+    if !is_dxf {
+        if let Some(part) = node
+            .children()
+            .find(|n| matches!(n.tag_name().name(), "gradientFill" | "patternFill"))
+        {
+            let pattern = part.attribute("patternType");
+            let simple = pattern == Some("solid")
+                && part.children().filter(|c| c.is_element()).count() == 1
+                && part.children().any(|c| {
+                    c.has_tag_name("fgColor")
+                        && c.attribute("rgb").is_some()
+                        && c.attributes().len() == 1
+                });
+            if !simple && (pattern != Some("none") || part.children().any(|n| n.is_element())) {
+                fill.imported = Some(Arc::new(import_fill(
+                    part,
+                    fill.background,
+                    theme_colors,
+                    indexed_colors,
+                )));
+            }
+        }
+    }
     fill
+}
+
+// Normalize prefixes and restrict nesting to the three levels of a SpreadsheetML fill.
+// Keep colour references, tints and fractional coordinates at their original precision.
+fn import_fill(
+    part: Node<'_, '_>,
+    background: Option<Color>,
+    theme: &[Color],
+    indexed: &[Color],
+) -> ImportedFill {
+    fn append(n: Node<'_, '_>, xml: &mut String, nodes: &mut usize) {
+        *nodes += 1;
+        let name = n.tag_name().name();
+        xml.push('<');
+        xml.push_str(name);
+        for a in n.attributes().filter(|a| a.namespace().is_none()) {
+            xml.push(' ');
+            xml.push_str(a.name());
+            xml.push_str("=\"");
+            xml.push_str(&crate::table_xml::escape_xml_attr(a.value()));
+            xml.push('"');
+        }
+        let mut empty = true;
+        for ch in n.children().filter(|c| {
+            matches!(
+                (name, c.tag_name().name()),
+                ("patternFill", "fgColor" | "bgColor")
+                    | ("gradientFill", "stop")
+                    | ("stop", "color")
+            )
+        }) {
+            if empty {
+                xml.push('>');
+                empty = false;
+            }
+            append(ch, xml, nodes);
+        }
+        if empty {
+            xml.push_str("/>");
+        } else {
+            xml.push_str("</");
+            xml.push_str(name);
+            xml.push('>');
+        }
+    }
+    let mut xml = String::new();
+    let mut nodes = 0;
+    append(part, &mut xml, &mut nodes);
+    let number = |n: Node<'_, '_>, name: &str| {
+        n.attribute(name)
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or_default()
+    };
+    let color = |n| parse_color_node(n, theme, indexed);
+    let mut stops: Vec<_> = part
+        .children()
+        .filter(|n| n.has_tag_name("stop"))
+        .filter_map(|n| {
+            Some((
+                number(n, "position"),
+                color(n.children().find(|c| c.has_tag_name("color"))?)?,
+            ))
+        })
+        .collect();
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ImportedFill {
+        xml: xml.into(),
+        nodes,
+        background,
+        pattern: part.attribute("patternType").map(Arc::from),
+        foreground: part
+            .children()
+            .find(|c| c.has_tag_name("fgColor"))
+            .and_then(color),
+        stops,
+        geometry: ["degree", "left", "right", "top", "bottom"].map(|key| number(part, key)),
+        path: part.attribute("type") == Some("path"),
+    }
 }
 
 fn parse_border_node(
@@ -1291,7 +1428,12 @@ fn parse_border_node(
     theme_colors: &[Color],
     indexed_colors: &[Color],
 ) -> Borders {
-    let mut b = Borders::default();
+    let mut b = Borders {
+        diagonal_up: is_xml_true(node.attribute("diagonalUp")),
+        diagonal_down: is_xml_true(node.attribute("diagonalDown")),
+        no_outline: matches!(node.attribute("outline"), Some("0" | "false")),
+        ..Default::default()
+    };
     for ch in node.children().filter(|n| n.is_element()) {
         let edge = BorderEdge {
             style: parse_border_style(ch.attribute("style")),
@@ -1305,6 +1447,9 @@ fn parse_border_node(
             "right" | "end" => b.right = edge,
             "top" => b.top = edge,
             "bottom" => b.bottom = edge,
+            "diagonal" => b.diagonal = edge,
+            "vertical" => b.vertical = edge,
+            "horizontal" => b.horizontal = edge,
             _ => {}
         }
     }
@@ -1315,9 +1460,15 @@ fn parse_border_style(s: Option<&str>) -> BorderLineStyle {
     match s.unwrap_or("") {
         "hair" => BorderLineStyle::Hair,
         "thin" => BorderLineStyle::Thin,
-        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => BorderLineStyle::Medium,
+        "medium" => BorderLineStyle::Medium,
         "thick" => BorderLineStyle::Thick,
-        "dashed" | "dashDot" | "dashDotDot" | "slantDashDot" => BorderLineStyle::Dashed,
+        "mediumDashed" => BorderLineStyle::MediumDashed,
+        "dashDot" => BorderLineStyle::DashDot,
+        "dashDotDot" => BorderLineStyle::DashDotDot,
+        "mediumDashDot" => BorderLineStyle::MediumDashDot,
+        "mediumDashDotDot" => BorderLineStyle::MediumDashDotDot,
+        "slantDashDot" => BorderLineStyle::SlantDashDot,
+        "dashed" => BorderLineStyle::Dashed,
         "dotted" => BorderLineStyle::Dotted,
         "double" => BorderLineStyle::Double,
         _ => BorderLineStyle::None,
@@ -1327,15 +1478,19 @@ fn parse_border_style(s: Option<&str>) -> BorderLineStyle {
 fn parse_alignment_node(node: Node<'_, '_>) -> Alignment {
     let horizontal = match node.attribute("horizontal").unwrap_or("") {
         "left" => HorizontalAlign::Left,
-        "center" | "centerContinuous" => HorizontalAlign::Center,
+        "centerContinuous" => HorizontalAlign::CenterContinuous,
+        "center" => HorizontalAlign::Center,
         "right" => HorizontalAlign::Right,
-        "justify" | "distributed" => HorizontalAlign::Justify,
+        "distributed" => HorizontalAlign::Distributed,
+        "justify" => HorizontalAlign::Justify,
         "fill" => HorizontalAlign::Fill,
         _ => HorizontalAlign::General,
     };
     let vertical = match node.attribute("vertical").unwrap_or("") {
         "top" => VerticalAlign::Top,
-        "center" | "justify" | "distributed" => VerticalAlign::Center,
+        "distributed" => VerticalAlign::Distributed,
+        "justify" => VerticalAlign::Justify,
+        "center" => VerticalAlign::Center,
         _ => VerticalAlign::Bottom,
     };
     let wrap_text = is_xml_true(node.attribute("wrapText"));
@@ -1360,6 +1515,13 @@ fn parse_alignment_node(node: Node<'_, '_>) -> Alignment {
         .unwrap_or(0);
 
     Alignment {
+        shrink_to_fit: is_xml_true(node.attribute("shrinkToFit")),
+        justify_last_line: is_xml_true(node.attribute("justifyLastLine")),
+        merge_cell: is_xml_true(node.attribute("mergeCell")),
+        relative_indent: node
+            .attribute("relativeIndent")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_default(),
         horizontal,
         vertical,
         wrap_text,
