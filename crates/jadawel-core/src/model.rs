@@ -204,10 +204,40 @@ pub fn default_indexed_colors() -> Vec<Color> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Underline {
+    #[default]
+    Single,
+    Double,
+    SingleAccounting,
+    DoubleAccounting,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScriptPosition {
+    #[default]
+    Baseline,
+    Superscript,
+    Subscript,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FontEffects {
+    pub underline: Underline,
+    pub position: ScriptPosition,
+    pub outline: bool,
+    pub shadow: bool,
+    pub condense: bool,
+    pub extend: bool,
+    pub charset: Option<u8>,
+    pub family_class: Option<u8>,
+    pub scheme: Option<Arc<str>>,
+}
+
 /// Font styling for a cell or rich-text run.
 /// Uses `Arc<str>` for `family` to prevent O(fonts × xfs) memory amplification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontStyle {
+    pub effects: FontEffects,
     pub family: Arc<str>,
     pub size_pt: f32,
     pub bold: bool,
@@ -222,6 +252,7 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
+            effects: Default::default(),
             family: Arc::from("Carlito"),
             size_pt: 11.0,
             bold: false,
@@ -234,11 +265,35 @@ impl Default for FontStyle {
     }
 }
 
-/// Background fill style.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FillStyle {
+/// Shared between all formats using a fill. Only the parser builds the XML.
+#[derive(Clone, PartialEq)]
+pub struct ImportedFill {
+    pub(crate) xml: Arc<str>,
+    pub(crate) nodes: usize,
     pub background: Option<Color>,
-    /// The file has a gradient or a pattern here, which is not drawn as it is.
+    pub pattern: Option<Arc<str>>,
+    pub foreground: Option<Color>,
+    pub stops: Vec<(f32, Color)>,
+    pub geometry: [f32; 5],
+    pub path: bool,
+}
+
+// A style index formats this value for every cell. Do not expand shared XML or stops.
+impl std::fmt::Debug for ImportedFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedFill")
+            .field("nodes", &self.nodes)
+            .field("stops", &self.stops.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Background fill style.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FillStyle {
+    pub imported: Option<Arc<ImportedFill>>,
+    pub background: Option<Color>,
+    /// The fill cannot be described by a single background color.
     pub has_other_fill: bool,
 }
 
@@ -254,6 +309,12 @@ pub enum BorderLineStyle {
     Dashed,
     Dotted,
     Double,
+    MediumDashed,
+    DashDot,
+    DashDotDot,
+    MediumDashDot,
+    MediumDashDotDot,
+    SlantDashDot,
 }
 
 impl BorderLineStyle {
@@ -261,8 +322,12 @@ impl BorderLineStyle {
         match self {
             Self::None => 0.0,
             Self::Hair => 0.75,
-            Self::Thin | Self::Dashed | Self::Dotted => 1.0,
-            Self::Medium => 2.0,
+            Self::DashDot | Self::DashDotDot | Self::Thin | Self::Dashed | Self::Dotted => 1.0,
+            Self::MediumDashed
+            | Self::MediumDashDot
+            | Self::MediumDashDotDot
+            | Self::SlantDashDot
+            | Self::Medium => 2.0,
             Self::Thick | Self::Double => 3.0,
         }
     }
@@ -275,9 +340,16 @@ pub struct BorderEdge {
     pub color: Option<Color>,
 }
 
-/// Four-sided cell border definition.
+/// Cell edges, diagonals and interior grid lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Borders {
+    pub diagonal: BorderEdge,
+    pub diagonal_up: bool,
+    pub diagonal_down: bool,
+    pub vertical: BorderEdge,
+    pub horizontal: BorderEdge,
+    pub no_outline: bool,
+
     pub left: BorderEdge,
     pub right: BorderEdge,
     pub top: BorderEdge,
@@ -299,12 +371,16 @@ pub enum HorizontalAlign {
     Center,
     Right,
     Justify,
+    Distributed,
+    CenterContinuous,
     Fill,
 }
 
 /// Vertical text alignment within a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
+    Justify,
+    Distributed,
     Top,
     Center,
     #[default]
@@ -314,6 +390,10 @@ pub enum VerticalAlign {
 /// Text alignment, wrapping, and rotation for a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Alignment {
+    pub shrink_to_fit: bool,
+    pub justify_last_line: bool,
+    pub relative_indent: i32,
+    pub merge_cell: bool,
     pub horizontal: HorizontalAlign,
     pub vertical: VerticalAlign,
     pub wrap_text: bool,
@@ -335,6 +415,10 @@ pub struct CellStyle {
     pub num_fmt_code: Option<Arc<str>>,
     /// Excel OOXML `xf/@quotePrefix`: leading apostrophe text marker (prefix hidden in grid).
     pub quote_prefix: bool,
+    /// Editable even when the sheet is protected. Excel locks cells by default.
+    pub unlocked: bool,
+    /// Hide the formula in the editor while sheet protection is active.
+    pub hidden_formula: bool,
     /// The format of the opened file that this one was made from.
     #[doc(hidden)]
     pub origin: crate::keep::Origin,
@@ -599,6 +683,8 @@ impl MergedRange {
 /// Column width / visibility override.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColumnSpec {
+    /// Original Excel width and flags, before rounding to screen pixels.
+    pub excel_width: Option<crate::columns::ExcelWidth>,
     pub width_px: Option<f32>,
     /// The width came from a number that was typed, not from the user, and can still grow.
     pub fitted: bool,
@@ -785,6 +871,7 @@ pub struct Sheet {
     pub protected: bool,
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
+    pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
     /// Those of them that the file keeps out of lists, in small letters.
@@ -799,6 +886,7 @@ pub struct Sheet {
     /// to warn that the sheet is incomplete.
     pub formatting_truncated: bool,
     pub tab_color: Option<Color>,
+    pub(crate) excel_view: crate::sheet_view::ExcelView,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
     pub columns: Columns,
@@ -876,6 +964,7 @@ impl Sheet {
             protected: false,
             visibility: None,
             protection: None,
+            protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
             hidden_names: Default::default(),
@@ -883,6 +972,7 @@ impl Sheet {
             is_unread: false,
             formatting_truncated: false,
             tab_color: None,
+            excel_view: Default::default(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
             columns: Columns::default(),
@@ -995,6 +1085,11 @@ impl Sheet {
             let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
             (range.contains(row, col) && !one).then_some(range)
         })
+    }
+
+    /// Whether the editor must suppress this formula and expose only its result.
+    pub fn hides_formula(&self, wb: &Workbook, cell: &Cell) -> bool {
+        self.protected && cell.formula.is_some() && wb.style(cell.style_id).hidden_formula
     }
 
     /// The style that an empty cell has from its row, or else from its column.
@@ -1167,7 +1262,9 @@ impl Sheet {
             return hits;
         }
         for (&(r, c), cell) in &self.cells {
-            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r)
+                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+            {
                 hits.push((r, c));
             }
         }
@@ -1215,7 +1312,9 @@ impl Sheet {
         };
 
         for (&(r, c), cell) in range_iter {
-            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r)
+                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+            {
                 hits.push((r, c));
             }
             scanned += 1;
@@ -1269,6 +1368,8 @@ pub struct Workbook {
     pub title: String,
     pub source_format: SourceFormat,
     pub date_1904: bool,
+    pub(crate) workbook_protection: Option<Vec<(String, String)>>,
+    pub(crate) structure_locked: bool,
     pub sheets: Vec<Sheet>,
     pub styles: Vec<CellStyle>,
     /// Differential formatting records (`<dxfs>` from `xl/styles.xml`).
@@ -1370,6 +1471,8 @@ impl Workbook {
             title: title.into(),
             source_format,
             date_1904: false,
+            workbook_protection: None,
+            structure_locked: false,
             sheets: Vec::new(),
             styles: vec![CellStyle::default()],
             dxfs: Vec::new(),

@@ -42,6 +42,112 @@ const VERTICAL: [VerticalAlign; 3] = [
     VerticalAlign::Bottom,
 ];
 
+/// Announce the imported effects that the format buttons cannot describe.
+fn style_note(style: &CellStyle, ar: bool) -> String {
+    use jadawel_core::model::{HorizontalAlign, ScriptPosition, Underline};
+    let a = style.alignment;
+    let e = &style.font.effects;
+    let b = style.borders;
+    let mut words = Vec::new();
+    for (show, en, arabic) in [
+        (
+            style.fill.has_other_fill
+                && style
+                    .fill
+                    .imported
+                    .as_ref()
+                    .is_some_and(|f| f.pattern.is_some()),
+            "Pattern fill",
+            "تعبئة بنقش",
+        ),
+        (
+            style
+                .fill
+                .imported
+                .as_ref()
+                .is_some_and(|f| !f.stops.is_empty()),
+            "Gradient fill",
+            "تعبئة متدرجة",
+        ),
+        (
+            b.diagonal_up && b.diagonal.style != BorderLineStyle::None,
+            "Upward diagonal border",
+            "حد قطري صاعد",
+        ),
+        (
+            b.diagonal_down && b.diagonal.style != BorderLineStyle::None,
+            "Downward diagonal border",
+            "حد قطري هابط",
+        ),
+        (
+            style.font.underline && e.underline == Underline::Double,
+            "Double underline",
+            "تسطير مزدوج",
+        ),
+        (
+            style.font.underline && e.underline == Underline::SingleAccounting,
+            "Accounting underline",
+            "تسطير محاسبي",
+        ),
+        (
+            style.font.underline && e.underline == Underline::DoubleAccounting,
+            "Double accounting underline",
+            "تسطير محاسبي مزدوج",
+        ),
+        (
+            e.position == ScriptPosition::Superscript,
+            "Superscript",
+            "نص مرتفع",
+        ),
+        (
+            e.position == ScriptPosition::Subscript,
+            "Subscript",
+            "نص منخفض",
+        ),
+        (a.shrink_to_fit, "Shrink to fit", "تصغير للاحتواء"),
+        (
+            a.horizontal == HorizontalAlign::CenterContinuous,
+            "Center across selection",
+            "توسيط عبر التحديد",
+        ),
+        (
+            a.horizontal == HorizontalAlign::Distributed,
+            "Distributed horizontally",
+            "توزيع أفقي",
+        ),
+        (
+            a.vertical == VerticalAlign::Distributed,
+            "Distributed vertically",
+            "توزيع رأسي",
+        ),
+        (
+            a.vertical == VerticalAlign::Justify,
+            "Justified vertically",
+            "ضبط رأسي",
+        ),
+        (a.text_rotation == 255, "Vertical text", "نص رأسي"),
+        (
+            a.reading_order == 2,
+            "Right to left",
+            "من اليمين إلى اليسار",
+        ),
+        (
+            a.reading_order == 1,
+            "Left to right",
+            "من اليسار إلى اليمين",
+        ),
+    ] {
+        if show {
+            words.push(if ar { arabic } else { en });
+        }
+    }
+    let mut note = words.join(if ar { "، " } else { ", " });
+    if !matches!(a.text_rotation, 0 | 255) {
+        note.push_str(&format!(" {}°", a.text_rotation));
+    }
+    note
+}
+
 fn hex(color: slint::Color) -> String {
     format!(
         "#{:02X}{:02X}{:02X}",
@@ -175,6 +281,7 @@ impl Editor {
     pub(super) fn sync_format(&self, w: &Window) {
         let format = w.global::<CellFormat>();
         let style = self.style();
+        format.set_style_note(style_note(style, w.get_ui_rtl()).into());
         format.set_underline(style.font.underline);
         format.set_strikethrough(style.font.strikethrough);
         format.set_size(style.font.size_pt.to_string().into());
@@ -182,7 +289,7 @@ impl Editor {
         format.set_vertical(vertical.map_or(-1, |i| i as i32));
         format.set_indent(style.alignment.indent.into());
         format.set_wrap(style.alignment.wrap_text);
-        format.set_has_fill(style.fill.background.is_some());
+        format.set_has_fill(style.fill.background.is_some() || style.fill.has_other_fill);
         format.set_has_ink(style.font.color.is_some());
         format.set_fill(style.fill.background.map(shown).unwrap_or_default());
         format.set_ink(style.font.color.map(shown).unwrap_or_default());
@@ -315,6 +422,28 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_style_is_described_in_both_languages() {
+        let mut style = CellStyle::default();
+        assert!(style_note(&style, false).is_empty());
+        style.font.underline = true;
+        style.font.effects.underline = jadawel_core::model::Underline::DoubleAccounting;
+        style.alignment.reading_order = 2;
+        style.alignment.shrink_to_fit = true;
+        let en = style_note(&style, false);
+        let ar = style_note(&style, true);
+        assert!(
+            en.contains("Double accounting underline")
+                && en.contains("Right to left")
+                && en.contains("Shrink to fit")
+        );
+        assert!(
+            ar.contains("تسطير محاسبي مزدوج")
+                && ar.contains("من اليمين إلى اليسار")
+                && ar.contains("تصغير للاحتواء")
+        );
+    }
 
     #[test]
     fn colours_and_sizes_are_read_as_people_type_them() {

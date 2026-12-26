@@ -497,6 +497,7 @@ impl EditSession {
         along: impl Fn(MergedRange) -> bool,
     ) -> Result<()> {
         let sheet = &self.wb.sheets[idx];
+        self.check_unlocked(sheet, range)?;
         if (range.start_row..=range.end_row).any(|r| sheet.filtered_out(r)) {
             return refuse(MOVE_FILTER_MESSAGE);
         }

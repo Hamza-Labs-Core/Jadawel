@@ -1275,7 +1275,7 @@ fn collect_ods_styles(
                     num_fmt_id: 0,
                     num_fmt_code,
                     quote_prefix: false,
-                    origin: Default::default(),
+                    ..Default::default()
                 });
                 style_map.insert(name.to_string(), id);
             }

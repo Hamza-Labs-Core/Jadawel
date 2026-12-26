@@ -64,6 +64,7 @@ impl EditSession {
 
     /// Move a sheet to the place `to`. The others keep their order.
     pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<()> {
+        self.check_structure()?;
         self.check_sheet(from)?;
         self.check_sheet(to)?;
         if from == to {
@@ -105,6 +106,7 @@ impl EditSession {
 
     /// Hide a sheet. One of them has to stay visible.
     pub fn hide_sheet(&mut self, sheet_idx: usize) -> Result<()> {
+        self.check_structure()?;
         self.check_sheet(sheet_idx)?;
         if !self.wb.sheets[sheet_idx].is_visible() {
             return Ok(());

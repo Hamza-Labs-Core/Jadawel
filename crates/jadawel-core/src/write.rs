@@ -123,6 +123,12 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
         BorderLineStyle::Dashed => Some("dashed"),
         BorderLineStyle::Dotted => Some("dotted"),
         BorderLineStyle::Double => Some("double"),
+        BorderLineStyle::MediumDashed => Some("mediumDashed"),
+        BorderLineStyle::DashDot => Some("dashDot"),
+        BorderLineStyle::DashDotDot => Some("dashDotDot"),
+        BorderLineStyle::MediumDashDot => Some("mediumDashDot"),
+        BorderLineStyle::MediumDashDotDot => Some("mediumDashDotDot"),
+        BorderLineStyle::SlantDashDot => Some("slantDashDot"),
     }
 }
 
@@ -200,6 +206,53 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 total_written,
             }
         }
+        fn effects(&mut self, f: &crate::model::FontStyle) -> Result<()> {
+            use crate::model::{ScriptPosition, Underline};
+            let e = &f.effects;
+            for (key, on) in [
+                ("outline", e.outline),
+                ("shadow", e.shadow),
+                ("condense", e.condense),
+                ("extend", e.extend),
+            ] {
+                if on {
+                    self.charge_nodes(1)?;
+                    self.push_str(&format!("<{key}/>"))?;
+                }
+            }
+            if f.underline {
+                self.push_str(match e.underline {
+                    Underline::Single => "<u/>",
+                    Underline::Double => r#"<u val="double"/>"#,
+                    Underline::SingleAccounting => r#"<u val="singleAccounting"/>"#,
+                    Underline::DoubleAccounting => r#"<u val="doubleAccounting"/>"#,
+                })?;
+            }
+            if e.position != ScriptPosition::Baseline {
+                self.charge_nodes(1)?;
+                self.push_str(if e.position == ScriptPosition::Superscript {
+                    r#"<vertAlign val="superscript"/>"#
+                } else {
+                    r#"<vertAlign val="subscript"/>"#
+                })?;
+            }
+            Ok(())
+        }
+        fn font_hints(&mut self, e: &crate::model::FontEffects) -> Result<()> {
+            for (key, value) in [("family", e.family_class), ("charset", e.charset)] {
+                if let Some(v) = value {
+                    self.charge_nodes(1)?;
+                    self.push_str(&format!(r#"<{key} val="{v}"/>"#))?;
+                }
+            }
+            if let Some(s) = &e.scheme {
+                self.charge_nodes(1)?;
+                self.push_str("<scheme val=\"")?;
+                self.write_escaped_attr(s)?;
+                self.push_str("\"/>")?;
+            }
+            Ok(())
+        }
         fn charge_nodes(&mut self, count: usize) -> Result<()> {
             let next_nodes = self.part_nodes.saturating_add(count);
             if next_nodes > self.total_written.budget.nodes {
@@ -253,10 +306,29 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         fn write_cell_text(&mut self, text: &str) -> Result<()> {
             self.write_escaped_text(&crate::xml_text::to_file(text))
         }
+        fn write_protection(&mut self, tag: &str, attrs: &[(String, String)]) -> Result<()> {
+            self.charge_nodes(1)?;
+            self.push_str(tag)?;
+            for (key, value) in attrs {
+                self.push_str(&format!(" {key}=\""))?;
+                self.write_escaped_attr(value)?;
+                self.push_str("\"")?;
+            }
+            self.push_str("/>")
+        }
+
         fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
             for (prefix, uri) in raw.namespaces.iter() {
                 self.push_str(&format!(" xmlns:{prefix}=\""))?;
                 self.write_escaped_attr(uri)?;
+                self.push_str("\"")?;
+            }
+            Ok(())
+        }
+        fn attributes(&mut self, attrs: &crate::sheet_view::Attributes) -> Result<()> {
+            for (name, value) in attrs {
+                self.push_str(&format!(" {name}=\""))?;
+                self.write_escaped_attr(value)?;
                 self.push_str("\"")?;
             }
             Ok(())
@@ -792,6 +864,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         bold: bool,
         italic: bool,
         underline: bool,
+        effects: &'a crate::model::FontEffects,
         strikethrough: bool,
         color: Option<(u8, u8, u8, u8)>,
     }
@@ -875,6 +948,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         bold: f.bold,
                         italic: f.italic,
                         underline: f.underline,
+                        effects: &f.effects,
                         strikethrough: f.strikethrough,
                         color: f.color.map(|c| (c.a, c.r, c.g, c.b)),
                     }),
@@ -1063,9 +1137,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             if st.font.strikethrough {
                 w.push_str("<strike/>")?;
             }
-            if st.font.underline {
-                w.push_str("<u/>")?;
-            }
+            w.effects(&st.font)?;
             let sz = if st.font.size_pt.is_finite() {
                 st.font.size_pt.clamp(
                     crate::model::MIN_FONT_SIZE_PT,
@@ -1080,61 +1152,103 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("<name val=\"")?;
             w.write_escaped_attr(&st.font.family)?;
-            w.push_str("\"/></font>")?;
+            w.push_str("\"/>")?;
+            w.font_hints(&st.font.effects)?;
+            w.push_str("</font>")?;
         }
         w.push_str("</fonts>")?;
 
         let mut fill_ids: Vec<usize> = Vec::with_capacity(wb.styles.len());
-        let mut custom_fills: Vec<Color> = Vec::new();
+        // One record per shared imported fill or distinct solid colour.
+        let mut custom_fills = Vec::new();
+        let mut ids = std::collections::HashMap::new();
         for st in &wb.styles {
-            if let Some(bg) = st.fill.background {
-                let pos = match custom_fills.iter().position(|&c| c == bg) {
-                    Some(i) => i,
-                    None => {
-                        custom_fills.push(bg);
-                        custom_fills.len() - 1
-                    }
-                };
-                fill_ids.push(pos + 2);
-            } else {
+            let fill = &st.fill;
+            let imported = fill
+                .imported
+                .as_deref()
+                .filter(|f| f.background == fill.background);
+            if imported.is_none() && fill.background.is_none() {
                 fill_ids.push(0);
+                continue;
             }
+            let key = (imported.map(std::ptr::from_ref), fill.background);
+            let id = ids.entry(key).or_insert_with(|| {
+                custom_fills.push((imported, fill.background));
+                custom_fills.len() + 1
+            });
+            fill_ids.push(*id);
         }
+        tracing::trace!(
+            formats = wb.styles.len(),
+            fills = custom_fills.len(),
+            "writing cell formats"
+        );
         w.charge_nodes(5)?;
         w.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()))?;
-        w.push_str("<fill><patternFill patternType=\"none\"/></fill>")?;
-        w.push_str("<fill><patternFill patternType=\"gray125\"/></fill>")?;
-        for bg in &custom_fills {
-            w.charge_nodes(3)?;
-            w.push_str(&format!(
-                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/></patternFill></fill>",
-                argb_hex(*bg)
-            ))?;
+        w.push_str(r#"<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#)?;
+        for (imported, bg) in custom_fills {
+            w.push_str("<fill>")?;
+            if let Some(fill) = imported {
+                w.charge_nodes(1 + fill.nodes)?;
+                w.push_str(&fill.xml)?;
+            } else if let Some(bg) = bg {
+                w.charge_nodes(3)?;
+                w.push_str(&format!(
+                    r#"<patternFill patternType="solid"><fgColor rgb="{}"/></patternFill>"#,
+                    argb_hex(bg)
+                ))?;
+            }
+            w.push_str("</fill>")?;
         }
         w.push_str("</fills>")?;
 
         w.charge_nodes(1)?;
         w.push_str(&format!("<borders count=\"{}\">", wb.styles.len()))?;
         for st in &wb.styles {
-            w.charge_nodes(10)?;
-            w.push_str("<border>")?;
+            w.charge_nodes(11)?;
+            w.push_str("<border")?;
+            if st.borders.diagonal_up {
+                w.push_str(" diagonalUp=\"1\"")?;
+            }
+            if st.borders.diagonal_down {
+                w.push_str(" diagonalDown=\"1\"")?;
+            }
+            if st.borders.no_outline {
+                w.push_str(" outline=\"0\"")?;
+            }
+            w.push_str(">")?;
             for (tag, edge) in [
                 ("left", st.borders.left),
                 ("right", st.borders.right),
                 ("top", st.borders.top),
                 ("bottom", st.borders.bottom),
+                ("diagonal", st.borders.diagonal),
+                ("vertical", st.borders.vertical),
+                ("horizontal", st.borders.horizontal),
             ] {
+                if matches!(tag, "vertical" | "horizontal") {
+                    if edge == Default::default() {
+                        continue;
+                    }
+                    w.charge_nodes(2)?;
+                }
                 if let Some(name) = border_style_str(edge.style) {
                     w.push_str(&format!("<{tag} style=\"{name}\">"))?;
                     if let Some(col) = edge.color {
                         w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(col)))?;
                     }
                     w.push_str(&format!("</{tag}>"))?;
+                } else if let Some(col) = edge.color {
+                    w.push_str(&format!(
+                        r#"<{tag}><color rgb="{}"/></{tag}>"#,
+                        argb_hex(col)
+                    ))?;
                 } else {
                     w.push_str(&format!("<{tag}/>"))?;
                 }
             }
-            w.push_str("<diagonal/></border>")?;
+            w.push_str("</border>")?;
         }
         w.push_str("</borders>")?;
 
@@ -1150,7 +1264,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             };
             w.push_str(&format!(
                 "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
-                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"{qp}>"
+                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\" applyProtection=\"1\"{qp}>"
             ))?;
             let h_str = match st.alignment.horizontal {
                 HorizontalAlign::General => "general",
@@ -1159,15 +1273,34 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 HorizontalAlign::Right => "right",
                 HorizontalAlign::Justify => "justify",
                 HorizontalAlign::Fill => "fill",
+                HorizontalAlign::Distributed => "distributed",
+                HorizontalAlign::CenterContinuous => "centerContinuous",
             };
             let v_str = match st.alignment.vertical {
                 VerticalAlign::Top => "top",
                 VerticalAlign::Center => "center",
                 VerticalAlign::Bottom => "bottom",
+                VerticalAlign::Distributed => "distributed",
+                VerticalAlign::Justify => "justify",
             };
             w.push_str(&format!(
                 "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
             ))?;
+            for (name, enabled) in [
+                ("shrinkToFit", st.alignment.shrink_to_fit),
+                ("justifyLastLine", st.alignment.justify_last_line),
+                ("mergeCell", st.alignment.merge_cell),
+            ] {
+                if enabled {
+                    w.push_str(&format!(" {name}=\"1\""))?;
+                }
+            }
+            if st.alignment.relative_indent != 0 {
+                w.push_str(&format!(
+                    " relativeIndent=\"{}\"",
+                    st.alignment.relative_indent
+                ))?;
+            }
             if st.alignment.wrap_text {
                 w.push_str(" wrapText=\"1\"")?;
             }
@@ -1188,7 +1321,16 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
             }
             w.charge_nodes(2)?;
-            w.push_str("/></xf>")?;
+            w.push_str("/>")?;
+            if st.unlocked || st.hidden_formula {
+                w.charge_nodes(1)?;
+                w.push_str(&format!(
+                    r#"<protection locked="{}" hidden="{}"/>"#,
+                    u8::from(!st.unlocked),
+                    u8::from(st.hidden_formula)
+                ))?;
+            }
+            w.push_str("</xf>")?;
         }
         w.push_str("</cellXfs>")?;
 
@@ -1461,8 +1603,39 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("\"")?;
         }
         w.push_str(">")?;
-        w.push_str(sheet.page_parts.first())?;
+        let view = &sheet.excel_view;
+        let page = sheet.page_parts.first();
+        let original = view
+            .color
+            .as_ref()
+            .filter(|(color, _)| *color == sheet.tab_color);
+        if original.is_some()
+            || sheet.tab_color.is_some()
+            || !view.outline.is_empty()
+            || !page.is_empty()
+        {
+            w.charge_nodes(4)?;
+            w.push_str("<sheetPr>")?;
+            if let Some((_, attrs)) = original {
+                w.push_str("<tabColor")?;
+                w.attributes(attrs)?;
+                w.push_str("/>")?;
+            } else if let Some(c) = sheet.tab_color {
+                w.push_str(&format!(
+                    "<tabColor rgb=\"{:02X}{:02X}{:02X}{:02X}\"/>",
+                    c.a, c.r, c.g, c.b
+                ))?;
+            }
+            if !view.outline.is_empty() {
+                w.push_str("<outlinePr")?;
+                w.attributes(&view.outline)?;
+                w.push_str("/>")?;
+            }
+            w.push_str(page)?;
+            w.push_str("</sheetPr>")?;
+        }
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
+        w.attributes(&view.view)?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
         }
@@ -1470,11 +1643,21 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(" showGridLines=\"0\"")?;
         }
         w.push_str(">")?;
-        if sheet.freeze_panes.frozen_rows > 0 || sheet.freeze_panes.frozen_cols > 0 {
+        let unchanged = view.freeze == sheet.freeze_panes;
+        if let Some(pane) = view.pane.as_ref().filter(|_| unchanged) {
+            w.push_str("<pane")?;
+            w.attributes(pane)?;
+            w.push_str("/>")?;
+        } else if sheet.freeze_panes.frozen_rows > 0 || sheet.freeze_panes.frozen_cols > 0 {
             let fr = sheet.freeze_panes.frozen_rows;
             let fc = sheet.freeze_panes.frozen_cols;
             let top_left = cell_ref_a1(fr, fc);
-            w.push_str("<pane state=\"frozen\"")?;
+            let active = match (fc > 0, fr > 0) {
+                (true, true) => "bottomRight",
+                (true, false) => "topRight",
+                _ => "bottomLeft",
+            };
+            w.push_str(&format!("<pane state=\"frozen\" activePane=\"{active}\""))?;
             if fc > 0 {
                 w.push_str(&format!(" xSplit=\"{fc}\""))?;
             }
@@ -1484,6 +1667,22 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(&format!(" topLeftCell=\"{top_left}\"/>"))?;
         }
         w.charge_nodes(16)?;
+        for selection in view.selections.iter() {
+            if !unchanged && selection.contains_key("pane") {
+                continue;
+            }
+            w.charge_nodes(1)?;
+            w.push_str("<selection")?;
+            w.attributes(selection)?;
+            w.push_str("/>")?;
+        }
+        tracing::debug!(
+            pane = view.pane.is_some(),
+            selections = view.selections.len(),
+            columns = sheet.columns.len(),
+            outline = !view.outline.is_empty(),
+            "writing worksheet view"
+        );
         w.push_str("</sheetView></sheetViews>")?;
 
         // Default row height & column width (`<sheetFormatPr>`).
@@ -1555,7 +1754,23 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 }
                 let (c1, c2) = (col + 1, last + 1);
                 w.push_str(&format!("<col min=\"{c1}\" max=\"{c2}\""))?;
-                if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(original) = spec.excel_width.filter(|o| {
+                    o.width
+                        .map(|width| crate::columns::file_width_to_px(width as f32))
+                        == spec.width_px
+                }) {
+                    if let Some(width) = original.width {
+                        w.push_str(&format!(" width=\"{width}\""))?;
+                    }
+                    w.push_str(if original.custom {
+                        " customWidth=\"1\""
+                    } else {
+                        " customWidth=\"0\""
+                    })?;
+                    if original.best_fit {
+                        w.push_str(" bestFit=\"1\"")?;
+                    }
+                } else if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let width = crate::columns::px_to_file_width(w_px);
                     w.push_str(&format!(" width=\"{width}\" customWidth=\"1\""))?;
                 }
@@ -1667,7 +1882,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 };
                 let aref = cell_ref_a1(r, c);
                 let style_id = cell_opt.map_or(0, |cell| cell.style_id);
-                let style_attr = if style_id > 0 && style_id < wb.styles.len() {
+                let style_attr = if (style_id > 0 || sheet.empty_style(r, c).is_some())
+                    && style_id < wb.styles.len()
+                {
                     format!(" s=\"{style_id}\"")
                 } else {
                     String::new()
@@ -1809,17 +2026,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         w.push_str("</sheetData>")?;
 
         if let Some(attrs) = &sheet.protection {
-            w.charge_nodes(1)?;
-            w.push_str("<sheetProtection")?;
-            for (key, value) in attrs {
-                w.push_str(&format!(" {key}=\""))?;
-                w.write_escaped_attr(value)?;
-                w.push_str("\"")?;
-            }
-            w.push_str("/>")?;
+            w.write_protection("<sheetProtection", attrs)?;
         } else if sheet.protected {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
+        }
+        if let Some(raw) = &sheet.protected_ranges {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
         }
         if let Some(raw) = &sheet.filter_parts.filter {
             w.charge_nodes(raw.matches('<').count())?;
@@ -2287,9 +2501,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             if f.strikethrough {
                                 w.push_str("<strike/>")?;
                             }
-                            if f.underline {
-                                w.push_str("<u/>")?;
-                            }
+                            w.effects(f)?;
                             if f.size_pt.is_finite() && f.size_pt > 0.0 {
                                 w.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt))?;
                             }
@@ -2304,6 +2516,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                                 w.write_escaped_attr(&f.family)?;
                                 w.push_str("\"/>")?;
                             }
+                            w.font_hints(&f.effects)?;
                             w.push_str("</rPr>")?;
                         }
                         w.push_str("<t xml:space=\"preserve\">")?;
@@ -2329,6 +2542,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         ))?;
         if wb.date_1904 {
             w.push_str("<workbookPr date1904=\"1\"/>")?;
+        }
+        if let Some(attrs) = &wb.workbook_protection {
+            w.write_protection("<workbookProtection", attrs)?;
         }
         let active = wb
             .sheets

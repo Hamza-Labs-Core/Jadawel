@@ -315,6 +315,7 @@ pub(crate) fn bind_editor_inner(
         adds_up: false,
         charts: charts::State::default(),
     };
+    state.apply_opening_view();
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
         FAMILIES
@@ -1039,6 +1040,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 }
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
+            "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
+            "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
             }
@@ -2208,6 +2211,9 @@ impl Editor {
                 | DeleteSheet
         ) {
             self.layout = GridLayout::for_editor(self.current());
+            if self.sheet != sheet || action == DeleteSheet {
+                self.apply_opening_view();
+            }
             self.normalize_selection();
         }
         self.reveal();
@@ -2215,6 +2221,25 @@ impl Editor {
             self.remember_place(before);
         }
         Ok(())
+    }
+
+    fn apply_opening_view(&mut self) {
+        let (zoom, leading, active) = self.current().opening_view();
+        if let Some(percent) = zoom {
+            self.viewport.zoom = (f32::from(percent) / 100.).clamp(0.5, 2.);
+        }
+        if let Some((row, col)) = active.or(leading) {
+            self.viewport.selection = Some(SelectionRange::single(row, col));
+        }
+        if let Some((row, col)) = leading {
+            // Layout offsets count from the leading edge, including on RTL sheets.
+            self.viewport.scroll_x =
+                (self.layout.col_offset(col) - self.layout.frozen_width()).max(0.);
+            self.viewport.scroll_y =
+                (self.layout.row_offset(row) - self.layout.frozen_height()).max(0.);
+        } else if active.is_some() {
+            self.reveal();
+        }
     }
 
     fn frozen(&self) -> bool {
@@ -3163,7 +3188,9 @@ impl Editor {
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if let Some(picture) = cell.picture() {
+                if sheet.hides_formula(book, cell) {
+                    String::new()
+                } else if let Some(picture) = cell.picture() {
                     pictures::told(picture, w.get_ui_rtl())
                 } else if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
                     book.input_text(cell)

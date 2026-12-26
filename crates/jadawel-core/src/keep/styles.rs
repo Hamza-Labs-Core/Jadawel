@@ -152,7 +152,12 @@ fn font(
             "b" => old.bold != new.bold,
             "i" => old.italic != new.italic,
             "strike" => old.strikethrough != new.strikethrough,
-            "u" => old.underline != new.underline,
+            "u" => old.underline != new.underline || old.effects.underline != new.effects.underline,
+            "vertAlign" => old.effects.position != new.effects.position,
+            "outline" => old.effects.outline != new.effects.outline,
+            "shadow" => old.effects.shadow != new.effects.shadow,
+            "condense" => old.effects.condense != new.effects.condense,
+            "extend" => old.effects.extend != new.effects.extend,
             "sz" => old.size_pt != new.size_pt,
             "color" => old.color != new.color || old.theme_text != new.theme_text,
             "name" | "family" | "charset" | "scheme" => old.family != new.family,
@@ -195,6 +200,9 @@ fn border(
         old.right != now.right,
         old.top != now.top,
         old.bottom != now.bottom,
+        old.diagonal != now.diagonal,
+        old.vertical != now.vertical,
+        old.horizontal != now.horizontal,
     ];
     let changed = |rank: usize| changed.get(rank).is_some_and(|c| *c);
     let kept = elements(node).map(|n| (rank(n), n));
@@ -203,7 +211,18 @@ fn border(
     let added = elements(new).map(|n| (rank(n), n));
     let added = added.filter(|(rank, _)| changed(*rank));
     let added = added.map(|(rank, n)| (rank, adopt(raw(n), root)));
-    close(node, open(node), kept.chain(added).collect())
+    let mut tag = format!("<{}", tag_name(&raw(node)[1..]));
+    for a in node
+        .attributes()
+        .filter(|a| {
+            a.namespace().is_none()
+                && !matches!(a.name(), "diagonalUp" | "diagonalDown" | "outline")
+        })
+        .chain(new.attributes())
+    {
+        tag += &format!(" {}=\"{}\"", a.name(), escape(a.value()));
+    }
+    close(node, tag, kept.chain(added).collect())
 }
 
 /// The alignment of a format, with everything the model does not know.
@@ -216,6 +235,10 @@ fn alignment(old: Node<'_, '_>, was: &Alignment, now: &Alignment, new: Node<'_, 
         "textRotation" => was.text_rotation != now.text_rotation,
         "readingOrder" => was.reading_order != now.reading_order,
         "indent" => was.indent != now.indent,
+        "shrinkToFit" => was.shrink_to_fit != now.shrink_to_fit,
+        "justifyLastLine" => was.justify_last_line != now.justify_last_line,
+        "relativeIndent" => was.relative_indent != now.relative_indent,
+        "mergeCell" => was.merge_cell != now.merge_cell,
         _ => false,
     };
     let kept = old.attributes().filter(|a| !changed(a.name()));
@@ -365,7 +388,12 @@ pub(super) fn extend(
         let new_alignment = child(new, "alignment")?;
         let mut content = adopt(raw(new_alignment), root);
         if let Some((node, old)) = base {
+            let changed_protection =
+                (old.unlocked, old.hidden_formula) != (style.unlocked, style.hidden_formula);
             for attribute in node.attributes().filter(|a| a.namespace().is_none()) {
+                if changed_protection && attribute.name() == "applyProtection" {
+                    continue;
+                }
                 let name = attribute.name();
                 let written = ids
                     .iter()
@@ -377,11 +405,27 @@ pub(super) fn extend(
             if let Some(node) = child(node, "alignment") {
                 content = alignment(node, &old.alignment, &style.alignment, new_alignment);
             }
+            if changed_protection {
+                format += " applyProtection=\"1\"";
+                let protection = child(new, "protection")
+                    .map(raw)
+                    .unwrap_or(r#"<protection locked="1" hidden="0"/>"#);
+                content += &adopt(protection, root);
+            }
             for other in elements(node).filter(|n| n.tag_name().name() != "alignment") {
+                if changed_protection && other.has_tag_name("protection") {
+                    continue;
+                }
                 content += raw(other);
             }
-        } else if has_named_styles {
-            format += " xfId=\"0\"";
+        } else {
+            if has_named_styles {
+                format += " xfId=\"0\"";
+            }
+            if let Some(protection) = child(new, "protection") {
+                format += " applyProtection=\"1\"";
+                content += &adopt(raw(protection), root);
+            }
         }
         if style.quote_prefix {
             format += " quotePrefix=\"1\"";

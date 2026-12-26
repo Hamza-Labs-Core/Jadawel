@@ -351,6 +351,7 @@ impl Clip {
             let formula = cell
                 .formula
                 .as_ref()
+                .filter(|_| !sheet.hides_formula(wb, cell))
                 .filter(|_| array.as_ref().is_none_or(whole))
                 .map(|text| ClipFormula {
                     text: text.clone(),
@@ -396,6 +397,9 @@ impl Clip {
                 if !whole(&range) {
                     clip.tear_array(first, last);
                 }
+                continue;
+            }
+            if sheet.hides_formula(wb, cell) {
                 continue;
             }
             // The formula has to come along to fill the cells again.
@@ -1793,14 +1797,16 @@ fn css_of(style: &CellStyle, code: Option<&str>) -> String {
     }
     css.push_str(match style.alignment.horizontal {
         HorizontalAlign::Left => "text-align:left;",
-        HorizontalAlign::Center => "text-align:center;",
+        HorizontalAlign::Center | HorizontalAlign::CenterContinuous => "text-align:center;",
         HorizontalAlign::Right => "text-align:right;",
-        HorizontalAlign::Justify => "text-align:justify;",
+        HorizontalAlign::Distributed | HorizontalAlign::Justify => "text-align:justify;",
         HorizontalAlign::General | HorizontalAlign::Fill => "",
     });
     css.push_str(match style.alignment.vertical {
         VerticalAlign::Top => "vertical-align:top;",
-        VerticalAlign::Center => "vertical-align:middle;",
+        VerticalAlign::Center | VerticalAlign::Distributed | VerticalAlign::Justify => {
+            "vertical-align:middle;"
+        }
         VerticalAlign::Bottom => "",
     });
     for (side, edge) in [
@@ -1815,7 +1821,13 @@ fn css_of(style: &CellStyle, code: Option<&str>) -> String {
             BorderLineStyle::Thin => ".5pt solid",
             BorderLineStyle::Medium => "1.0pt solid",
             BorderLineStyle::Thick => "1.5pt solid",
-            BorderLineStyle::Dashed => ".5pt dashed",
+            BorderLineStyle::MediumDashed
+            | BorderLineStyle::DashDot
+            | BorderLineStyle::DashDotDot
+            | BorderLineStyle::MediumDashDot
+            | BorderLineStyle::MediumDashDotDot
+            | BorderLineStyle::SlantDashDot
+            | BorderLineStyle::Dashed => ".5pt dashed",
             BorderLineStyle::Dotted => ".5pt dotted",
             BorderLineStyle::Double => "2.0pt double",
         };

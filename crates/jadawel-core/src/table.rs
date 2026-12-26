@@ -2176,6 +2176,14 @@ fn overlay_direct_cell_style(out: &mut CellStyle, direct: &CellStyle, base: &Cel
         out.fill.background = direct.fill.background;
     }
     out.fill.has_other_fill = direct.fill.has_other_fill;
+    out.fill.imported = direct.fill.imported.clone();
+    if direct.fill.has_other_fill {
+        out.fill.background = direct.fill.background;
+    }
+    out.borders.diagonal = direct.borders.diagonal;
+    out.borders.diagonal_up = direct.borders.diagonal_up;
+    out.borders.diagonal_down = direct.borders.diagonal_down;
+    out.font.effects = direct.font.effects.clone();
     if direct.borders.left.style != BorderLineStyle::None
         && direct.borders.left != base.borders.left
     {

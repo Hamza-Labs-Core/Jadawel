@@ -167,7 +167,7 @@ impl Changes<'_, '_> {
             // Two selected sheets are a group, and typing in one changes both.
             self.edits.attribute(view, "tabSelected", None);
         }
-        if old.freeze_panes == sheet.freeze_panes {
+        if old.freeze_panes == sheet.freeze_panes && old.excel_view.pane == sheet.excel_view.pane {
             return;
         }
         let of_pane = |node: &Node<'_, '_>| {
@@ -181,13 +181,7 @@ impl Changes<'_, '_> {
         let Some(pane) = new_view.and_then(|view| child(view, "pane")) else {
             return;
         };
-        let active = match (pane.has_attribute("xSplit"), pane.has_attribute("ySplit")) {
-            (true, true) => "bottomRight",
-            (true, false) => "topRight",
-            _ => "bottomLeft",
-        };
-        let pane = raw(pane).replacen("<pane", &format!("<pane activePane=\"{active}\""), 1);
-        let pane = adopt(&pane, self.root);
+        let pane = adopt(raw(pane), self.root);
         match elements(view).find(|n| !of_pane(n)) {
             Some(first) => {
                 let at = first.range().start;
@@ -334,7 +328,6 @@ pub(super) fn write(
     };
     // In the order of the parts, because several may go to the same place.
     let Some((_, old)) = kept else {
-        changes.properties(None, sheet);
         if let Some(hyperlinks) = &own.hyperlinks {
             changes.set("hyperlinks", hyperlinks);
         }

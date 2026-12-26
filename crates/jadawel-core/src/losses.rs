@@ -267,7 +267,7 @@ const SHEET: Known = Known {
         ("sheetData", Fine),
         ("sheetCalcPr", Child::Known(&SHEET_CALC)),
         ("sheetProtection", Fine),
-        ("protectedRanges", Lost(K::ProtectedRanges)),
+        ("protectedRanges", Fine),
         ("scenarios", Lost(K::Scenarios)),
         ("autoFilter", Fine),
         ("sortState", Fine),
@@ -318,19 +318,14 @@ const SHEET_PR: Known = Known {
         ("transitionEntry", K::CalcSettings, OFF),
     ],
     children: &[
-        ("tabColor", Lost(K::TabColours)),
+        ("tabColor", Fine),
         ("outlinePr", Child::Known(&OUTLINE)),
         ("pageSetUpPr", Child::Known(&FIT_TO_PAGE)),
     ],
 };
 const OUTLINE: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("applyStyles", K::Groups, OFF),
-        ("summaryBelow", K::Groups, ON),
-        ("summaryRight", K::Groups, ON),
-        ("showOutlineSymbols", K::Groups, ON),
-    ],
+    attributes: crate::sheet_view::OUTLINE,
+    lost: NO_ATTRIBUTES,
     children: &[],
 };
 const FIT_TO_PAGE: Known = Known {
@@ -344,39 +339,16 @@ const SHEET_VIEWS: Known = Known {
     children: &[("sheetView", Child::Known(&SHEET_VIEW))],
 };
 const SHEET_VIEW: Known = Known {
-    // The scroll position and the selected cell are not worth a question.
-    attributes: &[
-        "rightToLeft",
-        "showGridLines",
-        "workbookViewId",
-        "tabSelected",
-        "topLeftCell",
-        "colorId",
-    ],
-    lost: &[
-        ("showFormulas", K::View, OFF),
-        ("showRowColHeaders", K::View, ON),
-        ("showZeros", K::View, ON),
-        ("showRuler", K::View, ON),
-        ("showOutlineSymbols", K::View, ON),
-        ("showWhiteSpace", K::View, ON),
-        ("defaultGridColor", K::View, ON),
-        ("windowProtection", K::WorkbookProtection, OFF),
-        ("view", K::View, &["normal"]),
-        ("zoomScale", K::View, &["100"]),
-        ("zoomScaleNormal", K::View, &["100", "0"]),
-        ("zoomScaleSheetLayoutView", K::View, &["100", "0"]),
-        ("zoomScalePageLayoutView", K::View, &["100", "0"]),
-    ],
+    attributes: crate::sheet_view::VIEW,
+    lost: &[("windowProtection", K::WorkbookProtection, OFF)],
     children: &[
-        // `sheet` looks at the state.
         ("pane", Child::Known(&PANE)),
         ("selection", Fine),
         ("pivotSelection", Fine),
     ],
 };
 const PANE: Known = Known {
-    attributes: &["xSplit", "ySplit", "topLeftCell", "activePane", "state"],
+    attributes: crate::sheet_view::PANE,
     lost: NO_ATTRIBUTES,
     children: &[],
 };
@@ -503,12 +475,26 @@ const FONT: Known = Known {
 };
 const UNDERLINE: Known = Known {
     attributes: &[],
-    lost: &[("val", K::TextEffects, &["single", "none"])],
+    lost: &[(
+        "val",
+        K::TextEffects,
+        &[
+            "single",
+            "none",
+            "double",
+            "singleAccounting",
+            "doubleAccounting",
+        ],
+    )],
     children: &[],
 };
 const RAISED: Known = Known {
     attributes: &[],
-    lost: &[("val", K::TextEffects, &["baseline"])],
+    lost: &[(
+        "val",
+        K::TextEffects,
+        &["baseline", "superscript", "subscript"],
+    )],
     children: &[],
 };
 /// On without a value, so `font` looks at it.
@@ -563,27 +549,42 @@ const XF: Known = Known {
     ],
 };
 const ALIGNMENT: Known = Known {
-    attributes: &["wrapText", "textRotation", "readingOrder", "indent"],
+    attributes: &[
+        "wrapText",
+        "textRotation",
+        "readingOrder",
+        "indent",
+        "shrinkToFit",
+        "justifyLastLine",
+        "relativeIndent",
+        "mergeCell",
+    ],
     lost: &[
         (
             "horizontal",
             K::Alignment,
-            &["general", "left", "center", "right", "justify", "fill"],
+            &[
+                "general",
+                "left",
+                "center",
+                "right",
+                "justify",
+                "fill",
+                "distributed",
+                "centerContinuous",
+            ],
         ),
-        ("vertical", K::Alignment, &["top", "center", "bottom"]),
-        ("shrinkToFit", K::Alignment, OFF),
-        ("justifyLastLine", K::Alignment, OFF),
-        ("relativeIndent", K::Alignment, &["0"]),
-        ("mergeCell", K::Alignment, &[]),
+        (
+            "vertical",
+            K::Alignment,
+            &["top", "center", "bottom", "justify", "distributed"],
+        ),
     ],
     children: &[],
 };
 const PROTECTION: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("locked", K::CellProtection, ON),
-        ("hidden", K::CellProtection, OFF),
-    ],
+    attributes: &["locked", "hidden"],
+    lost: NO_ATTRIBUTES,
     children: &[],
 };
 
@@ -595,7 +596,7 @@ const WORKBOOK: Known = Known {
         ("fileVersion", Fine),
         ("fileSharing", Lost(K::WorkbookProtection)),
         ("workbookPr", Child::Known(&WORKBOOK_PR)),
-        ("workbookProtection", Child::Known(&BOOK_PROTECTION)),
+        ("workbookProtection", Fine),
         ("bookViews", Child::Known(&BOOK_VIEWS)),
         ("sheets", Child::Known(&SHEETS)),
         ("externalReferences", Lost(K::ExternalLinks)),
@@ -631,27 +632,6 @@ const WORKBOOK_PR: Known = Known {
         "chartTrackingRefBase",
     ],
     lost: &[("showObjects", K::View, &["all"])],
-    children: &[],
-};
-const BOOK_PROTECTION: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("lockStructure", K::WorkbookProtection, OFF),
-        ("lockWindows", K::WorkbookProtection, OFF),
-        ("lockRevision", K::WorkbookProtection, OFF),
-        ("workbookPassword", K::WorkbookProtection, &[]),
-        ("workbookPasswordCharacterSet", K::WorkbookProtection, &[]),
-        ("workbookAlgorithmName", K::WorkbookProtection, &[]),
-        ("workbookHashValue", K::WorkbookProtection, &[]),
-        ("workbookSaltValue", K::WorkbookProtection, &[]),
-        ("workbookSpinCount", K::WorkbookProtection, &[]),
-        ("revisionsPassword", K::WorkbookProtection, &[]),
-        ("revisionsPasswordCharacterSet", K::WorkbookProtection, &[]),
-        ("revisionsAlgorithmName", K::WorkbookProtection, &[]),
-        ("revisionsHashValue", K::WorkbookProtection, &[]),
-        ("revisionsSaltValue", K::WorkbookProtection, &[]),
-        ("revisionsSpinCount", K::WorkbookProtection, &[]),
-    ],
     children: &[],
 };
 const BOOK_VIEWS: Known = Known {
@@ -908,10 +888,13 @@ pub(crate) struct CellContent {
 fn font(node: Node<'_, '_>) -> KindSet {
     let mut found = KindSet::default();
     walk(node, &FONT, &mut found);
+    let differential = node.parent_element().is_some_and(|n| n.has_tag_name("dxf"));
     for part in elements(node) {
         let value = part.attribute("val");
         let lost = match part.tag_name().name() {
-            "outline" | "shadow" | "condense" | "extend" => is_on(value),
+            "outline" | "shadow" | "condense" | "extend" => differential && is_on(value),
+            "u" => differential && !matches!(value, None | Some("none" | "single")),
+            "vertAlign" => differential && value != Some("baseline"),
             // The range `parse_font_node` accepts.
             "sz" => value
                 .and_then(|v| v.parse::<f32>().ok())
@@ -930,7 +913,10 @@ fn fill(node: Node<'_, '_>) -> KindSet {
     for part in elements(node) {
         let plain = part.tag_name().name() == "patternFill"
             && matches!(part.attribute("patternType"), None | Some("none" | "solid"));
-        if !plain {
+        if !plain
+            && (node.parent_element().is_some_and(|n| n.has_tag_name("dxf"))
+                || !matches!(part.tag_name().name(), "patternFill" | "gradientFill"))
+        {
             found.insert(K::Fills);
         }
     }
@@ -939,17 +925,32 @@ fn fill(node: Node<'_, '_>) -> KindSet {
 
 fn border(node: Node<'_, '_>) -> KindSet {
     let mut found = KindSet::default();
-    let diagonal = ["diagonalUp", "diagonalDown"]
-        .iter()
-        .any(|name| node.attribute(*name).is_some_and(|v| !OFF.contains(&v)));
+    let diagonal = node.parent_element().is_some_and(|n| n.has_tag_name("dxf"))
+        && ["diagonalUp", "diagonalDown"]
+            .iter()
+            .any(|name| node.attribute(*name).is_some_and(|v| !OFF.contains(&v)));
     for edge in elements(node) {
         let style = edge.attribute("style").unwrap_or("none");
         let kept = match edge.tag_name().name() {
-            "diagonal" => style == "none" || !diagonal,
-            "left" | "right" | "start" | "end" | "top" | "bottom" | "vertical" | "horizontal" => {
+            "diagonal" if diagonal => style == "none",
+            "diagonal" | "left" | "right" | "start" | "end" | "top" | "bottom" | "vertical"
+            | "horizontal" => {
                 matches!(
                     style,
-                    "none" | "hair" | "thin" | "medium" | "thick" | "dashed" | "dotted" | "double"
+                    "none"
+                        | "hair"
+                        | "thin"
+                        | "medium"
+                        | "thick"
+                        | "dashed"
+                        | "dotted"
+                        | "double"
+                        | "mediumDashed"
+                        | "dashDot"
+                        | "dashDotDot"
+                        | "mediumDashDot"
+                        | "mediumDashDotDot"
+                        | "slantDashDot"
                 )
             }
             _ => false,
@@ -1084,20 +1085,7 @@ impl Unkept {
         }
         walk(root, &SHEET, found);
         let mut views = child(root, "sheetViews").into_iter().flat_map(elements);
-        let split = views
-            .next()
-            .and_then(|v| child(v, "pane"))
-            .is_some_and(|p| {
-                // A split at zero is no split.
-                let moved = |name| {
-                    p.attribute(name)
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .is_some_and(|v| v > 0.0)
-                };
-                !matches!(p.attribute("state"), Some("frozen" | "frozenSplit"))
-                    && (moved("xSplit") || moved("ySplit"))
-            });
-        if split || views.next().is_some() {
+        if views.nth(1).is_some() {
             found.insert(K::View);
         }
         for col in child(root, "cols").into_iter().flat_map(elements) {
@@ -1366,6 +1354,9 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
+            // Ordinary saves keep these permissions. A sort can drop a range
+            // that covers only some of the rows being rearranged.
+            _ if name == "protectedRanges" => found.insert(K::ProtectedRanges),
             // They are written back, unless they no longer have a place.
             _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}

@@ -300,6 +300,7 @@ fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
         && old.default_row_height_px == sheet.default_row_height_px
         && old.custom_default_height == sheet.custom_default_height
         && old.freeze_panes == sheet.freeze_panes
+        && old.excel_view.pane == sheet.excel_view.pane
         && old.charts.is_empty() == sheet.charts.is_empty()
         && old.drawing_parts.is_some() == sheet.drawing_parts.is_some()
 }

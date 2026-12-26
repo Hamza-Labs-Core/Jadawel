@@ -8,6 +8,130 @@ use jadawel_core::losses::{losses_on_save, LossKind as K};
 use jadawel_core::{parse_bytes, write_xlsx, EditSession};
 use package::{Package, ARABIC, SALES};
 
+#[test]
+fn protection_survives_an_edit_and_two_saves_with_or_without_the_source() {
+    let package = Package::new()
+        .format(SALES, PLAIN_FONT, PLAIN_FILL, PLAIN_BORDER, r#"<protection locked="0" hidden="1"/>"#)
+        .replace(SALES, "<v>1</v>", "<f>2+3</f><v>5</v>")
+        .after(SALES, "</sheetData>", r#"<sheetProtection sheet="1" password="ABCD"/><protectedRanges><protectedRange name="Team" sqref="D1:D5 F1" password="1234"/></protectedRanges>"#)
+        .before("xl/workbook.xml","<sheets>",r#"<workbookProtection lockStructure="1" workbookPassword="ABCD" lockWindows="1"/>"#);
+    for rebuild in [false, true] {
+        let mut bytes = package.bytes();
+        for _ in 0..2 {
+            let mut book = parse_bytes(&bytes, Some("form.xlsx"), &Default::default()).unwrap();
+            if rebuild {
+                book.forget_source();
+            }
+            let sheet = &book.sheets[0];
+            let cell = sheet.get_cell(0, 0).unwrap();
+            let style = book.style(cell.style_id);
+            assert!(sheet.protected && style.unlocked && style.hidden_formula);
+            assert!(cell.formula.is_some());
+            assert!(sheet.hides_formula(&book, cell));
+            assert!(sheet.find_cells("2+3", &book).is_empty());
+            let mut edit = EditSession::from_workbook(book);
+            assert!(edit.set_cell_input(0, 0, 1, "7").is_err());
+            assert!(edit.set_cell_input(0, 0, 2, "7").is_err());
+            assert!(edit.rename_sheet(0, "Other").is_err());
+            assert!(edit.add_sheet("New", false).is_err());
+            assert!(edit.delete_sheet(0).is_err());
+            assert!(edit.copy_sheet(0, None).is_err());
+            assert!(edit.move_sheet(0, 1).is_err());
+            assert!(edit.hide_sheet(0).is_err());
+            assert!(!edit.can_undo());
+            edit.set_cell_input(0, 0, 0, "=3+4").unwrap();
+            edit.set_cell_input(1, 0, 1, "8").unwrap();
+            bytes = write_xlsx(edit.workbook()).unwrap();
+            let saved = Package::read(&bytes);
+            for (path, tag, key, value) in [
+                (SALES, "sheetProtection", "password", "ABCD"),
+                (SALES, "protectedRange", "sqref", "D1:D5 F1"),
+                (SALES, "protectedRange", "password", "1234"),
+                (
+                    "xl/workbook.xml",
+                    "workbookProtection",
+                    "workbookPassword",
+                    "ABCD",
+                ),
+                ("xl/workbook.xml", "workbookProtection", "lockWindows", "1"),
+            ] {
+                let doc = roxmltree::Document::parse(saved.text(path)).unwrap();
+                assert!(doc
+                    .descendants()
+                    .any(|n| n.has_tag_name(tag) && n.attribute(key) == Some(value)));
+            }
+        }
+    }
+}
+
+#[test]
+fn protected_blank_cells_inherit_row_and_column_styles_unless_explicitly_locked() {
+    let file = Package::new()
+        .format(
+            SALES,
+            PLAIN_FONT,
+            PLAIN_FILL,
+            PLAIN_BORDER,
+            r#"<protection locked="false"/>"#,
+        )
+        .before(
+            SALES,
+            "<sheetData>",
+            r#"<cols><col min="3" max="3" style="1"/></cols>"#,
+        )
+        .replace(
+            SALES,
+            r#"<row r="2">"#,
+            r#"<row r="2" s="1" customFormat="1">"#,
+        )
+        .before(
+            SALES,
+            r#"</row><row r="2" s="1" customFormat="1">"#,
+            r#"<c r="C1" s="0"/>"#,
+        )
+        .after(SALES, "</sheetData>", r#"<sheetProtection sheet="true"/>"#);
+    let mut session = open(&file);
+    for _ in 0..2 {
+        assert!(session.set_cell_input(0, 0, 2, "locked").is_err());
+        assert!(session.clear_range(0, 0, 0, 1, 2).is_err());
+        assert!(!session.can_undo());
+        session.set_cell_input(0, 1, 1, "42").unwrap();
+        session.set_cell_input(0, 2, 2, "24").unwrap();
+        session = reopen(&write_xlsx(session.workbook()).unwrap());
+    }
+}
+
+#[test]
+fn disabled_protection_does_not_hide_or_block_and_style_flags_survive() {
+    let file = Package::new()
+        .format(
+            SALES,
+            PLAIN_FONT,
+            PLAIN_FILL,
+            PLAIN_BORDER,
+            r#"<protection hidden="true"/>"#,
+        )
+        .replace(SALES, "<v>1</v>", "<f>2+3</f><v>5</v>")
+        .after(
+            SALES,
+            "</sheetData>",
+            r#"<sheetProtection sheet="0" password="ABCD"/>"#,
+        )
+        .before(
+            "xl/workbook.xml",
+            "<sheets>",
+            r#"<workbookProtection lockStructure="0" lockWindows="1"/>"#,
+        );
+    let mut session = reopen(&write_xlsx(open(&file).workbook()).unwrap());
+    let book = session.workbook();
+    let sheet = &book.sheets[0];
+    let cell = sheet.get_cell(0, 0).unwrap();
+    assert!(book.style(cell.style_id).hidden_formula);
+    assert!(!sheet.hides_formula(book, cell));
+    session.set_cell_input(0, 0, 0, "7").unwrap();
+    session.rename_sheet(0, "Other").unwrap();
+}
+
 const PLAIN_FONT: &str = r#"<sz val="11"/><name val="Calibri"/>"#;
 const PLAIN_FILL: &str = r#"<patternFill patternType="none"/>"#;
 const PLAIN_BORDER: &str = "<border><left/><right/><top/><bottom/><diagonal/></border>";
@@ -70,7 +194,7 @@ fn each_element_of_a_sheet_that_is_lost_is_named_with_its_sheet() {
         (r#"<sheetProtection sheet="1"/>"#, None),
         (
             r#"<protectedRanges><protectedRange sqref="A1" name="Team"/></protectedRanges>"#,
-            Some(K::ProtectedRanges),
+            None,
         ),
         (
             r#"<scenarios><scenario name="Best"/></scenarios>"#,
@@ -189,10 +313,10 @@ fn settings_of_sheets_rows_and_columns_are_named() {
     let views: &[(&str, Option<K>)] = &[
         (r#"zoomScale="100" zoomScaleNormal="100""#, None),
         (r#"tabSelected="1" topLeftCell="C5""#, None),
-        (r#"zoomScale="85" zoomScaleNormal="85""#, Some(K::View)),
-        (r#"view="pageLayout""#, Some(K::View)),
-        (r#"showZeros="0""#, Some(K::View)),
-        (r#"showRowColHeaders="false""#, Some(K::View)),
+        (r#"zoomScale="85" zoomScaleNormal="85""#, None),
+        (r#"view="pageLayout""#, None),
+        (r#"showZeros="0""#, None),
+        (r#"showRowColHeaders="false""#, None),
         (r#"invented="1""#, Some(K::Other)),
     ];
     for (attributes, kind) in views {
@@ -202,18 +326,12 @@ fn settings_of_sheets_rows_and_columns_are_named() {
         check(package, &expected, attributes);
     }
     for (xml, kind) in [
-        (
-            r#"<sheetPr><tabColor rgb="FF00FF00"/></sheetPr>"#,
-            Some(K::TabColours),
-        ),
+        (r#"<sheetPr><tabColor rgb="FF00FF00"/></sheetPr>"#, None),
         (
             r#"<sheetPr codeName="Sheet2"><outlinePr summaryBelow="1"/><pageSetUpPr/></sheetPr>"#,
             None,
         ),
-        (
-            r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#,
-            Some(K::Groups),
-        ),
+        (r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#, None),
         (r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#, None),
         (
             r#"<sheetPr><pageSetUpPr autoPageBreaks="0"/></sheetPr>"#,
@@ -227,9 +345,9 @@ fn settings_of_sheets_rows_and_columns_are_named() {
     for (pane, kind) in [
         (
             r#"<pane xSplit="1" topLeftCell="B1" state="frozen"/>"#,
-            None,
+            None::<K>,
         ),
-        (r#"<pane xSplit="2000" topLeftCell="B1"/>"#, Some(K::View)),
+        (r#"<pane xSplit="2000" topLeftCell="B1"/>"#, None),
     ] {
         let package = Package::new().replace(
             ARABIC,
@@ -289,10 +407,6 @@ fn what_cells_lose_is_named() {
             r#"<c r="A2" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>とうきょう</t></rPh></is></c>"#,
             K::Phonetic,
         ),
-        (
-            r#"<c r="A2" t="inlineStr"><is><r><t>m</t></r><r><rPr><vertAlign val="superscript"/><sz val="11"/><rFont val="Calibri"/></rPr><t>2</t></r></is></c>"#,
-            K::TextEffects,
-        ),
         (r#"<c r="A2"><v>2</v><extLst/></c>"#, K::Other),
     ] {
         check(
@@ -314,14 +428,10 @@ fn formats_are_named_for_the_sheets_that_use_them() {
     let border = |xml| Package::new().format(ARABIC, PLAIN_FONT, PLAIN_FILL, xml, "");
     for (package, kind, what) in [
         (protect(""), None, "plain"),
-        (
-            protect(r#"<protection locked="0"/>"#),
-            Some(K::CellProtection),
-            "unlocked",
-        ),
+        (protect(r#"<protection locked="0"/>"#), None, "unlocked"),
         (
             protect(r#"<protection hidden="1"/>"#),
-            Some(K::CellProtection),
+            None,
             "hidden formula",
         ),
         (
@@ -329,28 +439,16 @@ fn formats_are_named_for_the_sheets_that_use_them() {
             None,
             "centre",
         ),
-        (
-            protect(r#"<alignment shrinkToFit="1"/>"#),
-            Some(K::Alignment),
-            "shrink",
-        ),
+        (protect(r#"<alignment shrinkToFit="1"/>"#), None, "shrink"),
         (
             protect(r#"<alignment horizontal="centerContinuous"/>"#),
-            Some(K::Alignment),
+            None,
             "centre across",
         ),
         (font("<b/><u/>"), None, "underline"),
-        (
-            font(r#"<u val="double"/>"#),
-            Some(K::TextEffects),
-            "double underline",
-        ),
-        (
-            font(r#"<vertAlign val="subscript"/>"#),
-            Some(K::TextEffects),
-            "subscript",
-        ),
-        (font("<shadow/>"), Some(K::TextEffects), "shadow"),
+        (font(r#"<u val="double"/>"#), None, "double underline"),
+        (font(r#"<vertAlign val="subscript"/>"#), None, "subscript"),
+        (font("<shadow/>"), None, "shadow"),
         (font(r#"<shadow val="0"/>"#), None, "no shadow"),
         (font("<invented/>"), Some(K::Other), "unknown font element"),
         (
@@ -360,14 +458,10 @@ fn formats_are_named_for_the_sheets_that_use_them() {
         ),
         (
             fill(r#"<patternFill patternType="darkGrid"/>"#),
-            Some(K::Fills),
+            None,
             "pattern",
         ),
-        (
-            fill(r#"<gradientFill degree="90"/>"#),
-            Some(K::Fills),
-            "gradient",
-        ),
+        (fill(r#"<gradientFill degree="90"/>"#), None, "gradient"),
         (
             border(r#"<border><left style="thin"/><diagonal style="thin"/></border>"#),
             None,
@@ -375,12 +469,12 @@ fn formats_are_named_for_the_sheets_that_use_them() {
         ),
         (
             border(r#"<border diagonalUp="1"><left/><diagonal style="thin"/></border>"#),
-            Some(K::Borders),
+            None,
             "diagonal",
         ),
         (
             border(r#"<border><left style="mediumDashDot"/></border>"#),
-            Some(K::Borders),
+            None,
             "dash dot",
         ),
     ] {
@@ -417,7 +511,7 @@ fn settings_of_the_workbook_are_named() {
         ),
         (
             before(r#"<workbookProtection lockStructure="1"/>"#),
-            Some(K::WorkbookProtection),
+            None,
             "protection",
         ),
         (

@@ -584,7 +584,7 @@ pub(crate) struct FilterParts {
     pub extensions: Option<String>,
 }
 impl FilterParts {
-    pub fn capture(&mut self, node: roxmltree::Node<'_, '_>) {
+    pub fn capture_headers(&mut self, node: roxmltree::Node<'_, '_>) {
         let parent = node.parent_element().expect("worksheet");
         for ns in parent.namespaces() {
             if let Some(prefix) = ns.name() {
@@ -598,6 +598,9 @@ impl FilterParts {
                     .insert(format!("{prefix}:Ignorable"), attr.value().into());
             }
         }
+    }
+    pub fn capture(&mut self, node: roxmltree::Node<'_, '_>) {
+        self.capture_headers(node);
         let raw = Some(node.document().input_text()[node.range()].to_owned());
         match node.tag_name().name() {
             "autoFilter" => self.filter = raw,

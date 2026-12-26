@@ -67,6 +67,7 @@ fn cell_style(night: bool, fill: &str, size: f32, numeric: bool, bold: bool) -> 
             right: edge,
             top: edge,
             bottom: edge,
+            ..Default::default()
         },
         alignment: Alignment {
             horizontal: if numeric {

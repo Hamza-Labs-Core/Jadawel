@@ -173,11 +173,17 @@ impl EditSession {
                 .collect();
             let arrays = size::Merges::new(arrays);
             for (&(row, col), cell) in cells {
-                if sheet.filtered_out(row) || !matcher.cell_matches(cell, &self.wb) {
+                if sheet.filtered_out(row)
+                    || !matcher.matches_visible(cell, &self.wb, sheet.hides_formula(&self.wb, cell))
+                {
                     continue;
                 }
                 let is_result = cell.formula.is_none() && arrays.at(row, col).is_some();
-                let change = if is_result {
+                let style = self.wb.style(cell.style_id);
+                let change = if is_result
+                    || (sheet.protected && !style.unlocked)
+                    || sheet.hides_formula(&self.wb, cell)
+                {
                     None
                 } else {
                     self.replace_in(cell, &matcher, with, options)?

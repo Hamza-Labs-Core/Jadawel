@@ -304,6 +304,9 @@ impl Renderer {
         }
         for command in &dl.commands {
             match command {
+                Command::CellFill { rect, fill } => {
+                    fills::draw(&mut Target::Page(page), *rect, full, fill, 1.)
+                }
                 Command::StrokeLine {
                     x1,
                     y1,
@@ -456,6 +459,7 @@ impl Renderer {
             h_align,
             v_align,
             wrap,
+            effects,
             underline,
             strikethrough,
             rotation_deg,
@@ -492,6 +496,7 @@ impl Renderer {
             *h_align,
             *v_align,
             *wrap,
+            effects,
             *underline,
             *strikethrough,
             *rotation_deg,
