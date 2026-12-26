@@ -1092,7 +1092,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "اكتب الكسور بفاصلة، وضع ; بين وسائط الدالة، مثل ‎=ROUND(1,25;1)."
             }
             SAVE_FORMATS => {
-                "يتطلب الحفظ امتداد ‎.ods أو ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
+                "يتطلب الحفظ امتداد \u{200e}.ods أو \u{200e}.xlsx أو \u{200e}.xlsm أو \u{200e}.xltx أو \u{200e}.xltm."
             }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."

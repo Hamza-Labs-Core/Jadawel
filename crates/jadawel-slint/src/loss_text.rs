@@ -74,7 +74,7 @@ pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> St
         return String::new();
     }
     let title = if arabic {
-        "قد تفقد ما يلي عند الحفظ بصيغة ⁦ODS⁩"
+        "قد تفقد ما يلي عند الحفظ بصيغة \u{2066}ODS\u{2069}"
     } else {
         "Saving as ODS may lose the following"
     };

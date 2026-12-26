@@ -2731,7 +2731,7 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","ods"]: Tool {
                         width: 218px; ghost: true; available: !root.confirming-stale;
-                        label: ext == "xlsx" ? "Excel (.xlsx)" : (root.ui-rtl ? "جدول بيانات ⁦OpenDocument⁩" : "OpenDocument Spreadsheet");
+                        label: ext == "xlsx" ? "Excel (.xlsx)" : (root.ui-rtl ? "جدول بيانات \u{2066}OpenDocument\u{2069}" : "OpenDocument Spreadsheet");
                         clicked => { root.change-extension(ext); }
                     }
                 }
