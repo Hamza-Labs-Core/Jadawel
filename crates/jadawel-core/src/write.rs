@@ -1461,7 +1461,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("\"")?;
         }
         w.push_str(">")?;
-        w.push_str(sheet.page_parts.first())?;
+        w.push_str(&sheet.page_parts.first())?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;

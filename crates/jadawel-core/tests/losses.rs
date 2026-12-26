@@ -217,7 +217,7 @@ fn settings_of_sheets_rows_and_columns_are_named() {
         (r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#, None),
         (
             r#"<sheetPr><pageSetUpPr autoPageBreaks="0"/></sheetPr>"#,
-            Some(K::View),
+            None,
         ),
         (r#"<dimension ref="A1:B10"/>"#, None),
     ] {

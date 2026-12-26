@@ -2128,3 +2128,72 @@ fn phonetic_uses_the_guide_of_the_referenced_string() {
     session.set_cell_input(1, 2, 0, "大阪").unwrap();
     assert_eq!(reading(&session, 1), "大阪");
 }
+
+#[test]
+fn page_settings_and_breaks_follow_edits_and_reopen() {
+    let props = r#"<sheetPr><pageSetUpPr autoPageBreaks="0" fitToPage="1"/></sheetPr>"#;
+    let settings = concat!(
+        r#"<printOptions horizontalCentered="1" verticalCentered="1" headings="1" gridLines="1"/>"#,
+        r#"<pageMargins left="0.5" right="1" top="0.75" bottom="1.25" header="0.25" footer="0.5"/>"#,
+        r#"<pageSetup paperSize="9" orientation="landscape" scale="85" fitToWidth="2" fitToHeight="0" pageOrder="overThenDown" useFirstPageNumber="1" firstPageNumber="7"/>"#,
+        r#"<headerFooter differentFirst="1" differentOddEven="1" scaleWithDoc="0" alignWithMargins="0">"#,
+        r#"<oddHeader>&amp;Rتقرير &amp;P</oddHeader><oddFooter>&amp;C&amp;N</oddFooter>"#,
+        r#"<evenHeader>&amp;L&amp;A</evenHeader><evenFooter>&amp;Rزوجي</evenFooter>"#,
+        r#"<firstHeader>&amp;Cالأول &amp;&amp; &amp;D</firstHeader><firstFooter>&amp;F</firstFooter></headerFooter>"#
+    );
+    let breaks = concat!(
+        r#"<rowBreaks count="2" manualBreakCount="1"><brk id="4" max="5" man="1"/><brk id="8" max="16383" man="0"/></rowBreaks>"#,
+        r#"<colBreaks count="2" manualBreakCount="2"><brk id="1" max="1048575" man="1"/><brk id="16383" max="1048575" man="1"/></colBreaks>"#
+    );
+    let package = Package::new().before(ARABIC,"<sheetViews>",props)
+        .after(ARABIC,"</sheetData>", &format!("{settings}{breaks}"))
+        .after(BOOK,"</sheets>",&format!(r#"<definedNames><definedName name="_xlnm.Print_Area" localSheetId="1">'{ARABIC_NAME}'!$A$1:$B$10</definedName><definedName name="_xlnm.Print_Titles" localSheetId="1">'{ARABIC_NAME}'!$1:$2</definedName></definedNames>"#));
+    let mut session = open(&package);
+    assert!(losses(&session).is_empty());
+    session.insert_rows(1, 4, 2).unwrap();
+    session.insert_cols(1, 1, 2).unwrap();
+    session.delete_rows(1, 10, 1).unwrap();
+    session.delete_cols(1, 0, 1).unwrap();
+    let saved = save("page-settings", &package, &session);
+    let xml = saved.text(ARABIC);
+    assert!(xml.contains(props) && xml.contains(settings));
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    for name in ["rowBreaks", "colBreaks"] {
+        let node = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == name)
+            .unwrap();
+        assert_eq!(node.attribute("count"), Some("1"));
+        assert_eq!(node.attribute("manualBreakCount"), Some("1"));
+        if name == "rowBreaks" {
+            assert_eq!(
+                node.first_element_child().unwrap().attribute("max"),
+                Some("6")
+            );
+        }
+    }
+    let reopened = open(&saved);
+    for book in [session.workbook(), reopened.workbook()] {
+        let sheet = &book.sheets[1];
+        let setup = sheet.page_setup();
+        assert_eq!(setup.row_breaks, [6]);
+        assert_eq!(setup.col_breaks, [2]);
+        assert_eq!(sheet.page_text_layout(), [false, false]);
+        assert_eq!(setup.fit, Some((2, 0)));
+        assert_eq!(setup.scale, Some(85));
+        assert_eq!(setup.margins, Some([54., 72., 90., 36.]));
+        assert_eq!(sheet.page_text_offsets(), [18., 36.]);
+        assert!(
+            setup.centered
+                && setup.centered_down
+                && setup.gridlines
+                && setup.headings
+                && setup.across_first
+        );
+        assert_eq!(sheet.page_text(1), ["&Cالأول && &D", "&F"]);
+        assert_eq!(sheet.page_text(2), ["&L&A", "&Rزوجي"]);
+        assert_eq!(sheet.page_text(3), ["&Rتقرير &P", "&C&N"]);
+        assert_eq!(sheet.print_titles(), (Some((0, 1)), None));
+        assert_eq!(sheet.print_areas(), [MergedRange::clamped(0, 0, 10, 2)]);
+    }
+}
