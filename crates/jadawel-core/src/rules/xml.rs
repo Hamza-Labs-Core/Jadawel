@@ -5,6 +5,7 @@ use roxmltree::{Document, Node};
 
 use super::spec::*;
 use super::typed::{date_text, typed, typed_number};
+use super::Axis;
 use crate::edit::{check_formula_length, shift_formula_relative};
 use crate::keep::{child, elements, is_on, raw, tag_name, write_areas, Edits};
 use crate::model::{CellError, CellValue, Color, MergedRange, Workbook};
@@ -216,12 +217,12 @@ fn limit(wb: &Workbook, limit: &Limit, is_high: bool) -> Result<(&'static str, O
             if !is_formula && value.parse::<f64>().is_err() {
                 return Err(refuse(NUMBER_MESSAGE));
             }
-            ("num", Some(value))
+            (if is_formula { "formula" } else { "num" }, Some(value))
         }
     })
 }
 
-/// The two halves of a rule. Only bars have a newer one.
+/// The two halves of a rule. Visual rules link their standard and extended representations.
 struct Written {
     old: String,
     new: Option<String>,
@@ -262,6 +263,16 @@ fn write(
             r#"<{p}cfvo type="{kind}"{}{gte}/>"#,
             value.unwrap_or_default()
         )
+    };
+    let extended_limit = |(kind, value): (&str, Option<String>), equal: bool| {
+        let gte = if equal { "" } else { r#" gte="0""# };
+        match value {
+            Some(value) => format!(
+                r#"<x14:cfvo type="{kind}"{gte}><xm:f>{}</xm:f></x14:cfvo>"#,
+                escape_xml_text(&value)
+            ),
+            None => format!(r#"<x14:cfvo type="{kind}"{gte}/>"#),
+        }
     };
     let color_of = |name: &str, color: Color| format!(r#"<{name} rgb="{}"/>"#, argb_hex(color));
     match &spec.test {
@@ -323,17 +334,27 @@ fn write(
                 return Err(refuse(VALUE_MESSAGE));
             }
             let mut colors = String::new();
+            let mut extended = String::new();
+            let mut extended_colors = String::new();
             inner = format!("<{p}colorScale>");
             for (at, (point, color)) in points.iter().enumerate() {
-                inner.push_str(&cfvo(limit(wb, point, at > 0)?, true));
+                let end = limit(wb, point, at > 0)?;
+                extended.push_str(&extended_limit(end.clone(), true));
+                extended_colors.push_str(&color_of("x14:color", *color));
+                inner.push_str(&cfvo(end, true));
                 colors.push_str(&color_of(&format!("{p}color"), *color));
             }
             inner.push_str(&format!("{colors}</{p}colorScale>"));
+            new = Some(format!(
+                r#"<x14:cfRule type="colorScale" id="{id}"><x14:colorScale>{extended}{extended_colors}</x14:colorScale></x14:cfRule>"#
+            ));
         }
         RuleTest::Bar {
             low,
             high,
             color,
+            negative,
+            axis,
             fades,
             hides_value,
             is_older,
@@ -353,37 +374,31 @@ fn write(
             let old: String = old.into_iter().map(|end| cfvo(end, true)).collect();
             let main = color_of(&format!("{p}color"), *color);
             let is_automatic = [low, high].contains(&&Limit::Automatic);
-            if *is_older && *fades && !is_automatic {
-                inner = format!("<{p}dataBar{shown}>{old}{main}</{p}dataBar>");
-            } else {
-                inner = format!(
-                    r#"<{p}dataBar{shown}>{old}{main}</{p}dataBar><{p}extLst><{p}ext xmlns:x14="{X14}" uri="{LINK}"><x14:id>{id}</x14:id></{p}ext></{p}extLst>"#
-                );
-                let ends = ends.map(|(kind, value)| match value {
-                    Some(value) => format!(
-                        r#"<x14:cfvo type="{kind}"><xm:f>{}</xm:f></x14:cfvo>"#,
-                        escape_xml_text(&value)
-                    ),
-                    None => format!(r#"<x14:cfvo type="{kind}"/>"#),
-                });
-                let red = Color::rgb(255, 0, 0);
+            inner = format!("<{p}dataBar{shown}>{old}{main}</{p}dataBar>");
+            if !*is_older || !*fades || is_automatic {
+                let ends = ends.map(|end| extended_limit(end, true));
+                let position = match axis {
+                    Axis::Automatic => "automatic",
+                    Axis::Middle => "middle",
+                    Axis::Without => "none",
+                };
                 let (style, line, negative_line) = match fades {
                     true if *is_older => ("", String::new(), String::new()),
                     true => (
                         r#" border="1" negativeBarBorderColorSameAsPositive="0""#,
                         color_of("x14:borderColor", *color),
-                        color_of("x14:negativeBorderColor", red),
+                        color_of("x14:negativeBorderColor", *negative),
                     ),
                     false => (r#" gradient="0""#, String::new(), String::new()),
                 };
                 let lengths = match is_older {
-                    true => r#"minLength="10" maxLength="90" axisPosition="none""#,
+                    true => r#"minLength="10" maxLength="90""#,
                     false => r#"minLength="0" maxLength="100""#,
                 };
                 new = Some(format!(
-                    r#"<x14:cfRule type="dataBar" id="{id}"><x14:dataBar {lengths}{style}{shown}>{}{line}{}{negative_line}{}</x14:dataBar></x14:cfRule>"#,
+                    r#"<x14:cfRule type="dataBar" id="{id}"><x14:dataBar {lengths} axisPosition="{position}"{style}{shown}>{}{line}{}{negative_line}{}</x14:dataBar></x14:cfRule>"#,
                     ends.concat(),
-                    color_of("x14:negativeFillColor", red),
+                    color_of("x14:negativeFillColor", *negative),
                     color_of("x14:axisColor", Color::rgb(0, 0, 0)),
                 ));
             }
@@ -403,15 +418,27 @@ fn write(
                 ""
             };
             let reverse = if *is_reversed { r#" reverse="1""# } else { "" };
-            inner = format!(r#"<{p}iconSet iconSet="{set}"{shown}{reverse}>"#);
+            let fallback = match set.as_str() {
+                "3Stars" => "3TrafficLights1",
+                "3Triangles" => "3Arrows",
+                "5Boxes" => "5Rating",
+                name => name,
+            };
+            inner = format!(r#"<{p}iconSet iconSet="{fallback}"{shown}{reverse}>"#);
+            let mut extended = extended_limit(("percent", Some("0".into())), true);
             inner.push_str(&cfvo(("percent", Some("0".into())), true));
             for (point, equal) in limits {
                 if matches!(point, Limit::Automatic | Limit::Lowest | Limit::Highest) {
                     return Err(refuse(NUMBER_MESSAGE));
                 }
-                inner.push_str(&cfvo(limit(wb, point, true)?, *equal));
+                let end = limit(wb, point, true)?;
+                extended.push_str(&extended_limit(end.clone(), *equal));
+                inner.push_str(&cfvo(end, *equal));
             }
             inner.push_str(&format!("</{p}iconSet>"));
+            new = Some(format!(
+                r#"<x14:cfRule type="iconSet" id="{id}"><x14:iconSet iconSet="{set}"{shown}{reverse}>{extended}</x14:iconSet></x14:cfRule>"#
+            ));
         }
     }
     formulas.extend(named_formula(&spec.test, &cell_ref_a1(first.0, first.1))?);
@@ -420,6 +447,9 @@ fn write(
             "<{p}formula>{}</{p}formula>",
             escape_xml_text(&formula)
         ));
+    }
+    if new.is_some() {
+        inner.push_str(&format!(r#"<{p}extLst><{p}ext xmlns:x14="{X14}" uri="{LINK}"><x14:id>{id}</x14:id></{p}ext></{p}extLst>"#));
     }
     let old = match inner.is_empty() {
         true => format!("{tag}/>"),
@@ -517,7 +547,11 @@ fn read_limit(wb: &Workbook, node: Node<'_, '_>, dates: bool) -> Option<Limit> {
         "autoMin" | "autoMax" => Limit::Automatic,
         "percent" => Limit::Percent(share()?),
         "percentile" => Limit::Percentile(share()?),
-        "num" | "formula" => Limit::Number(shown(wb, value.as_deref()?, dates)),
+        "num" => Limit::Number(shown(wb, value.as_deref()?, dates)),
+        "formula" => Limit::Number(format!(
+            "={}",
+            wb.typed_formula(value.as_deref()?.trim_start_matches('='))
+        )),
         _ => return None,
     })
 }
@@ -577,7 +611,7 @@ fn read_test(
         "duplicateValues" => return Some(RuleTest::Same(true)),
         "uniqueValues" => return Some(RuleTest::Same(false)),
         "colorScale" => {
-            let node = child(node, "colorScale")?;
+            let node = child(entry.linked.unwrap_or(node), "colorScale")?;
             let limits: Option<Vec<Limit>> = named(node, "cfvo")
                 .map(|n| read_limit(wb, n, dates))
                 .collect();
@@ -588,7 +622,7 @@ fn read_test(
         }
         "dataBar" => return read_bar(wb, entry, dates),
         "iconSet" => {
-            let node = child(node, "iconSet")?;
+            let node = child(entry.linked.unwrap_or(node), "iconSet")?;
             let set = node.attribute("iconSet").unwrap_or("3TrafficLights1");
             let limits = named(node, "cfvo").skip(1);
             let limits: Option<Vec<(Limit, bool)>> = limits
@@ -640,28 +674,33 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>, dates: bool) -> Option<RuleTes
     let mut fades = true;
     let mut ends = node;
     let mut is_older = true;
+    let mut negative = Color::rgb(255, 0, 0);
+    let mut axis = Axis::Without;
     if let Some(half) = entry.linked {
         ends = child(half, "dataBar")?;
         fades = ends.attribute("gradient").is_none_or(|v| is_on(Some(v)));
         let has = |name: &str, usual: &[Option<&str>]| usual.contains(&ends.attribute(name));
         let is_or_none = |name: &str, usual: Color| color(ends, name).is_none_or(|c| c == usual);
-        let red = Color::rgb(255, 0, 0);
+        negative = color(ends, "negativeFillColor").unwrap_or(negative);
+        axis = match ends.attribute("axisPosition") {
+            None | Some("automatic") => Axis::Automatic,
+            Some("none") => Axis::Without,
+            Some("middle") => Axis::Middle,
+            _ => return None,
+        };
         let has_line = is_on(ends.attribute("border"));
         is_older = has("minLength", &[Some("10")])
             && has("maxLength", &[Some("90")])
             && has("axisPosition", &[Some("none")])
             && !has_line;
-        let is_newer = has("minLength", &[Some("0")])
-            && has("maxLength", &[Some("100")])
-            && has("axisPosition", &[None, Some("automatic")])
-            && has_line == fades;
+        let is_newer =
+            has("minLength", &[Some("0")]) && has("maxLength", &[Some("100")]) && has_line == fades;
         let is_usual = (is_older || is_newer)
             && has("direction", &[None, Some("context")])
             && !is_on(ends.attribute("negativeBarColorSameAsPositive"))
             && is_or_none("fillColor", main)
             && is_or_none("borderColor", main)
-            && is_or_none("negativeFillColor", red)
-            && is_or_none("negativeBorderColor", red)
+            && is_or_none("negativeBorderColor", negative)
             && is_or_none("axisColor", Color::rgb(0, 0, 0));
         if !is_usual {
             return None;
@@ -681,6 +720,8 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>, dates: bool) -> Option<RuleTes
         low,
         high,
         color: main,
+        negative,
+        axis,
         fades,
         hides_value: hides(node) || hides(ends),
         is_older,

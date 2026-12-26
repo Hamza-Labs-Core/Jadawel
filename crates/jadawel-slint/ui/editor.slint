@@ -472,9 +472,11 @@ export component JadawelEditor inherits Window {
     // values, or only colors.
     in property <int> rule-icon;
     in property <int> rule-icons;
+    in property <int> rule-bar-percent: -1;
     in property <bool> by-rule;
     property <string> rule-note: root.rule-icons > 0
         ? (root.ui-rtl ? "أيقونة " + root.rule-icon + " من " + root.rule-icons : "Icon " + root.rule-icon + " of " + root.rule-icons)
+        : root.rule-bar-percent >= 0 ? (root.ui-rtl ? "شريط بيانات " + root.rule-bar-percent + "٪" : "Data bar " + root.rule-bar-percent + "%")
         : root.by-rule ? (root.ui-rtl ? "منسقة بقاعدة" : "Formatted by a rule") : "";
     // What data validation says about the active cell.
     property <string> entry-note: EntryCheck.misfit ? (root.ui-rtl ? "لا توافق قاعدتها" : "Does not fit its rule")
@@ -494,6 +496,8 @@ export component JadawelEditor inherits Window {
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
     /// Why the result in the active cell may be out of date.
+    in property <string> discussion;
+    changed discussion => { comment-scroll.content-y = 0px; }
     in property <string> old-note;
     /// Why the active cell shows `####`.
     in property <string> narrow-note;
@@ -1245,7 +1249,7 @@ export component JadawelEditor inherits Window {
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
-        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
+        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "Ctrl+Shift+J" },
         { id: 113, ar: "التحقق من صحة البيانات", en: "Data validation", keys: "" },
         { id: 114, ar: "وضع دوائر حول القيم المخالفة", en: "Circle values that do not fit", keys: "" },
         { id: 115, ar: "القيمة المخالفة التالية", en: "Next value that does not fit", keys: "" },
@@ -1702,6 +1706,10 @@ export component JadawelEditor inherits Window {
             if (root.in-pane) {
                 if (ev.text == Key.Escape) { root.formats-open = false; root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"j","ت")) {
+                root.open-rules();
+                return accept;
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
@@ -2176,16 +2184,23 @@ export component JadawelEditor inherits Window {
             }
             stage := Rectangle {
                 x: root.ui-rtl ? panel.width : rail.width;
-                y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room;
+                y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room - comment-panel.height;
                 background: Tokens.canvas; clip: true;
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
+                        if (root.dialog == "" && ev.modifiers.alt && root.discussion != ""
+                            && (ev.text == Key.PageUp || ev.text == Key.PageDown)) {
+                            let step = max(16px, comment-scroll.height - 20px);
+                            comment-scroll.content-y = clamp(comment-scroll.content-y + (ev.text == Key.PageUp ? step : -step),
+                                comment-scroll.height - comment-scroll.content-height, 0px);
+                            return accept;
+                        }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             if (Keyboard.is(ev.text,"c","ؤ")) { if (ev.modifiers.shift) { root.press-brush(); } else { root.copy-selection(); } return accept; }
@@ -2470,6 +2485,22 @@ export component JadawelEditor inherits Window {
                         : FormulaHelp.chosen < 0 || FormulaHelp.chosen >= FormulaHelp.offers.length ? ""
                         : FormulaHelp.offers[FormulaHelp.chosen].name + ": " + FormulaHelp.offers[FormulaHelp.chosen].note;
                     accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+            }
+            comment-panel := Rectangle {
+                x: stage.x; y: stage.y + stage.height; width: stage.width;
+                height: root.discussion == "" ? 0px : min(120px, comment-body.preferred-height + 16px);
+                visible: root.discussion != ""; background: Tokens.base; clip: true;
+                Rectangle { width: 100%; height: 1px; background: Tokens.border-stage; }
+                comment-scroll := Flickable {
+                    x: 12px; y: 6px; width: max(1px, parent.width - 24px); height: max(1px, parent.height - 12px);
+                    content-width: self.width; content-height: max(self.height, comment-body.preferred-height);
+                    comment-body := Text {
+                        width: comment-scroll.width; text: root.discussion; wrap: word-wrap;
+                        font-size: 13px; color: Tokens.ink-body;
+                        horizontal-alignment: CellFormat.reads-right(self.text) ? right : left;
+                        accessible-live-region: polite;
+                    }
                 }
             }
             // Under the grid and not on it, so that it hides no cells.
