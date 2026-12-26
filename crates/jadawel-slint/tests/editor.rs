@@ -768,6 +768,7 @@ fn a_file_with_macros_can_keep_them() {
         text
     };
     assert!(text(false, "a.xlsx").contains("• Macros"));
+    assert!(text(true, "a.xlsx").contains("• وحدات الماكرو"));
     let kept = text(false, "a.XLSM");
     assert!(!kept.contains("• Macros") && kept.contains("• The digital signature"));
     assert!(kept.contains("The macros stay") && kept.contains("Sales"));

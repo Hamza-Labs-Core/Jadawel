@@ -1131,6 +1131,73 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
 }
 
 #[test]
+fn editing_numbers_keeps_buttons_objects_and_their_previews() {
+    let png = include_bytes!("../../../assets/logo.png").as_slice();
+    let vml = "xl/drawings/vmlDrawing1.vml";
+    let objects = r#"<picture r:id="bg"/><oleObjects><oleObject shapeId="1026" r:id="ole"><objectPr altText="Invoice" r:id="preview"><anchor><from><col>2</col><row>3</row></from><to><col>5</col><row>6</row></to></anchor></objectPr></oleObject></oleObjects><controls><control shapeId="1027" name="Print" r:id="button"/><control shapeId="1028" r:id="active"/></controls>"#;
+    let button = r#"<v:shape id="_x0000_s1027"><v:imagedata o:relid="img"/><x:ClientData ObjectType="Button"><x:Anchor>1, 2, 7, 4, 3, 0, 9, 0</x:Anchor><x:FmlaMacro>[0]!Print</x:FmlaMacro></x:ClientData></v:shape>"#;
+    let package = with_macros()
+        .after(ARABIC, r#"<legacyDrawing r:id="rId2"/>"#, objects)
+        .before(vml, "</xml>", button)
+        .part("xl/media/preview.png", "image/png", png.to_vec())
+        .link(vml, "img", "image", "../media/preview.png")
+        .link(ARABIC, "preview", "image", "../media/preview.png")
+        .link(ARABIC, "bg", "image", "../media/preview.png")
+        .part(
+            "xl/embeddings/object.bin",
+            "application/vnd.openxmlformats-officedocument.oleObject",
+            vec![0, 255],
+        )
+        .link(ARABIC, "ole", "oleObject", "../embeddings/object.bin")
+        .part(
+            "xl/ctrlProps/button.xml",
+            "application/vnd.ms-excel.controlproperties+xml",
+            "<formControlPr/>",
+        )
+        .link(ARABIC, "button", "ctrlProp", "../ctrlProps/button.xml")
+        .part(
+            "xl/activeX/control.xml",
+            "application/vnd.ms-office.activeX+xml",
+            "<ocx/>",
+        )
+        .link(ARABIC, "active", "control", "../activeX/control.xml")
+        .part(
+            "xl/activeX/control.bin",
+            "application/vnd.ms-office.activeX",
+            vec![0, 1, 255],
+        )
+        .link(
+            "xl/activeX/control.xml",
+            "bin",
+            "activeXControlBinary",
+            "control.bin",
+        )
+        .link(BOOK, "custom", "customXml", "../customXml/item1.xml");
+    let mut session =
+        EditSession::open(&package.bytes(), Some("buttons.xlsm"), &Default::default()).unwrap();
+    session.set_cell_input(1, 1, 1, "42").unwrap();
+    assert_eq!(losses(&session), [(K::Macros, vec![])]);
+    assert!(losses_as(&session, ExcelKind::Xlsm).is_empty());
+    let saved = save_as("buttons", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(saved.parts[VBA], package.parts[VBA]);
+    assert!(saved
+        .text("[Content_Types].xml")
+        .contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml"));
+    assert_eq!(differences(&package, &saved), [BOOK, ARABIC]);
+    assert!(saved.text(ARABIC).contains(objects));
+    let reopened = open(&saved);
+    let images = &reopened.workbook().sheets[1].images;
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].description.as_deref(), Some("Invoice"));
+    assert_eq!(images[0].anchor.from_row, 3);
+    assert_eq!(images[1].name, "Print");
+    assert_eq!(images[1].anchor.from_row, 7);
+    for image in images {
+        assert_eq!(image.picture.as_ref().unwrap().bytes.as_ref(), png);
+    }
+}
+
+#[test]
 fn a_workbook_with_macros_stays_one() {
     let package = with_macros();
     let mut session = open(&package);
