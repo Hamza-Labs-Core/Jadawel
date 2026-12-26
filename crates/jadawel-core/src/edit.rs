@@ -2836,6 +2836,8 @@ impl EditSession {
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let mut dup = foreign.unwrap_or(wb).sheets[sheet_idx].clone();
+            // A copy does not inherit the source sheet's VML relationships.
+            dup.page_parts.pictures.clear();
             dup.excel_view.view.remove("tabSelected");
             if let Some(other) = foreign {
                 sheets::detach(&mut dup, other, wb);
