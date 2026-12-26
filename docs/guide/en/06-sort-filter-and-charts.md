@@ -34,6 +34,8 @@ The toolbar button stays highlighted while a filter is on. To end the filter, op
 
 Type in the field above the list. The search does not tell apart letters with and without Arabic marks, or the forms of alef: `احمد` also finds `أحمد`. Months are found by their names. What is found is ticked, and **Apply** shows only that.
 
+In the values list, use the up and down arrows to move and <kbd>Space</kbd> to tick or untick a value. In English, press the right arrow to open a year or month and the left arrow to close it. In Arabic, the arrows work in reverse. The screen reader announces whether the group is expanded or collapsed and whether all, some or none of its dates are selected. Press <kbd>Enter</kbd> to apply the selection.
+
 ### Bring a filter up to date
 
 After an edit, a hidden row appears if it now matches the filter. A visible row that no longer matches stays until you choose **Reapply** in the dialog, or run **Reapply filter** from the command field. Inserting or deleting rows or columns also looks at all rows again. With a heavy filter, such as one over very many rows or long texts, a hidden row may stay hidden until you choose **Reapply**.

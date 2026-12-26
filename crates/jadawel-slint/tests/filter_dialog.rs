@@ -142,15 +142,31 @@ fn the_keyboard_opens_years_and_months_and_chooses_them() {
             row(1, december, 1),
         ];
         assert_eq!(rows(&w), open);
+        element(
+            &w,
+            if rtl {
+                "2026 · موسّع"
+            } else {
+                "2026 · expanded"
+            },
+        );
         press(&w, inside);
         press(&w, " ");
         assert_eq!(rows(&w)[1..3], [row(0, "2026", 2), row(1, november, 0)]);
         let label = match rtl {
-            false => "Values · November · not selected",
-            true => "القيم · نوفمبر · غير محدد",
+            false => "Values · November · not selected · collapsed",
+            true => "القيم · نوفمبر · غير محدد · مطوي",
         };
         element(&w, label);
         press(&w, inside);
+        element(
+            &w,
+            if rtl {
+                "القيم · نوفمبر · غير محدد · موسّع"
+            } else {
+                "Values · November · not selected · expanded"
+            },
+        );
         assert_eq!(rows(&w).len(), 6);
         assert_eq!(rows(&w)[3], row(2, "2026-11-03", 0));
         press(&w, outside);
