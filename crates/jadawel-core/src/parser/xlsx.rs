@@ -2594,7 +2594,11 @@ fn parse_drawing(
                             if let Some(n) = d.attribute("name") {
                                 img_name = n.to_string();
                             }
-                            descr = d.attribute("descr").map(String::from);
+                            descr = ["descr", "title"]
+                                .into_iter()
+                                .filter_map(|key| d.attribute(key))
+                                .find(|text| !text.trim().is_empty())
+                                .map(String::from);
                             is_hidden = matches!(d.attribute("hidden"), Some("1" | "true"));
                         } else if d.tag_name().name() == "blip" {
                             target_part = part(d);
