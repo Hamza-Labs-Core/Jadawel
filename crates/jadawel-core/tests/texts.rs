@@ -564,7 +564,7 @@ fn width_currency_and_arabic_byte_functions() {
         ("SEARCHB(\"ن\",\"مُدُن\")", "5"),
         ("PHONETIC(\"abc\")", "#VALUE!"),
     ]);
-    assert_eq!(result_in(COMMA, &[], "DOLLAR(1234.56)"), "$1.234,56");
+    assert_eq!(result_in(COMMA, &[], "DOLLAR(1234,56;2)"), "$1.234,56");
     assert_eq!(result(&["علي", "Mona"], "PHONETIC(A1:A2)"), "علي Mona");
 }
 
