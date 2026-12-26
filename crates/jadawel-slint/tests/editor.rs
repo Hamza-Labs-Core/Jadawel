@@ -2220,6 +2220,7 @@ fn toolbar_preserves_quick_commands() {
         (49, "New workbook"),
         (0, "Save"),
         (101, "Save as"),
+        (205, "Save with password"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),

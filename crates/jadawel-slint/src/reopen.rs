@@ -55,7 +55,7 @@ impl Opening {
             .rtl
             .unwrap_or_else(|| settings::look().is_some_and(|look| look.rtl));
         OpenedFile::read_with_csv(path, self.csv_comma, Some(rtl))
-            .map_err(|e| format!("Error opening workbook: {e}"))
+            .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
 
     /// The app's one window: the editor, on the file or on a blank workbook.
