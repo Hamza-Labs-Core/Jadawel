@@ -1376,7 +1376,8 @@ impl Editor {
             Vec::new()
         };
         let book = self.session.workbook().clone();
-        let paper = crate::print::Paper::new(book, self.sheet, selection, title);
+        let paper = crate::print::Paper::new(book, self.sheet, selection, title)
+            .with_source(self.source.as_deref());
         let name = stem.unwrap_or("Jadawel".as_ref()).to_string_lossy();
         (paper, suggested.with_file_name(format!("{name}.pdf")))
     }

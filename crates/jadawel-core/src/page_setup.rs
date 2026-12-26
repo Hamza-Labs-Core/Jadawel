@@ -331,6 +331,43 @@ impl Sheet {
         self.local_name(AREA).is_some() && self.print_areas().is_empty()
     }
 
+    /// Header and footer markup for a one-based page within this sheet.
+    /// An explicitly different but absent variant means a blank margin.
+    pub fn page_text(&self, page: usize) -> [&str; 2] {
+        let Some((flags, texts)) = &self.page_parts.header else {
+            return ["", ""];
+        };
+        let keys = if page == 1 && on(flags, "differentFirst") {
+            ["firstHeader", "firstFooter"]
+        } else if page.is_multiple_of(2) && on(flags, "differentOddEven") {
+            ["evenHeader", "evenFooter"]
+        } else {
+            ["oddHeader", "oddFooter"]
+        };
+        keys.map(|key| get(texts, key).unwrap_or_default())
+    }
+
+    /// Header and footer distances from the paper edges, in points.
+    pub fn page_text_offsets(&self) -> [f32; 2] {
+        ["header", "footer"].map(|key| {
+            number(&self.page_parts.margins, key)
+                .filter(|v| (0.0..=20.0).contains(v))
+                .unwrap_or(0.3)
+                * 72.
+        })
+    }
+
+    /// Whether the header and footer follow the sheet scale and side margins.
+    pub fn page_text_layout(&self) -> [bool; 2] {
+        ["scaleWithDoc", "alignWithMargins"].map(|key| {
+            self.page_parts
+                .header
+                .as_ref()
+                .and_then(|(flags, _)| get(flags, key))
+                .is_none_or(|value| !matches!(value, "0" | "false"))
+        })
+    }
+
     /// Whether the file has a header or a footer.
     pub fn has_headers(&self) -> bool {
         let texts = self.page_parts.header.iter().flat_map(|(_, texts)| texts);
@@ -411,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn page_variants_are_selected_only_when_enabled() {
+        let mut sheet = Sheet::new("Test");
+        let xml = r#"<headerFooter differentFirst="1" differentOddEven="true" scaleWithDoc="0"><oddHeader>normal</oddHeader><firstFooter>&amp;F</firstFooter><evenHeader>even</evenHeader></headerFooter>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        sheet.page_parts.read(doc.root_element());
+        assert_eq!(sheet.page_text(1), ["", "&F"]);
+        assert_eq!(sheet.page_text(2), ["even", ""]);
+        assert_eq!(sheet.page_text(3), ["normal", ""]);
+        assert_eq!(sheet.page_text_layout(), [false, true]);
+        sheet.page_parts.header.as_mut().unwrap().0.clear();
+        assert_eq!(sheet.page_text(1), sheet.page_text(3));
+        assert_eq!(sheet.page_text(2), sheet.page_text(3));
+    }
+
+    #[test]
     fn breaks_move_with_their_rows() {
         let mut parts = PageParts {
             rows: vec![5, 10],
@@ -470,6 +522,7 @@ mod tests {
         assert_eq!(setup.landscape, Some(true));
         assert_eq!(setup.fit, Some((1, 0)));
         assert_eq!(setup.margins, Some([36.; 4]));
+        assert_eq!(sheet.page_text_offsets(), [36.; 2]);
         assert!(setup.gridlines && !setup.headings);
         assert!(setup.centered && setup.centered_down);
         // The choice can be taken back.

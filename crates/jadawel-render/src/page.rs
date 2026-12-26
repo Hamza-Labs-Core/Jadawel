@@ -499,6 +499,67 @@ impl Renderer {
         );
     }
 
+    /// Draws a header or footer in points. The section anchors are physical
+    /// paper edges, independent of the direction used to shape the text.
+    pub fn draw_margin_text(
+        &self,
+        sections: &[Vec<jadawel_core::model::RichTextRun>; 3],
+        bounds: Rect,
+        footer: bool,
+        rtl: bool,
+        page: &mut dyn Page,
+    ) {
+        // The shaper takes 96 dpi units and adds cell padding. Undo that
+        // padding for the layout, keeping the actual margin as the clip.
+        let scale = 72. / 96.;
+        let clip = Rect::new(
+            bounds.x / scale,
+            bounds.y / scale,
+            bounds.w / scale,
+            bounds.h / scale,
+        );
+        let rect = Rect::new(clip.x - 5., clip.y - 2., clip.w + 10., clip.h + 4.);
+        let align = [
+            HorizontalAlign::Left,
+            HorizontalAlign::Center,
+            HorizontalAlign::Right,
+        ];
+        page.push_transform(tiny_skia::Transform::from_scale(scale, scale));
+        for (runs, horizontal) in sections.iter().zip(align) {
+            let Some(first) = runs.first() else { continue };
+            let style = TextStyleSpec {
+                rtl: rtl
+                    || runs
+                        .iter()
+                        .any(|r| jadawel_core::text::is_rtl_text(&r.text)),
+                font_size_pt: first.font.as_ref().map_or(11., |f| f.size_pt),
+                ..Default::default()
+            };
+            self.shaper.draw_target(
+                &mut Target::Page(page),
+                rect,
+                clip,
+                clip,
+                &first.text,
+                Some(runs),
+                &style,
+                Color::rgb(0, 0, 0),
+                horizontal,
+                if footer {
+                    VerticalAlign::Bottom
+                } else {
+                    VerticalAlign::Top
+                },
+                false,
+                false,
+                false,
+                0,
+                1.,
+            );
+        }
+        page.pop();
+    }
+
     /// Writes one line of text in the middle of `rect`, such as a heading.
     pub fn draw_label(
         &self,
