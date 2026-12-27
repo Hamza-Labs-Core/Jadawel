@@ -42,6 +42,7 @@ enum ParsedOdsCellItem {
         value: CellValue,
         formula: Option<Arc<str>>,
         hyperlink: Option<Arc<Hyperlink>>,
+        note: Option<(Arc<str>, Arc<str>)>,
         span_cols: u32,
         span_rows: u32,
         frames: Vec<ParsedOdsFrame>,
@@ -602,6 +603,40 @@ fn parse_ods_row(
         } else {
             None
         };
+        let note = if let Some(node) = cell_node.children().find(|n| n.has_tag_name("annotation")) {
+            let author = node
+                .children()
+                .find(|n| n.has_tag_name("creator"))
+                .and_then(|n| n.text())
+                .unwrap_or("Jadawel");
+            let mut lines = Vec::new();
+            for p in node.children().filter(|n| n.has_tag_name("p")) {
+                let mut line = String::new();
+                for d in p.descendants() {
+                    if d.is_text() {
+                        line.push_str(d.text().unwrap_or_default());
+                    } else if d.has_tag_name("line-break") {
+                        line.push('\n');
+                    } else if d.has_tag_name("tab") {
+                        line.push('\t');
+                    } else if d.has_tag_name("s") {
+                        line.extend(std::iter::repeat_n(
+                            ' ',
+                            attr_local(d, "c")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1)
+                                .min(256),
+                        ));
+                    }
+                }
+                account_bytes(total_bytes, line.len() + 1, limits)?;
+                lines.push(line);
+            }
+            account_bytes(total_bytes, author.len(), limits)?;
+            Some((Arc::from(lines.join("\n")), Arc::from(author)))
+        } else {
+            None
+        };
         let (value, hyperlink) = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
         let mut frames = Vec::new();
@@ -648,6 +683,7 @@ fn parse_ods_row(
 
         if !value.is_empty()
             || formula.is_some()
+            || note.is_some()
             || hyperlink.is_some()
             || !frames.is_empty()
             || span_cols > 1
@@ -664,6 +700,7 @@ fn parse_ods_row(
             value,
             formula,
             hyperlink,
+            note,
             span_cols,
             span_rows,
             frames,
@@ -764,6 +801,7 @@ fn parse_ods_row(
             value,
             formula: None,
             hyperlink: None,
+            note: None,
             style_id: 0,
             span_cols: 1,
             span_rows: 1,
@@ -817,6 +855,7 @@ fn parse_ods_row(
                     value,
                     formula,
                     hyperlink,
+                    note,
                     span_cols,
                     span_rows,
                     frames,
@@ -868,7 +907,10 @@ fn parse_ods_row(
                         }
                     }
 
-                    let empty_cell = value.is_empty() && formula.is_none() && hyperlink.is_none();
+                    let empty_cell = value.is_empty()
+                        && formula.is_none()
+                        && hyperlink.is_none()
+                        && note.is_none();
                     if empty_cell && *style_id == 0 {
                         c_cursor = c_cursor.saturating_add(*repeat);
                         continue;
@@ -915,6 +957,11 @@ fn parse_ods_row(
                                 )));
                             }
                         }
+                        if let Some((text, author)) = note {
+                            sheet.comments.insert((r, c), text.clone());
+                            sheet.note_authors.insert((r, c), author.clone());
+                            sheet.has_comments = true;
+                        }
                         // Cloning `value`, `formula`, `hyperlink` is O(1) via `Arc`!
                         sheet.set_cell(
                             r,
@@ -957,6 +1004,7 @@ fn parse_ods_cell_value(
         .filter(|n| n.is_element() && n.tag_name().name() == "p")
     {
         let mut line = String::new();
+        let mut linked = None;
         for d in p.descendants() {
             if d.is_text() {
                 if let Some(t) = d.text() {
@@ -977,18 +1025,39 @@ fn parse_ods_cell_value(
             } else if d.is_element() && d.tag_name().name() == "a" && link.is_none() {
                 if let Some(href) = attr_local(d, "href") {
                     account_bytes(total_bytes, href.len(), limits)?;
-                    let is_ext = href.starts_with("http://")
-                        || href.starts_with("https://")
-                        || href.starts_with("mailto:");
-                    let disp = d.text().map(Arc::from);
+                    let is_ext = crate::Workbook::safe_external_link(href);
+                    let internal = href
+                        .strip_prefix('#')
+                        .and_then(|s| s.rsplit_once('.'))
+                        .map(|(name, at)| format!("{name}!{at}"));
+                    let href = internal.as_deref().unwrap_or_else(|| {
+                        href.strip_prefix('#')
+                            .filter(|s| crate::edit::is_place(s))
+                            .unwrap_or(href)
+                    });
+                    linked = Some(d);
                     link = Some(Arc::new(Hyperlink {
                         target: Arc::from(href),
-                        display: disp,
+                        display: None,
                         tooltip: None,
                         is_external: is_ext,
                     }));
                 }
             }
+        }
+        if let (Some(anchor), Some(link)) = (linked, link.as_mut()) {
+            let display = if p
+                .children()
+                .filter(|n| n.is_element() || n.is_text())
+                .count()
+                == 1
+            {
+                line.as_str()
+            } else {
+                anchor.text().unwrap_or_default()
+            };
+            account_bytes(total_bytes, display.len(), limits)?;
+            Arc::make_mut(link).display = Some(display.into());
         }
         text_parts.push(line);
     }

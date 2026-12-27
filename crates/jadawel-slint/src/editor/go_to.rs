@@ -89,7 +89,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 }
 
 impl Editor {
-    fn go_to(&mut self, typed: &str) -> Result<()> {
+    pub(super) fn go_to(&mut self, typed: &str) -> Result<()> {
         let places = find_places(self.session.workbook(), self.sheet, typed);
         let places = places.map_err(|why| {
             invalid(match why {

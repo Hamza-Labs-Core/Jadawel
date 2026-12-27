@@ -140,7 +140,7 @@ Or use the keys:
 
 Press <kbd>F5</kbd>, then <kbd>Tab</kbd> for **Special** or <kbd>Tab</kbd> twice for **Recent**. Use ↑ and ↓, then <kbd>Enter</kbd>. The last ten distinct destinations include the sheet name, so you can return from another sheet. They stay in this window only. For example, try `الأسعار!C٥`, switch sheets, then choose it under **Recent**.
 
-Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choose what to select:
+Open the command field with <kbd>Ctrl+Shift+K</kbd> and type “special”. Then choose what to select:
 
 | Command | What it selects |
 | --- | --- |

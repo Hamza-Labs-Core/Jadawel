@@ -8,8 +8,15 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
 
+fn init_backend() {
+    thread_local! {
+        static INIT: () = i_slint_backend_testing::init_no_event_loop();
+    }
+    INIT.with(|_| ());
+}
+
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    init_backend();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -1887,8 +1894,8 @@ fn title_bar_commands_and_saved_state() {
         1
     );
     assert_eq!(w.invoke_filter(named, "chart".into()).row_count(), 0);
-    // Ctrl+K and F6 leave the grid's editing state alone.
-    ctrl(&w, "k");
+    // Ctrl+Shift+K and F6 leave the grid's editing state alone.
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, Key::F6);
     w.invoke_focus_grid();
@@ -2065,8 +2072,8 @@ fn every_title_bar_control_answers_a_click() {
         click_label(
             &w,
             t(
-                "بحث أو أمر سريع (Ctrl+K)",
-                "Search or run a command (Ctrl+K)",
+                "بحث أو أمر سريع (Ctrl+Shift+K)",
+                "Search or run a command (Ctrl+Shift+K)",
             ),
         );
         assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
@@ -2119,7 +2126,7 @@ fn every_title_bar_control_answers_a_click() {
 fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     let w = editor(EditSession::new_blank(true));
     // Escape closes the palette and the keys go back to the grid.
-    ctrl(&w, "k");
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, "7");
     assert_eq!(w.get_draft(), "7");
@@ -2189,7 +2196,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_backend();
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2480,6 +2487,8 @@ fn toolbar_preserves_quick_commands() {
         (225, "Circular References"),
         (226, "Watch Window"),
         (227, "Add Watch"),
+        (229, "Cell hyperlink"),
+        (230, "Cell comment or note"),
         (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
@@ -2565,7 +2574,7 @@ fn every_command_has_an_id_of_its_own() {
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_backend();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2582,7 +2591,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    i_slint_backend_testing::init_no_event_loop();
+    init_backend();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2620,7 +2629,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_backend();
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -3294,4 +3303,71 @@ fn custom_sort_keyboard_and_levels() {
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
     }
+}
+
+#[test]
+fn keyboard_cell_details_are_accessible_and_return_to_grid() {
+    let w = editor(EditSession::new_blank(true));
+    w.set_ui_rtl(true);
+    ctrl(&w, "k");
+    assert_eq!(w.get_dialog(), "cell-link");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "عنوان الرابط")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("https://example.org".into());
+    press(&w, Key::Tab);
+    w.set_detail_label("رابط".into());
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    w.invoke_run_command(229);
+    assert_eq!(w.get_detail_text(), "https://example.org");
+    press(&w, Key::Escape);
+    let text: SharedString = Key::Shift.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    press(&w, Key::F2);
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    assert_eq!(w.get_dialog(), "cell-note");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "نص التعليق")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("ملاحظة".into());
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(230);
+    assert_eq!(w.get_detail_text(), "ملاحظة");
+    press(&w, Key::Escape);
+    ctrl(&w, "z");
+    assert_eq!(w.get_discussion(), "");
+    ctrl(&w, "y");
+    assert_eq!(w.get_discussion(), "ملاحظة");
+}
+
+#[test]
+fn opening_links_confirms_only_external_addresses() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    let open = |address: &str| {
+        w.invoke_run_command(229);
+        w.set_detail_text(address.into());
+        for _ in 0..3 {
+            press(&w, Key::Tab);
+        }
+        press(&w, Key::Return);
+    };
+    open("javascript:alert(1)");
+    assert_eq!(w.get_dialog(), "cell-link");
+    press(&w, Key::Escape);
+    open("mailto:hello@example.org");
+    assert_eq!(w.get_dialog(), "online");
+    assert_eq!(w.get_online_address(), "mailto:hello@example.org");
+    press(&w, Key::Escape);
+    open("Sheet1!B3");
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_address(), "B3");
 }

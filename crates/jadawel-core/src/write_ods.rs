@@ -133,6 +133,7 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
 fn content(wb: &Workbook) -> Result<String> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
+xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:dc="http://purl.org/dc/elements/1.1/"
 xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
@@ -149,12 +150,31 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
     for sheet in &wb.sheets {
+        let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
-        let width = sheet.cells.keys().map(|&(_, c)| c + 1).max().unwrap_or(1);
+        let width = sheet
+            .cells
+            .keys()
+            .chain(notes.keys())
+            .map(|&(_, c)| c + 1)
+            .max()
+            .unwrap_or(1);
         write!(out,r#"<table:table table:name="{}" table:style-name="{direction}"><table:table-column table:number-columns-repeated="{width}"/>"#,escape(&sheet.name)).unwrap();
         let mut next_row = 0;
         let mut next_col = 0;
-        for (&(row, col), cell) in &sheet.cells {
+        let blank = Cell::default();
+        let mut cells = sheet.cells.iter().peekable();
+        let mut comments = notes.keys().peekable();
+        while cells.peek().is_some() || comments.peek().is_some() {
+            let (&(row, col), cell) = match (cells.peek(), comments.peek()) {
+                (Some((at, _)), Some(note)) if at == note => {
+                    comments.next();
+                    cells.next().unwrap()
+                }
+                (Some((at, _)), Some(note)) if at < note => cells.next().unwrap(),
+                (_, Some(_)) => (comments.next().unwrap(), &blank),
+                _ => cells.next().unwrap(),
+            };
             if row >= next_row {
                 if next_row != 0 {
                     out.push_str("</table:table-row>");
@@ -174,7 +194,60 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 )
                 .unwrap();
             }
+            let start = out.len();
             cell_xml(&mut out, wb, cell);
+            let note = notes.get(&(row, col));
+            if note.is_some() || cell.hyperlink.is_some() {
+                let tag = start + out[start..].find('>').unwrap();
+                let inside = if out.as_bytes()[tag - 1] == b'/' {
+                    out.truncate(tag - 1);
+                    out.push('>');
+                    let inside = out.len();
+                    out.push_str("</table:table-cell>");
+                    inside
+                } else {
+                    tag + 1
+                };
+                if let Some(link) = &cell.hyperlink {
+                    let href = if link.is_external {
+                        link.target.to_string()
+                    } else {
+                        let target = link.target.trim_start_matches('#');
+                        target.rsplit_once('!').map_or_else(
+                            || format!("#{target}"),
+                            |(sheet, at)| format!("#{sheet}.{at}"),
+                        )
+                    };
+                    let open = format!(
+                        r#"<text:a xlink:type="simple" xlink:href="{}">"#,
+                        escape(&href)
+                    );
+                    if out[inside..].starts_with("<text:p>") {
+                        let end = inside + out[inside..].find("</text:p>").unwrap();
+                        out.insert_str(end, "</text:a>");
+                        out.insert_str(inside + "<text:p>".len(), &open);
+                    } else {
+                        out.insert_str(
+                            inside,
+                            &format!(
+                                "<text:p>{open}{}</text:a></text:p>",
+                                escape(&cell.value.to_plain_string())
+                            ),
+                        );
+                    }
+                }
+                if let Some(note) = note {
+                    let author = sheet
+                        .note_authors
+                        .get(&(row, col))
+                        .map_or("Jadawel", |a| a.as_ref());
+                    let body = note
+                        .split('\n')
+                        .map(|line| format!("<text:p>{}</text:p>", escape(line)))
+                        .collect::<String>();
+                    out.insert_str(inside,&format!("<office:annotation><dc:creator>{}</dc:creator>{body}</office:annotation>",escape(author)));
+                }
+            }
             next_col = col + 1;
             if out.len() as u64 > limit {
                 return Err(JadawelError::SecurityLimit("ODS content too large".into()));

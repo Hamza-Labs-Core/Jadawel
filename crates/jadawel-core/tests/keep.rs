@@ -1484,7 +1484,9 @@ fn sliced(drawing: bool) -> Package {
     }
     let place = |column: u32, object: &str| {
         let corner = |name: &str, column: u32, row: u32| {
-            format!("<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{name}>")
+            format!(
+                "<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{name}>"
+            )
         };
         let (from, to) = (corner("from", column, 1), corner("to", column + 2, 9));
         format!("<xdr:twoCellAnchor>{from}{to}{object}<xdr:clientData/></xdr:twoCellAnchor>")
@@ -2715,4 +2717,25 @@ fn custom_sort_maps_cell_rules_and_links() {
     check(save("custom-undo", &package, &s), "B3");
     assert!(s.redo());
     check(save("custom-redo", &package, &s), "B4");
+}
+
+#[test]
+fn cell_note_edits_keep_people_and_replies() {
+    let source = discussion_with_notes();
+    let mut session = open(&source);
+    session.set_comment(1, 0, 0, Some("جديد")).unwrap();
+    session.set_comment(1, 0, 1, Some("Revised")).unwrap();
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let again = open_bytes(&bytes);
+    assert_eq!(
+        again.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("جديد")
+    );
+    let note = again.workbook().cell_comment(1, 0, 0).unwrap();
+    assert!(note.contains("Sam"));
+    let thread = again.workbook().cell_comment(1, 0, 1).unwrap();
+    assert!(thread.contains("Lee") && thread.contains("Revised") && thread.contains("رد"));
+    let saved = Package::read(&bytes);
+    assert_eq!(saved.text(PEOPLE), source.text(PEOPLE));
+    assert_eq!(saved.text(VML), source.text(VML));
 }

@@ -1127,6 +1127,99 @@ impl EditSession {
         Ok(())
     }
 
+    /// Change only the link unless a new literal label was requested.
+    pub fn set_hyperlink(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        target: Option<&str>,
+        label: &str,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet, row, col)?;
+        self.check_content_edit(sheet, MergedRange::clamped(row, col, row, col))?;
+        self.check_permission(sheet, SheetPermission::InsertHyperlinks)?;
+        let old = self.wb.sheets[sheet].get_cell(row, col);
+        let mut display = None;
+        let mut link = None;
+        if let Some(address) = target {
+            check_text_length(address)?;
+            check_text_length(label)?;
+            let external = Workbook::safe_external_link(address);
+            let internal = || {
+                is_place(address)
+                    && crate::find_places(&self.wb, sheet, address.trim_start_matches('#')).is_ok()
+            };
+            if !(external || internal()) {
+                return Err(JadawelError::MalformedContent("Invalid hyperlink".into()));
+            }
+            let prior = old.and_then(|c| c.hyperlink.as_ref());
+            if !label.is_empty() && prior.and_then(|l| l.display.as_deref()) != Some(label) {
+                display = Some(label);
+            } else if old.is_none_or(|c| c.value.is_empty() && c.formula.is_none()) {
+                display = Some(address);
+            }
+            link = Some(Arc::new(crate::model::Hyperlink {
+                target: address.into(),
+                display: (!label.is_empty()).then(|| label.into()),
+                tooltip: prior.and_then(|l| l.tooltip.clone()),
+                is_external: external,
+            }));
+        }
+        self.as_one_step(|edit| {
+            if let Some(text) = display {
+                edit.put_input(sheet, row, col, &format!("'{text}"), false)?;
+            }
+            edit.push_undo_checkpoint();
+            if let Some(cell) = edit.wb.sheets[sheet].get_cell_mut(row, col) {
+                cell.hyperlink = link;
+            }
+            Ok(())
+        })
+    }
+
+    /// An empty override hides a deleted note in an opened Excel package.
+    pub fn set_comment(
+        &mut self,
+        index: usize,
+        row: u32,
+        col: u32,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, row, col)?;
+        self.check_content_edit(index, MergedRange::clamped(row, col, row, col))?;
+        self.check_permission(index, SheetPermission::Objects)?;
+        let text = text.unwrap_or_default();
+        check_text_length(text)?;
+        if !text.is_empty()
+            && self.wb.sheets[index].get_cell(row, col).is_none()
+            && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS
+        {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".into(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let sheet = &mut self.wb.sheets[index];
+        if text.is_empty() && sheet.kept.is_none() {
+            sheet.comments.remove(&(row, col));
+            sheet.note_authors.remove(&(row, col));
+        } else {
+            sheet.comments.insert((row, col), text.into());
+        }
+        if !text.is_empty() && sheet.get_cell(row, col).is_none() {
+            sheet.set_cell(row, col, Cell::default());
+        }
+        sheet.has_comments = sheet
+            .kept
+            .as_ref()
+            .is_some_and(|k| !k.comments.text.is_empty())
+            || sheet.comments.values().any(|s| !s.is_empty());
+        Ok(())
+    }
+
     /// Parse raw user input (`""`, `"=SUM(A1:A5)"`, `"42.5"`, `"TRUE"`, `"#N/A"`, or text),
     /// update cell `(row, col)` on `sheet_idx`, and immediately recalculate dependent formulas.
     pub fn set_cell_input(

@@ -512,6 +512,73 @@ pub(crate) fn bind_editor_inner(
     });
     let model = editor.clone();
     let weak = win.as_weak();
+    win.on_cell_details(move |kind, operation| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let (r, c) = e.active();
+        let index = e.sheet;
+        let note = kind == "cell-note";
+        if operation == "load" {
+            let book = e.session.workbook();
+            let link = book.sheets[index]
+                .get_cell(r, c)
+                .and_then(|v| v.hyperlink.as_ref());
+            let value = if note {
+                book.comment_body(index, r, c)
+            } else {
+                link.map(|l| l.target.to_string())
+            };
+            w.set_detail_exists(value.is_some());
+            w.set_detail_text(value.unwrap_or_default().into());
+            w.set_detail_label(
+                link.and_then(|l| l.display.as_deref())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            return true;
+        }
+        let value = w.get_detail_text();
+        let text = value.trim();
+        let remove = operation == "remove";
+        let result = if operation == "open" {
+            if jadawel_core::Workbook::safe_external_link(text) {
+                return true;
+            }
+            e.go_to(text.trim_start_matches('#'))
+        } else if w.get_read_only() {
+            return false;
+        } else if note {
+            if !remove && text.is_empty() {
+                return false;
+            }
+            e.session
+                .set_comment(index, r, c, (!remove).then_some(value.as_str()))
+        } else {
+            e.session.set_hyperlink(
+                index,
+                r,
+                c,
+                (!remove).then_some(text),
+                &w.get_detail_label(),
+            )
+        };
+        if result.is_err() && !note {
+            e.told = Some(
+                if w.get_ui_rtl() {
+                    "تحقق من العنوان أو مرجع الخلية وإذن التعديل."
+                } else {
+                    "Check the address, cell reference and editing permissions."
+                }
+                .to_owned(),
+            );
+        }
+        e.finish(&w, result)
+    });
+    win.on_external_cell_link(|value| jadawel_core::Workbook::safe_external_link(value.trim()));
+    let model = editor.clone();
+    let weak = win.as_weak();
     win.on_update_link(move |typed| {
         use std::io::Read;
         let Some(w) = weak.upgrade().filter(can_change) else {
@@ -1306,7 +1373,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "To save with a password, choose an Excel file instead of ODS."
                 }
-                .into()
+                .into();
             }
             "protected export" => {
                 return if arabic {
@@ -1314,7 +1381,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "CSV and TSV cannot be protected. Choose Excel."
                 }
-                .into()
+                .into();
             }
             "encryption failed" => {
                 return if arabic {
@@ -1322,7 +1389,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "Could not encrypt the workbook."
                 }
-                .into()
+                .into();
             }
             _ => {}
         }
@@ -2013,7 +2080,7 @@ impl Editor {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
                     SAVE_FORMATS
-                }))
+                }));
             }
         }
         if !export {
@@ -3089,7 +3156,7 @@ impl Editor {
             Some(Cut::Pending { .. }) if values => {
                 return Err(invalid(
                     "Cut cells move with everything in them. Copy them to paste only their values.",
-                ))
+                ));
             }
             Some(&Cut::Pending {
                 sheet,

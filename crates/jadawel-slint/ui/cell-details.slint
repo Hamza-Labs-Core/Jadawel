@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { DialogButton, Field } from "widgets.slint";
+
+component Details inherits Rectangle {
+    in property <bool> note;
+    in property <bool> rtl;
+    in property <bool> exists;
+    in property <bool> locked;
+    in property <string> error;
+    in-out property <string> value;
+    in-out property <string> display;
+    callback run(string);
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    FocusScope {
+        width: 100%; height: 100%;
+        capture-key-pressed(ev) => {
+            if ev.text == Key.Escape { root.run("cancel"); return accept; }
+            if ev.text == Key.Return && (body.has-focus || caption.has-focus) && (!root.note || ev.modifiers.control || ev.modifiers.meta) {
+                if !ev.repeat && !root.locked { root.run("save"); }
+                return accept;
+            }
+            if ev.text == Key.Tab || ev.text == Key.Backtab {
+                let back = ev.modifiers.shift || ev.text == Key.Backtab;
+                if body.has-focus {
+                    if back { cancel.focus(); } else if root.note { save.focus(); } else { caption.focus(); }
+                } else if caption.has-focus {
+                    if back { body.focus(); } else { save.focus(); }
+                } else if save.has-focus {
+                    if back { if root.note { body.focus(); } else { caption.focus(); } }
+                    else if !root.note { follow.focus(); } else if root.exists { remove.focus(); } else { cancel.focus(); }
+                } else if follow.has-focus {
+                    if back { save.focus(); } else if root.exists { remove.focus(); } else { cancel.focus(); }
+                } else if remove.has-focus {
+                    if !back { cancel.focus(); } else if root.note { save.focus(); } else { follow.focus(); }
+                } else if !back { body.focus(); } else if root.exists { remove.focus(); } else if root.note { save.focus(); } else { follow.focus(); }
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            width: min(490px,parent.width); height: 300px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Tokens.panel; border-radius: 12px;
+            accessible-role: groupbox; accessible-label: heading.text;
+            heading := Text {
+                x: 20px; y: 16px; width: parent.width - 40px; color: Tokens.ink; font-size: 17px; font-weight: 600;
+                horizontal-alignment: root.rtl ? right : left;
+                text: root.note ? (root.rtl ? "تعليق أو ملاحظة للخلية" : "Cell comment or note") : (root.rtl ? "ارتباط تشعبي للخلية" : "Cell hyperlink");
+            }
+            Text {
+                x: 20px; y: 48px; width: parent.width - 40px; color: Tokens.ink; horizontal-alignment: root.rtl ? right : left;
+                text: root.note ? (root.rtl ? "للحفظ اضغط Ctrl+Enter" : "Press Ctrl+Enter to save") : (root.rtl ? "عنوان ويب أو بريد أو مرجع مثل 'ورقة ١'!B3" : "Web address, mailto: or Sheet2!A1");
+            }
+            Rectangle {
+                x: 20px; y: 76px; width: parent.width - 40px; height: root.note ? 118px : 38px;
+                clip: true; background: Tokens.base; border-width: 1px; border-color: body.has-focus ? Tokens.focus : Tokens.border-control;
+                body := Field {
+                    x: 8px; width: parent.width - 16px; height: 100%; read-only: root.locked;
+                    single-line: !root.note; wrap: root.note ? word-wrap : no-wrap;
+                    horizontal-alignment: root.rtl ? right : left; vertical-alignment: root.note ? top : center;
+                    text <=> root.value;
+                    accessible-label: root.note ? (root.rtl ? "نص التعليق" : "Comment text") : (root.rtl ? "عنوان الرابط" : "Link address");
+                    init => { self.focus(); self.select-all(); }
+                }
+            }
+            Text {
+                visible: !root.note; x: 20px; y: 126px; width: parent.width - 40px; color: Tokens.ink;
+                horizontal-alignment: root.rtl ? right : left;
+                text: root.rtl ? "النص المعروض (اختياري)" : "Display text (optional)";
+            }
+            Rectangle {
+                visible: !root.note; x: 20px; y: 154px; width: parent.width - 40px; height: 38px;
+                clip: true; background: Tokens.base; border-width: 1px; border-color: caption.has-focus ? Tokens.focus : Tokens.border-control;
+                caption := Field {
+                    x: 8px; width: parent.width - 16px; height: 100%; read-only: root.locked; text <=> root.display;
+                    horizontal-alignment: root.rtl ? right : left; accessible-label: root.rtl ? "النص المعروض" : "Display text";
+                }
+            }
+            Text { x: 20px; y: 204px; width: parent.width - 40px; color: Tokens.ink; wrap: word-wrap; text: root.error; horizontal-alignment: root.rtl ? right : left; }
+            save := DialogButton { x: root.rtl ? parent.width - 116px : 20px; y: 250px; width: 96px; primary: true; available: !root.locked;
+                label: root.rtl ? "حفظ" : "Save"; clicked => { root.run("save"); } }
+            follow := DialogButton { x: root.rtl ? parent.width - 224px : 128px; y: 250px; width: 96px; visible: !root.note;
+                label: root.rtl ? "فتح" : "Open"; clicked => { root.run("open"); } }
+            remove := DialogButton { x: root.rtl ? 128px : parent.width - 224px; y: 250px; width: 96px; visible: root.exists; available: !root.locked;
+                label: root.rtl ? "إزالة" : "Remove"; clicked => { root.run("remove"); } }
+            cancel := DialogButton { x: root.rtl ? 20px : parent.width - 116px; y: 250px; width: 96px; ghost: true;
+                label: root.rtl ? "إلغاء" : "Cancel"; clicked => { root.run("cancel"); } }
+        }
+    }
+}
+
+export component LinkDialog inherits Details { note: false; }
+export component CommentDialog inherits Details { note: true; }

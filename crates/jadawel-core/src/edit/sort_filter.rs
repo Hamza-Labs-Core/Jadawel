@@ -557,6 +557,10 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32], bounds: Option<(MergedR
         }
         sheet.cells.insert(to, cell);
     }
+    sheet.note_authors = std::mem::take(&mut sheet.note_authors)
+        .into_iter()
+        .map(|(at, v)| (target(at), v))
+        .collect();
     sheet.comments = std::mem::take(&mut sheet.comments)
         .into_iter()
         .map(|(at, v)| (target(at), v))

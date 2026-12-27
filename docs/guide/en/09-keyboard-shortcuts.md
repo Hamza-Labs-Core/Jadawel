@@ -9,7 +9,10 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>F1</kbd> | Open this guide |
 | <kbd>Ctrl+,</kbd> | Open Settings |
 | <kbd>Ctrl+Backtick</kbd> (grave accent key) | Toggle Show Formulas on this sheet |
-| <kbd>Ctrl+K</kbd> | Open the command field |
+| <kbd>Ctrl+Shift+K</kbd> | Open the command field |
+| <kbd>Ctrl+K</kbd> | Insert, edit, open or remove a cell hyperlink |
+| <kbd>Shift+F2</kbd> | Add, edit or remove a cell comment or note |
+| <kbd>Ctrl+Enter</kbd> | Save in the comment dialog |
 | <kbd>Ctrl+N</kbd> | New workbook |
 | <kbd>Ctrl+O</kbd> | Open files |
 | <kbd>Ctrl+S</kbd> | Save |

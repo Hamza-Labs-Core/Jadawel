@@ -54,7 +54,7 @@ fn apply(w: &JadawelEditor, kind: &str, value: &str) -> bool {
 }
 
 fn command(w: &JadawelEditor, name: &str) {
-    ctrl(w, "k");
+    w.invoke_open_palette();
     write(w, name);
     press(w, Key::Return);
 }

@@ -302,6 +302,7 @@ fn dimension(wb: &crate::model::Workbook, sheet: &Sheet) -> String {
 
 /// The drawing and the tables of a sheet by the ids of their links.
 pub(super) struct Ids {
+    pub notes: Option<String>,
     pub page_images: Option<String>,
     pub drawing: Option<String>,
     pub tables: Vec<String>,
@@ -367,6 +368,12 @@ pub(super) fn write(
             changes.set("hyperlinks", hyperlinks);
         }
         changes.set("drawing", &drawing.unwrap_or_default());
+        if let Some(id) = &ids.notes {
+            changes.set(
+                "legacyDrawing",
+                &format!(r#"<legacyDrawing{links} r:id="{}"/>"#, escape(id)),
+            );
+        }
         if let Some(xml) = &margin {
             changes.set("legacyDrawingHF", xml);
         }
@@ -425,6 +432,12 @@ pub(super) fn write(
     let named = |name: &str| child(root, name).and_then(|n| n.attribute((R, "id")));
     if named("drawing") != ids.drawing.as_deref() {
         changes.set("drawing", &drawing.unwrap_or_default());
+    }
+    if let Some(id) = &ids.notes {
+        changes.set(
+            "legacyDrawing",
+            &format!(r#"<legacyDrawing{links} r:id="{}"/>"#, escape(id)),
+        );
     }
     if let Some(xml) = &margin {
         changes.set("legacyDrawingHF", xml);
