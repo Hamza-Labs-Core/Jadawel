@@ -145,6 +145,7 @@ pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     if crate::keep::is_opened(wb, &saved) {
         return Ok(saved);
     }
+    let saved = crate::keep::attach(wb, saved)?;
     Ok(crate::keep::add_results(wb, saved))
 }
 
@@ -1661,6 +1662,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             crate::SourceFormat::Xls | crate::SourceFormat::Xlsb
         );
         let notes = !sheet.comments.is_empty();
+        let margin_images = !sheet.page_parts.pictures.is_empty();
         let links = binary && sheet.cells.values().any(|c| c.hyperlink.is_some());
         let sheet_tables = &prepared_tables_by_sheet[idx];
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
@@ -1691,6 +1693,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             || sheet.drawing_parts.is_some()
             || !sheet.charts.is_empty()
             || notes
+            || margin_images
             || links
             || sheet.filter_parts.headers.contains_key("xmlns:r")
         {
@@ -2222,6 +2225,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.charge_nodes(1)?;
             w.push_str(r#"<legacyDrawing r:id="noteShapes"/>"#)?;
         }
+        if margin_images {
+            w.charge_nodes(1)?;
+            w.push_str(r#"<legacyDrawingHF r:id="pageImages"/>"#)?;
+        }
         if total_sheet_table_parts > 0 {
             w.charge_nodes(1)?;
             w.push_str(&format!("<tableParts count=\"{total_sheet_table_parts}\">"))?;
@@ -2293,7 +2300,51 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             vw.push_str("</xml>")?;
         }
+        if margin_images {
+            let mut shapes = String::from(
+                r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" filled="f" stroked="f" path="m,l,21600r21600,l21600,xe"><v:path o:connecttype="rect"/></v:shapetype>"##,
+            );
+            let mut rels = format!(r#"<Relationships xmlns="{REL_NS}">"#);
+            for (i, (slot, pic)) in sheet.page_parts.pictures.iter().enumerate() {
+                let data = &pic.picture.bytes;
+                let (ext, mime) = if data.starts_with(b"\xff\xd8") {
+                    ("jpg", "image/jpeg")
+                } else if data.starts_with(b"GIF") {
+                    ("gif", "image/gif")
+                } else if data.starts_with(b"BM") {
+                    ("bmp", "image/bmp")
+                } else {
+                    ("png", "image/png")
+                };
+                let image = format!("jadawelPage{sid}_{i}.{ext}");
+                let path = format!("xl/media/{image}");
+                extra_content_types.insert(format!("/{path}"), mime.into());
+                zip.start_file(path, opts)
+                    .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                BudgetZipWriter::new(&mut zip, &mut total_uncompressed).write_bytes(data)?;
+                shapes.push_str(&format!(r##"<v:shape id="{slot}" o:spid="_x0000_s{}" type="#_x0000_t75" style="position:absolute;width:{}pt;height:{}pt"><v:imagedata o:relid="rId{i}" o:title=""/></v:shape>"##,1025+i,pic.width,pic.height));
+                rels.push_str(&format!(
+                    r#"<Relationship Id="rId{i}" Type="{R_NS}/image" Target="../media/{image}"/>"#
+                ));
+            }
+            shapes.push_str("</xml>");
+            rels.push_str("</Relationships>");
+            let path = format!("xl/drawings/jadawelPage{sid}.vml");
+            extra_content_types.insert(
+                format!("/{path}"),
+                "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
+            );
+            for (name, xml) in [
+                (path, shapes),
+                (format!("xl/drawings/_rels/jadawelPage{sid}.vml.rels"), rels),
+            ] {
+                zip.start_file(name, opts)
+                    .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                BudgetZipWriter::new(&mut zip, &mut total_uncompressed).push_str(&xml)?;
+            }
+        }
         if notes
+            || margin_images
             || links
             || total_sheet_table_parts > 0
             || sheet.drawing_parts.is_some()
@@ -2308,6 +2359,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
                  <Relationships xmlns=\"{REL_NS}\">"
             ))?;
+            if margin_images {
+                rw.charge_nodes(1)?;
+                rw.push_str(&format!(r#"<Relationship Id="pageImages" Type="{R_NS}/vmlDrawing" Target="../drawings/jadawelPage{sid}.vml"/>"#))?;
+            }
             if notes {
                 rw.charge_nodes(2)?;
                 rw.push_str(&format!(r#"<Relationship Id="notes" Type="{R_NS}/comments" Target="../comments{sid}.xml"/><Relationship Id="noteShapes" Type="{R_NS}/vmlDrawing" Target="../drawings/notes{sid}.vml"/>"#))?;

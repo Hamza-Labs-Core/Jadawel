@@ -217,7 +217,7 @@ fn number(s: &Sheet, r: u32, c: u32) -> Result<u32> {
 }
 
 impl EditSession {
-    fn report_sheet(&self, base: &str, rtl: bool) -> Result<Sheet> {
+    pub(super) fn report_sheet(&self, base: &str, rtl: bool) -> Result<Sheet> {
         self.check_structure()?;
         self.ensure_editable()?;
         if self.wb.sheets.len() >= MAX_SHEETS {
