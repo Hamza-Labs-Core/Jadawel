@@ -26,6 +26,7 @@ import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint
 import { EntryPick, EntryCheck, EntryListButton, EntryCircles, EntryHint, EntryListCard, EntryQuestion } from "entry-list.slint";
 import { ChartBox, ChartForm, ChartOutline, ChartPane } from "chart-pane.slint";
 import { Accessibility, AccessibilityPane } from "accessibility.slint";
+import { Audit, AuditPane } from "audit.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { Card, Entry, ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
@@ -676,6 +677,7 @@ export component JadawelEditor inherits Window {
     function close-rules() {
         Accessibility.open = false;
         OldResults.open = false;
+        Audit.open = false;
         if (RuleForm.open) {
             RuleForm.run("cancel",0,"");
             RuleForm.open = false;
@@ -822,6 +824,7 @@ export component JadawelEditor inherits Window {
         if (root.update-installing || root.read-only || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         Accessibility.open = false;
         OldResults.open = false;
+        Audit.open = false;
         root.close-validation();
         root.close-chart();
         RuleForm.open = true;
@@ -1433,6 +1436,15 @@ export component JadawelEditor inherits Window {
         { id: 116, ar: "إزالة الدوائر", en: "Clear circles", keys: "" },
         { id: 117, ar: "فتح قائمة الخلية", en: "Open the list of the cell", keys: "Alt+↓" },
         { id: 158, ar: "التحقق من إمكانية الوصول", en: "Check accessibility", keys: "" },
+        { id: 220, ar: "تتبع السوابق", en: "Trace Precedents", keys: "" },
+        { id: 221, ar: "تتبع التوابع", en: "Trace Dependents", keys: "" },
+        { id: 222, ar: "إزالة الأسهم", en: "Remove Arrows", keys: "" },
+        { id: 223, ar: "تقييم الصيغة", en: "Evaluate Formula", keys: "" },
+        { id: 224, ar: "تدقيق الأخطاء", en: "Error Checking", keys: "" },
+        { id: 225, ar: "المراجع الدائرية", en: "Circular References", keys: "" },
+        { id: 226, ar: "نافذة المراقبة", en: "Watch Window", keys: "" },
+        { id: 227, ar: "إضافة مراقبة", en: "Add Watch", keys: "" },
+        { id: 228, ar: "إظهار الصيغ", en: "Show Formulas", keys: "Ctrl+`" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
         { id: 95, ar: "جمع تلقائي", en: "AutoSum", keys: "Alt+=" },
         { id: 96, ar: "إدراج دالة", en: "Insert function", keys: "Shift+F3" },
@@ -1617,6 +1629,24 @@ export component JadawelEditor inherits Window {
             root.in-pane = true;
             inspector.content-y = 0px;
             checker.enter();
+            return;
+        }
+        if (id >= 220 && id <= 228) {
+            if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+            if (id == 222 || id == 228) {
+                if (id == 222 && (Audit.mode == 220 || Audit.mode == 221)) { Audit.open = false; }
+                Audit.run(id,0);
+                root.focus-grid();
+                return;
+            }
+            root.close-rules();
+            Audit.mode = id == 227 ? 226 : id;
+            Audit.open = true;
+            root.inspector-open = true;
+            root.in-pane = true;
+            inspector.content-y = 0px;
+            Audit.run(id,0);
+            audit-pane.enter();
             return;
         }
         if (id == 81) { root.open-old-results(); return; }
@@ -2003,6 +2033,10 @@ export component JadawelEditor inherits Window {
                 && root.chart-key(ev.text,ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift)) { return accept; }
             // The list has the keys, until it is closed.
             if (EntryPick.open) { return reject; }
+            if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift && (ev.text == "`" || ev.text == "ذ")) {
+                if (!ev.repeat) { root.run-command(228); }
+                return accept;
+            }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus) && root.open-list()) { return accept; }
             if ev.text == Key.F7 { if !ev.repeat { root.check-spelling(); } return accept; }
@@ -2026,6 +2060,8 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if (root.in-pane) {
+                if (Audit.open && (ev.text == Key.Delete || ev.text == Key.UpArrow || ev.text == Key.DownArrow
+                    || ev.text == Key.Home || ev.text == Key.End || ev.text == Key.PageUp || ev.text == Key.PageDown)) { return reject; }
                 if (ev.text == Key.Escape) { root.formats-open = false; root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
             }
@@ -2430,9 +2466,9 @@ export component JadawelEditor inherits Window {
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
                     width: 100%; height: parent.height - foot.height; content-width: self.width;
-                    content-height: max(self.height,sections.height + checker.height + rules.height + old-results.height + validation.height + chart-pane.height);
+                    content-height: max(self.height,sections.height + checker.height + rules.height + audit-pane.height + old-results.height + validation.height + chart-pane.height);
                     sections := VerticalLayout {
-                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || Accessibility.open || OldResults.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !Accessibility.open && !OldResults.open && !EntryForm.open && !ChartForm.open;
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || Accessibility.open || Audit.open || OldResults.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !Accessibility.open && !Audit.open && !OldResults.open && !EntryForm.open && !ChartForm.open;
                         pane := FormatPane {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
@@ -2469,6 +2505,11 @@ export component JadawelEditor inherits Window {
                         x: 0px; y: 0px; width: 244px; height: Accessibility.open ? self.preferred-height : 0px; visible: Accessibility.open;
                         editable: !root.read-only && !root.update-installing;
                         leave => { Accessibility.open = false; root.focus-work(false); }
+                    }
+                    audit-pane := AuditPane {
+                        x: 0px; y: 0px; width: 244px; height: Audit.open ? self.preferred-height : 0px; visible: Audit.open;
+                        leave => { Audit.open = false; root.focus-work(false); }
+                        reveal(top, bottom) => { panel.reveal(top,bottom); }
                     }
                     old-results := OldResultsPane {
                         x: 0px; y: 0px; width: 244px; height: OldResults.open ? self.preferred-height : 0px; visible: OldResults.open;
@@ -2516,7 +2557,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: root.calculation-note + (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
+                    accessible-label: root.calculation-note + Audit.note + (Audit.showing ? (root.ui-rtl ? " إظهار الصيغ " : " Show Formulas ") + root.original + " " : "") + (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2860,7 +2901,7 @@ export component JadawelEditor inherits Window {
             warning-bar := Rectangle {
                 /// The list has more to say about this.
                 property <bool> has-picture: root.picture-address != "" && root.warning == root.old-note;
-                property <bool> has-list: !self.has-picture && OldResults.count > 0 && !OldResults.open && !root.shows-info
+                property <bool> has-list: !self.has-picture && OldResults.count > 0 && !Audit.open && !OldResults.open && !root.shows-info
                     && (root.warning == root.recalc-warning || root.warning == root.old-note);
                 property <length> end: root.message != "" || root.shows-info ? 32px : (self.has-list || self.has-picture) ? 104px : 0px;
                 x: stage.x; y: parent.height - 32px - self.height; width: stage.width;

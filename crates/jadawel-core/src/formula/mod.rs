@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod audit;
 mod caret;
 mod cells;
 pub mod eval;
