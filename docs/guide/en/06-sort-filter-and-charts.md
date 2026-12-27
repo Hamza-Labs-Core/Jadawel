@@ -140,6 +140,12 @@ On right-to-left sheets, icons start on the right and bars grow in the opposite 
 
 Choose **Conditional formatting** without a new rule to see the rules of the sheet. Click a rule, and use the buttons above the list to edit it, move it up or down, or delete it. When two rules disagree, the upper one wins.
 
+Turn on **Selection only** to show rules that touch any selected area. The list follows the selection. Turn it off to see the entire sheet. Moving a rule swaps it with the next visible rule in that direction. Hidden rules keep their priorities. Editing or deleting a listed rule affects its whole range.
+
+Choose **Duplicate rule** to put a copy first. Choose **Edit rule** to change its cells or condition. For example, make a **Text in the cell** rule that contains `عاجل`, duplicate it, then change the copy to match `مكتمل` and choose a different fill. Use <kbd>Ctrl+Z</kbd> to undo or <kbd>Ctrl+Y</kbd> to redo.
+
+For a rule with a format, choose a fill, ink, bold, italic, underline, strikethrough or border. Under **Number format**, choose a number or percentage, or **Cell format** to inherit the cell’s format. Check the preview before applying.
+
 - To use a rule for more cells, edit it and type the cells, for example `A2:A50, C2:C50`. You can also copy a cell that has the rule and paste it there, or fill from it with <kbd>Ctrl+D</kbd>.
 - A copied rule usually stays one rule with more cells. Rules that compare cells with each other, such as color scales, bars, icons and top values, start again as a rule of their own when the copy is not right beside the cells of the rule.
 - Some rules cannot be copied: those of a kind that Jadawel does not know, and those with a formula that names another sheet. Cells that already have such a rule keep it, and a message says when other cells did not get it. The same is true when a copy lands in more than 1,000 separate places, for example between rows that a filter hides.

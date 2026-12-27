@@ -1117,24 +1117,18 @@ impl Draft {
         Ok(priority)
     }
 
-    /// Put a rule one place earlier or later. Returns whether there was a place.
-    pub fn shift(&mut self, id: usize, is_up: bool) -> Result<bool> {
-        let mut moved = false;
+    /// Exchange the priorities of two rules without moving intervening rules.
+    pub fn swap_priorities(&mut self, id: usize, target: usize) -> Result<()> {
         self.change(|root, edits| {
             let all = entries(root);
             let mut order: Vec<usize> = (0..all.len()).collect();
             order.sort_by_key(|id| all[*id].priority());
             let at = order.iter().position(|other| *other == id);
             let at = at.ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
-            let other = if is_up {
-                at.checked_sub(1)
-            } else {
-                Some(at + 1)
-            };
-            let Some(other) = other.filter(|other| *other < order.len()) else {
-                return Ok(());
-            };
-            moved = true;
+            let other = order
+                .iter()
+                .position(|other| *other == target)
+                .ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
             order.swap(at, other);
             let (one, two) = (&all[order[at]], &all[order[other]]);
             if one.is_pivot() || two.is_pivot() {
@@ -1157,8 +1151,7 @@ impl Draft {
                 set(&all[*id], at as i64 + 1);
             }
             Ok(())
-        })?;
-        Ok(moved)
+        })
     }
 }
 
