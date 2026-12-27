@@ -111,6 +111,9 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
         }
         Expr::Call { name, args } => {
             match name.as_str() {
+                "@APPLY" | "LAMBDA" | "REDUCE" | "PERCENTOF" | "ISOMITTED" | "MAP" | "SCAN"
+                | "MAKEARRAY" | "BYROW" | "BYCOL" | "GROUPBY" | "PIVOTBY" => return true,
+                _ if super::arrays::named_lambda(wb, at.0, name).is_some() => return true,
                 "SUMPRODUCT" => return args.iter().all(|arg| works_in_product(wb, at, arg, names)),
                 "LET" => return settle_let(wb, at, args.clone(), asked, names),
                 // It takes a list apart like `SUMPRODUCT`: `LOOKUP(2,1/(A1:A9<>""),B1:B9)`.

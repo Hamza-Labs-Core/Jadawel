@@ -146,6 +146,25 @@ How the result behaves:
 
 Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same way.
 
+## Write your own function
+
+Type `=LAMBDA(x,x*2)(4)` and press Enter. The result is 8. In Excel’s Name Manager, save `=LAMBDA(عدد,عدد*2)` as `ضعف`. When you open that workbook here, use `=ضعف(B2)`. A function can call itself. Give it a stopping condition. Deep or repeated calls can return `#NUM!`.
+
+Use brackets for an optional argument. In `=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5)`, leaving out y gives 5.
+
+Leave adjacent cells free for results that fill several cells.
+
+- `=MAP(B2:B6,LAMBDA(x,x*2))` doubles each number.
+- `=REDUCE(0,B2:B6,LAMBDA(a,x,a+x))` gives the final sum. Replace REDUCE with SCAN to see each running sum.
+- `=BYROW(B2:D6,SUM)` totals each row. `=BYCOL(B2:D6,AVERAGE)` averages each column.
+- `=MAKEARRAY(3,4,LAMBDA(i,j,i*j))` makes a multiplication table.
+
+## Summarize rows
+
+With cities in A, sales in B and months in C, enter `=GROUPBY(A2:A20,B2:B20,SUM,0,0)` for sales by city. The two zeros mean no headings in the data and no grand total. Use COUNT to count numbers or AVERAGE for the mean.
+
+Use `=PIVOTBY(A2:A20,C2:C20,B2:B20,SUM)` for one column per month. Format `=PERCENTOF(B2,B2:B20)` as a percentage to see the first sale’s share.
+
 ## Look values up
 
 - `=XLOOKUP("Fig",A2:A20,C2:C20)`: finds Fig in column A and gives the value beside it in column C. It works across a row too.

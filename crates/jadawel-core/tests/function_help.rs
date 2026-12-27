@@ -11,6 +11,17 @@ use cells::*;
 /// What the examples give, worked out without Jadawel.
 #[rustfmt::skip]
 const RESULTS: &[(&str, &str)] = &[
+    ("LAMBDA", "3"),
+    ("MAP", "4"),
+    ("REDUCE", "5"),
+    ("SCAN", "2"),
+    ("BYROW", "5"),
+    ("BYCOL", "5"),
+    ("MAKEARRAY", "1"),
+    ("ISOMITTED", "FALSE"),
+    ("GROUPBY", "1"),
+    ("PIVOTBY", "Name"),
+    ("PERCENTOF", "0.5"),
     ("ABS", "5"),
     ("ADDRESS", "$C$2"),
     ("AND", "FALSE"),

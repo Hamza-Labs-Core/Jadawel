@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Lexical parameters, callbacks and grouped arrays.
+use super::*;
+
+pub(super) fn plain(name: &str) -> &str {
+    name.strip_prefix("_xlpm.")
+        .or_else(|| name.strip_prefix("_xlop."))
+        .unwrap_or(name)
+}
+
+pub(in crate::formula::eval) fn named_lambda(
+    wb: &Workbook,
+    sheet: usize,
+    name: &str,
+) -> Option<(usize, Expr)> {
+    let name = name.strip_prefix("_XLUDF.").unwrap_or(name);
+    if wb.defined_names.is_empty() && wb.sheets.get(sheet)?.local_names.is_empty() {
+        return None;
+    }
+    let key = if wb.resolve_name(sheet, name).is_some() {
+        name
+    } else {
+        if crate::formula::functions::function(name).is_some() {
+            return None;
+        }
+        wb.sheets
+            .get(sheet)?
+            .local_names
+            .keys()
+            .chain(wb.defined_names.keys())
+            .find(|key| same_name(key, name))?
+    };
+    let (scope, def) = lines::definition(wb, sheet, key)?;
+    matches!(&def, Expr::Call { name, .. } if name == "LAMBDA").then_some((scope, def))
+}
+
+fn array(grid: Grid) -> Expr {
+    Expr::Array(Arc::new(grid))
+}
+
+impl EvalCtx<'_, '_> {
+    pub(super) fn lambda_call(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        args: &[Expr],
+    ) -> Option<Attempt<Grid>> {
+        Some(match (name, args) {
+            ("LAMBDA", _) => Err(CellError::Calc),
+            ("ISOMITTED", [arg]) => Ok(Grid::one(CellValue::Bool(*arg == Expr::Missing))),
+            ("@APPLY", [function, values @ ..]) => self.invoke(wb, at, function, values),
+            ("PERCENTOF", [part, whole]) => {
+                let mut sum =
+                    |arg: &Expr| self.call(wb, at, "SUM", std::slice::from_ref(arg)).first();
+                Ok(Grid::one(eval_binary(BinaryOp::Div, sum(part), sum(whole))))
+            }
+            ("GROUPBY" | "PIVOTBY", _) => self.summary(wb, at, name == "PIVOTBY", args),
+            ("MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY", _) => {
+                self.helper(wb, at, name, args)
+            }
+            ("PERCENTOF" | "ISOMITTED", _) => Err(CellError::Value),
+            _ => {
+                let (_, function) = named_lambda(wb, at.0, name)?;
+                self.invoke(wb, at, &function, args)
+            }
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        function: &Expr,
+        args: &[Expr],
+    ) -> Attempt<Grid> {
+        // Keep headroom for evaluating the terminating test and its arguments.
+        if self.lambda_depth >= 12
+            || self.depth >= self.limits.max_depth.min(40)
+            || self.lambda_calls >= 1024
+        {
+            tracing::debug!(depth = self.lambda_depth, "lambda evaluation limit reached");
+            return Err(CellError::Num);
+        }
+        self.lambda_calls += 1;
+        self.lambda_depth += 1;
+        let result = self.apply_lambda(wb, at, function, args);
+        self.lambda_depth -= 1;
+        if self.lambda_depth == 0 {
+            self.lambda_calls = 0;
+        }
+        result
+    }
+
+    fn apply_lambda(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        function: &Expr,
+        args: &[Expr],
+    ) -> Attempt<Grid> {
+        if let Expr::Name(name) = function {
+            let name = name.strip_prefix("_xleta.").unwrap_or(name);
+            if let Some((_, def)) = named_lambda(wb, at.0, name) {
+                return self.apply_lambda(wb, at, &def, args);
+            }
+            return Ok(self.call(wb, at, &name.to_ascii_uppercase(), args));
+        }
+        let Expr::Call {
+            name,
+            args: definition,
+        } = function
+        else {
+            return Err(CellError::Value);
+        };
+        let (body, params) = definition.split_last().ok_or(CellError::Value)?;
+        if name != "LAMBDA" || args.len() > params.len() || params.len() > 253 {
+            return Err(CellError::Value);
+        }
+        let mut body = body.clone();
+        let mut work = 0;
+        for (i, param) in params.iter().enumerate() {
+            let Expr::Name(n) = param else {
+                return Err(CellError::Value);
+            };
+            if params[..i]
+                .iter()
+                .any(|p| matches!(p,Expr::Name(other) if same_name(plain(n),plain(other))))
+            {
+                return Err(CellError::Value);
+            }
+            let value = match args.get(i) {
+                None if !n.starts_with("_xlop.") => return Err(CellError::Value),
+                None | Some(Expr::Missing) => Expr::Missing,
+                Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
+                Some(arg) => array(self.grid(wb, at, arg)),
+            };
+            substitute(&mut body, n, &value, &mut work);
+        }
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        Ok(self.grid(wb, at, &body))
+    }
+
+    fn callback(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        function: &Expr,
+        args: &[Expr],
+    ) -> CellValue {
+        match self.invoke(wb, at, function, args) {
+            Ok(grid) if grid.is_one() => grid.first(),
+            Ok(_) => CellValue::Error(CellError::Calc),
+            Err(e) => CellValue::Error(e),
+        }
+    }
+
+    fn helper(&mut self, wb: &Workbook, at: CellCoord, name: &str, args: &[Expr]) -> Attempt<Grid> {
+        let (function, inputs) = args.split_last().ok_or(CellError::Value)?;
+        match (name, inputs) {
+            ("MAP", [_, ..]) => {
+                let grids: Vec<_> = inputs.iter().map(|arg| self.grid(wb, at, arg)).collect();
+                if grids.iter().any(|g| g.size() != grids[0].size()) {
+                    return Err(CellError::Value);
+                }
+                Ok(self.each(&grids.iter().collect::<Vec<_>>(), |ctx, values| {
+                    let args: Vec<_> = values.iter().map(literal).collect();
+                    ctx.callback(wb, at, function, &args)
+                }))
+            }
+            ("MAKEARRAY", [_, _]) => {
+                let (rows, cols) = self.size(wb, at, inputs).map_err(|e| {
+                    if e == CellError::Calc {
+                        CellError::Value
+                    } else {
+                        e
+                    }
+                })?;
+                let mut cells = Vec::with_capacity(rows * cols);
+                for i in 1..=rows {
+                    for j in 1..=cols {
+                        if let Some(error) = self.tick() {
+                            return Err(error);
+                        }
+                        cells.push(self.callback(
+                            wb,
+                            at,
+                            function,
+                            &[Expr::Number(i as f64), Expr::Number(j as f64)],
+                        ));
+                    }
+                }
+                Ok(Grid::new(rows, cols, cells))
+            }
+            ("BYROW" | "BYCOL", [input]) => {
+                let mut grid = self.grid(wb, at, input);
+                if name == "BYCOL" {
+                    grid = grid.transposed();
+                }
+                let mut cells = Vec::with_capacity(grid.rows);
+                for row in 0..grid.rows {
+                    let row = grid.rows_at(&[row]);
+                    let arg = array(if name == "BYCOL" {
+                        row.transposed()
+                    } else {
+                        row
+                    });
+                    cells.push(self.callback(wb, at, function, &[arg]));
+                }
+                let result = Grid::new(grid.rows, 1, cells);
+                Ok(if name == "BYCOL" {
+                    result.transposed()
+                } else {
+                    result
+                })
+            }
+            ("REDUCE" | "SCAN", [initial, input]) => {
+                let grid = self.grid(wb, at, input);
+                let mut acc = self.grid(wb, at, initial).first();
+                let mut cells = Vec::new();
+                for (i, value) in grid.cells.iter().enumerate() {
+                    acc = if i == 0 && *initial == Expr::Missing {
+                        value.clone()
+                    } else {
+                        self.callback(wb, at, function, &[literal(&acc), literal(value)])
+                    };
+                    if name == "SCAN" {
+                        cells.push(acc.clone());
+                    }
+                }
+                Ok(if name == "SCAN" {
+                    Grid::new(grid.rows, grid.cols, cells)
+                } else {
+                    Grid::one(acc)
+                })
+            }
+            _ => Err(CellError::Value),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Groups {
+    ids: HashMap<String, usize>,
+    labels: Vec<Vec<CellValue>>,
+}
+
+impl Groups {
+    fn insert(&mut self, grid: &Grid, row: usize) -> usize {
+        let values = &grid.cells[row * grid.cols..(row + 1) * grid.cols];
+        *self.ids.entry(row_key(values)).or_insert_with(|| {
+            self.labels.push(values.to_vec());
+            self.labels.len() - 1
+        })
+    }
+
+    fn order(&self, sort: f64, total: f64) -> Attempt<Vec<usize>> {
+        if !matches!(total, -1.0 | 0.0 | 1.0) || sort.abs() != 1. {
+            return Err(CellError::Value);
+        }
+        let mut ids: Vec<_> = (0..self.labels.len()).collect();
+        ids.sort_by(|&a, &b| {
+            self.labels[a]
+                .iter()
+                .zip(&self.labels[b])
+                .map(|(x, y)| {
+                    SortKey::of(x).order(&SortKey::of(y), sort < 0., |a, b| {
+                        a.to_lowercase().cmp(&b.to_lowercase())
+                    })
+                })
+                .find(|order| !order.is_eq())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if total > 0. {
+            ids.push(TOTAL);
+        }
+        if total < 0. {
+            ids.insert(0, TOTAL);
+        }
+        Ok(ids)
+    }
+}
+const TOTAL: usize = usize::MAX;
+
+impl EvalCtx<'_, '_> {
+    fn summary(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        pivot: bool,
+        args: &[Expr],
+    ) -> Attempt<Grid> {
+        let f = 2 + usize::from(pivot);
+        let filter_index = if pivot { 9 } else { 6 };
+        if args.len() <= f || args.len() > filter_index + 1 {
+            return Err(CellError::Value);
+        }
+        let rows = self.grid(wb, at, &args[0]);
+        let cols = pivot.then(|| self.grid(wb, at, &args[1]));
+        let values = self.grid(wb, at, &args[f - 1]);
+        let function = &args[f];
+        let filter = args
+            .get(filter_index)
+            .filter(|a| **a != Expr::Missing)
+            .map(|arg| self.grid(wb, at, arg));
+        if rows.rows != values.rows
+            || cols
+                .as_ref()
+                .is_some_and(|g| g.rows != rows.rows || g.cols != 1)
+            || filter
+                .as_ref()
+                .is_some_and(|g| g.rows != rows.rows || g.cols != 1)
+        {
+            return Err(CellError::Value);
+        }
+        let auto = matches!(values.first(), CellValue::Text(_))
+            && values.rows > 1
+            && matches!(values.at(1, 0), CellValue::Number(_));
+        let headers = self.setting(wb, at, args, f + 1, if auto { 3. } else { 0. })?;
+        if !matches!(headers, 0.0 | 1.0 | 2.0 | 3.0) {
+            return Err(CellError::Value);
+        }
+        let start = usize::from(headers == 1. || headers == 3.);
+        let rt = self.setting(wb, at, args, f + 2, 1.)?;
+        let rs = self.setting(wb, at, args, f + 3, 1.)?;
+        let ct = if pivot {
+            self.setting(wb, at, args, 7, 1.)?
+        } else {
+            0.
+        };
+        let cs = if pivot {
+            self.setting(wb, at, args, 8, 1.)?
+        } else {
+            1.
+        };
+        let mut vertical = Groups::default();
+        let mut horizontal = Groups::default();
+        let percent = matches!(function, Expr::Name(n) if n.eq_ignore_ascii_case("PERCENTOF") || n.eq_ignore_ascii_case("_xleta.PERCENTOF"));
+        let mut buckets: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for i in start..rows.rows {
+            if let Some(e) = self.tick() {
+                return Err(e);
+            }
+            if let Some(mask) = &filter {
+                if !coerce_bool(mask.at(i, 0))? {
+                    continue;
+                }
+            }
+            let r = vertical.insert(&rows, i);
+            let c = cols.as_ref().map_or(0, |g| horizontal.insert(g, i));
+            buckets.entry((r, c)).or_default().push(i);
+            if rt != 0. {
+                buckets.entry((TOTAL, c)).or_default().push(i);
+            }
+            if ct != 0. {
+                buckets.entry((r, TOTAL)).or_default().push(i);
+            }
+            if (rt != 0. && ct != 0.) || percent {
+                buckets.entry((TOTAL, TOTAL)).or_default().push(i);
+            }
+        }
+        if vertical.labels.is_empty() {
+            return Err(CellError::Calc);
+        }
+        let row_ids = vertical.order(rs, rt)?;
+        let col_ids = if pivot {
+            horizontal.order(cs, ct)?
+        } else {
+            vec![0]
+        };
+        let heading = pivot || headers >= 2.;
+        let height = row_ids.len() + usize::from(heading);
+        let width = rows
+            .cols
+            .saturating_add(values.cols.saturating_mul(col_ids.len()));
+        if height.saturating_mul(width) > self.limits.max_range_elements
+            || width > MAX_EXCEL_COLS as usize
+        {
+            return Err(CellError::Num);
+        }
+        let mut cells = Vec::with_capacity(height * width);
+        let total = CellValue::Text("Total".into());
+        if heading {
+            for j in 0..rows.cols {
+                cells.push(if headers == 3. {
+                    rows.at(0, j).clone()
+                } else {
+                    CellValue::Text("".into())
+                });
+            }
+            for &c in &col_ids {
+                for j in 0..values.cols {
+                    cells.push(if c == TOTAL {
+                        total.clone()
+                    } else if pivot {
+                        horizontal.labels[c][0].clone()
+                    } else if headers == 3. {
+                        values.at(0, j).clone()
+                    } else {
+                        CellValue::Text(format!("Value {}", j + 1).into())
+                    });
+                }
+            }
+        }
+        // Share the denominator across groups instead of summing every input for each group.
+        let mut denominators = Vec::new();
+        if percent {
+            let all = &buckets[&(TOTAL, TOTAL)];
+            for j in 0..values.cols {
+                let column = array(Grid::new(
+                    all.len(),
+                    1,
+                    all.iter().map(|&i| values.at(i, j).clone()).collect(),
+                ));
+                denominators.push(literal(&self.call(wb, at, "SUM", &[column]).first()));
+            }
+        }
+        for r in row_ids {
+            if r == TOTAL {
+                cells.push(total.clone());
+                cells.extend(std::iter::repeat_n(
+                    CellValue::Text("".into()),
+                    rows.cols - 1,
+                ));
+            } else {
+                cells.extend_from_slice(&vertical.labels[r]);
+            }
+            for &c in &col_ids {
+                for j in 0..values.cols {
+                    let Some(indices) = buckets.get(&(r, c)) else {
+                        cells.push(CellValue::Text("".into()));
+                        continue;
+                    };
+                    let column = |ids: &[usize]| {
+                        array(Grid::new(
+                            ids.len(),
+                            1,
+                            ids.iter().map(|&i| values.at(i, j).clone()).collect(),
+                        ))
+                    };
+                    let mut params = vec![column(indices)];
+                    if let Some(total) = denominators.get(j) {
+                        params.push(total.clone());
+                    }
+                    cells.push(self.callback(wb, at, function, &params));
+                }
+            }
+        }
+        Ok(Grid::new(height, width, cells))
+    }
+}
