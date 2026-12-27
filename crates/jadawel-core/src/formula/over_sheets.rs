@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
-use super::ast::Expr;
+use super::ast::{CellCoord, Expr};
 use super::cells::{RangeKey, SHARED_FROM};
+use super::tables::MAX_NAMES;
 use super::EvalLimits;
 use crate::model::Workbook;
 
@@ -21,10 +22,8 @@ const FUNCTIONS: &[&str] = &[
 /// Those that read a range once for all formulas.
 const WITH_TOTALS: &[&str] = &["AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "SUM"];
 
-/// The parser depth for a name that stands for such a reference, and how many names may
-/// follow each other.
+/// The parser depth for a name that stands for such a reference.
 const NAME_DEPTH: usize = 64;
-const MAX_NAMES: usize = 8;
 
 /// How many arguments one formula may get.
 const MOST_IN_FORMULA: usize = 4_096;
@@ -157,7 +156,7 @@ impl Allowance {
     pub(super) fn has_room_for(
         &mut self,
         wb: &Workbook,
-        scope: usize,
+        at: CellCoord,
         name: &str,
         definition: &str,
     ) -> bool {
@@ -175,7 +174,7 @@ impl Allowance {
         if !has_names || self.names >= MAX_NAMES {
             return true;
         }
-        let key = (scope, name.to_owned());
+        let key = (at.0, name.to_owned());
         if work.plain.contains(&key) {
             return true;
         }
@@ -186,12 +185,13 @@ impl Allowance {
             self.was_refused = true;
             return false;
         }
-        let Ok(mut expr) = wb.parse_formula(definition, NAME_DEPTH) else {
+        let shifted = crate::edit::shift_defined_name(definition, at.1.into(), at.2.into());
+        let Ok(mut expr) = wb.parse_formula(&shifted, NAME_DEPTH) else {
             return true;
         };
         let was_refused = std::mem::take(&mut self.was_refused);
         self.names += 1;
-        super::tables::resolve_part(wb, (scope, u32::MAX, u32::MAX), &mut expr, self);
+        super::tables::resolve_part(wb, at, &mut expr, self);
         self.names -= 1;
         let has_room = !self.was_refused;
         self.was_refused |= was_refused;
@@ -312,19 +312,13 @@ fn may_span(definition: &str) -> bool {
         .is_some_and(|colon| definition[colon..].contains('!'))
 }
 
-/// Whether a name means other cells for each cell that uses it. A file has such cells as
-/// they are seen from A1.
-pub(super) fn is_relative(definition: &str) -> bool {
-    !crate::edit::shift_formula_relative(definition, 1, 1).eq_ignore_ascii_case(definition)
-}
-
 /// Put a reference for each sheet in the place of those to several sheets. One with an end
 /// that is not there stays, and so does one with a sheet whose cells could not be read, or
-/// with more cells than there may be. The result is not known then. `sheet` is where the
+/// with more cells than there may be. The result is not known then. `at` is where the
 /// names are looked up, and `is_own` tells those that the formula gives itself.
 pub(super) fn spread(
     wb: &Workbook,
-    sheet: usize,
+    at: CellCoord,
     function: &str,
     args: &mut Vec<Expr>,
     is_own: impl Fn(&str) -> bool,
@@ -333,8 +327,7 @@ pub(super) fn spread(
     let several = |arg: &Expr| match arg {
         Expr::Name(name) if is_own(name) => None,
         Expr::Name(name) => {
-            let (_, def) = wb.resolve_name(sheet, name)?;
-            let def = may_span(def).then(|| wb.parse_formula(def, NAME_DEPTH).ok())??;
+            let (_, def) = super::tables::parse_name(wb, at, name, NAME_DEPTH)?;
             Some((sheets_of(wb, &def)?, def))
         }
         arg => Some((sheets_of(wb, arg)?, arg.clone())),
@@ -506,25 +499,19 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_relative_if_one_part_of_it_is() {
-        for name in [
-            "Jan!$B$2",
-            "Jan:Mar!$B$2",
-            "'Q1 A1'!$B:$C",
-            "SUM($1:$2)*LOG10(Rate)",
-            "\"A1\"&15%",
-        ] {
-            assert!(!is_relative(name), "{name}");
-        }
-        for name in [
-            "Jan!B2",
-            "Jan:Mar!B2",
-            "$B2",
-            "'Q1'!B$2",
-            "SUM($A$1:A1)",
-            "B:B",
-        ] {
-            assert!(is_relative(name), "{name}");
-        }
+    fn only_relative_axes_of_references_move_and_wrap() {
+        use crate::edit::{shift_defined_name, shift_formula_relative};
+        let formula =
+            r#"SUM(Jan:Mar!XFD1048576,$A1,B$2,'Q1 A1'!$B:$C,$1:2,LOG10(Rate),"A1",Sales[B2])"#;
+        assert_eq!(
+            shift_defined_name(formula, 1, 1),
+            r#"SUM(Jan:Mar!A1,$A2,C$2,'Q1 A1'!$B:$C,$1:3,LOG10(Rate),"A1",Sales[B2])"#
+        );
+        assert_eq!(
+            shift_defined_name("'Q1 A1'!LocalValue+B2", 1, 1),
+            "'Q1 A1'!LocalValue+C3"
+        );
+        assert_eq!(shift_defined_name("A1:B2", -1, -1), "XFD1048576:A1");
+        assert_eq!(shift_formula_relative("A1:B2", -1, -1), "#REF!");
     }
 }

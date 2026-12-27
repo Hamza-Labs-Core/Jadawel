@@ -379,7 +379,7 @@ impl EvalCtx<'_, '_> {
         if let Expr::Error(error) = arg {
             return Err(*error);
         }
-        self.range_arg(wb, at.0, arg).ok_or(CellError::Value)
+        self.range_arg(wb, at, arg).ok_or(CellError::Value)
     }
 
     /// Ranges and what is asked of each. They all have to be as large as the first one.

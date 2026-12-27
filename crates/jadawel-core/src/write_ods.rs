@@ -36,6 +36,10 @@ fn escape(s: &str) -> String {
 }
 
 fn formula(text: &str) -> String {
+    expression(text, false)
+}
+
+fn expression(text: &str, in_name: bool) -> String {
     let input = format!("={text}");
     let mut out = String::from("of:=");
     let mut at = 1;
@@ -48,13 +52,29 @@ fn formula(text: &str) -> String {
             out.push(if c == ',' && !quoted { ';' } else { c });
         }
     };
-    for reference in crate::formula::references(&input) {
+    for reference in crate::formula::reference_spans(&input, true) {
         let range = reference.range;
         operators(&input[at..range.start], &mut out);
         at = range.end;
         let address = &input[range];
         out.push('[');
         let cells = if let Some((sheet, cells)) = address.rsplit_once('!') {
+            if let Some((start, end)) = reference.sheet.as_deref().and_then(|s| s.split_once(':')) {
+                let (first, last) = cells.split_once(':').unwrap_or((cells, cells));
+                write!(
+                    out,
+                    "${}.{}:${}.{}]",
+                    ods_sheet(start),
+                    first,
+                    ods_sheet(end),
+                    last
+                )
+                .unwrap();
+                continue;
+            }
+            if in_name {
+                out.push('$');
+            }
             out.push_str(sheet);
             cells
         } else {
@@ -66,6 +86,53 @@ fn formula(text: &str) -> String {
     }
     operators(&input[at..], &mut out);
     out
+}
+
+fn ods_sheet(sheet: &str) -> String {
+    format!("'{}'", sheet.replace('\'', "''"))
+}
+
+/// The model is normalized to A1. An explicit base keeps offsets and mixed
+/// references intact when another application opens the file.
+fn write_names<'a>(
+    out: &mut String,
+    sheet: &str,
+    names: impl Iterator<Item = (&'a String, &'a String)>,
+    limit: u64,
+) -> Result<()> {
+    let mut names: Vec<_> = names.collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort_unstable();
+    let base = escape(&format!("${}.$A$1", ods_sheet(sheet)));
+    out.push_str("<table:named-expressions>");
+    for (name, value) in names {
+        let formula = expression(value.trim().trim_start_matches('='), true);
+        // OpenFormula uses a dot for the inherited sheet on the second
+        // endpoint. A named range uses the unbracketed address syntax.
+        let address = formula
+            .strip_prefix("of:=[")
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|s| s.starts_with('$') && !s.contains(['[', ']']))
+            .map(|s| s.replace(":.", ":"));
+        let (tag, attr, text) = match address.as_deref() {
+            Some(address) => ("named-range", "cell-range-address", address),
+            None => ("named-expression", "expression", formula.as_str()),
+        };
+        write!(
+            out,
+            r#"<table:{tag} table:name="{}" table:base-cell-address="{base}" table:{attr}="{}"/>"#,
+            escape(name),
+            escape(text)
+        )
+        .unwrap();
+        if out.len() as u64 > limit {
+            return Err(JadawelError::SecurityLimit("ODS content too large".into()));
+        }
+    }
+    out.push_str("</table:named-expressions>");
+    Ok(())
 }
 
 fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
@@ -419,7 +486,12 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         if next_row == 0 {
             out.push_str("<table:table-row><table:table-cell/>");
         }
-        out.push_str("</table:table-row></table:table>");
+        out.push_str("</table:table-row>");
+        write_names(&mut out, &sheet.name, sheet.local_names.iter(), limit)?;
+        out.push_str("</table:table>");
+    }
+    if let Some(sheet) = wb.sheets.first() {
+        write_names(&mut out, &sheet.name, wb.defined_names.iter(), limit)?;
     }
     out.push_str("</office:spreadsheet></office:body></office:document-content>");
     Ok(out)

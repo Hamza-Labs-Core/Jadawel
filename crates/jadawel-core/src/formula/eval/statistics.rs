@@ -346,7 +346,7 @@ impl EvalCtx<'_, '_> {
                 if let Expr::Error(error) = list {
                     return Err(*error);
                 }
-                self.range_arg(wb, at.0, list).ok_or(CellError::Value)?;
+                self.range_arg(wb, at, list).ok_or(CellError::Value)?;
                 let list = self.ranked_numbers(wb, at, list)?;
                 let (from, to) = self.place_in(&list, number);
                 if from == to {
@@ -457,7 +457,7 @@ impl EvalCtx<'_, '_> {
     ) -> Option<Vec<RangeKey>> {
         self.totals.as_ref()?;
         let range = |arg: &Expr| match arg {
-            Expr::RangeRef { .. } | Expr::Name(_) => self.resolve_range_bounds(wb, at.0, arg),
+            Expr::RangeRef { .. } | Expr::Name(_) => self.resolve_range_bounds(wb, at, arg),
             _ => None,
         };
         args.into_iter().map(range).collect()
@@ -553,7 +553,7 @@ impl EvalCtx<'_, '_> {
         // Without totals the cells may have other values by now.
         let key = match arg {
             Expr::RangeRef { .. } | Expr::Name(_) if self.totals.is_some() => {
-                self.resolve_range_bounds(wb, at.0, arg)
+                self.resolve_range_bounds(wb, at, arg)
             }
             _ => None,
         };
