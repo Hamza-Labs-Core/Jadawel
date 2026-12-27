@@ -2293,7 +2293,7 @@ fn toolbar_preserves_quick_commands() {
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
-        (155, "Cell styles and workbook themes"),
+        (157, "Cell styles and workbook themes"),
         (4, "Bold"),
         (5, "Italic"),
         (6, "Align left"),
@@ -2398,6 +2398,19 @@ fn toolbar_preserves_quick_commands() {
         (152, "Go to special: conditional formats"),
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
+        (130, "Next shape"),
+        (131, "Insert rectangle"),
+        (132, "Insert ellipse"),
+        (133, "Insert arrow"),
+        (134, "Insert line"),
+        (135, "Insert text box"),
+        (136, "Move shape to active cell"),
+        (137, "Resize shape"),
+        (138, "Edit shape text"),
+        (139, "Shape fill"),
+        (140, "Shape outline"),
+        (141, "Shape text color"),
+        (142, "Delete shape"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2888,7 +2901,7 @@ fn style_dialog_works_in_both_directions() {
     let format = w.global::<jadawel_slint::CellFormat>();
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
-        w.invoke_run_command(155);
+        w.invoke_run_command(157);
         assert_eq!(w.get_dialog(), "styles");
         assert_eq!(format.get_gallery().row_data(4).unwrap(), "Input");
         assert_eq!(format.get_gallery_ar().row_data(4).unwrap(), "إدخال");

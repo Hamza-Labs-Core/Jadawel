@@ -289,6 +289,10 @@ impl Renderer {
                         mask,
                     );
                 }
+                DisplayCommand::DrawShape { .. } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    Target::Pixels(&mut pixmap, mask).shape(cmd, scale);
+                }
                 DisplayCommand::SparkSegment {
                     from,
                     to,

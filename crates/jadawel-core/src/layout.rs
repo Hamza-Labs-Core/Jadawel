@@ -248,6 +248,15 @@ pub enum DisplayCommand {
         rect: Rect,
         color: Color,
     },
+    DrawShape {
+        rect: Rect,
+        kind: crate::shapes::Kind,
+        fill: Option<Color>,
+        stroke: Option<Color>,
+        width: f32,
+        flip: (bool, bool),
+        ends: (bool, bool),
+    },
     SparkSegment {
         from: (f32, f32),
         to: (f32, f32),
@@ -1350,7 +1359,7 @@ impl GridLayout {
         }
 
         // 5. Floating drawings (charts & images), clipped to full grid area below headers.
-        if !sheet.images.is_empty() || !sheet.charts.is_empty() {
+        if !sheet.images.is_empty() || !sheet.charts.is_empty() || !sheet.shapes().is_empty() {
             let full_grid_clip = Rect::new(
                 if self.right_to_left { 0.0 } else { hdr_w },
                 hdr_h,
@@ -2496,6 +2505,14 @@ impl GridLayout {
                     rtl: sheet.right_to_left,
                 });
             }
+        }
+        for shape in sheet.shapes() {
+            shape.draw(
+                anchor_to_rect(&shape.anchor),
+                clip,
+                vp.zoom.clamp(0.25, 4.),
+                cmds,
+            );
         }
     }
 }

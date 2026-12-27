@@ -1093,6 +1093,10 @@ export component JadawelEditor inherits Window {
         root.focus-work(online);
     }
     public function confirm() {
+        if root.dialog == "shape" {
+            if (Places.shape(root.shape-command,root.parameter)) { root.dismiss(); }
+            return;
+        }
         if root.dialog == "protect" && !root.update-installing {
             if secret.text == "" { secret.focus(); return; }
             root.protect(secret.text);
@@ -1189,7 +1193,7 @@ export component JadawelEditor inherits Window {
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
-        { id: 155, ar: "أنماط الخلايا ونُسق المصنف", en: "Cell styles and workbook themes", keys: "" },
+        { id: 157, ar: "أنماط الخلايا ونُسق المصنف", en: "Cell styles and workbook themes", keys: "" },
         { id: 4, ar: "غامق", en: "Bold", keys: "Ctrl+B" },
         { id: 5, ar: "مائل", en: "Italic", keys: "Ctrl+I" },
         { id: 6, ar: "محاذاة إلى اليسار", en: "Align left", keys: "" },
@@ -1303,6 +1307,19 @@ export component JadawelEditor inherits Window {
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
         { id: 95, ar: "جمع تلقائي", en: "AutoSum", keys: "Alt+=" },
         { id: 96, ar: "إدراج دالة", en: "Insert function", keys: "Shift+F3" },
+        { id: 130, ar: "الشكل التالي", en: "Next shape", keys: "" },
+        { id: 131, ar: "إدراج مستطيل", en: "Insert rectangle", keys: "" },
+        { id: 132, ar: "إدراج شكل بيضاوي", en: "Insert ellipse", keys: "" },
+        { id: 133, ar: "إدراج سهم", en: "Insert arrow", keys: "" },
+        { id: 134, ar: "إدراج خط", en: "Insert line", keys: "" },
+        { id: 135, ar: "إدراج مربع نص", en: "Insert text box", keys: "" },
+        { id: 136, ar: "نقل الشكل إلى الخلية النشطة", en: "Move shape to active cell", keys: "" },
+        { id: 137, ar: "تغيير حجم الشكل", en: "Resize shape", keys: "" },
+        { id: 138, ar: "تعديل نص الشكل", en: "Edit shape text", keys: "" },
+        { id: 139, ar: "تعبئة الشكل", en: "Shape fill", keys: "" },
+        { id: 140, ar: "حدود الشكل", en: "Shape outline", keys: "" },
+        { id: 141, ar: "لون نص الشكل", en: "Shape text color", keys: "" },
+        { id: 142, ar: "حذف الشكل", en: "Delete shape", keys: "" },
     ];
     /// Where the caret is in the formula that is typed. -1 if none is, and -2 if a part of it
     /// is selected.
@@ -1379,11 +1396,30 @@ export component JadawelEditor inherits Window {
         root.use-brush("");
         root.focus-work(false);
     }
+    private property <int> shape-command;
+    private property <string> shape-title: root.shape-command == 137
+        ? (root.ui-rtl ? "العرض والارتفاع بالبكسل (مثلاً 160 80)" : "Width and height in pixels (e.g. 160 80)")
+        : root.shape-command == 135 || root.shape-command == 138
+        ? (root.ui-rtl ? "نص الشكل" : "Shape text")
+        : root.shape-command == 139 ? (root.ui-rtl ? "التعبئة (#RRGGBB أو -)" : "Fill (#RRGGBB or -)")
+        : root.shape-command == 140 ? (root.ui-rtl ? "الحدود (#RRGGBB أو -)" : "Outline (#RRGGBB or -)")
+        : (root.ui-rtl ? "لون النص (#RRGGBB)" : "Text color (#RRGGBB)");
     public function run-command(id: int) {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
-        if id == 155 {
+        if (id >= 130 && id <= 142) {
+            if (root.update-installing || (id != 130 && root.read-only) || !root.action(EditAction.commit,0)) { return; }
+            if (id == 135 || (id >= 137 && id <= 141)) {
+                root.shape-command = id;
+                root.open-dialog("shape",Places.shape-value(id));
+            } else {
+                Places.shape(id,"");
+                root.focus-work(false);
+            }
+            return;
+        }
+        if id == 157 {
             if (!root.read-only && root.dialog == "" && root.action(EditAction.commit,0)) {
                 root.dialog = "styles";
                 styles.enter();
@@ -2894,7 +2930,7 @@ export component JadawelEditor inherits Window {
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
+                    text: root.dialog == "shape" ? root.shape-title : root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
@@ -2916,7 +2952,9 @@ export component JadawelEditor inherits Window {
                     }
                     parameter-field := Field {
                         visible: root.dialog != "protect";
-                        accessible-label: root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
+                        horizontal-alignment: root.dialog == "shape" && root.ui-rtl ? right : left;
+                        accessible-label: root.dialog == "shape" ? root.shape-title
+                            : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
                             : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
                         accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
