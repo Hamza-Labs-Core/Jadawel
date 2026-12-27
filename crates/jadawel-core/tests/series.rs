@@ -144,3 +144,20 @@ fn regression_uses_every_seed_and_rejects_invalid_logs_atomically() {
         .is_err());
     assert_eq!(s.revision(), rev);
 }
+
+#[test]
+fn validation_trial_restores_series_cells_and_history() {
+    let mut s = sheet(&["January"]);
+    let area = MergedRange::clamped(0, 0, 11, 0);
+    let before = s.revision();
+    s.try_entries(0, |trial| {
+        trial.fill_series(0, area, &spec(Mode::Auto))?;
+        Ok(vec![area])
+    })
+    .unwrap();
+    assert_eq!(s.revision(), before);
+    assert_eq!(shown(&s, 0), "January");
+    assert!(s.workbook().sheets[0].get_cell(11, 0).is_none());
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].get_cell(0, 0).is_none());
+}

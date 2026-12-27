@@ -121,12 +121,13 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let previous = e.viewport.selection;
         e.viewport.selection = Some(SelectionRange::single(r, c));
         e.select(y, x, true);
+        w.set_moving_cut(false);
         let result = e.execute(&w, Action::FillSeries, arg);
         if result.is_err() {
             e.viewport.selection = previous;
             e.reveal();
         }
-        e.finish(&w, result)
+        e.finish_range_action(&w, result)
     });
 }
 
