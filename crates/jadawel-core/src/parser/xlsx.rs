@@ -156,8 +156,21 @@ pub fn parse_xlsx_from_zip(
 
     // 3. Styles (`xl/styles.xml`).
     if let Some(styles_xml) = zip.read_utf8("xl/styles.xml")? {
+        let mut boxes = std::collections::HashSet::new();
+        if let Some(path) = wb_rels
+            .values()
+            .find(|rel| !rel.external && rel.rel_type == crate::controls::REL)
+            .and_then(|rel| resolve_ooxml_target("xl", &rel.target).ok())
+        {
+            if let Ok(Some(xml)) = zip.read_utf8(&path) {
+                if let Ok(doc) = parse_xml_safe(&path, &xml, limits) {
+                    boxes = crate::controls::checkbox_indices(doc.root_element());
+                }
+            }
+        }
         parse_styles(
             &styles_xml,
+            &boxes,
             &mut wb,
             &mut lost_content,
             &mut total_bytes,
@@ -560,6 +573,7 @@ fn note_unkept_parts(
         "xl/workbook.xml",
         "xl/styles.xml",
         "xl/sharedstrings.xml",
+        "xl/featurepropertybag/featurepropertybag.xml",
         "docprops/core.xml",
         "docprops/app.xml",
         "docprops/custom.xml",
@@ -893,6 +907,7 @@ fn phonetic_text(node: Node<'_, '_>, base: &str) -> Option<String> {
 
 fn parse_styles(
     xml: &str,
+    boxes: &std::collections::HashSet<usize>,
     wb: &mut Workbook,
     lost_content: &mut CellContent,
     total_bytes: &mut usize,
@@ -1172,6 +1187,12 @@ fn parse_styles(
                 alignment,
                 num_fmt_id,
                 num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
+                checkbox: xf.descendants().any(|n| {
+                    n.has_tag_name((crate::controls::NS, "xfComplement"))
+                        && n.attribute("i")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .is_some_and(|i| boxes.contains(&i))
+                }),
                 quote_prefix,
                 unlocked,
                 hidden_formula,

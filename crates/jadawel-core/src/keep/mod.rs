@@ -138,10 +138,21 @@ impl Origin {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Body {
+    pub at: (u32, u32),
+    pub range: std::ops::Range<usize>,
+    pub id: String,
+    pub number: usize,
+    pub changed: bool,
+    pub ends: Vec<usize>,
+}
+
 /// Display text indexed by original cell. Never log the contents.
 #[derive(Default, Clone)]
 pub(crate) struct Comments {
     pub text: BTreeMap<(u32, u32), String>,
+    pub bodies: Vec<Body>,
     positions: Arc<std::sync::Mutex<CommentPositions>>,
 }
 
@@ -152,6 +163,66 @@ pub(crate) struct Comments {
 struct CommentPositions {
     steps: Vec<std::sync::Weak<Step>>,
     originals: BTreeMap<(u32, u32), (u32, u32)>,
+}
+
+impl Comments {
+    pub(crate) fn current(wb: &Workbook, sheet: &Sheet, at: (u32, u32)) -> Option<(u32, u32)> {
+        if !sheet.moved {
+            return Some(at);
+        }
+        match steps::track_of(wb, sheet)?.cell(at.0, at.1) {
+            steps::Fate::Stays(place) => Some(place),
+            _ => None,
+        }
+    }
+
+    fn corrected(&self, id: &str, xml: String) -> Option<String> {
+        let changes: BTreeMap<_, _> = self
+            .bodies
+            .iter()
+            .filter(|b| b.changed && b.id == id)
+            .map(|b| (b.number, (b, &self.text[&b.at][b.range.clone()])))
+            .collect();
+        if changes.is_empty() {
+            return Some(xml);
+        }
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let mut edits = Vec::new();
+        for (number, node) in doc
+            .descendants()
+            .filter(|n| matches!(n.tag_name().name(), "comment" | "threadedComment"))
+            .enumerate()
+        {
+            let Some((b, body)) = changes.get(&number) else {
+                continue;
+            };
+            let text = node.children().find(|n| n.has_tag_name("text"))?;
+            let mut start = 0;
+            let mut ends = b.ends.iter();
+            for run in text.descendants().filter(|n| {
+                n.is_text()
+                    && n.parent().is_some_and(|p| {
+                        p == text && node.has_tag_name("threadedComment")
+                            || p.has_tag_name("t") && !p.ancestors().any(|a| a.has_tag_name("rPh"))
+                    })
+            }) {
+                let end = *ends.next()?;
+                edits.push((
+                    run.range(),
+                    crate::chart_parts::escape(body.get(start..end)?),
+                ));
+                start = end;
+            }
+            if start != body.len() {
+                return None;
+            }
+        }
+        let mut xml = xml;
+        for (range, value) in edits.into_iter().rev() {
+            xml.replace_range(range, &value)
+        }
+        Some(xml)
+    }
 }
 
 impl std::fmt::Debug for Comments {

@@ -80,6 +80,7 @@ fn refresh(st: &mut CellStyle, colors: &[Color], pair: usize) {
 }
 pub(crate) fn apply(st: &mut CellStyle, template: &CellStyle) {
     *st = CellStyle {
+        checkbox: st.checkbox,
         quote_prefix: st.quote_prefix,
         unlocked: st.unlocked,
         hidden_formula: st.hidden_formula,

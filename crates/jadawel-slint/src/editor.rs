@@ -1,5 +1,6 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod accessibility;
 mod areas;
 mod auto_sum;
 mod brush;
@@ -22,6 +23,7 @@ mod shapes;
 mod sheets;
 mod size;
 mod sparklines;
+mod spelling;
 mod table;
 mod unsaved_copy;
 
@@ -495,11 +497,13 @@ pub(crate) fn bind_editor_inner(
     });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
+    spelling::bind(win, &editor);
     table::bind(win, &editor);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
+    accessibility::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
     formula_help::bind(win, &editor);
@@ -696,9 +700,24 @@ pub(crate) fn bind_editor_inner(
         } else {
             Go::Click
         };
-        let result = e
-            .commit_here(&w)
-            .map(|()| e.choose(extend, how, |e| e.select(row, col, extend)));
+        let result = e.commit_here(&w).and_then(|()| {
+            e.choose(extend, how, |e| e.select(row, col, extend));
+            if !extend && !w.get_adds_area() && !w.get_read_only() {
+                if let Some(control) = e.current().control(e.session.workbook(), row, col, false) {
+                    if control.is_list() {
+                        return Ok(());
+                    }
+                    let below = e.layout.hit_test(
+                        x,
+                        y - e.current().row_height_px(row) * e.viewport.zoom / 2.,
+                        &e.viewport,
+                    ) == Some((row, col));
+                    let reverse = control.spin && below;
+                    e.execute(&w, Action::ActivateControl, if reverse { -1 } else { 1 })?;
+                }
+            }
+            Ok(())
+        });
         let done = e.finish(&w, result);
         e.after_entry(&w, entry_rules::After::Cell(row, col));
         done
@@ -2209,6 +2228,18 @@ impl Editor {
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            Checkboxes => {
+                self.one_area()?;
+                self.session.set_checkboxes(
+                    sheet,
+                    jadawel_core::model::MergedRange::clamped(r, c, r2, c2),
+                    arg != 0,
+                )?;
+            }
+            ActivateControl => {
+                let (row, col) = self.active();
+                self.session.activate_control(sheet, row, col, arg < 0)?;
+            }
             Sparkline => self.apply_sparkline(w, arg)?,
             InsertChart => {
                 use jadawel_core::model::{ChartKind, MergedRange};
@@ -2470,6 +2501,8 @@ impl Editor {
                 | FontFamily
                 | Format
                 | Sparkline
+                | Checkboxes
+                | ActivateControl
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -3429,6 +3462,25 @@ impl Editor {
             ))));
         }
         let (r, c) = self.active();
+        let control = self
+            .viewport
+            .selection
+            .and_then(|_| sheet.control(book, r, c, false));
+        w.set_control_list(control.as_ref().is_some_and(|s| s.is_list()));
+        w.set_control_en(
+            control
+                .as_ref()
+                .map(|s| s.announcement(false))
+                .unwrap_or_default()
+                .into(),
+        );
+        w.set_control_ar(
+            control
+                .as_ref()
+                .map(|s| s.announcement(true))
+                .unwrap_or_default()
+                .into(),
+        );
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
         let look = self.viewport.selection.and(self.layout.look(book, r, c));
         let icon = look.as_ref().and_then(|look| look.icon);

@@ -210,6 +210,16 @@ A condition can be:
 
 All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
 
+## Filter records with database functions
+
+Put **City** and **Amount** in A1 and B1 and five records below. Copy the headings to D1 and E1. Type `Riyadh` in D2 and `>=100` in E2. Type `=DSUM(A1:B6,"Amount",D1:E2)` in a free cell and press <kbd>Enter</kbd>. This adds amounts of at least 100 for Riyadh. You can use `2` instead of `"Amount"` for the second column.
+
+- Conditions on one row must all hold. To include Cairo at any amount, put `Cairo` in D3, leave E3 empty and use `D1:E3`. A blank criteria row includes all records.
+- Repeat a heading for two limits. Use `>`, `>=`, `<`, `<=`, `<>` or `=`. Text matches the start of a value. Type `="=Riyadh"` for an exact match. Use `?` for one character, `*` for any number and `~` to escape a wildcard.
+- For a formula, leave G1 blank, enter `=B2>$H$1` in G2 and use `G1:G2` as criteria. B2 advances with each record and H1 stays fixed.
+
+`DCOUNT` counts numbers and `DCOUNTA` counts nonempty values. Omit the middle argument to count records. `DGET` returns one value, `#VALUE!` for no match or `#NUM!` for several. Use `DAVERAGE`, `DMIN`, `DMAX` and `DPRODUCT` for average, minimum, maximum and product. For standard deviation and variance use `DSTDEV` and `DVAR` for a sample or `DSTDEVP` and `DVARP` for a population. Too few numbers for these statistics or the average give `#DIV/0!`.
+
 ## Ranks, averages and trends
 
 - `=LARGE(B2:B20,3)`: the third largest number. `=SMALL(B2:B20,3)` gives the third smallest.
@@ -404,6 +414,14 @@ A new rule does not change the values that are there already. Choose **Circle th
 - A cell can hold up to 32,767 characters.
 - You cannot change one cell of an array formula. Select the whole array.
 - When a change cannot be made, Jadawel shows a line at the bottom of the grid and changes nothing.
+
+## Checkboxes and linked controls
+
+Select blank cells or cells containing TRUE or FALSE. In the command field choose **Insert checkboxes**. Blank cells start unchecked. Click a box or move to it with the arrow keys and press <kbd>Space</kbd>. Formulas can use the resulting TRUE or FALSE directly. Choose **Remove checkboxes** to keep the values. Undo and redo work for both commands.
+
+On a sheet from Excel, move to the cell where a linked control begins. The screen reader announces its type and state. Click a drop-down or press <kbd>Alt+Down</kbd> to open its searchable list. Choose with the arrow keys and press <kbd>Enter</kbd>. Press <kbd>Space</kbd> to cycle through a drop-down list, select an option, toggle a box or increase a spin button. Use <kbd>Shift+Space</kbd> to go back or decrease the number. The linked cell receives the item number (starting at 1), a number or a Boolean value. Dependent formulas recalculate.
+
+Save as .xlsx or keep .xlsm if the file contains macros. Jadawel never runs scripts or assigned macros. Controls need direct links inside the workbook. Moving cells can cause Excel drawing controls to be omitted on save. Check the save warning.
 
 ## Engineering functions
 

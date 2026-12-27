@@ -451,6 +451,20 @@ impl Editor {
             return false;
         }
         let (row, col) = self.active();
+        let wb = self.session.workbook();
+        if let Some(control) = self.current().control(wb, row, col, false) {
+            if let Some(list) = control.items(wb) {
+                self.entries.list = list;
+                self.search_list(w, typed);
+                if let Some(at) = control
+                    .selected
+                    .filter(|at| typed.is_empty() && *at < self.entries.shown.len())
+                {
+                    w.global::<EntryPick>().set_chosen(at as i32);
+                }
+                return true;
+            }
+        }
         let Some(list) = self.session.entry_list(self.sheet, row, col) else {
             return false;
         };
@@ -531,7 +545,12 @@ impl Editor {
         let item = item.ok_or_else(|| invalid(NO_LIST_ITEM_MESSAGE))?;
         let before = self.place();
         let (row, col) = self.active();
-        self.session.pick_entry(self.sheet, row, col, &item)?;
+        if w.get_control_list() {
+            self.session
+                .pick_control(self.sheet, row, col, self.entries.shown[index])?;
+        } else {
+            self.session.pick_entry(self.sheet, row, col, &item)?;
+        }
         tracing::debug!("picked data validation item");
         self.remember_place(before);
         self.lay_out();

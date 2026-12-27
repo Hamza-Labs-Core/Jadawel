@@ -43,6 +43,44 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn click_checkbox_changes_its_boolean() {
+    let mut s = EditSession::new_blank(false);
+    s.set_checkboxes(0, MergedRange::clamped(0, 0, 0, 0), true)
+        .unwrap();
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let w = editor(s);
+    assert!(w.invoke_pick(
+        layout.header_col_width() + 10.,
+        layout.header_row_height() + 10.,
+        false
+    ));
+    assert!(w.get_control_en().starts_with("Checked"));
+}
+
+#[test]
+fn checkbox_keyboard_and_bilingual_labels() {
+    let w = editor(EditSession::new_blank(true));
+    w.set_ui_rtl(false);
+    act(&w, A::Checkboxes, 1);
+    assert!(w.get_control_en().starts_with("Unchecked"));
+    press(&w, " ");
+    assert!(w.get_control_en().starts_with("Checked"));
+    w.set_ui_rtl(true);
+    let label = format!("A1 {} ", w.get_control_ar());
+    assert!(label.contains("مربع اختيار محدد"));
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, &label)
+            .next()
+            .is_some()
+    );
+    act(&w, A::Undo, 0);
+    assert!(w.get_control_en().starts_with("Unchecked"));
+    act(&w, A::Redo, 0);
+    act(&w, A::Checkboxes, 0);
+    assert!(w.get_control_ar().is_empty());
+}
+
+#[test]
 fn keyboard_focus_announces_the_read_only_pivot_range_in_both_languages() {
     let file = package::Package::new()
         .part("xl/pivotTables/pivotTable1.xml", "pivotTable", format!(
@@ -2385,6 +2423,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
+        (158, "Check accessibility"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2398,6 +2437,9 @@ fn toolbar_preserves_quick_commands() {
         (152, "Go to special: conditional formats"),
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
+        (161, "Check spelling"),
+        (159, "Insert checkboxes"),
+        (160, "Remove checkboxes"),
         (130, "Next shape"),
         (131, "Insert rectangle"),
         (132, "Insert ellipse"),
@@ -2935,4 +2977,98 @@ fn protected_save_as_and_overwrite_keep_the_password() {
     w.set_parameter(folder.path().join("salary.csv").to_str().unwrap().into());
     assert!(!w.invoke_action(A::Export, 0));
     assert!(!folder.path().join("salary.csv").exists());
+}
+
+#[test]
+fn ignoring_one_word_or_all_lasts_only_for_this_review() {
+    let mut session = EditSession::new_blank(false);
+    session
+        .set_cell_input(0, 0, 0, "recieve recieve recieve المدرصة")
+        .unwrap();
+    let w = editor(session);
+    press(&w, Key::F7);
+    let first = w.get_spell_prompt();
+    for _ in 0..3 {
+        press(&w, Key::Tab);
+    }
+    press(&w, Key::Return);
+    assert_ne!(first, w.get_spell_prompt());
+    assert!(w.get_spell_prompt().contains("recieve"));
+    for _ in 0..4 {
+        press(&w, Key::Tab);
+    }
+    press(&w, Key::Return);
+    assert!(w.get_spell_prompt().contains("المدرصة"));
+    press(&w, Key::Escape);
+    press(&w, Key::F7);
+    assert_eq!(first, w.get_spell_prompt());
+}
+
+#[test]
+fn spelling_by_keyboard_announces_mixed_text_and_changes_all_in_one_step() {
+    use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+    let mut s = EditSession::new_blank(true);
+    let original = "recieve الكتاب المدرصة recieve";
+    s.set_cell_input(0, 0, 0, original).unwrap();
+    let w = editor(s);
+    w.set_ui_rtl(false);
+    press(&w, Key::F7);
+    assert_eq!(w.get_dialog(), "spelling");
+    assert!(w.get_spell_prompt().contains("recieve"));
+    let label = format!("Replace with · {}", w.get_spell_prompt());
+    assert!(ElementHandle::find_by_accessible_label(&w, &label)
+        .next()
+        .is_some());
+    w.set_spell_replacement("receive".into());
+    press(&w, Key::Tab);
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    assert!(w.get_spell_prompt().contains("المدرصة"));
+    press(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_draft(), "receive الكتاب المدرصة receive");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_draft(), original);
+    act(&w, A::Redo, 0);
+    w.set_ui_rtl(true);
+    w.invoke_run_command(161);
+    assert!(ElementHandle::find_by_accessible_label(&w, "تجاهل الكل")
+        .next()
+        .is_some());
+    w.set_spell_replacement("المدرسة".into());
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_draft(), "receive الكتاب المدرسة receive");
+    assert_eq!(w.get_notice(), "اكتمل التدقيق الإملائي.");
+    if jadawel_slint::ui_has_debug_info() {
+        let notice = w.get_notice();
+        let announcements = ElementHandle::find_by_accessible_label(&w, notice.as_str())
+            .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+            .count();
+        assert_eq!(announcements, 1);
+    }
+}
+
+#[test]
+fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
+    use jadawel_slint::Accessibility;
+    let mut session = EditSession::new_blank(false);
+    session.add_sheet("المبيعات", false).unwrap();
+    let w = editor(session);
+    w.set_ui_rtl(false);
+    w.invoke_run_command(158);
+    let pane = w.global::<Accessibility>();
+    assert!(pane.get_open());
+    assert_eq!(pane.get_count(), 2);
+    assert!(pane.get_summary().contains("Sheet1"));
+    press(&w, Key::DownArrow);
+    assert!(pane.get_summary().contains("المبيعات"));
+    assert_eq!(w.get_sheet_name(), "المبيعات");
+    w.set_ui_rtl(true);
+    w.invoke_run_command(158);
+    assert!(pane.get_summary().contains("اسم الورقة"));
+    assert!(pane.invoke_visit(1, false, "".into()));
+    assert!(pane.invoke_visit(0, true, "".into()));
+    assert_eq!(pane.get_count(), 1);
+    assert!(w.get_can_undo());
 }
