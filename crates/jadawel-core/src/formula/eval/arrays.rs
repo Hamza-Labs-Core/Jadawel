@@ -13,6 +13,7 @@ pub(super) use lambda::named_lambda;
 /// here, but is saved so that Excel spills it.
 const SPILLING: &[&str] = &[
     "FILTER",
+    "FILTERXML",
     "RANDARRAY",
     "REGEXEXTRACT",
     "SEQUENCE",
@@ -67,6 +68,7 @@ const OLDER: &[&str] = &[
 /// Functions that take one value and are called for each one of a block. Those with ranges
 /// among their other arguments are in here too.
 const EACH: &[&str] = &[
+    "ENCODEURL",
     "ABS",
     "ADDRESS",
     "ASC",
@@ -880,6 +882,7 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
             "SORTBY" => self.sort_by(wb, at, args),

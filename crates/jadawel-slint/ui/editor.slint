@@ -1027,6 +1027,15 @@ export component JadawelEditor inherits Window {
     in-out property <string> online-address;
     /// The user agreed to open this address in the browser.
     callback open-online(string);
+    in property <string> picture-address;
+    callback open-picture(string);
+    private property <bool> reviewing-picture;
+    function review-picture() {
+        if root.no-question && root.picture-address != "" {
+            root.ask-online(root.picture-address);
+            root.reviewing-picture = true;
+        }
+    }
     /// The page to ask about once the question that is open now is answered.
     private property <string> online-later;
     /// The system's window asks for a file, or where to save.
@@ -1045,6 +1054,7 @@ export component JadawelEditor inherits Window {
         root.online-later = "";
         root.formats-open = false;
         root.message = "";
+        root.reviewing-picture = false;
         root.online-address = address;
         root.dialog = "online";
         cancel-button.focus();
@@ -1117,7 +1127,12 @@ export component JadawelEditor inherits Window {
             root.message = "";
             cancel-button.focus();
         }
-        else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
+        else if (root.dialog == "online") {
+            let address = root.online-address;
+            let picture = root.reviewing-picture;
+            root.dismiss();
+            if picture { root.open-picture(address); } else { root.open-online(address); }
+        }
         else if (root.dialog == "pivot") {
             if (root.pivot(root.parameter)) { root.dismiss(); }
         }
@@ -2380,6 +2395,10 @@ export component JadawelEditor inherits Window {
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
                         if (ev.text == Key.F8 && ev.modifiers.shift) { root.add-areas(true); return accept; }
+                        if (ev.text == Key.F7 && root.picture-address != "") {
+                            if !ev.repeat { root.review-picture(); }
+                            return accept;
+                        }
                         if (ev.text == Key.F2) { root.start-inline(root.draft,false); return accept; }
                         if (root.printable(ev.text)) { root.start-inline(ev.text,true); return accept; }
                         reject
@@ -2642,9 +2661,10 @@ export component JadawelEditor inherits Window {
             // Under the grid and not on it, so that it hides no cells.
             warning-bar := Rectangle {
                 /// The list has more to say about this.
-                property <bool> has-list: OldResults.count > 0 && !OldResults.open && !root.shows-info
+                property <bool> has-picture: root.picture-address != "" && root.warning == root.old-note;
+                property <bool> has-list: !self.has-picture && OldResults.count > 0 && !OldResults.open && !root.shows-info
                     && (root.warning == root.recalc-warning || root.warning == root.old-note);
-                property <length> end: root.message != "" || root.shows-info ? 32px : self.has-list ? 104px : 0px;
+                property <length> end: root.message != "" || root.shows-info ? 32px : (self.has-list || self.has-picture) ? 104px : 0px;
                 x: stage.x; y: parent.height - 32px - self.height; width: stage.width;
                 height: root.warning == "" ? 0px : max(36px, warning-text.preferred-height + 16px);
                 // A lower grid can show all of its cells. Then this would come and go, so it is
@@ -2665,6 +2685,12 @@ export component JadawelEditor inherits Window {
                 }
                 if root.message != "" || root.shows-info: IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
                     text: root.ui-rtl ? "إغلاق الرسالة" : "Dismiss"; clicked => { root.message = ""; root.info = ""; } }
+                if warning-bar.has-picture: Tool {
+                    x: root.ui-rtl ? 8px : parent.width - 104px; y: 4px; width: 96px; height: 28px; ghost: true;
+                    label: root.ui-rtl ? "عرض الرابط" : "View link";
+                    description: root.old-note;
+                    clicked => { root.review-picture(); }
+                }
                 if root.message == "" && warning-bar.has-list: Tool {
                     x: root.ui-rtl ? 8px : parent.width - 104px; y: 4px; width: 96px; height: 28px; ghost: true;
                     label: root.warning == root.old-note ? (root.ui-rtl ? "اعرضها كلها" : "Show all") : (root.ui-rtl ? "اعرضها" : "Show them");
@@ -2975,6 +3001,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : root.dialog == "online" && root.reviewing-picture ? (root.ui-rtl ? "هل تريد فتح رابط الصورة في المتصفح؟" : "Open this picture link in your browser?")
                         : (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?"); }
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
@@ -2998,7 +3025,11 @@ export component JadawelEditor inherits Window {
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
-                if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
+                if root.dialog == "online": Label {
+                    accessible-role: text; accessible-label: self.text; accessible-live-region: AccessibleLiveness.polite;
+                    x: 20px; y: 50px; width: 440px; height: 30px;
+                    text: "\u{2066}" + root.online-address + "\u{2069}";
+                }
                 if root.dialog == "save": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","ods"]: Tool {

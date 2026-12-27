@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Every function that is offered while typing is really worked out.
+//! Check the example of every function, including offline calls with no saved value.
 use jadawel_core::formula::functions::{functions, EXAMPLE_SHEET};
 use jadawel_core::model::{CellError, CellValue};
 use jadawel_core::typing::Region;
@@ -11,6 +11,8 @@ use cells::*;
 /// What the examples give, worked out without Jadawel.
 #[rustfmt::skip]
 const RESULTS: &[(&str, &str)] = &[
+    ("ENCODEURL", "a%20b"),
+    ("FILTERXML", "Mona"),
     ("LAMBDA", "3"),
     ("MAP", "4"),
     ("REDUCE", "5"),
@@ -272,6 +274,7 @@ fn every_example_has_its_result() {
         put(&mut s, "H1", &format!("={}", function.example));
         let value = value(&s, "H1");
         let is_wanted = match &value {
+            CellValue::Error(CellError::Name) => function.requires_external_source(),
             CellValue::Error(error) => *error == CellError::Na && function.name == "NA",
             // They change every day.
             CellValue::Number(day) if ["HIJRI.TODAY", "NOW", "TODAY"].contains(&function.name) => {

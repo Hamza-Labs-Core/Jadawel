@@ -72,6 +72,12 @@ pub fn install(win: &JadawelEditor) {
         },
     }
     win.on_open_online(|address| browse(&address));
+    win.on_open_picture(|address| {
+        if picture_address(&address) {
+            tracing::debug!("opening confirmed IMAGE link in browser");
+            launch_browser(&address);
+        }
+    });
     let weak = win.as_weak();
     maktab_kit::install_help! {
         ui: *win, app: APP, types: crate, guide: &GUIDE, site: SITE,
@@ -89,6 +95,34 @@ fn browse(address: &str) {
     if !address.starts_with(SITE) {
         return;
     }
+    launch_browser(address);
+}
+
+/// An unambiguous HTTPS origin, no credentials, shell switches, control
+/// characters or direction overrides. Pass one argument, never a shell command.
+pub(crate) fn picture_address(address: &str) -> bool {
+    let Some(rest) = address.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    address.len() <= 2048
+        && host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'<' | b'>'))
+}
+
+fn launch_browser(address: &str) {
     let mut command = if cfg!(windows) {
         std::process::Command::new("explorer")
     } else if cfg!(target_os = "macos") {
@@ -98,5 +132,24 @@ fn browse(address: &str) {
     };
     if let Err(error) = command.arg(address).spawn() {
         tracing::warn!(kind = ?error.kind(), "could not open the browser");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn picture_links_have_a_visible_https_host() {
+        assert!(super::picture_address("https://example.org/a%20b.png?q=1"));
+        for url in [
+            "file:///a",
+            "http://example.org",
+            "https://",
+            "https://a.example@other.example",
+            "https://a.example\\b",
+            "https://a.example/\u{202e}a",
+            "https://a.example/\n",
+        ] {
+            assert!(!super::picture_address(url));
+        }
     }
 }

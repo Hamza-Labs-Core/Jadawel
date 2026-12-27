@@ -355,6 +355,10 @@ impl Editor {
         global.set_about_note(one.note(arabic).into());
         let example = self.session.workbook().typed_formula(one.example);
         global.set_about_example(format!("={example}").into());
+        if one.requires_external_source() {
+            global.set_about_result(Default::default());
+            return;
+        }
         let result = self.help.sample.as_mut();
         let result = result.and_then(|session| result_of(session, one.example).ok());
         global.set_about_result(result.unwrap_or_default().into());

@@ -21,6 +21,7 @@ const ANY: &[&str] = &[
     "MAKEARRAY",
     "MUNIT",
     "OFFSET",
+    "FILTERXML",
     "TEXTSPLIT",
     "WRAPCOLS",
     "WRAPROWS",

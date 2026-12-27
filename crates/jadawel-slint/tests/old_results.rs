@@ -115,6 +115,7 @@ fn old_results_are_marked_explained_and_listed() {
     )))
     .unwrap();
     for rtl in [false, true] {
+        check_online_consent(rtl);
         let w = window(book(rtl), rtl);
         let list = w.global::<OldResults>();
         assert_eq!(list.get_count(), 0);
@@ -231,4 +232,58 @@ fn old_results_are_marked_explained_and_listed() {
     assert_eq!(list.get_place(), "401–453 of 453");
     press(&w, Key::Return);
     assert_eq!((w.get_active_sheet(), w.get_address().as_str()), (1, "C7"));
+}
+
+/// The test handler records consent without opening a browser.
+fn check_online_consent(rtl: bool) {
+    let mut wb = Workbook::new("Online", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Online");
+    sheet.right_to_left = rtl;
+    let address = "https://example.org/photo.png";
+    sheet.set_cell(0, 0, cell(CellValue::text(address), None));
+    sheet.set_cell(
+        1,
+        0,
+        cell(CellValue::text("Photo"), Some("_xlfn.IMAGE(A1)")),
+    );
+    sheet.set_cell(
+        2,
+        0,
+        cell(CellValue::Number(42.), Some("_xlfn.WEBSERVICE(A1)")),
+    );
+    sheet.set_cell(
+        3,
+        0,
+        cell(
+            CellValue::text("Local"),
+            Some(r#"IMAGE("file:///photo.png")"#),
+        ),
+    );
+    wb.sheets.push(sheet);
+    let w = window(EditSession::from_workbook(wb), rtl);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = opened.clone();
+    w.on_open_picture(move |url| record.borrow_mut().push(url.to_string()));
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_picture_address(), address);
+    assert!(w.get_old_note().contains("F7"));
+    press(&w, Key::F7);
+    assert_eq!(w.get_dialog(), "online");
+    assert_eq!(w.get_online_address(), address);
+    press(&w, Key::Escape);
+    assert!(opened.borrow().is_empty());
+    w.invoke_focus_grid();
+    press(&w, Key::F7);
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    assert_eq!(opened.borrow().as_slice(), [address]);
+    assert!(w.invoke_navigate(2, 0, false));
+    let note = plain(w.get_old_note());
+    assert!(note.contains("WEBSERVICE") && note.contains(if rtl { "إكسل" } else { "Excel" }));
+    assert!(w.invoke_navigate(3, 0, false));
+    assert!(w.get_picture_address().is_empty());
+    press(&w, Key::F7);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(opened.borrow().len(), 1);
+    w.hide().unwrap();
 }

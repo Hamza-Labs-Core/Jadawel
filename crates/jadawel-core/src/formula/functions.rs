@@ -71,6 +71,15 @@ pub struct Argument {
 }
 
 impl Function {
+    /// These calls are documented, but recalculation must leave their caches intact.
+    pub fn requires_external_source(&self) -> bool {
+        self.name.starts_with("CUBE")
+            || matches!(
+                self.name,
+                "CALL" | "IMAGE" | "RTD" | "STOCKHISTORY" | "TRANSLATE" | "WEBSERVICE"
+            )
+    }
+
     pub fn note(&self, arabic: bool) -> &'static str {
         if arabic {
             self.ar
@@ -429,6 +438,30 @@ const LINES: &[Choice] = &[
 /// The name of an argument in Arabic.
 fn in_arabic(word: &str) -> &str {
     match word {
+        "connection" => "الاتصال",
+        "member" => "العضو",
+        "caption" => "التسمية",
+        "property" => "الخاصية",
+        "rank" => "الرتبة",
+        "set" => "المجموعة",
+        "url" => "الرابط",
+        "xml" => "نص_إكس_إم_إل",
+        "xpath" => "المسار",
+        "alt_text" => "النص_البديل",
+        "sizing" => "التحجيم",
+        "stock" => "السهم",
+        "interval" => "الفترة",
+        "program" => "البرنامج",
+        "server" => "الخادم",
+        "topic" => "الموضوع",
+        "module" => "الوحدة",
+        "procedure" => "الإجراء",
+        "type_text" => "نص_النوع",
+        "source_language" => "لغة_المصدر",
+        "target_language" => "لغة_الهدف",
+        "kpi" => "مؤشر_الأداء",
+        "sort_by" => "الترتيب_حسب",
+
         "whole" => "الكل",
         "filter" => "التصفية",
         "total" => "الإجمالي",
@@ -570,6 +603,10 @@ const fn f(
 
 use Kind::{About, Date, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
 
+const SAVED_EN: &str =
+    "Keeps the saved result. Refreshing it requires Excel or an internet connection.";
+const SAVED_AR: &str = "يحتفظ بالنتيجة المحفوظة. يتطلب تحديثها إكسل أو اتصالًا بالإنترنت.";
+
 #[rustfmt::skip]
 const FUNCTIONS: &[Function] = &[
     f("ABS", Math, "number", "ABS(-5)", "The number without its sign.", "الرقم دون إشارته."),
@@ -586,6 +623,7 @@ const FUNCTIONS: &[Function] = &[
     f("BAHTTEXT", Text, "number", "BAHTTEXT(42)", "Writes a number in Thai baht and satang.", "يكتب المبلغ بالكلمات التايلاندية بالبات والساتانغ."),
     f("BYCOL", Lists, "array,function", "BYCOL({2;3},SUM)", "Calculates one result per column.", "تحسب نتيجة لكل عمود."),
     f("BYROW", Lists, "array,function", "BYROW({2,3},SUM)", "Calculates one result per row.", "تحسب نتيجة لكل صف."),
+    f("CALL", About, "module,procedure,type_text,[value1],...", "CALL(\"Library\",\"Example\",\"J\")", SAVED_EN, SAVED_AR),
     f("CEILING", Math, "number,multiple", "CEILING(7,5)", "Rounds up to a multiple.", "يقرّب إلى أعلى حتى مضاعف."),
     f("CELL", About, "info_type,ref", "CELL(\"address\",B2)", "Something about a cell, such as its address.", "معلومة عن خلية، مثل عنوانها."),
     f("CHAR", Text, "number", "CHAR(65)", "The character with this number.", "الحرف الذي له هذا الرقم."),
@@ -605,6 +643,13 @@ const FUNCTIONS: &[Function] = &[
     f("COVAR", Statistics, "ys,xs", "COVAR(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
     f("COVARIANCE.P", Statistics, "ys,xs", "COVARIANCE.P(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
     f("COVARIANCE.S", Statistics, "ys,xs", "COVARIANCE.S(B2:B6,D2:D6)", "The covariance of two samples.", "التغاير بين عينتين."),
+    f("CUBEKPIMEMBER", About, "connection,kpi,property,[caption]", "CUBEKPIMEMBER(\"Sales\",\"Profit\",1)", SAVED_EN, SAVED_AR),
+    f("CUBEMEMBER", About, "connection,member,[caption]", "CUBEMEMBER(\"Sales\",\"[Year].[2026]\")", SAVED_EN, SAVED_AR),
+    f("CUBEMEMBERPROPERTY", About, "connection,member,property", "CUBEMEMBERPROPERTY(\"Sales\",\"[Year].[2026]\",\"Name\")", SAVED_EN, SAVED_AR),
+    f("CUBERANKEDMEMBER", About, "connection,set,rank,[caption]", "CUBERANKEDMEMBER(\"Sales\",\"[Year].Members\",1)", SAVED_EN, SAVED_AR),
+    f("CUBESET", About, "connection,set,[caption],[order],[sort_by]", "CUBESET(\"Sales\",\"[Year].Members\")", SAVED_EN, SAVED_AR),
+    f("CUBESETCOUNT", About, "set", "CUBESETCOUNT(\"Years\")", SAVED_EN, SAVED_AR),
+    f("CUBEVALUE", About, "connection,[member1],...", "CUBEVALUE(\"Sales\",\"[Year].[2026]\")", SAVED_EN, SAVED_AR),
     f("DATE", Date, "year,month,day", "DATE(2026,3,1)", "A date from its year, month and day.", "تاريخ من السنة والشهر واليوم."),
     f("DATEDIF", Date, "start_date,end_date,unit", "DATEDIF(D2,D6,\"M\")", "The years, months or days between two dates.", "السنوات أو الأشهر أو الأيام بين تاريخين."),
     f("DATEVALUE", Date, "date_text", "DATEVALUE(\"2026-03-01\")", "Makes a date of a text.", "يحول نصًا إلى تاريخ."),
@@ -615,12 +660,14 @@ const FUNCTIONS: &[Function] = &[
     f("DEVSQ", Statistics, "number1,[number2],...", "DEVSQ(B2:B6)", "The sum of the squared distances from the average.", "مجموع مربعات الفروق عن المتوسط."),
     f("DOLLAR", Text, "number,[decimals]", "DOLLAR(1234.567,1)", "Rounds a number and writes it as a dollar amount.", "يقرّب الرقم ويكتبه كمبلغ بالدولار."),
     f("EDATE", Date, "start_date,months", "EDATE(D2,3)", "The same day some months later or earlier.", "اليوم نفسه بعد عدد من الأشهر أو قبله."),
+    f("ENCODEURL", Text, "text", "ENCODEURL(\"a b\")", "Encodes text for a URL using UTF-8.", "يرمّز النص لاستخدامه في رابط."),
     f("EOMONTH", Date, "start_date,months", "EOMONTH(D2,0)", "The last day of a month.", "آخر يوم في الشهر."),
     f("ERROR.TYPE", About, "error", "ERROR.TYPE(NA())", "The number of an error.", "رقم نوع الخطأ."),
     f("EXACT", Text, "text1,text2", "EXACT(\"Cairo\",C3)", "TRUE if two texts are the same, with upper and lower case.", "‏TRUE إذا تطابق نصان، مع مراعاة حالة الأحرف."),
     f("EXP", Math, "number", "EXP(1)", "The number e raised to a power.", "العدد e مرفوعًا إلى أس."),
     f("FALSE", Logic, "", "FALSE()", "The value FALSE.", "القيمة FALSE."),
     f("FILTER", Lists, "array,include,[if_empty]", "FILTER(A2:B6,B2:B6>100)", "The rows that meet a condition.", "الصفوف التي تحقق شرطًا."),
+    f("FILTERXML", Text, "xml,xpath", "FILTERXML(\"<r><a>Mona</a></r>\",\"//a\")", "Returns matching XML values in a column.", "يعرض قيم العناصر المطابقة للمسار في عمود."),
     f("FIND", Text, "find_text,text,[start]", "FIND(\"a\",A2)", "Where a text stands in another one, with upper and lower case.", "موضع نص داخل نص آخر، مع مراعاة حالة الأحرف."),
     f("FINDB", Text, "find_text,text,[start]", "FINDB(\"a\",A2)", "Like FIND, counted in bytes.", "مثل FIND، والعد بالبايت."),
     f("FIXED", Text, "number,[decimals],[no_commas]", "FIXED(1234.567,1)", "A number as a text with a fixed number of decimals and the signs of this computer's region.", "رقم على شكل نص بعدد ثابت من المنازل العشرية وبعلامات منطقة هذا الحاسوب."),
@@ -647,6 +694,7 @@ const FUNCTIONS: &[Function] = &[
     f("IFERROR", Logic, "value,value_if_error", "IFERROR(1/0,0)", "Another value in place of an error.", "قيمة أخرى بدل الخطأ."),
     f("IFNA", Logic, "value,value_if_na", "IFNA(NA(),\"None\")", "Another value in place of #N/A.", "قيمة أخرى بدل ‎#N/A."),
     f("IFS", Logic, "test1,value_if_true1,[test2],[value_if_true2],...2", "IFS(B2>150,\"High\",B2>100,\"Medium\")", "The value of the first condition that is true.", "قيمة أول شرط يتحقق."),
+    f("IMAGE", About, "url,[alt_text],[sizing],[height],[width]", "IMAGE(\"https://example.org/photo.png\",\"Photo\")", "Press F7 on the cell to review the HTTPS link before opening the picture in your browser.", "اضغط ⁦F7⁩ على الخلية لمراجعة الرابط قبل فتح الصورة في المتصفح."),
     f("INDEX", Lookup, "array,row,[col]", "INDEX(A2:C6,2,3)", "The cell in this row and column of a range.", "الخلية في هذا الصف والعمود من النطاق."),
     f("INDIRECT", Lookup, "ref_text,[a1_style]", "INDIRECT(\"B2\")", "The cell whose address is written in a text.", "الخلية التي عنوانها مكتوب في نص."),
     f("INT", Math, "number", "INT(7.8)", "Rounds down to a whole number.", "يقرّب إلى أسفل حتى عدد صحيح."),
@@ -739,6 +787,7 @@ const FUNCTIONS: &[Function] = &[
     f("ROW", Lookup, "[ref]", "ROW(B5)", "The number of the row.", "رقم الصف."),
     f("ROWS", Lookup, "array", "ROWS(A2:A6)", "How many rows a range has.", "عدد صفوف النطاق."),
     f("RSQ", Statistics, "known_ys,known_xs", "RSQ(B2:B6,D2:D6)", "How well a straight line fits, from 0 to 1.", "مدى ملاءمة الخط المستقيم، من 0 إلى 1."),
+    f("RTD", About, "program,server,topic1,[topic2],...", "RTD(\"Example\",\"\",\"Sales\")", SAVED_EN, SAVED_AR),
     f("SCAN", Lists, "[initial],array,function", "SCAN(0,{2,3},LAMBDA(a,x,a+x))", "Shows each running result.", "تعرض كل نتيجة تراكمية."),
     f("SEARCH", Text, "find_text,text,[start]", "SEARCH(\"A\",A2)", "Where a text stands in another one. Upper and lower case are the same.", "موضع نص داخل نص آخر، دون مراعاة حالة الأحرف."),
     f("SEARCHB", Text, "find_text,text,[start]", "SEARCHB(\"A\",A2)", "Like SEARCH, counted in bytes.", "مثل SEARCH، والعد بالبايت."),
@@ -758,6 +807,7 @@ const FUNCTIONS: &[Function] = &[
     f("STDEVA", Statistics, "value1,[value2],...", "STDEVA(B2:B6)", "Like STDEV.S, where a text counts as 0 and TRUE as 1.", "مثل STDEV.S، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
     f("STDEVP", Statistics, "number1,[number2],...", "STDEVP(B2:B6)", "The standard deviation of all values.", "الانحراف المعياري لكل القيم."),
     f("STDEVPA", Statistics, "value1,[value2],...", "STDEVPA(B2:B6)", "Like STDEV.P, where a text counts as 0 and TRUE as 1.", "مثل STDEV.P، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("STOCKHISTORY", About, "stock,start_date,[end_date],[interval],[headers],[property1],...", "STOCKHISTORY(\"MSFT\",46023)", SAVED_EN, SAVED_AR),
     f("SUBSTITUTE", Text, "text,old_text,new_text,[instance]", "SUBSTITUTE(C2,\"Ri\",\"RI\")", "Replaces one text with another.", "يستبدل نصًا بنص آخر."),
     f("SUBTOTAL", Math, "function_num,ref1,[ref2],...", "SUBTOTAL(9,B2:B6)", "A total of the rows that a filter shows.", "إجمالي الصفوف التي تظهر بعد التصفية."),
     f("SUM", Math, "number1,[number2],...", "SUM(B2:B6)", "Adds the numbers.", "يجمع الأرقام."),
@@ -774,6 +824,7 @@ const FUNCTIONS: &[Function] = &[
     f("TIME", Date, "hour,minute,second", "TIME(14,30,0)", "A time from its hour, minute and second.", "وقت من الساعة والدقيقة والثانية."),
     f("TIMEVALUE", Date, "time_text", "TIMEVALUE(\"14:30\")", "Makes a time of a text.", "يحول نصًا إلى وقت."),
     f("TODAY", Date, "", "TODAY()", "The date of today.", "تاريخ اليوم."),
+    f("TRANSLATE", About, "text,[source_language],[target_language]", "TRANSLATE(\"Hello\",\"en\",\"ar\")", SAVED_EN, SAVED_AR),
     f("TRANSPOSE", Lists, "array", "TRANSPOSE(A2:B6)", "Turns rows into columns.", "يحول الصفوف إلى أعمدة."),
     f("TREND", Statistics, "known_ys,[known_xs],[new_xs],[const]", "TREND({3;5;7},{1;2;3},{4;5})", "Several values on a straight line through the known ones.", "عدة قيم على خط مستقيم عبر القيم المعروفة."),
     f("TRIM", Text, "text", "TRIM(\"  Mona   Ali \")", "Removes spaces that are not needed.", "يحذف المسافات الزائدة."),
@@ -794,6 +845,7 @@ const FUNCTIONS: &[Function] = &[
     f("VARP", Statistics, "number1,[number2],...", "VARP(B2:B6)", "The variance of all values.", "التباين لكل القيم."),
     f("VARPA", Statistics, "value1,[value2],...", "VARPA(B2:B6)", "Like VAR.P, where a text counts as 0 and TRUE as 1.", "مثل VAR.P، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
     f("VLOOKUP", Lookup, "lookup_value,table,col,[match_mode]", "VLOOKUP(\"Sara\",A2:C6,3,FALSE)", "Finds a value in the first column, and gives another cell of its row.", "يبحث عن قيمة في العمود الأول، ويعطي خلية أخرى من صفها."),
+    f("WEBSERVICE", About, "url", "WEBSERVICE(\"https://example.org/\")", SAVED_EN, SAVED_AR),
     f("WEEKDAY", Date, "date,[return_type]", "WEEKDAY(D2)", "The day of the week as a number.", "يوم الأسبوع على شكل رقم."),
     f("WEEKNUM", Date, "date,[return_type]", "WEEKNUM(D2)", "The week of the year.", "رقم الأسبوع من السنة."),
     f("WORKDAY", Date, "start_date,days,[holidays]", "WORKDAY(D2,10)", "The date after some working days, with Saturday and Sunday off.", "التاريخ بعد عدد من أيام العمل، والعطلة السبت والأحد."),
