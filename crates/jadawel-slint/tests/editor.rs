@@ -2421,6 +2421,7 @@ fn toolbar_preserves_quick_commands() {
         (43, "Paste"),
         (44, "Paste values only"),
         (45, "Fill down"),
+        (216, "Fill Series"),
         (46, "Fill left"),
         (42, "About Jadawel"),
         (50, "Underline"),
@@ -3216,4 +3217,38 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
             .dispatch_event(WindowEvent::KeyReleased { text: shift });
         assert!(w.get_calculation_note().is_empty());
     }
+}
+
+#[test]
+fn fill_series_dialog_and_drag_use_the_same_undoable_action() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "2");
+    assert!(w.invoke_navigate(3, 0, true));
+    w.invoke_run_command(216);
+    assert_eq!(w.get_dialog(), "series");
+    w.set_series_kind(1);
+    w.set_series_step("٣".into());
+    w.set_series_limit("١١".into());
+    w.invoke_apply_series();
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_display_value(), "11");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_display_value(), "");
+    act(&w, A::Redo, 0);
+    assert_eq!(w.get_display_value(), "11");
+    w.set_ui_rtl(true);
+    w.invoke_open_series();
+    press(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
+}
+
+#[test]
+fn drag_fill_months_from_a_single_seed() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "يناير");
+    assert!(w.invoke_drag_series(
+        w.get_series_x() - 8.,
+        w.get_series_y() + (w.get_series_y() - w.get_cell_y()) * 1.5
+    ));
+    assert_eq!(w.get_display_value(), "مارس");
 }

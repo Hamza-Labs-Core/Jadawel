@@ -21,6 +21,7 @@ mod point_sheets;
 mod queries;
 mod replace;
 mod rules;
+mod series;
 mod shapes;
 mod sheets;
 mod size;
@@ -777,6 +778,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let model = editor.clone();
+    series::bind(win, &editor);
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
             return false;
@@ -1292,6 +1294,14 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid series or seed values" => {
+                return if arabic {
+                    "تحقق من القيم الأولى والخطوة والحد ونطاق التعبئة."
+                } else {
+                    "Check the seed values, step, limit and fill range."
+                }
+                .into()
+            }
             "protected ODS" => {
                 return if arabic {
                     "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من ODS."
@@ -2355,6 +2365,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | InsertRow
                 | DeleteRow
                 | InsertCol
@@ -2456,6 +2467,11 @@ impl Editor {
                 self.notice = self.copy(w.get_ui_rtl(), true);
             }
             Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            FillSeries => self.series(
+                w,
+                jadawel_core::model::MergedRange::clamped(r, c, r2, c2),
+                arg,
+            )?,
             FillDown | FillRight => {
                 let direction = if action == FillDown {
                     FillDirection::Down
@@ -2666,6 +2682,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | Merge
                 | Unmerge
                 | Freeze
@@ -3913,6 +3930,13 @@ impl Editor {
                 }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
+        let edge = x + raw_w * v.zoom;
+        w.set_series_x(if sheet.right_to_left {
+            v.width - edge
+        } else {
+            edge
+        });
+        w.set_series_y(y + raw_h * v.zoom);
         w.set_cell_width(cell_width);
         w.set_cell_height((raw_h * v.zoom).max(24.));
         w.set_cell_x(if sheet.right_to_left {
