@@ -2337,6 +2337,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
+        (139, "Check accessibility"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
