@@ -275,38 +275,42 @@ export component NumberFormatDialog inherits Rectangle {
             label: Tokens.rtl ? "تنسيق الأرقام" : "Number format"; active: root.section == 0;
             clicked => { root.section = 0; code.start(); }
         }
-        DialogButton {
+        if root.visible: DialogButton {
             x: Tokens.rtl ? 228px : 166px; y: 42px; width: 146px; ghost: true;
             label: Tokens.rtl ? "المحاذاة والدمج" : "Alignment & merge"; active: root.section == 1;
             clicked => { root.section = 1; }
         }
-        DialogButton {
+        if root.visible: DialogButton {
             x: Tokens.rtl ? 18px : 314px; y: 42px; width: 208px; ghost: true;
             label: Tokens.rtl ? "الخط والحدود والتعبئة" : "Font, borders & fill"; active: root.section == 2;
             clicked => { root.section = 2; }
         }
         Rectangle {
             visible: root.section == 0; x: 30px; y: 36px; width: 480px; height: 350px;
-            Label { x: 18px; y: 44px; width: 444px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "رمز التنسيق" : "Format code"; }
+            // Keep the initial focus target available synchronously for Ctrl+1.
             code := Entry { x: 18px; y: 66px; width: 444px; name: Tokens.rtl ? "رمز التنسيق" : "Format code"; accepted => { root.confirm(); } }
-            Rectangle {
-                x: 18px; y: 104px; width: 444px; height: 44px; border-radius: 6px; background: Tokens.surface; clip: true;
-                Label {
-                    x: 12px; width: parent.width - 24px; height: 100%; font-size: root.sample.valid ? 16px : 12.5px;
-                    horizontal-alignment: center; color: root.sample.valid ? Tokens.ink : Tokens.err-ink;
-                    text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "لا يمكن استخدام هذا الرمز." : "This code cannot be used.");
-                    accessible-live-region: polite;
+            if root.visible && root.section == 0: Rectangle {
+                width: 100%; height: 100%;
+                Label { x: 18px; y: 44px; width: 444px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "رمز التنسيق" : "Format code"; }
+                Rectangle {
+                    x: 18px; y: 104px; width: 444px; height: 44px; border-radius: 6px; background: Tokens.surface; clip: true;
+                    Label {
+                        x: 12px; width: parent.width - 24px; height: 100%; font-size: root.sample.valid ? 16px : 12.5px;
+                        horizontal-alignment: center; color: root.sample.valid ? Tokens.ink : Tokens.err-ink;
+                        text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "لا يمكن استخدام هذا الرمز." : "This code cannot be used.");
+                        accessible-live-region: polite;
+                    }
+                }
+                for preset[i] in CellFormat.codes: DialogButton {
+                    private property <int> column: mod(i, 2);
+                    x: 18px + (Tokens.rtl ? 1 - self.column : self.column) * 224px; y: 160px + floor(i / 2) * 32px; width: 220px; ghost: true;
+                    active: code.text == preset;
+                    label: CellFormat.sample(preset, CellFormat.revision).text; description: self.label + " · " + preset; tip: preset;
+                    clicked => { code.text = preset; }
                 }
             }
-            for preset[i] in CellFormat.codes: DialogButton {
-                private property <int> column: mod(i, 2);
-                x: 18px + (Tokens.rtl ? 1 - self.column : self.column) * 224px; y: 160px + floor(i / 2) * 32px; width: 220px; ghost: true;
-                active: code.text == preset;
-                label: CellFormat.sample(preset, CellFormat.revision).text; description: self.label + " · " + preset; tip: preset;
-                clicked => { code.text = preset; }
-            }
         }
-        if root.section == 1: Rectangle {
+        if root.visible && root.section == 1: Rectangle {
             x: 18px; y: 80px; width: 504px; height: 310px;
             Choices {
                 width: 100%; items: Tokens.rtl ? ["تلقائي","يسار","وسط","يمين","عبر التحديد"] : ["General","Left","Center","Right","Across"];
@@ -362,7 +366,7 @@ export component NumberFormatDialog inherits Rectangle {
             }
             Label { y: 286px; width: 100%; height: 20px; text: Tokens.rtl ? "الدمج عبر الصفوف يدمج خلايا كل صف على حدة." : "Merge across makes a separate merge in each row."; }
         }
-        if root.section == 2: Rectangle {
+        if root.visible && root.section == 2: Rectangle {
             x: 18px; y: 84px; width: 504px; height: 300px;
             Label { width: 100%; height: 24px; text: Tokens.rtl ? "الخط والحجم" : "Font and size"; }
             Entry { y: 28px; width: 340px; name: Tokens.rtl ? "الخط" : "Font"; words: true;

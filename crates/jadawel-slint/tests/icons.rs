@@ -67,8 +67,15 @@ where
     state.get_visible().then(|| state.get_text().to_string())
 }
 
+fn init_platform() {
+    thread_local! {
+        static READY: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
+    }
+    READY.with(|ready| *ready.get_or_init(i_slint_backend_testing::init_no_event_loop));
+}
+
 fn editor() -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     maktab_kit::settings::start_in(None, Default::default());
@@ -139,6 +146,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "محاذاة تلقائية",
                 "ورقة من اليسار إلى اليمين",
                 "ورقة من اليمين إلى اليسار",
+                "تنسيق الخلايا…",
                 "تجميد الأجزاء",
                 "تصغير العرض",
                 "تكبير العرض",
@@ -189,6 +197,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Automatic alignment",
                 "Sheet left to right",
                 "Sheet right to left",
+                "Format Cells…",
                 "Freeze panes",
                 "Zoom out",
                 "Zoom in",
@@ -334,7 +343,7 @@ fn viewer_tip(win: &ViewerWindow) -> Option<String> {
 }
 
 fn viewer() -> (ViewerDriver, ViewerWindow) {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(Sheet::new("S"));
     let ctrl = ViewerDriver::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
