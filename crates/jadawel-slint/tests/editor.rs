@@ -2495,6 +2495,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2542,6 +2544,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2561,9 +2568,19 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
-    assert_eq!(names[&216], "Format Cells");
-    assert_eq!(names[&229], "Cell hyperlink");
-    assert_eq!(names[&230], "Cell comment or note");
+    // These commands also have direct callers that depend on the numeric ID.
+    for (id, label) in [
+        (143, "Custom sort"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
+        (216, "Format Cells"),
+        (220, "Trace Precedents"),
+        (228, "Show Formulas"),
+        (229, "Cell hyperlink"),
+        (230, "Cell comment or note"),
+    ] {
+        assert_eq!(names[&id].as_str(), label);
+    }
 }
 
 #[test]
