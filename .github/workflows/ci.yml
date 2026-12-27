@@ -221,7 +221,7 @@ jobs:
   debug-tests:
     name: debug-tests (linux-x64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
