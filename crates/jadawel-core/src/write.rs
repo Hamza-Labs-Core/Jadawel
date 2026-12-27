@@ -2068,8 +2068,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars}\"{custom_height}{zero_height}"
         ))?;
         // Excel makes room for the outline according to these.
-        let row_levels = sheet.rows.values().map(|s| s.outline).max().unwrap_or(0);
-        let col_levels = sheet.columns.values().map(|s| s.outline).max().unwrap_or(0);
+        let [row_levels, col_levels] = sheet.outline_depths();
         if row_levels > 0 {
             w.push_str(&format!(" outlineLevelRow=\"{row_levels}\""))?;
         }

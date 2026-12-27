@@ -243,8 +243,20 @@ fn legacy_array_uses_the_anchor_for_both_a_scalar_and_a_range() {
 
 #[test]
 fn excel_names_keep_their_sheet_endpoints_when_exported_to_ods() {
-    let data = jadawel_core::write_ods(excel().workbook()).unwrap();
+    // An outline ending on the last emitted row must close before local names.
+    let mut source = excel();
+    source
+        .outline(
+            0,
+            false,
+            999,
+            1000,
+            jadawel_core::edit::outline::Outline::Group,
+        )
+        .unwrap();
+    let data = jadawel_core::write_ods(source.workbook()).unwrap();
     let mut s = EditSession::open(&data, Some("copy.ods"), &Default::default()).unwrap();
+    assert_eq!(s.workbook().sheets[0].outline_line(false, 1000).0, 1);
     s.set_cell_input(2, 5, 7, "22").unwrap();
     assert_eq!(
         numbers(&s),

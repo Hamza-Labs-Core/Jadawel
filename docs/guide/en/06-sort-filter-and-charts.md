@@ -1,5 +1,13 @@
 # Sort, filter, tables and charts
 
+## Clean up a list
+
+Open the command field with <kbd>Ctrl+K</kbd>. Each command changes ordinary cells. Use <kbd>Ctrl+Z</kbd> to undo the whole operation or <kbd>Ctrl+Y</kbd> to redo it.
+
+- **Remove Duplicates** keeps the first matching row. Select the full rectangle so related columns move together. Check the columns to compare and turn off **My data has headers** if the first row contains data. Ignore Arabic vowel marks and kashida to match عَلِي and عـلي without changing the spelling you keep. The result counts exclude the header.
+- **Text to Columns** starts in the selected column. Pick a delimiter or enter a custom character. Choose the text qualifier for quoted fields and whether repeated delimiters count as one. Switch to **Fixed width** to enter character positions such as 3, 8. Check the preview and cycle each column through General, Text, DMY, MDY, YMD or Skip. Choose Text for 007. Output goes right on left-to-right sheets and left on right-to-left sheets. Confirm before replacing existing data.
+- **Flash Fill** uses a nearby example. Next to Ada Lane, enter Ada, select that example and press <kbd>Ctrl+E</kbd>. For more examples select the output range including examples and blanks. Try joining names, changing case, extracting digits or reformatting dates. Check the inferred values before saving.
+
 ## Sort and filter
 
 1. Select the cells to sort or filter. Include the header row. One click in a column is enough: Jadawel uses the block of filled cells around it.
@@ -21,6 +29,8 @@ For quick sorting, jadawel does not sort rows that hold merged cells, array form
 Select the rectangle to rearrange and run **Custom sort** from the command field. Column 1 means the first column of the selection. For **Sort left to right**, enter a row number instead. **My data has headers** keeps the first row or, when sorting horizontally, the first column in place.
 
 Choose **Cell values** or a weekday or month list in English or Arabic. For **Custom list**, type values in order, separated by commas, such as Low,Medium,High. Unlisted values follow the list. Use **Case-sensitive** to distinguish capitals. For Arabic names, **Ignore leading ال** compares الزيتون as زيتون.
+
+In **Custom list**, choose **Next saved list** to cycle through your Fill Series lists. **Save list** adds the current order locally. Edit or delete saved lists in **Fill Series**.
 
 For **Fill colour** or **Font colour**, enter a code such as #FF0000. This includes colours from formatting rules. For **Rule icon**, enter the Excel icon set and its zero-based index, such as 3Arrows:0. Choose whether matches come first or last.
 
@@ -323,3 +333,15 @@ Select the first cell marked Pivot/2 and reopen the command. Type `refresh` afte
 Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose a heading. Press <kbd>Ctrl+1</kbd> for Rows, <kbd>Ctrl+2</kbd> for Columns, <kbd>Ctrl+3</kbd> for Values or <kbd>Ctrl+4</kbd> for Filters. Assign a field again to move it to the end. Enter filter items after the colon, using `%20` for spaces or `*` for all items.
 
 Excel saves report filters and selected items in the pivot definition for new workbooks. Select a result in a supported imported worksheet pivot and open **Create pivot table** to edit its current layout or type `refresh`. External data sources and unsupported calculations remain read-only. ODS keeps the displayed cells and refresh instructions.
+
+## Group rows and columns
+
+Select detail rows and leave the summary outside the selection. Press <kbd>Alt+Shift+Right</kbd> to group or <kbd>Alt+Shift+Left</kbd> to ungroup. Select whole columns for a column group. In right-to-left sheets the row controls appear on the right.
+
+Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
+
+## Subtotals and consolidation
+
+Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
+
+Select an empty destination and choose **Consolidate**. Enter `SUM position A1:B4; Sheet2!A1:B4` to add matching positions. Replace `position` with `top`, `left` or `both` to match headings, row labels or both. Use SUM, AVERAGE, COUNT, MAX or MIN. The result is a snapshot.

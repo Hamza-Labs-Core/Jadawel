@@ -6,6 +6,7 @@ mod audit;
 mod auto_sum;
 mod brush;
 mod charts;
+mod cleanup;
 mod custom_sort;
 mod cut_numbers;
 mod entry_rules;
@@ -24,6 +25,7 @@ mod point_sheets;
 mod queries;
 mod replace;
 mod rules;
+mod series;
 mod shapes;
 mod sheets;
 mod size;
@@ -721,6 +723,7 @@ pub(crate) fn bind_editor_inner(
     spelling::bind(win, &editor);
     table::bind(win, &editor);
     page::bind(win, &editor);
+    cleanup::bind(win);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
@@ -911,6 +914,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let model = editor.clone();
+    series::bind(win, &editor);
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
             return false;
@@ -929,11 +933,7 @@ pub(crate) fn bind_editor_inner(
         let mut e = model.borrow_mut();
         w.set_moving_cut(false);
         let result = e.execute(&w, action, arg);
-        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING) {
-            w.set_dialog("large-edit".into());
-            return false;
-        }
-        e.finish(&w, result)
+        e.finish_range_action(&w, result)
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1447,6 +1447,14 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid series or seed values" => {
+                return if arabic {
+                    "تحقق من القيم الأولى والخطوة والحد ونطاق التعبئة."
+                } else {
+                    "Check the seed values, step, limit and fill range."
+                }
+                .into()
+            }
             "Invalid separator" => {
                 return if arabic {
                     "اختر حرفًا واحدًا غير علامة الاقتباس."
@@ -1674,6 +1682,11 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            jadawel_core::edit::cleanup::BAD_RANGE => "حدّد نطاقًا متصلًا بلا خلايا مدمجة أو رؤوس جدول أو صيغ صفيف.",
+            jadawel_core::edit::cleanup::NO_PATTERN => "أدخل مثالًا متسقًا بجانب البيانات واترك خلايا للتعبئة.",
+            cleanup::SEPARATOR => "أدخل فاصلًا واحدًا أو مواضع فصل متزايدة مثل 3، 8.",
+            cleanup::COLUMNS => "اختر عمودًا واحدًا على الأقل.",
+            cleanup::OVERWRITE => "تحتوي خلايا الوجهة على بيانات. اختر استبدال للمتابعة.",
             r if filter::in_arabic(r).is_some() => filter::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
@@ -1689,6 +1702,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Enter width and height in pixels." => "أدخل العرض والارتفاع بالبكسل.",
             "Enter a six-digit RGB color." => "أدخل رمز لون RGB من ست خانات.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
+            "Check the outline or summary range." => "تحقّق من المخطط التفصيلي أو نطاق التلخيص.",
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
@@ -2421,6 +2435,15 @@ impl Editor {
         }
     }
 
+    fn finish_range_action(&mut self, w: &Window, result: Result<()>) -> bool {
+        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING)
+        {
+            w.set_dialog("large-edit".into());
+            return false;
+        }
+        self.finish(w, result)
+    }
+
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
@@ -2562,6 +2585,11 @@ impl Editor {
             action,
             Sparkline
                 | InsertChart
+                | PrepareCleanup
+                | PreviewSplit
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2570,6 +2598,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | InsertCells
                 | DeleteCells
                 | InsertRow
@@ -2626,6 +2655,9 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            PrepareCleanup | PreviewSplit | RemoveDuplicates | SplitColumns | FlashFill => {
+                self.cleanup(w, action, arg)?;
             }
             CustomSort => {
                 if arg != 9 {
@@ -2728,6 +2760,11 @@ impl Editor {
                 self.notice = self.copy(w.get_ui_rtl(), true);
             }
             Paste => self.paste(w, (r, c, r2, c2), arg)?,
+            FillSeries => self.series(
+                w,
+                jadawel_core::model::MergedRange::clamped(r, c, r2, c2),
+                arg,
+            )?,
             FillDown | FillRight => {
                 let direction = if action == FillDown {
                     FillDirection::Down
@@ -2937,6 +2974,9 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | CustomSort
                 | InsertCells
                 | DeleteCells
@@ -2947,6 +2987,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | Merge
                 | Unmerge
                 | Freeze
@@ -4259,6 +4300,13 @@ impl Editor {
             }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
+        let edge = x + raw_w * v.zoom;
+        w.set_series_x(if sheet.right_to_left {
+            v.width - edge
+        } else {
+            edge
+        });
+        w.set_series_y(y + raw_h * v.zoom);
         w.set_cell_width(cell_width);
         w.set_cell_height((raw_h * v.zoom).max(24.));
         w.set_cell_x(if sheet.right_to_left {
@@ -4274,6 +4322,34 @@ impl Editor {
             self.renderer.shaper(),
             preview.as_ref(),
         );
+        let buttons = dl
+            .outline
+            .iter()
+            .filter(|m| !m.symbol.is_empty())
+            .map(|m| {
+                let (axis, ar) = if m.columns {
+                    ("columns", "الأعمدة")
+                } else {
+                    ("rows", "الصفوف")
+                };
+                let (action, en, verb, n) = match m.symbol.as_str() {
+                    "+" => ("expand", "Show detail", "إظهار التفاصيل", m.index + 1),
+                    "−" => ("collapse", "Hide detail", "إخفاء التفاصيل", m.index + 1),
+                    _ => ("level", "Level", "المستوى", m.index),
+                };
+                crate::OutlineButton {
+                    px: m.rect.x,
+                    py: m.rect.y,
+                    span: m.rect.w,
+                    tall: m.rect.h,
+                    action: format!("{action}-{}", if m.columns { "cols" } else { "rows" }).into(),
+                    target: m.index.to_string().into(),
+                    en: format!("{en} {axis} {n}").into(),
+                    ar: format!("{verb} {ar} {n}").into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        w.set_outline_buttons(ModelRc::from(Rc::new(VecModel::from(buttons))));
         self.audit.draw(self.sheet, l, v, &mut dl);
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
