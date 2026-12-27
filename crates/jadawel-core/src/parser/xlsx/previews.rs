@@ -106,6 +106,7 @@ pub(super) fn read(
         };
         shown.insert(shape);
         sheet.images.push(ImagePlaceholder {
+            ods_frame: None,
             name: name.to_owned(),
             description: props.attribute("altText").map(String::from),
             target_part: Some(path),
@@ -271,6 +272,7 @@ fn legacy_pictures(
             continue;
         };
         sheet.images.push(ImagePlaceholder {
+            ods_frame: None,
             name: names
                 .get(key)
                 .copied()

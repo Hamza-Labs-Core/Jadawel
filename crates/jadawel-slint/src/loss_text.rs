@@ -27,12 +27,14 @@ pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> St
             "تنسيق الخلايا ودمجها والأوراق المخفية وتخطيط الصفوف والأعمدة",
         );
     }
-    if sheets.iter().any(|s| {
-        !s.images.is_empty()
-            || !s.charts.is_empty()
-            || s.cells.values().any(|c| c.picture.is_some())
-    }) {
-        add("Pictures and charts", "الصور والمخططات");
+    if sheets
+        .iter()
+        .any(|s| !s.charts.is_empty() || s.cells.values().any(|c| c.picture.is_some()))
+    {
+        add(
+            "Charts and pictures in cells",
+            "المخططات والصور داخل الخلايا",
+        );
     }
     if !book.defined_names.is_empty()
         || !book.external_references.is_empty()

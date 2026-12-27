@@ -407,6 +407,53 @@ fn an_open_document_has_its_pictures() {
     assert_eq!(place, [24., 12., 192., 96.]);
     // Nothing is fetched from the internet.
     assert!(images[1].picture.is_none());
+    // An external frame can stay in its native ODS, but cannot be embedded into XLSX.
+    use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind};
+    assert!(!ods_omissions(&wb).contains(&LossKind::Drawings));
+    assert!(losses_on_save(&wb)
+        .iter()
+        .any(|l| l.kind == LossKind::Drawings));
+    let copied = jadawel_core::write_ods(&wb).unwrap();
+    let parts = Package::read_all(&copied);
+    assert!(parts
+        .text("content.xml")
+        .contains("https://example.com/boat.png"));
+    assert_eq!(parts.parts["Pictures/boat.png"], PNG);
+
+    // Sheet-level frames can use inherited prefixes and more than one representation.
+    let shape = r#"<table:shapes><d:frame d:name="Logo" svg:x="1in" svg:y="2in" svg:width="3in" svg:height="1in" d:style-name="brand"><d:image xlink:href="./Pictures/logo.svg"/><d:image xlink:href="Pictures/boat.png"/><svg:desc>Boat &amp; sail</svg:desc></d:frame></table:shapes>"#;
+    let mut native = Package::read_all(&bytes)
+        .before("content.xml", "<table:table-row>", shape)
+        .replace(
+            "content.xml",
+            "<office:body>",
+            r#"<office:body xmlns:d="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0">"#,
+        );
+    native
+        .parts
+        .insert("Pictures/logo.svg".into(), SVG.to_vec());
+    let mut session =
+        EditSession::open(&native.bytes(), Some("a.ods"), &Default::default()).unwrap();
+    session.set_cell_input(0, 2, 3, "changed").unwrap();
+    let saved = jadawel_core::write_ods(session.workbook()).unwrap();
+    let parts = Package::read_all(&saved);
+    assert_eq!(parts.parts["Pictures/logo.svg"], SVG);
+    assert!(parts
+        .text("content.xml")
+        .contains(r#"d:style-name="brand""#));
+    let wb = parse_bytes(&saved, Some("a.ods"), &Default::default()).unwrap();
+    let sheet = &wb.sheets[0];
+    assert_eq!(sheet.images.len(), 3);
+    let logo = &sheet.images[0];
+    assert!(logo.anchor.is_absolute);
+    assert_eq!(logo.description.as_deref(), Some("Boat & sail"));
+    assert_eq!(
+        GridLayout::for_sheet(sheet).place_of(&logo.anchor),
+        [96., 192., 288., 96.]
+    );
+    let picture = logo.picture.as_ref().unwrap();
+    assert_eq!(picture.svg.as_deref(), Some(SVG));
+    assert_eq!(&*picture.bytes, PNG);
 }
 
 #[test]
@@ -521,4 +568,205 @@ fn group_and_smartart_preview_survive_an_unrelated_edit() {
     assert!(package.text(DRAWING).contains(&anchors));
     assert_eq!(wb.sheets[0].shapes().len(), 3);
     assert_eq!(drawn(&wb, 0).len(), 1);
+}
+
+#[test]
+fn insert_and_edit_keep_the_other_anchor_and_all_media() {
+    use jadawel_core::losses::{losses_on_save, LossKind};
+    let original = two_cells(&pic(["", "", "<a:srcRect l=\"12000\"/>", ""]));
+    let mut session = open(&with_drawing(ARABIC, &original));
+    let before = session.workbook().sheets[1].images[0].clone();
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 0];
+    let inserted = session
+        .insert_picture(1, (4, 2), "فاتورة & logo", jpeg.clone(), (180, 72))
+        .unwrap();
+    assert_eq!(inserted, 1);
+    assert!(session.undo());
+    assert_eq!(session.workbook().sheets[1].images.len(), 1);
+    assert!(session.redo());
+    let anchor = &session.workbook().sheets[1].images[1].anchor;
+    assert_eq!((anchor.from_row, anchor.from_col), (4, 2));
+    let desc = "شعار <المتجر> & \"Logo\"";
+    session.set_picture_description(1, inserted, desc).unwrap();
+    let rect = [112., 63., 250., 129.];
+    session.place_picture(1, inserted, rect).unwrap();
+    assert!(session.undo());
+    assert_eq!(
+        session.workbook().sheets[1].images[1].anchor.width_px,
+        Some(180.)
+    );
+    assert!(session.undo());
+    assert!(session.workbook().sheets[1].images[1].description.is_none());
+    assert!(session.redo() && session.redo());
+    assert!(!losses_on_save(session.workbook())
+        .iter()
+        .any(|l| l.kind == LossKind::Drawings));
+    let (parts, book) = saved(&session);
+    let sheet = &book.sheets[1];
+    assert_eq!(sheet.images.len(), 2);
+    assert_eq!(sheet.images[0], before);
+    // The crop is retained in XLSX and still needs a warning when exporting to ODS.
+    assert!(jadawel_core::losses::ods_omissions(&book).contains(&LossKind::Drawings));
+    assert_eq!(sheet.images[1].description.as_deref(), Some(desc));
+    assert_eq!(
+        sheet.images[1].picture.as_ref().unwrap().bytes.as_ref(),
+        jpeg.as_slice()
+    );
+    assert_eq!(
+        GridLayout::for_sheet(sheet).place_of(&sheet.images[1].anchor),
+        rect
+    );
+    assert!(parts.text(DRAWING).contains(&original));
+    assert!(parts.text(DRAWING).contains("oneCellAnchor"));
+    assert!(parts
+        .text("xl/drawings/_rels/drawing1.xml.rels")
+        .contains("rPic"));
+    assert!(parts.text("[Content_Types].xml").contains("image/jpeg"));
+    assert_eq!(parts.parts["xl/media/image1.png"], PNG);
+    let mut reopened = EditSession::from_workbook(book);
+    reopened
+        .place_picture(1, 0, [18., 30., 250., 140.])
+        .unwrap();
+    reopened.delete_picture(1, 1).unwrap();
+    let (_, again) = saved(&reopened);
+    assert_eq!(again.sheets[1].images.len(), 1);
+    assert_eq!(again.sheets[1].images[0].picture, before.picture);
+    assert!(reopened.undo());
+    assert_eq!(saved(&reopened).1.sheets[1].images.len(), 2);
+}
+
+#[test]
+fn ods_pictures_in_empty_and_populated_cells_have_frames_and_media_after_each_save() {
+    use jadawel_core::write_ods;
+    let mut session = EditSession::new_blank(true);
+    session.set_cell_input(0, 1, 1, "نص").unwrap();
+    session
+        .set_hyperlink(0, 1, 1, Some("https://example.org"), "")
+        .unwrap();
+    session.set_comment(0, 1, 1, Some("ملاحظة & وصف")).unwrap();
+    for (cell, name) in [((1, 1), "first"), ((1, 1), "second"), ((200, 10), "third")] {
+        let i = session
+            .insert_picture(0, cell, name, PNG.to_vec(), (120, 60))
+            .unwrap();
+        session.set_picture_description(0, i, "صورة & وصف").unwrap();
+    }
+    let mut bytes = write_ods(session.workbook()).unwrap();
+    for _ in 0..2 {
+        let parts = Package::read_all(&bytes);
+        assert_eq!(parts.text("content.xml").matches("<draw:frame ").count(), 3);
+        assert_eq!(parts.text("content.xml").matches("<draw:image ").count(), 3);
+        assert!(parts.text("META-INF/manifest.xml").contains("image/png"));
+        let mut session = EditSession::open(&bytes, Some("pics.ods"), &Default::default()).unwrap();
+        let book = session.workbook();
+        let sheet = &book.sheets[0];
+        assert!(!sheet.loses_ods_drawings());
+        assert_eq!(sheet.images.len(), 3);
+        assert!(sheet.right_to_left);
+        assert_eq!(sheet.formatted_cell_text(1, 1, book), "نص");
+        assert_eq!(book.comment_body(0, 1, 1).as_deref(), Some("ملاحظة & وصف"));
+        assert_eq!(
+            sheet
+                .get_cell(1, 1)
+                .unwrap()
+                .hyperlink
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref(),
+            "https://example.org"
+        );
+        for image in &sheet.images {
+            assert_eq!(&*image.picture.as_ref().unwrap().bytes, PNG);
+            assert_eq!(parts.parts[image.target_part.as_deref().unwrap()], PNG);
+        }
+        assert_eq!(sheet.images[2].anchor.from_row, 200);
+        assert_eq!(sheet.images[2].anchor.from_col, 10);
+        assert_eq!(sheet.images[0].description.as_deref(), Some("صورة & وصف"));
+        assert_eq!(saved(&session).1.sheets[0].images.len(), 3);
+        session.set_cell_input(0, 0, 0, "changed").unwrap();
+        session
+            .place_picture(0, 1, [128., 80., 200., 100.])
+            .unwrap();
+        session.set_picture_description(0, 1, "New <text>").unwrap();
+        bytes = write_ods(session.workbook()).unwrap();
+    }
+    let book = parse_bytes(&bytes, Some("pics.ods"), &Default::default()).unwrap();
+    let sheet = &book.sheets[0];
+    assert_eq!(sheet.images[1].description.as_deref(), Some("New <text>"));
+    let rect = GridLayout::for_sheet(sheet).place_of(&sheet.images[1].anchor);
+    for (actual, expected) in rect.into_iter().zip([128., 80., 200., 100.]) {
+        assert!((actual - expected).abs() < 0.01);
+    }
+}
+
+#[test]
+fn a_picture_is_undoable_even_when_the_cells_are_too_large_for_a_full_snapshot() {
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    let cell = jadawel_core::Cell {
+        value: jadawel_core::CellValue::text("x".repeat(20000)),
+        ..Default::default()
+    };
+    for r in 0..1000 {
+        book.sheets[0].set_cell(r, 0, cell.clone());
+    }
+    let mut session = EditSession::from_workbook(book);
+    assert!(session
+        .insert_picture(0, (0, 0), "bad", vec![0], (1, 1))
+        .is_err());
+    assert!(!session.can_undo());
+    session
+        .insert_picture(0, (42, 1), "photo", PNG.to_vec(), (180, 80))
+        .unwrap();
+    assert!(session.undo());
+    assert!(session.workbook().sheets[0].images.is_empty());
+    assert!(session.redo());
+    assert_eq!(session.workbook().sheets[0].images.len(), 1);
+    assert_eq!(session.workbook().sheets[0].cells.len(), 1000);
+}
+
+#[test]
+fn every_template_is_an_independent_localized_workbook_with_live_totals() {
+    use jadawel_core::templates::Template;
+    for rtl in [false, true] {
+        for template in Template::ALL {
+            let mut session = template.start(rtl).unwrap();
+            assert!(!session.is_dirty() && !session.can_undo());
+            session.set_cell_input(0, 3, 1, "8").unwrap();
+            session.set_cell_input(0, 3, 2, "3").unwrap();
+            let (parts, book) = saved(&session);
+            let sheet = &book.sheets[0];
+            assert_eq!(sheet.name, template.title(rtl));
+            assert_eq!(sheet.right_to_left, rtl);
+            assert_eq!(parts.text(SALES).contains("rightToLeft=\"1\""), rtl);
+            let expected = if matches!(template, Template::Invoice | Template::Inventory) {
+                24.
+            } else {
+                5.
+            };
+            let total = sheet.get_cell(15, 3).unwrap();
+            assert_eq!(total.formula.as_deref(), Some("SUM(D4:D15)"));
+            assert_eq!(total.value, jadawel_core::CellValue::Number(expected));
+            let amount = sheet.formatted_cell_text(15, 3, &book);
+            assert_eq!(
+                amount.chars().any(|ch| ('٠'..='٩').contains(&ch)),
+                rtl,
+                "{amount}"
+            );
+            if template == Template::Project {
+                assert_eq!(
+                    sheet.formatted_cell_text(3, 4, &book),
+                    if rtl {
+                        "قيد التنفيذ"
+                    } else {
+                        "In progress"
+                    }
+                );
+            } else {
+                assert!(book
+                    .format_code_for(total.style_id)
+                    .unwrap()
+                    .contains(if rtl { "ر.س" } else { "$" }));
+            }
+        }
+    }
 }

@@ -2047,7 +2047,37 @@ fn every_title_bar_control_answers_a_click() {
         );
         w.set_message("".into());
 
-        // The next row asks for a file, as does Ctrl+O.
+        // A gallery opens separately. It can also switch the template language.
+        let chosen = Rc::new(std::cell::Cell::new(None));
+        let selection = chosen.clone();
+        w.on_new_template(move |index, arabic| {
+            selection.set(Some((index, arabic)));
+            true
+        });
+        click_label(&w, t("ملف", "File"));
+        click_file_row(&w, t("جديد من قالب", "New from Template"));
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("الميزانية الشهرية", "Monthly Budget")));
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((1, rtl)));
+        assert_eq!(w.get_dialog(), "");
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        ctrl(&w, "n");
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("فاتورة", "Invoice")));
+        press(&w, Key::UpArrow);
+        press(&w, Key::Return);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((0, !rtl)));
+        assert_eq!(w.get_dialog(), "");
+
+        // Open asks for a file, as does Ctrl+O.
         let asked = Rc::new(std::cell::Cell::new(0));
         let count = asked.clone();
         w.on_open_files(move || count.set(count.get() + 1));
@@ -2343,6 +2373,9 @@ fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
         (49, "New workbook"),
+        (229, "New from Template"),
+        (230, "Insert Picture"),
+        (231, "Edit Picture Alt Text"),
         (0, "Save"),
         (101, "Save as"),
         (205, "Save with password"),
