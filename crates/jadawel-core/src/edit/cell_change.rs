@@ -241,6 +241,58 @@ impl EditSession {
         true
     }
 
+    /// A floating picture never changes cells or formula results. Use the same reversible
+    /// shell as a range edit, even on a sheet whose cells exceed the history budget.
+    pub(crate) fn change_pictures(
+        &mut self,
+        index: usize,
+        apply: impl FnOnce(&mut Sheet),
+    ) -> Result<()> {
+        let maps: Vec<_> = self
+            .wb
+            .sheets
+            .iter_mut()
+            .map(|s| std::mem::take(&mut s.cells))
+            .collect();
+        let mut change = CellChange {
+            shell: self.wb.clone(),
+            cells: vec![Vec::new(); maps.len()],
+        };
+        apply(&mut self.wb.sheets[index]);
+        // Check both directions, including the media that only redo would retain.
+        let approx_bytes = change.size();
+        let before = self
+            .retained_parts(std::iter::once(&change.shell))
+            .saturating_add(approx_bytes);
+        std::mem::swap(&mut self.wb, &mut change.shell);
+        let after = self
+            .retained_parts(std::iter::once(&change.shell))
+            .saturating_add(change.size());
+        let fits = before.max(after) <= MAX_HISTORY_BYTES;
+        if fits {
+            std::mem::swap(&mut self.wb, &mut change.shell);
+        }
+        for (sheet, map) in self.wb.sheets.iter_mut().zip(maps) {
+            sheet.cells = map;
+        }
+        if !fits {
+            return Err(drawings_too_large());
+        }
+        for ev in self.redo_stack.drain(..) {
+            self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+        }
+        self.history_bytes += approx_bytes;
+        self.undo_stack.push_back(UndoEntry {
+            state: UndoState::Cells(Box::new(change)),
+            recalc: self.recalc.clone(),
+            revision: self.revision,
+            approx_bytes,
+        });
+        self.revision = self.alloc_revision();
+        self.trim_history();
+        Ok(())
+    }
+
     pub(super) fn edit_cells(
         &mut self,
         targets: &[(usize, MergedRange)],

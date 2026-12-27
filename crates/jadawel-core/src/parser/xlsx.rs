@@ -2961,6 +2961,7 @@ fn parse_drawing(
                         picture
                     });
                     sheet.images.push(ImagePlaceholder {
+                        ods_frame: None,
                         name: img_name,
                         description: descr,
                         target_part,
