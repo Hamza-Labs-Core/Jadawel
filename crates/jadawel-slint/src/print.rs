@@ -724,7 +724,7 @@ impl<'a> Part<'a> {
             (upright.0.min(upright.1), upright.0.max(upright.1))
         };
         // Margins that leave no room are those of another paper.
-        if margins[1] + margins[3] > size.0 * 0.8 || margins[0] + margins[2] > size.1 * 0.8 {
+        if margins[1] + margins[3] >= size.0 || margins[0] + margins[2] >= size.1 {
             margins = [18.; 4];
         }
 
@@ -983,8 +983,7 @@ impl Pages for Leaves<'_> {
                 let (sections, picture) = fields.expand(
                     markup[i],
                     &part.sheet.name,
-                    page + 1,
-                    self.count(),
+                    (page + 1, self.count(), part.sheet.eastern_page_digits()),
                     scale,
                     &self.book.theme_colors,
                 );

@@ -14,9 +14,11 @@ mod go_to;
 mod missing;
 mod old_results;
 pub(crate) mod over;
+mod page;
 mod pictures;
 mod point;
 mod point_sheets;
+mod queries;
 mod replace;
 mod rules;
 mod shapes;
@@ -399,6 +401,7 @@ pub(crate) fn bind_editor_inner(
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
     shapes::bind(win, &editor);
+    queries::bind(win, &editor);
     let model = editor.clone();
     win.on_linked_files(move |rtl| {
         let files = model.borrow().session.workbook().linked_files();
@@ -502,6 +505,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     spelling::bind(win, &editor);
     table::bind(win, &editor);
+    page::bind(win, &editor);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);

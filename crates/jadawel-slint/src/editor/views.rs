@@ -74,7 +74,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         if w.get_update_installing() || w.global::<crate::PrintState>().get_open() {
             return;
         }
-        if id == 188 {
+        if id == 189 {
             let on = !w.get_full_view();
             w.window().set_fullscreen(on);
             w.set_full_view(on);
@@ -91,7 +91,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         }
         let mut e = model.borrow_mut();
         let result = e.commit_here(&w).and_then(|()| {
-            if id == 189 {
+            if id == 190 {
                 e.new_window(&w, &model)
             } else {
                 e.view_command(&w, id, amount)
@@ -113,10 +113,10 @@ impl Editor {
             .map(|c| if ar { c.ar } else { c.en })
             .unwrap_or_default();
         let note = match id {
-            172..=175 => {
+            173..=176 => {
                 let on = w
                     .get_view_flags()
-                    .row_data((id - 172) as usize)
+                    .row_data((id - 173) as usize)
                     .unwrap_or_default();
                 let state = match (ar, on) {
                     (false, true) => "on",
@@ -126,12 +126,12 @@ impl Editor {
                 };
                 format!("{title} {state}")
             }
-            180 | 190..=193 => format!(
+            181 | 191..=194 => format!(
                 "{} {}",
                 if ar { "الجزء" } else { "Pane" },
                 self.views.active + 1
             ),
-            181..=184 | 194..=195 => format!(
+            182..=185 | 195..=196 => format!(
                 "{} {:.0}, {:.0}",
                 if ar {
                     "موضع الفاصل"
@@ -141,7 +141,7 @@ impl Editor {
                 w.get_bar_x(),
                 w.get_bar_y()
             ),
-            186 | 187 => format!("{title} · {}", self.views.pages.len()),
+            187 | 188 => format!("{title} · {}", self.views.pages.len()),
             _ => title.to_string(),
         };
         w.set_view_note(note.into());
@@ -150,14 +150,14 @@ impl Editor {
     fn view_command(&mut self, w: &Window, id: i32, amount: f32) -> Result<()> {
         let mut split = self.current().split();
         let mask = i32::from(split.x > 0.) + 2 * i32::from(split.y > 0.);
-        if id == 180 || (190..=193).contains(&id) {
-            let next = if id == 180 {
+        if id == 181 || (191..=194).contains(&id) {
+            let next = if id == 181 {
                 (self.views.active + 1..=self.views.active + 4)
                     .map(|i| i % 4)
                     .find(|i| i & !mask == 0)
                     .unwrap_or(0)
             } else {
-                (id - 190) & mask
+                (id - 191) & mask
             };
             let changed = next ^ self.views.active;
             if changed & 1 != 0 {
@@ -171,7 +171,7 @@ impl Editor {
         }
         let width = w.get_grid_width();
         let height = w.get_grid_height();
-        if matches!(id,181..=184 | 194..=195) {
+        if matches!(id,182..=185 | 195..=196) {
             split.trailing = self.views.active & 1 != 0;
             split.bottom = self.views.active & 2 != 0;
             let x = if split.trailing {
@@ -187,20 +187,20 @@ impl Editor {
             split.leading = (self.layout.row_at_y(y), self.layout.col_at_x(x));
         }
         let change = match id {
-            172 => ViewChange::Gridlines,
-            173 => ViewChange::Headings,
-            174 => ViewChange::Zeros,
-            175 => ViewChange::Formulas,
-            185 => ViewChange::Mode(SheetMode::Normal),
-            186 => ViewChange::Mode(SheetMode::PageBreakPreview),
-            187 => ViewChange::Mode(SheetMode::PageLayout),
-            176..=179 => {
-                let x = if matches!(id, 177 | 178) {
+            173 => ViewChange::Gridlines,
+            174 => ViewChange::Headings,
+            175 => ViewChange::Zeros,
+            176 => ViewChange::Formulas,
+            186 => ViewChange::Mode(SheetMode::Normal),
+            187 => ViewChange::Mode(SheetMode::PageBreakPreview),
+            188 => ViewChange::Mode(SheetMode::PageLayout),
+            177..=180 => {
+                let x = if matches!(id, 178 | 179) {
                     (width / 2.).max(1.)
                 } else {
                     0.
                 };
-                let y = if matches!(id, 176 | 178) {
+                let y = if matches!(id, 177 | 179) {
                     (height / 2.).max(1.)
                 } else {
                     0.
@@ -213,11 +213,11 @@ impl Editor {
                     ..Split::default()
                 })
             }
-            181 | 182 | 194 if split.x > 0. => {
+            182 | 183 | 195 if split.x > 0. => {
                 let x = limit(
                     match id {
-                        181 => w.get_bar_x() - 16.,
-                        182 => w.get_bar_x() + 16.,
+                        182 => w.get_bar_x() - 16.,
+                        183 => w.get_bar_x() + 16.,
                         _ => amount,
                     },
                     width,
@@ -225,11 +225,11 @@ impl Editor {
                 split.x = if w.get_sheet_rtl() { width - x } else { x };
                 ViewChange::Split(split)
             }
-            183 | 184 | 195 if split.y > 0. => {
+            184 | 185 | 196 if split.y > 0. => {
                 split.y = limit(
                     match id {
-                        183 => w.get_bar_y() - 16.,
-                        184 => w.get_bar_y() + 16.,
+                        184 => w.get_bar_y() - 16.,
+                        185 => w.get_bar_y() + 16.,
                         _ => amount,
                     },
                     height,
@@ -242,7 +242,7 @@ impl Editor {
         self.session.change_view(self.sheet, change)?;
         if matches!(change, ViewChange::Split(_)) {
             self.layout = GridLayout::for_editor(self.current());
-            if matches!(id, 181..=184 | 194..=195) {
+            if matches!(id, 182..=185 | 195..=196) {
                 self.views.loaded = Some((self.sheet, split));
             }
         }

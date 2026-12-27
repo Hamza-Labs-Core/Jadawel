@@ -184,7 +184,7 @@ Use `=PIVOTBY(A2:A20,C2:C20,B2:B20,SUM)` for one column per month. Format `=PERC
 
 A formula such as `=[1]Data!B2*A1` uses the value stored for B2 in the first linked workbook’s cache. Changing A1 recalculates the result without opening another file. If a value is missing or the reference is unsupported, Jadawel keeps the saved result or shows `#UNKNOWN!` when there is none.
 
-Press **Ctrl+K** and choose **Linked workbooks** to see the numbered files. Use **Page Up** and **Page Down** to read the list or **Esc** to close it. To refresh existing cached cells, type the number, a space and the full path of the source workbook, then press **Enter**. Choose a trusted file with matching sheet names. Saving keeps the original link destination, even when you refresh from a local copy.
+Press <kbd>Ctrl+K</kbd> and choose **Linked workbooks** to see the numbered files. Use **Page Up** and **Page Down** to read the list or **Esc** to close it. To refresh existing cached cells, type the number, a space and the full path of the source workbook, then press **Enter**. Choose a trusted file with matching sheet names. Saving keeps the original link destination, even when you refresh from a local copy.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
 

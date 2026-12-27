@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The opened package and the one that is saved.
+pub(crate) mod connections;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 
@@ -524,12 +525,28 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
             }
         }
         let mut used: HashSet<String> = links.iter().map(|l| l.id.to_ascii_lowercase()).collect();
+        let same_pictures = own
+            .kept
+            .and_then(|k| k.model.as_deref())
+            .is_some_and(|old| old.page_parts.pictures == sheet.page_parts.pictures);
+        if !same_pictures && !sheet.page_parts.pictures.is_empty() {
+            if let Some(kept) = own.kept {
+                let doc = Document::parse(&kept.shell).ok()?;
+                let id = child(doc.root_element(), "legacyDrawingHF")
+                    .and_then(|n| n.attribute((R, "id")));
+                links.retain(|l| Some(l.id.as_str()) != id);
+            }
+        }
         let mut ids = Ids {
+            page_images: None,
             drawing: None,
             tables: Vec::new(),
         };
         let mut own_drawing = false;
         for mut link in rebuilt.links(&new_path) {
+            if link.is("vmlDrawing") && link.id == "pageImages" && same_pictures {
+                continue;
+            }
             let old_drawing = old_links.iter().find(|l| l.is("drawing"));
             if link.is("drawing") {
                 if own.same_drawing {
@@ -562,6 +579,11 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
             }
             if !used.insert(link.id.to_ascii_lowercase()) {
                 link.id = new_id(&mut used);
+            }
+            if link.is("vmlDrawing") {
+                ids.page_images = Some(link.id.clone());
+                links.push(link);
+                continue;
             }
             match link.is("drawing") {
                 true => ids.drawing = Some(link.id.clone()),

@@ -236,7 +236,22 @@ impl Changes<'_, '_> {
     }
 
     /// The colour of the tab, and the note that rows are hidden by a filter.
-    fn properties(&mut self, old_color: Option<crate::model::Color>, sheet: &Sheet) {
+    fn properties(&mut self, old: &Sheet, sheet: &Sheet) {
+        let old_color = old.tab_color;
+        let page = sheet.page_parts.first();
+        let changed = old.page_parts.first() != page;
+        if changed {
+            if let Some(node) = child(self.root, "sheetPr") {
+                let xml = adopt(&page, self.root);
+                if let Some(pr) = child(node, "pageSetUpPr") {
+                    self.edits.replace(pr.range(), xml);
+                } else {
+                    self.edits.append(node, &xml);
+                }
+            } else if old_color == sheet.tab_color || sheet.tab_color.is_none() {
+                self.set("sheetPr", &format!("<sheetPr>{page}</sheetPr>"));
+            }
+        }
         let node = child(self.root, "sheetPr");
         if old_color != sheet.tab_color {
             let color = sheet.tab_color.map_or(String::new(), |c| {
@@ -254,7 +269,7 @@ impl Changes<'_, '_> {
                 }
                 (Some(node), None, None) => self.edits.append(node, &color),
                 (None, _, _) if color.is_empty() => {}
-                (None, _, _) => self.set("sheetPr", &format!("<sheetPr>{color}</sheetPr>")),
+                (None, _, _) => self.set("sheetPr", &format!("<sheetPr>{color}{page}</sheetPr>")),
             }
         }
         if let Some(node) = node.filter(|_| sheet.auto_filter.is_none()) {
@@ -287,6 +302,7 @@ fn dimension(wb: &crate::model::Workbook, sheet: &Sheet) -> String {
 
 /// The drawing and the tables of a sheet by the ids of their links.
 pub(super) struct Ids {
+    pub page_images: Option<String>,
     pub drawing: Option<String>,
     pub tables: Vec<String>,
 }
@@ -332,6 +348,10 @@ pub(super) fn write(
         let id = escape(id);
         format!("<drawing{links} r:id=\"{id}\"/>")
     });
+    let margin = ids
+        .page_images
+        .as_ref()
+        .map(|id| format!(r#"<legacyDrawingHF{links} r:id="{}"/>"#, escape(id)));
     let tables: String = ids
         .tables
         .iter()
@@ -347,11 +367,14 @@ pub(super) fn write(
             changes.set("hyperlinks", hyperlinks);
         }
         changes.set("drawing", &drawing.unwrap_or_default());
+        if let Some(xml) = &margin {
+            changes.set("legacyDrawingHF", xml);
+        }
         changes.set("tableParts", &tables);
         return Some(changes.edits.finish());
     };
     let rebuilt_part = |name: &str| child(new, name).map_or("", raw);
-    changes.properties(old.tab_color, sheet);
+    changes.properties(old, sheet);
     if (cells.is_none() || (sheet.moved && wb.pivot_ranges(sheet).next().is_some()))
         && child(root, "dimension").is_some()
     {
@@ -390,9 +413,21 @@ pub(super) fn write(
             }
         }
     }
+    // Preserve unrelated XML (including legacyDrawingHF) and avoid
+    // applying structural edits twice to replaced break lists.
+    let mut replaced = Vec::new();
+    for name in sheet.page_parts.changed_elements(&old.page_parts) {
+        if let Some(node) = child(root, name) {
+            replaced.push(node.range());
+        }
+        changes.set(name, rebuilt_part(name));
+    }
     let named = |name: &str| child(root, name).and_then(|n| n.attribute((R, "id")));
     if named("drawing") != ids.drawing.as_deref() {
         changes.set("drawing", &drawing.unwrap_or_default());
+    }
+    if let Some(xml) = &margin {
+        changes.set("legacyDrawingHF", xml);
     }
     let old_tables: Vec<&str> = child(root, "tableParts")
         .into_iter()
@@ -409,9 +444,13 @@ pub(super) fn write(
         changes.edits.attribute(node, "codeName", None);
     }
     for (range, xml) in &own.edits {
+        if replaced.iter().any(|r| r.contains(&range.start)) {
+            continue;
+        }
         changes.edits.replace(range.clone(), xml.as_str());
     }
-    let is_dropped = |n: &Node<'_, '_>| own.dropped.contains(&n.range().start);
+    let is_dropped =
+        |n: &Node<'_, '_>| own.dropped.contains(&n.range().start) && !replaced.contains(&n.range());
     let views = child(root, "sheetViews").into_iter().flat_map(elements);
     for node in elements(root)
         .chain(views.flat_map(elements))

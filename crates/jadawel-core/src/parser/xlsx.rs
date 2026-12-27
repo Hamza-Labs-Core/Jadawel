@@ -144,6 +144,36 @@ pub fn parse_xlsx_from_zip(
             });
         }
     }
+    let connections_path = wb_rels
+        .values()
+        .find(|rel| !rel.external && rel.rel_type.ends_with("/connections"))
+        .and_then(|rel| resolve_ooxml_target("xl", &rel.target).ok())
+        .unwrap_or_else(|| "xl/connections.xml".into());
+    if let Ok(Some(xml)) = zip.read_utf8(&connections_path) {
+        if let Ok(doc) = parse_xml_safe(&connections_path, &xml, limits) {
+            for node in doc
+                .root_element()
+                .children()
+                .filter(|n| n.has_tag_name("connection"))
+            {
+                let name = node.attribute("name").unwrap_or_default();
+                let target = node
+                    .children()
+                    .find_map(|n| n.attribute("sourceFile"))
+                    .or_else(|| node.attribute("sourceFile"))
+                    .unwrap_or(name);
+                if let Some(id) = node.attribute("id").and_then(|s| s.parse().ok()) {
+                    wb.connections.insert(
+                        id,
+                        crate::edit::queries::Connection {
+                            source: target.into(),
+                            destinations: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
     if zip.contains("xl/connections.xml") {
         wb.external_references.push(ExternalReference {
             kind: "connections".into(),
@@ -495,6 +525,7 @@ pub fn parse_xlsx_from_zip(
             .apply(&mut sheet);
         sheet.visibility = visibility;
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
+        query_destinations(zip, &sheet_path, &sheet_rels, &sheet, &mut wb, limits);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
             kept.position = index;
             comments::read(
@@ -694,6 +725,70 @@ fn account_optional(total_bytes: &mut usize, add: usize, limits: &SecurityLimits
         *total_bytes = total;
     }
     fits
+}
+
+fn query_destinations(
+    zip: &mut SafeZip,
+    path: &str,
+    rels: &HashMap<String, RelEntry>,
+    sheet: &Sheet,
+    book: &mut Workbook,
+    limits: &SecurityLimits,
+) {
+    if book.connections.is_empty() {
+        return;
+    }
+    let mut note = |xml: &str, table: Option<&Table>| {
+        let doc = parse_xml_safe("queryTable", xml, limits).ok()?;
+        let root = doc.root_element();
+        let id = root.attribute("connectionId")?.parse::<u32>().ok()?;
+        let entry = book.connections.get_mut(&id)?;
+        let name = root.attribute("name").unwrap_or_default();
+        let (target, rows) = if let Some(t) = table {
+            (
+                t.name.clone(),
+                Some(
+                    t.data_row_bounds()
+                        .map_or(0, |(start, end)| end - start + 1),
+                ),
+            )
+        } else if let Some(range) = sheet
+            .local_names
+            .get(name)
+            .and_then(|expr| expr.rsplit('!').next())
+            .and_then(parse_range_ref)
+        {
+            let a = crate::model::format_cell_ref(range.start_row, range.start_col);
+            let b = crate::model::format_cell_ref(range.end_row, range.end_col);
+            (format!("{a}:{b}"), Some(range.end_row - range.start_row))
+        } else {
+            (name.into(), None)
+        };
+        entry.destinations.push((sheet.name.clone(), target, rows));
+        Some(())
+    };
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    for rel in rels
+        .values()
+        .filter(|r| !r.external && r.rel_type.ends_with("/queryTable"))
+    {
+        if let Ok(part) = resolve_ooxml_target(dir, &rel.target) {
+            if let Ok(Some(xml)) = zip.read_utf8(&part) {
+                note(&xml, None);
+            }
+        }
+    }
+    for table in &sheet.tables {
+        if let Some(raw) = &table.raw_part {
+            for (path, bytes) in &raw.related_parts {
+                if path.to_ascii_lowercase().starts_with("xl/querytables/") {
+                    if let Ok(xml) = std::str::from_utf8(bytes) {
+                        note(xml, Some(table));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn load_part_rels(

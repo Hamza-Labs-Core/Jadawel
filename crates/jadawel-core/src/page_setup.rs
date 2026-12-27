@@ -42,6 +42,327 @@ pub struct PageSetup {
     pub col_breaks: Vec<u32>,
 }
 
+const DIGITS: &str = "_Jadawel_EasternPageDigits";
+const TEXT_KEYS: [&str; 6] = [
+    "oddHeader",
+    "oddFooter",
+    "evenHeader",
+    "evenFooter",
+    "firstHeader",
+    "firstFooter",
+];
+
+/// Sheet settings in inches, with zero-based break boundaries and Excel markup.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageSettings {
+    pub paper_code: u32,
+    pub landscape: bool,
+    pub margins: [f32; 6],
+    pub scale: u16,
+    pub fit: Option<(u32, u32)>,
+    pub centered: bool,
+    pub centered_down: bool,
+    pub gridlines: bool,
+    pub headings: bool,
+    pub across_first: bool,
+    pub row_breaks: Vec<u32>,
+    pub col_breaks: Vec<u32>,
+    pub area: String,
+    pub rows: String,
+    pub columns: String,
+    pub different_first: bool,
+    pub different_even: bool,
+    pub eastern: bool,
+    /// Odd, even and first, header before footer in each pair.
+    pub texts: [String; 6],
+    pictures: std::collections::BTreeMap<String, MarginPicture>,
+}
+const EDGES: [&str; 6] = ["top", "right", "bottom", "left", "header", "footer"];
+impl Sheet {
+    pub fn eastern_page_digits(&self) -> bool {
+        self.local_name(DIGITS) == Some("1")
+    }
+    pub fn page_settings(&self) -> PageSettings {
+        let p = &self.page_parts;
+        let setup = self.page_setup();
+        let (rows, cols) = self.print_titles();
+        let flag = |key| p.header.as_ref().is_some_and(|(a, _)| on(a, key));
+        PageSettings {
+            paper_code: get(&p.page, "paperSize")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9),
+            landscape: setup.landscape.unwrap_or(false),
+            margins: EDGES.map(|key| {
+                number(&p.margins, key).unwrap_or(match key {
+                    "top" | "bottom" => 0.75,
+                    "left" | "right" => 0.7,
+                    _ => 0.3,
+                })
+            }),
+            scale: setup.scale.unwrap_or(100),
+            fit: setup.fit,
+            centered: setup.centered,
+            centered_down: setup.centered_down,
+            gridlines: setup.gridlines,
+            headings: setup.headings,
+            across_first: setup.across_first,
+            row_breaks: setup.row_breaks,
+            col_breaks: setup.col_breaks,
+            area: if self.has_other_print_area() {
+                self.local_name(AREA).unwrap_or_default().into()
+            } else {
+                area_text(&self.print_areas())
+            },
+            rows: rows.map_or_else(String::new, |(a, b)| format!("{}:{}", a + 1, b + 1)),
+            columns: cols.map_or_else(String::new, |(a, b)| {
+                format!("{}:{}", col_index_to_name(a), col_index_to_name(b))
+            }),
+            different_first: flag("differentFirst"),
+            different_even: flag("differentOddEven"),
+            eastern: self.eastern_page_digits(),
+            pictures: p.pictures.clone(),
+            texts: TEXT_KEYS.map(|key| {
+                p.header
+                    .as_ref()
+                    .and_then(|(_, texts)| get(texts, key))
+                    .unwrap_or_default()
+                    .into()
+            }),
+        }
+    }
+}
+
+pub fn area_text(areas: &[MergedRange]) -> String {
+    areas
+        .iter()
+        .map(|r| {
+            format!(
+                "{}{}:{}{}",
+                col_index_to_name(r.start_col),
+                r.start_row + 1,
+                col_index_to_name(r.end_col),
+                r.end_row + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn put(a: &mut Attributes, key: &str, value: impl ToString) {
+    a.retain(|(k, _)| k != key);
+    a.push((key.into(), value.to_string()));
+}
+
+fn update_breaks(list: &mut Vec<PageBreak>, ids: &[u32], max: u32) {
+    list.retain(|b| !b.manual || ids.contains(&b.id));
+    for &id in ids {
+        if !list.iter().any(|b| b.manual && b.id == id) {
+            list.push(PageBreak {
+                id,
+                min: 0,
+                max,
+                manual: true,
+                pivot: false,
+            });
+        }
+    }
+    list.sort_by_key(|b| b.id);
+}
+
+fn title_span(text: &str, rows: bool) -> Option<String> {
+    let text = text.trim().replace('$', "");
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    let (a, b) = text.split_once(':').unwrap_or((&text, &text));
+    let parse = |s: &str| {
+        if rows {
+            s.parse::<u32>().ok()?.checked_sub(1)
+        } else {
+            col_name_to_index(s)
+        }
+    };
+    let (a, b) = (parse(a)?, parse(b)?);
+    if a > b || b >= if rows { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS } {
+        return None;
+    }
+    let name = |i: u32| {
+        if rows {
+            (i + 1).to_string()
+        } else {
+            col_index_to_name(i)
+        }
+    };
+    Some(format!("${}:${}", name(a), name(b)))
+}
+
+impl PageSettings {
+    /// Attach a PNG to one physical section, preserving its aspect ratio.
+    pub fn set_png(&mut self, variant: usize, slot: usize, data: Vec<u8>) -> Option<()> {
+        let suffix = ["", "EVEN", "FIRST"].get(variant)?;
+        let side = ["LH", "CH", "RH", "LF", "CF", "RF"].get(slot)?;
+        if data.len() > 4 * 1024 * 1024 || !data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            return None;
+        }
+        let width = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+        let height = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+        if width == 0 || height == 0 || width.saturating_mul(height) > 16_000_000 {
+            return None;
+        }
+        let scale = 0.75_f32.min(144. / width as f32).min(30. / height as f32);
+        self.pictures.insert(
+            format!("{side}{suffix}"),
+            MarginPicture {
+                width: width as f32 * scale,
+                height: height as f32 * scale,
+                picture: crate::picture::Picture::new(data.into()),
+            },
+        );
+        Some(())
+    }
+
+    pub(crate) fn validate(&self, old: &Self) -> Option<(Vec<MergedRange>, [String; 2])> {
+        let mut size = paper(self.paper_code)
+            .or_else(|| (old.paper_code == self.paper_code).then_some((612., 792.)))?;
+        if self.landscape {
+            size = (size.1, size.0)
+        }
+        let [top, right, bottom, left, header, footer] = self.margins;
+        if self.margins.iter().any(|x| !(0.0..=20.).contains(x))
+            || (left + right) * 72. >= size.0
+            || (top + bottom) * 72. >= size.1
+            || header > top
+            || footer > bottom
+            || !(10..=400).contains(&self.scale)
+            || self.fit.is_some_and(|(w, h)| w > 32767 || h > 32767)
+            || self.texts.iter().any(|s| {
+                s.encode_utf16().count() > 255
+                    || s.chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            })
+        {
+            return None;
+        }
+        for (ids, limit) in [
+            (&self.row_breaks, MAX_EXCEL_ROWS),
+            (&self.col_breaks, MAX_EXCEL_COLS),
+        ] {
+            if ids.len() > MAX_BREAKS || ids.iter().any(|&i| i == 0 || i >= limit) {
+                return None;
+            }
+        }
+        let mut areas = Vec::new();
+        if self.area != old.area && !self.area.trim().is_empty() {
+            for part in self.area.split(',') {
+                let (a, b) = part.split_once(':').unwrap_or((part, part));
+                let (r, c) = parse_cell_ref(a)?;
+                let (y, x) = parse_cell_ref(b)?;
+                if r.max(y) >= MAX_EXCEL_ROWS || c.max(x) >= MAX_EXCEL_COLS || areas.len() >= 256 {
+                    return None;
+                }
+                areas.push(MergedRange::clamped(r.min(y), c.min(x), r.max(y), c.max(x)));
+            }
+        }
+        Some((
+            areas,
+            [
+                title_span(&self.rows, true)?,
+                title_span(&self.columns, false)?,
+            ],
+        ))
+    }
+
+    pub(crate) fn apply(
+        &self,
+        sheet: &mut Sheet,
+        old: &Self,
+        areas: &[MergedRange],
+        titles: [String; 2],
+    ) {
+        if self.area != old.area {
+            sheet.name_print_area(areas);
+        }
+        if self.rows != old.rows || self.columns != old.columns {
+            sheet
+                .local_names
+                .retain(|k, _| !k.eq_ignore_ascii_case(TITLES));
+            let name = sheet.name.replace('\'', "''");
+            let titles = titles
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("'{name}'!{s}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !titles.is_empty() {
+                sheet.local_names.insert(TITLES.into(), titles);
+            }
+        }
+        if self.eastern != old.eastern {
+            if self.eastern {
+                sheet.local_names.insert(DIGITS.into(), "1".into());
+                sheet.hidden_names.insert(DIGITS.into());
+            } else {
+                sheet.local_names.remove(DIGITS);
+                sheet.hidden_names.remove(DIGITS);
+            }
+        }
+        let p = &mut sheet.page_parts;
+        p.pictures.clone_from(&self.pictures);
+        put(&mut p.properties, "fitToPage", u8::from(self.fit.is_some()));
+        p.page
+            .retain(|(k, _)| !matches!(k.as_str(), "scale" | "fitToWidth" | "fitToHeight"));
+        if let Some((w, h)) = self.fit {
+            put(&mut p.page, "fitToWidth", w);
+            put(&mut p.page, "fitToHeight", h);
+        } else {
+            put(&mut p.page, "scale", self.scale);
+        }
+        put(&mut p.page, "paperSize", self.paper_code);
+        put(
+            &mut p.page,
+            "orientation",
+            if self.landscape {
+                "landscape"
+            } else {
+                "portrait"
+            },
+        );
+        put(
+            &mut p.page,
+            "pageOrder",
+            if self.across_first {
+                "overThenDown"
+            } else {
+                "downThenOver"
+            },
+        );
+        for (k, v) in [
+            ("gridLines", self.gridlines),
+            ("headings", self.headings),
+            ("horizontalCentered", self.centered),
+            ("verticalCentered", self.centered_down),
+        ] {
+            put(&mut p.options, k, u8::from(v));
+        }
+        p.margins = EDGES
+            .into_iter()
+            .zip(self.margins)
+            .map(|(k, v)| (k.into(), v.to_string()))
+            .collect();
+        let (flags, texts) = p.header.get_or_insert_with(Default::default);
+        put(flags, "differentFirst", u8::from(self.different_first));
+        put(flags, "differentOddEven", u8::from(self.different_even));
+        *texts = TEXT_KEYS
+            .into_iter()
+            .zip(&self.texts)
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(k, v)| (k.into(), v.clone()))
+            .collect();
+        update_breaks(&mut p.rows, &self.row_breaks, MAX_EXCEL_COLS - 1);
+        update_breaks(&mut p.cols, &self.col_breaks, MAX_EXCEL_ROWS - 1);
+    }
+}
+
 type Attributes = Vec<(String, String)>;
 
 /// An embedded header or footer picture with its printed size in points.
@@ -168,6 +489,19 @@ fn start(name: &str, attributes: &Attributes, end: &str, out: &mut String) {
 }
 
 impl PageParts {
+    pub(crate) fn changed_elements(&self, old: &Self) -> impl Iterator<Item = &'static str> {
+        [
+            ("printOptions", self.options != old.options),
+            ("pageMargins", self.margins != old.margins),
+            ("pageSetup", self.page != old.page),
+            ("headerFooter", self.header != old.header),
+            ("rowBreaks", self.rows != old.rows),
+            ("colBreaks", self.cols != old.cols),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+    }
+
     /// Reads one child of `worksheet`, if it is about printing.
     pub(crate) fn read(&mut self, node: Node<'_, '_>) {
         match node.tag_name().name() {
@@ -245,14 +579,15 @@ impl PageParts {
                 r#"<{name} count="{count}" manualBreakCount="{manual}">"#
             ));
             for b in breaks {
-                out.push_str(&format!(
-                    r#"<brk id="{}" min="{}" max="{}" man="{}" pt="{}"/>"#,
-                    b.id,
-                    b.min,
-                    b.max,
-                    u8::from(b.manual),
-                    u8::from(b.pivot)
-                ));
+                out.push_str(&format!(r#"<brk id="{}""#, b.id));
+                if b.min != 0 {
+                    out.push_str(&format!(r#" min="{}""#, b.min));
+                }
+                out.push_str(&format!(r#" max="{}" man="{}""#, b.max, u8::from(b.manual)));
+                if b.pivot {
+                    out.push_str(r#" pt="1""#);
+                }
+                out.push_str("/>");
             }
             out.push_str(&format!("</{name}>"));
         }
@@ -507,6 +842,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edit_both_new_and_existing_xlsx() {
+        let mut session = crate::EditSession::new_blank(true);
+        session.set_cell_input(0, 2, 2, "42").unwrap();
+        let mut p = session.workbook().sheets[0].page_settings();
+        p.paper_code = 5;
+        p.landscape = true;
+        p.margins = [0.8, 0.4, 0.9, 0.6, 0.2, 0.3];
+        p.fit = Some((2, 0));
+        p.centered = true;
+        p.centered_down = true;
+        p.gridlines = true;
+        p.headings = true;
+        p.across_first = true;
+        p.area = "A1:C3,E5:F7".into();
+        p.columns = "A:B".into();
+        p.rows = "1:2".into();
+        p.row_breaks = vec![2, 6];
+        p.col_breaks = vec![2];
+        p.eastern = true;
+        p.different_first = true;
+        p.different_even = true;
+        p.texts = ["&L&A", "&C&P / &N", "&R&D", "&T", "&C&F", "&L&&"].map(String::from);
+        session.set_page_settings(0, &p).unwrap();
+        let reopen = |session: &crate::EditSession| {
+            let bytes = crate::write_xlsx(session.workbook()).unwrap();
+            crate::EditSession::open(
+                &bytes,
+                Some("pages.xlsx"),
+                &crate::SecurityLimits::default(),
+            )
+            .unwrap()
+        };
+        let mut existing = reopen(&session);
+        let sheet = &existing.workbook().sheets[0];
+        assert_eq!(sheet.page_settings(), p);
+        assert_eq!(sheet.page_text(1), ["&C&F", "&L&&"]);
+        assert_eq!(sheet.page_text(2), ["&R&D", "&T"]);
+        assert_eq!(sheet.page_text(3), ["&L&A", "&C&P / &N"]);
+        assert_eq!(sheet.print_titles(), (Some((0, 1)), Some((0, 1))));
+        let mut next = p.clone();
+        next.fit = None;
+        next.scale = 125;
+        next.row_breaks.remove(0);
+        next.col_breaks.clear();
+        next.area.clear();
+        next.columns.clear();
+        next.rows.clear();
+        next.eastern = false;
+        next.texts[0] = "&LUpdated".into();
+        existing.set_page_settings(0, &next).unwrap();
+        assert_eq!(reopen(&existing).workbook().sheets[0].page_settings(), next);
+        assert!(existing.undo());
+        assert_eq!(existing.workbook().sheets[0].page_settings(), p);
+    }
+
+    #[test]
+    fn invalid_settings_leave_no_checkpoint() {
+        let mut session = crate::EditSession::new_blank(false);
+        let original = session.workbook().sheets[0].page_settings();
+        for i in 0..9 {
+            let mut bad = original.clone();
+            match i {
+                0 => bad.area = "A1:B3,XFE4".into(),
+                1 => bad.rows = "0:1".into(),
+                2 => bad.columns = "D:B".into(),
+                3 => bad.scale = 401,
+                4 => bad.margins[0] = f32::NAN,
+                5 => bad.margins[1] = 12.,
+                6 => bad.texts[0] = "😀".repeat(128),
+                7 => bad.row_breaks.push(0),
+                _ => bad.col_breaks.push(MAX_EXCEL_COLS),
+            }
+            assert!(session.set_page_settings(0, &bad).is_err());
+            assert_eq!(session.workbook().sheets[0].page_settings(), original);
+        }
+        assert!(!session.undo());
+    }
+
+    #[test]
     fn reads_areas_and_titles() {
         let area = |text| {
             ranges(text)
@@ -565,6 +979,26 @@ mod tests {
             manual: true,
             pivot: false,
         }
+    }
+
+    #[test]
+    fn breaks_omit_defaults_and_keep_partial_pivot_limits() {
+        let parts = PageParts {
+            rows: vec![manual(5, MAX_EXCEL_COLS - 1)],
+            cols: vec![
+                manual(3, MAX_EXCEL_ROWS - 1),
+                PageBreak {
+                    min: 2,
+                    pivot: true,
+                    ..manual(6, 10)
+                },
+            ],
+            ..Default::default()
+        };
+        let xml = parts.last();
+        assert!(xml.contains(r#"<brk id="5" max="16383" man="1"/>"#));
+        assert!(xml.contains(r#"<brk id="3" max="1048575" man="1"/>"#));
+        assert!(xml.contains(r#"<brk id="6" min="2" max="10" man="1" pt="1"/>"#));
     }
 
     #[test]

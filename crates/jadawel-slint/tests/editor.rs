@@ -2321,6 +2321,27 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
 }
 
 #[test]
+fn queries_require_confirmation_and_keep_cached_data_on_failure() {
+    let w = editor(EditSession::new_blank(false));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.csv");
+    std::fs::write(&file, b"name,value\nA,1").unwrap();
+    w.invoke_run_command(170);
+    assert!(w.invoke_run_query(true, file.to_str().unwrap().into()));
+    w.invoke_dismiss();
+    std::fs::remove_file(file).unwrap();
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(172);
+        assert!(w.get_omissions().contains("data.csv"));
+        assert!(w.get_omissions().contains("A1:B2"));
+        assert!(!w.invoke_run_query(false, w.get_parameter()));
+        assert!(!w.get_message().is_empty());
+        w.invoke_dismiss();
+    }
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
@@ -2346,24 +2367,24 @@ fn toolbar_preserves_quick_commands() {
         (15, "Unmerge"),
         (16, "Clear contents"),
         (17, "Switch sheet direction (RTL ↔ LTR)"),
-        (172, "Gridlines"),
-        (173, "Row and column headings"),
-        (174, "Zero values"),
-        (175, "Show formulas"),
-        (176, "Split horizontally"),
-        (177, "Split vertically"),
-        (178, "Split into four panes"),
-        (179, "Remove split"),
-        (180, "Next pane"),
-        (181, "Move split left"),
-        (182, "Move split right"),
-        (183, "Move split up"),
-        (184, "Move split down"),
-        (185, "Normal view"),
-        (186, "Page Break Preview"),
-        (187, "Page Layout"),
-        (188, "Full Screen"),
-        (189, "New Window"),
+        (173, "Gridlines"),
+        (174, "Row and column headings"),
+        (175, "Zero values"),
+        (176, "Show formulas"),
+        (177, "Split horizontally"),
+        (178, "Split vertically"),
+        (179, "Split into four panes"),
+        (180, "Remove split"),
+        (181, "Next pane"),
+        (182, "Move split left"),
+        (183, "Move split right"),
+        (184, "Move split up"),
+        (185, "Move split down"),
+        (186, "Normal view"),
+        (187, "Page Break Preview"),
+        (188, "Page Layout"),
+        (189, "Full Screen"),
+        (190, "New Window"),
         (18, "Freeze or unfreeze panes"),
         (19, "Add sheet"),
         (20, "Rename sheet"),
@@ -2379,6 +2400,9 @@ fn toolbar_preserves_quick_commands() {
         (127, "Cut sheet to another workbook"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
+        (170, "Get Data"),
+        (171, "Queries & Connections"),
+        (172, "Refresh All"),
         (128, "Linked workbooks"),
         (21, "Delete sheet"),
         (22, "Zoom in"),
@@ -2400,6 +2424,7 @@ fn toolbar_preserves_quick_commands() {
         (35, "Insert chart"),
         (200, "Open a file"),
         (40, "Find in sheet"),
+        (206, "Page setup…"),
         (110, "Print or save as PDF…"),
         (111, "Set print area"),
         (112, "Clear print area"),
@@ -3148,7 +3173,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 #[test]
 fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
     let w = editor(EditSession::new_blank(true));
-    for id in 172..=175 {
+    for id in 173..=176 {
         w.invoke_run_command(id);
     }
     assert_eq!(
@@ -3156,14 +3181,14 @@ fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
         vec![false, false, false, true]
     );
     assert!(!w.get_view_note().is_empty());
-    w.invoke_run_command(178);
+    w.invoke_run_command(179);
     assert_eq!(w.get_other_panes().row_count(), 3);
     let x = w.get_bar_x();
-    w.invoke_run_command(181);
+    w.invoke_run_command(182);
     assert!(w.get_bar_x() < x);
-    w.invoke_run_command(180);
+    w.invoke_run_command(181);
     assert!(w.get_pane_left() < w.get_bar_x());
-    w.invoke_run_command(179);
+    w.invoke_run_command(180);
     assert_eq!(w.get_other_panes().row_count(), 0);
     w.invoke_run_command(19);
     assert_eq!(
