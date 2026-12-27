@@ -197,7 +197,7 @@ fn a_replaced_number_shows_what_was_asked_for() {
 #[test]
 fn a_replaced_time_does_not_become_a_text() {
     for (code, value, query, with, wanted, number) in [
-        ("h:mm", "0.4166666666666667", "10", "30", "30:00", 1.25),
+        ("h:mm", "0.4166666666666667", "10", "30", "6:00", 1.25),
         ("h:mm", "0.5", "12:00", "50%", "50%", 0.5),
         ("0%", "0.5", "50%", "10:30", "10:30", 0.4375),
         ("yyyy-mm-dd", "46022", "2025-12-31", "12:00", "12:00", 0.5),

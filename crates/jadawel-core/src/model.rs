@@ -406,9 +406,19 @@ pub struct Alignment {
     pub indent: u8,
 }
 
+/// How this session chose the number format. Files carry the code alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FormatSource {
+    #[default]
+    Original,
+    Typed,
+    Chosen,
+}
+
 /// Complete resolved cell style record.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CellStyle {
+    pub format_source: FormatSource,
     pub checkbox: bool,
     pub named: Option<Arc<str>>,
     pub theme_fill: Option<crate::styles::Link>,

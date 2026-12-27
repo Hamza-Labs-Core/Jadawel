@@ -220,6 +220,9 @@ impl StylePatch {
         if let Some(ro) = self.reading_order {
             style.alignment.reading_order = ro.min(2);
         }
+        if self.num_fmt_id.is_some() || self.num_fmt_code.is_some() {
+            style.format_source = crate::model::FormatSource::Chosen;
+        }
         if let Some(id) = self.num_fmt_id {
             style.num_fmt_id = id;
         }
@@ -4827,8 +4830,9 @@ fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usi
 }
 
 /// This style with another format for numbers.
-fn with_format(wb: &mut Workbook, style_id: usize, format: &str) -> usize {
+pub(crate) fn with_format(wb: &mut Workbook, style_id: usize, format: &str) -> usize {
     let mut style = wb.style(style_id).clone();
+    style.format_source = crate::model::FormatSource::Typed;
     style.num_fmt_code = Some(format.into());
     intern_style_in(wb, style)
 }

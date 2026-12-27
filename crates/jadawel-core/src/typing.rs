@@ -321,7 +321,10 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         _ => read.number,
     };
     if read.kind == Kind::Time && number >= 1. && !needs_format {
-        let format = longer_than_a_day(code, number).map(Into::into);
+        let format = (wb.style(style_id).format_source == crate::model::FormatSource::Typed)
+            .then(|| longer_than_a_day(code, number))
+            .flatten()
+            .map(Into::into);
         return (CellValue::Number(number), format);
     }
     let format = (needs_format && !read.format.is_empty()).then_some(read.format);
@@ -394,6 +397,91 @@ fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
     let seconds = (number * f64::from(SECONDS_OF_DAY)).round() as u32 % 60;
     let has_seconds = pattern.contains(['s', 'S']) || seconds != 0;
     Some(if has_seconds { "[h]:mm:ss" } else { "[h]:mm" })
+}
+
+/// Infer elapsed hours only when every numeric input of a direct SUM is a time.
+/// Scan stored cells within the evaluator's budget, including for whole columns.
+pub(crate) fn sum_format(
+    wb: &Workbook,
+    at: crate::formula::CellCoord,
+    expr: &crate::formula::Expr,
+    mut budget: usize,
+) -> Option<&'static str> {
+    use crate::formula::Expr;
+    use crate::model::FormatSource;
+    let Expr::Call { name, args } = expr else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("SUM") {
+        return None;
+    }
+    let cell = wb.sheets.get(at.0)?.get_cell(at.1, at.2)?;
+    let CellValue::Number(total) = cell.value else {
+        return None;
+    };
+    if total < 1. {
+        return None;
+    }
+    let id = cell.style_id;
+    let code = wb.format_code_for(id).unwrap_or("General");
+    let mut seconds = match wb.style(id).format_source {
+        FormatSource::Chosen => return None,
+        _ if code.eq_ignore_ascii_case("General") => false,
+        FormatSource::Typed if !shows_days(code) => longer_than_a_day(code, total)? == "[h]:mm:ss",
+        _ => return None,
+    };
+    let mut last_time_style = None;
+    for arg in args {
+        let (sheet, r1, c1, r2, c2) = match *arg {
+            Expr::CellRef {
+                ref sheet,
+                row,
+                col,
+            } => (sheet, row, col, row, col),
+            Expr::RangeRef {
+                ref sheet,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+            } => (
+                sheet,
+                start_row.min(end_row),
+                start_col.min(end_col),
+                start_row.max(end_row),
+                start_col.max(end_col),
+            ),
+            _ => return None,
+        };
+        let index = match sheet {
+            Some(name) => wb.sheet_index_by_name(name)?,
+            None => at.0,
+        };
+        for (&(_, col), cell) in wb.sheets.get(index)?.cells.range((r1, c1)..=(r2, c2)) {
+            budget = budget.checked_sub(1)?;
+            if !(c1..=c2).contains(&col) || !matches!(cell.value, CellValue::Number(_)) {
+                continue;
+            }
+            if last_time_style == Some(cell.style_id) {
+                continue;
+            }
+            let code = wb.format_code_for(cell.style_id)?;
+            let (pattern, _) = date_pattern(code)?;
+            if shows_days(code) {
+                return None;
+            }
+            last_time_style = Some(cell.style_id);
+            seconds |= pattern.contains(['s', 'S']);
+        }
+    }
+    last_time_style?;
+    Some(
+        if seconds || (total * f64::from(SECONDS_OF_DAY)).round() % 60. != 0. {
+            "[h]:mm:ss"
+        } else {
+            "[h]:mm"
+        },
+    )
 }
 
 /// Whether a format shows something of a date, if only its month.

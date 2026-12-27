@@ -689,6 +689,7 @@ impl EditSession {
                 if formula.is_some() && !counts {
                     let above = wb.style(style(wb, row - 1)).clone();
                     let mut next = wb.style(style_id).clone();
+                    next.format_source = above.format_source;
                     next.num_fmt_id = above.num_fmt_id;
                     next.num_fmt_code = above.num_fmt_code;
                     style_id = intern_style_in(wb, next);
