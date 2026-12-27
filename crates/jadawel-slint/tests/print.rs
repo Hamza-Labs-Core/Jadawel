@@ -32,6 +32,10 @@ use maktab_kit::print::{
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
+
 fn build(paper: &Paper, setup: &Setup) -> Printout {
     paper.build(setup, &Cancel::default()).unwrap()
 }
@@ -392,6 +396,112 @@ fn a_long_text_goes_on_over_the_pages() {
                 std::fs::write(folder.join(&name).with_extension("pdf"), &job.pdf).unwrap();
                 std::fs::write(folder.join(&name).with_extension("txt"), text).unwrap();
             }
+        }
+    }
+}
+
+#[test]
+fn every_overflow_in_a_busy_row_can_reach_a_distant_page() {
+    for rtl in [false, true] {
+        let mut book = ledger(0, 0, rtl);
+        let sheet = &mut book.sheets[0];
+        sheet.show_gridlines = false;
+        // The last is shorter than 64 others. Each page starts twenty
+        // columns away from its source and ends well before the next one.
+        for i in 0..70 {
+            let words = if rtl { "كلمة " } else { "word " };
+            sheet.set_cell(
+                0,
+                i * 64,
+                Cell {
+                    value: CellValue::text(words.repeat(160 - i as usize)),
+                    ..Default::default()
+                },
+            );
+        }
+        let grid = GridLayout::for_editor(sheet);
+        let renderer = Renderer::new();
+        for i in 0..70 {
+            let start = grid.col_offset(i * 64 + 20);
+            let view = Viewport {
+                scroll_x: start,
+                width: (grid.col_offset(i * 64 + 23) - start) as f32,
+                height: 40.,
+                show_headers: false,
+                selection: None,
+                on_paper: true,
+                ..Viewport::default()
+            };
+            let list = grid.build_display_list(&book, &book.sheets[0], &view, renderer.shaper());
+            let shown = renderer.render(&list, &RenderTheme::light(), 1.);
+            assert!(
+                shown.pixels().iter().any(|p| p.red() < 128),
+                "rtl={rtl}, cell {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn centered_text_crosses_both_page_edges_at_its_original_position() {
+    for rtl in [false, true] {
+        let mut book = ledger(0, 0, rtl);
+        let mut style = book.style(0).clone();
+        style.alignment.horizontal = HorizontalAlign::Center;
+        let style_id = book.add_style(style);
+        let sheet = &mut book.sheets[0];
+        sheet.show_gridlines = false;
+        let words = if rtl { "كلمة " } else { "word " };
+        sheet.set_cell(
+            0,
+            20,
+            Cell {
+                value: CellValue::text(words.repeat(60)),
+                style_id,
+                ..Default::default()
+            },
+        );
+        let grid = GridLayout::for_editor(sheet);
+        let renderer = Renderer::new();
+        let render = |first, last| {
+            let start = grid.col_offset(first);
+            let view = Viewport {
+                scroll_x: start,
+                width: (grid.col_offset(last) - start) as f32,
+                height: 40.,
+                show_headers: false,
+                selection: None,
+                on_paper: true,
+                ..Viewport::default()
+            };
+            let list = grid.build_display_list(&book, &book.sheets[0], &view, renderer.shaper());
+            renderer.render(&list, &RenderTheme::light(), 1.)
+        };
+        let whole = render(0, 41);
+        // Two intervening columns keep the anchor out of the overscan too.
+        for (first, last) in [(14, 18), (18, 23), (23, 27)] {
+            let page = render(first, last);
+            let left = if rtl {
+                grid.col_offset(41) - grid.col_offset(last)
+            } else {
+                grid.col_offset(first)
+            };
+            let offset = left as usize;
+            assert!(
+                page.pixels().iter().any(|p| p.red() < 128),
+                "rtl={rtl}, {first}"
+            );
+            // Antialiasing a clipped glyph can differ by a few edge pixels.
+            let mut changed = 0;
+            let mut ink = 0;
+            for (y, line) in page.pixels().chunks(page.width() as usize).enumerate() {
+                let x = y * whole.width() as usize + offset;
+                for (actual, expected) in line.iter().zip(&whole.pixels()[x..x + line.len()]) {
+                    changed += usize::from(actual.red().abs_diff(expected.red()) > 32);
+                    ink += usize::from(expected.red() < 128);
+                }
+            }
+            assert!(changed * 20 < ink, "rtl={rtl}, {first}: {changed} of {ink}");
         }
     }
 }
@@ -827,6 +937,68 @@ fn pages_are_as_the_file_asks_for() {
     assert_eq!(with(5, 3, &fit(1, 0)), (Scale::Width, 1));
 }
 
+#[test]
+fn all_sheets_keep_their_percentages_and_page_limits_until_overridden() {
+    let mut session = EditSession::from_workbook(ledger(5, 40, false));
+    for i in 1..4 {
+        assert_eq!(session.duplicate_sheet(i - 1).unwrap(), i);
+    }
+    for (index, (scale, fit)) in [
+        (100, None),
+        (50, None),
+        (100, Some((2, 0))),
+        (100, Some((1, 1))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut page = session.workbook().sheets[index].page_settings();
+        page.scale = scale;
+        page.fit = fit;
+        page.landscape = false;
+        session.set_page_settings(index, &page).unwrap();
+    }
+    let book = session.workbook();
+    let pages = |sheet| to_pdf(book.clone(), sheet, "Sheets").unwrap().sheets.len();
+    let individual = [0, 1, 2, 3].map(|i| pages(Some(i)));
+    assert!(individual[0] > individual[1]);
+    assert_eq!(&individual[2..], &[2, 1]);
+    let expected = individual.iter().sum::<usize>();
+    assert_eq!(pages(None), expected);
+    // Opening from the second sheet does not make its 50% the common scale.
+    let paper = Paper::new(book.clone(), 1, Vec::new(), "Sheets");
+    let mut setup = first(&paper);
+    assert_eq!(setup.scale, Scale::Percent(50));
+    setup.options.insert("what", 1);
+    assert_eq!(build(&paper, &setup).sheets.len(), expected);
+    setup.options.insert("uniform-scale", 1);
+    assert_eq!(build(&paper, &setup).sheets.len(), 4 * individual[1]);
+    setup.options.insert("uniform-scale", 0);
+    setup.scale = Scale::Fit;
+    assert_eq!(build(&paper, &setup).sheets.len(), 4);
+    setup.scale = Scale::Actual;
+    assert_eq!(build(&paper, &setup).sheets.len(), 4 * individual[0]);
+}
+
+#[test]
+fn workbook_export_respects_each_height_limit() {
+    let mut session = EditSession::from_workbook(ledger(300, 3, false));
+    session.duplicate_sheet(0).unwrap();
+    for (index, height) in [1, 2].into_iter().enumerate() {
+        let mut page = session.workbook().sheets[index].page_settings();
+        page.fit = Some((1, height));
+        session.set_page_settings(index, &page).unwrap();
+    }
+    let book = session.workbook().clone();
+    assert_eq!(
+        to_pdf(book, None, "Different heights")
+            .unwrap()
+            .sheets
+            .len(),
+        3
+    );
+}
+
 /// The window opens at once for a large sheet too, and closing it ends what it
 /// was working on.
 #[test]
@@ -1056,7 +1228,7 @@ fn wait(ui: &JadawelEditor, ready: impl Fn(&PrintState<'_>) -> bool) {
 
 #[test]
 fn page_setup_keyboard_cancel_validation_and_undo() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Notebook),
@@ -1168,7 +1340,7 @@ fn saved_page_setup_drives_pagination_and_logo() {
 
 #[test]
 fn ctrl_p_prints_and_saves() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform(false);
     files::stand_in_save(|save| {
         assert_eq!(save.name, "Ledger.pdf");
         assert_eq!(save.title, "Save as PDF");
@@ -1267,7 +1439,7 @@ impl Printers for Slow {
 /// "Print" does not start again over a job that is running.
 #[test]
 fn the_sheet_rests_behind_the_print_window() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Slow),
@@ -1406,7 +1578,7 @@ fn the_sheet_rests_behind_the_print_window() {
 /// The help at a formula and the window with the functions make room for the print window.
 #[test]
 fn the_help_makes_room_for_the_print_window() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Notebook),
@@ -1484,15 +1656,9 @@ fn the_help_makes_room_for_the_print_window() {
 #[test]
 #[ignore = "writes PNG files; set JADAWEL_PRINT_OUT"]
 fn print_window_captures() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
     let folder = PathBuf::from(std::env::var_os("JADAWEL_PRINT_OUT").unwrap());
     std::fs::create_dir_all(&folder).unwrap();
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let desktop = || Desktop {
         printers: || Arc::new(Notebook),
     };
