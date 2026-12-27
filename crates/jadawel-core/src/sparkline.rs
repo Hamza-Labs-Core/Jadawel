@@ -160,9 +160,7 @@ impl EditSession {
             .is_some_and(|(_, f)| f == text.trim())
         {
             self.ensure_editable()?;
-            if wb.sheets[index].protected {
-                return Err(invalid());
-            }
+            self.check_permission(index, crate::edit::SheetPermission::Objects)?;
             self.replace_sheet(index, |sheet| {
                 if let Some(g) = sheet
                     .sparklines
@@ -204,7 +202,8 @@ impl EditSession {
     ) -> Result<()> {
         self.ensure_editable()?;
         let sheet = self.workbook().sheets.get(index).ok_or_else(invalid)?;
-        if sheet.protected || at.0 >= MAX_EXCEL_ROWS || at.1 >= MAX_EXCEL_COLS {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
+        if at.0 >= MAX_EXCEL_ROWS || at.1 >= MAX_EXCEL_COLS {
             return Err(invalid());
         }
         if group.is_none() && sheet.sparkline(at).is_none() {

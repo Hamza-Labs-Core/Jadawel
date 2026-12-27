@@ -12,6 +12,15 @@ On a right-to-left sheet, the left arrow moves from A1 to B1, even with English 
 
 To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+Z</kbd> does the same: it drops everything you typed since you opened the cell.
 
+## Protect a sheet or the workbook
+
+1. Select the input cells. Press <kbd>Ctrl+K</kbd> and choose **Unlock Cells**. Cells start locked. Use **Lock Cells** to reverse this choice.
+2. For formulas that should show only their results, select them and choose **Hide Formulas When Protected**. **Show Formulas When Protected** reverses this setting.
+3. Open the command palette again and choose **Protect Sheet**. Enter an optional password. Check the actions people may use. Leave **Select unlocked cells** checked for a form. Use <kbd>Tab</kbd> to move, <kbd>Space</kbd> to toggle a box, then choose **Apply**.
+4. To keep the sheet names, order and visibility fixed, choose **Protect Workbook Structure**. It can have its own password. Save as XLSX.
+
+Choose **Unprotect Sheet** or **Unprotect Workbook Structure** and enter the matching password if you set one. Changing protection clears undo history. Keep a copy of each password. To require a password to open the file, use **Save with password**.
+
 ## Fill in a protected form
 
 Use the arrow keys to reach an unlocked cell, type your answer and press <kbd>Enter</kbd>. If Jadawel says the cell is locked, press <kbd>Esc</kbd> and choose another cell. A hidden formula shows its result in the grid and leaves the formula bar empty while the sheet is protected.

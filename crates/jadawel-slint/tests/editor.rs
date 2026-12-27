@@ -3072,3 +3072,52 @@ fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
     assert_eq!(pane.get_count(), 1);
     assert!(w.get_can_undo());
 }
+
+#[test]
+fn protection_commands_work_from_the_keyboard_and_announce_changes() {
+    use i_slint_backend_testing::ElementHandle;
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    w.invoke_run_command(213);
+    assert_eq!(w.get_info(), "Cells unlocked");
+    w.invoke_run_command(210);
+    assert_eq!(w.get_dialog(), "sheet-lock");
+    for label in ["Select locked cells", "Format rows", "Edit scenarios"] {
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .next()
+            .is_some());
+    }
+    press(&w, Key::Tab);
+    press(&w, " ");
+    assert_eq!(w.get_rights().row_data(0), Some(false));
+    press(&w, Key::Backtab);
+    press(&w, Key::Return);
+    assert!(w.get_sheet_protected());
+    assert_eq!(w.get_info(), "Sheet protected");
+    input(&w, "42");
+    w.invoke_run_command(212);
+    assert!(w.get_message().contains("protected"));
+    w.invoke_run_command(210);
+    press(&w, Key::Return);
+    assert!(!w.get_sheet_protected());
+    w.set_ui_rtl(true);
+    w.invoke_run_command(210);
+    assert!(ElementHandle::find_by_accessible_label(&w, "تنسيق الصفوف")
+        .next()
+        .is_some());
+    press(&w, Key::Escape);
+    assert!(!w.get_sheet_protected());
+    w.invoke_run_command(211);
+    press(&w, "x");
+    press(&w, Key::Return);
+    assert!(w.get_book_protected());
+    w.invoke_run_command(211);
+    press(&w, "y");
+    press(&w, Key::Return);
+    assert!(w.get_book_protected());
+    assert!(w.get_message().contains("كلمة مرور"));
+    press(&w, "x");
+    press(&w, Key::Return);
+    assert!(!w.get_book_protected());
+    assert_eq!(w.get_info(), "أُلغيت حماية بنية المصنف");
+}

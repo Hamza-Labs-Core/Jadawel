@@ -246,6 +246,7 @@ impl EditSession {
         command: &str,
         rtl: bool,
     ) -> Result<usize> {
+        self.check_permission(index, crate::edit::SheetPermission::PivotTables)?;
         let mut out = self.report_sheet(if rtl { "محور" } else { "Pivot" }, rtl)?;
         if a.start_row >= a.end_row
             || a.start_col >= a.end_col
@@ -575,6 +576,7 @@ impl EditSession {
 
     /// Materialize only included records, with values and formats but no formulas.
     pub fn pivot_details(&mut self, index: usize, row: u32, column: u32) -> Result<usize> {
+        self.check_permission(index, crate::edit::SheetPermission::PivotTables)?;
         let s = self.wb.sheets.get(index).ok_or_else(bad)?;
         if s.get_cell(1, 0).is_none_or(|c| c.value != V::text(MARKER)) {
             return Err(bad());

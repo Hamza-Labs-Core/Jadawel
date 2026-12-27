@@ -13,10 +13,12 @@ mod format;
 mod paint;
 mod paste;
 mod pivot;
+mod protection;
 mod replace;
 mod rules;
 mod sheet_ranges;
 mod sheets;
+pub use protection::SheetPermission;
 mod size;
 mod sort_filter;
 mod tables;
@@ -132,6 +134,8 @@ pub enum FillDirection {
 /// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
 #[derive(Debug, Clone, Default)]
 pub struct StylePatch {
+    pub unlocked: Option<bool>,
+    pub hidden_formula: Option<bool>,
     pub named: Option<Arc<CellStyle>>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
@@ -154,6 +158,12 @@ impl StylePatch {
     pub fn apply_to(&self, style: &mut CellStyle) {
         if let Some(template) = &self.named {
             crate::styles::apply(style, template);
+        }
+        if let Some(v) = self.unlocked {
+            style.unlocked = v;
+        }
+        if let Some(v) = self.hidden_formula {
+            style.hidden_formula = v;
         }
         if let Some(b) = self.bold {
             style.font.bold = b;
@@ -1846,6 +1856,12 @@ impl EditSession {
         range: MergedRange,
         patch: &StylePatch,
     ) -> Result<()> {
+        self.check_permission(sheet_idx, SheetPermission::FormatCells)?;
+        if self.wb.sheets[sheet_idx].protected
+            && (patch.unlocked.is_some() || patch.hidden_formula.is_some())
+        {
+            return Err(protection::denied());
+        }
         let whole = size::is_all_rows(&(range.start_row..=range.end_row))
             || size::is_all_cols(&(range.start_col..=range.end_col));
         if !whole {
@@ -1923,6 +1939,7 @@ impl EditSession {
         at_row: u32,
         count: u32,
     ) -> Result<RecalcReport> {
+        self.check_permission(sheet_idx, SheetPermission::InsertRows)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
@@ -2075,6 +2092,7 @@ impl EditSession {
         at_row: u32,
         count: u32,
     ) -> Result<RecalcReport> {
+        self.check_permission(sheet_idx, SheetPermission::DeleteRows)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
@@ -2083,6 +2101,17 @@ impl EditSession {
             return Ok(self.recalc.clone());
         }
         let del_end = at_row.saturating_add(count);
+        if self.wb.sheets[sheet_idx].protected {
+            self.check_unlocked(
+                &self.wb.sheets[sheet_idx],
+                MergedRange::clamped(
+                    at_row,
+                    0,
+                    del_end.min(MAX_EXCEL_ROWS) - 1,
+                    MAX_EXCEL_COLS - 1,
+                ),
+            )?;
+        }
         let sheet = &self.wb.sheets[sheet_idx];
         if (at_row..del_end.min(MAX_EXCEL_ROWS)).any(|r| sheet.filtered_out(r)) {
             let end = del_end.min(MAX_EXCEL_ROWS);
@@ -2278,6 +2307,7 @@ impl EditSession {
         at_col: u32,
         count: u32,
     ) -> Result<RecalcReport> {
+        self.check_permission(sheet_idx, SheetPermission::InsertColumns)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
@@ -2473,6 +2503,7 @@ impl EditSession {
         at_col: u32,
         count: u32,
     ) -> Result<RecalcReport> {
+        self.check_permission(sheet_idx, SheetPermission::DeleteColumns)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
@@ -2481,6 +2512,17 @@ impl EditSession {
             return Ok(self.recalc.clone());
         }
         let del_end = at_col.saturating_add(count);
+        if self.wb.sheets[sheet_idx].protected {
+            self.check_unlocked(
+                &self.wb.sheets[sheet_idx],
+                MergedRange::clamped(
+                    0,
+                    at_col,
+                    MAX_EXCEL_ROWS - 1,
+                    del_end.min(MAX_EXCEL_COLS) - 1,
+                ),
+            )?;
+        }
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_col <= r.end_col)
         })?;
@@ -2666,6 +2708,7 @@ impl EditSession {
 
     /// Set row height in logical pixels (`<= 0.0` hides the row; positive values clamp to `MIN_CELL_SIZE_PX`).
     pub fn set_row_height(&mut self, sheet_idx: usize, row: u32, height_px: f32) -> Result<()> {
+        self.check_permission(sheet_idx, SheetPermission::FormatRows)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, 0)?;
         if !height_px.is_finite() {
@@ -2688,6 +2731,7 @@ impl EditSession {
 
     /// Set column width in logical pixels (`<= 0.0` hides the column; positive values clamp to `MIN_CELL_SIZE_PX`).
     pub fn set_col_width(&mut self, sheet_idx: usize, col: u32, width_px: f32) -> Result<()> {
+        self.check_permission(sheet_idx, SheetPermission::FormatColumns)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, col)?;
         if !width_px.is_finite() {
@@ -2719,6 +2763,7 @@ impl EditSession {
         r2: u32,
         c2: u32,
     ) -> Result<()> {
+        self.check_permission(sheet_idx, SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
@@ -2773,6 +2818,7 @@ impl EditSession {
         r2: u32,
         c2: u32,
     ) -> Result<()> {
+        self.check_permission(sheet_idx, SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
@@ -3314,6 +3360,7 @@ impl EditSession {
         c2: u32,
         opts: TableCreateOptions,
     ) -> Result<u32> {
+        self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
@@ -3476,6 +3523,7 @@ impl EditSession {
 
     /// Remove a worksheet table ("Convert to Range") while keeping all cell values intact.
     pub fn remove_table(&mut self, sheet_idx: usize, table_id: u32) -> Result<()> {
+        self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(
@@ -3531,6 +3579,7 @@ impl EditSession {
         table_id: u32,
         patch: &TableOptionsPatch,
     ) -> Result<()> {
+        self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(
@@ -3725,6 +3774,7 @@ impl EditSession {
     /// rewriting all structured references across all sheets, tables, and defined names in the
     /// same undo step.
     pub fn rename_table(&mut self, sheet_idx: usize, table_id: u32, new_name: &str) -> Result<()> {
+        self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent(

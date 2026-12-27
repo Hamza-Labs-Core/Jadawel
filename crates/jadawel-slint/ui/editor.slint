@@ -18,7 +18,7 @@ import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
-import { TableForm, TableDialog } from "table-dialog.slint";
+import { Check, TableForm, TableDialog } from "table-dialog.slint";
 import { FilterForm, FilterDialog } from "filter-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
@@ -1007,9 +1007,28 @@ export component JadawelEditor inherits Window {
     function jump-cell(kind: string, extend: bool) {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
+    in property <bool> sheet-protected;
+    in property <bool> book-protected;
+    private property <bool> protecting: root.dialog == "sheet-lock" || root.dialog == "book-lock";
+    private property <bool> choosing-rights: root.dialog == "sheet-lock" && !root.sheet-protected;
+    private property <string> sheet-action: root.sheet-protected ? (root.ui-rtl ? "إلغاء حماية الورقة" : "Unprotect Sheet") : (root.ui-rtl ? "حماية الورقة" : "Protect Sheet");
+    private property <string> book-action: root.book-protected ? (root.ui-rtl ? "إلغاء حماية بنية المصنف" : "Unprotect Workbook Structure") : (root.ui-rtl ? "حماية بنية المصنف" : "Protect Workbook Structure");
+    in property <[bool]> rights;
+    callback reset-rights();
+    callback toggle-right(int);
+    private property <[string]> permission-labels: root.ui-rtl ? [
+        "تحديد الخلايا المقفلة", "تحديد الخلايا غير المقفلة", "تنسيق الخلايا", "تنسيق الأعمدة", "تنسيق الصفوف",
+        "إدراج أعمدة", "إدراج صفوف", "إدراج ارتباطات تشعبية", "حذف أعمدة", "حذف صفوف",
+        "فرز", "استخدام التصفية التلقائية", "استخدام الجداول المحورية", "تحرير الكائنات", "تحرير السيناريوهات"
+    ] : [
+        "Select locked cells", "Select unlocked cells", "Format cells", "Format columns", "Format rows",
+        "Insert columns", "Insert rows", "Insert hyperlinks", "Delete columns", "Delete rows",
+        "Sort", "Use AutoFilter", "Use pivot tables", "Edit objects", "Edit scenarios"
+    ];
+    callback change-protection(int,string) -> bool;
     callback protect(string);
     function focus-parameter() {
-        if root.dialog == "protect" { secret.focus(); }
+        if root.dialog == "protect" || root.protecting { secret.focus(); }
         else { parameter-field.focus(); }
     }
     public function open-dialog(kind: string, value: string) {
@@ -1027,7 +1046,8 @@ export component JadawelEditor inherits Window {
             root.formats-open = false;
             if (kind == "discard") {
                 unsaved.ask();
-            } else if (kind == "protect") {
+            } else if (kind == "protect" || root.protecting) {
+                if root.choosing-rights { root.reset-rights(); }
                 root.message = "";
                 secret.text = "";
                 secret.focus();
@@ -1126,6 +1146,11 @@ export component JadawelEditor inherits Window {
         root.focus-work(online);
     }
     public function confirm() {
+        if root.protecting {
+            if root.change-protection(root.dialog == "sheet-lock" ? 210 : 211,secret.text) { root.dismiss(); }
+            else { secret.text = ""; secret.focus(); }
+            return;
+        }
         if root.dialog == "shape" {
             if (Places.shape(root.shape-command,root.parameter)) { root.dismiss(); }
             return;
@@ -1227,6 +1252,12 @@ export component JadawelEditor inherits Window {
         { id: 200, ar: "فتح ملف", en: "Open a file", keys: "Ctrl+O" },
         { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
         { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
+        { id: 210, ar: root.sheet-protected ? "إلغاء حماية الورقة" : "حماية الورقة", en: root.sheet-protected ? "Unprotect Sheet" : "Protect Sheet", keys: "" },
+        { id: 211, ar: root.book-protected ? "إلغاء حماية بنية المصنف" : "حماية بنية المصنف", en: root.book-protected ? "Unprotect Workbook Structure" : "Protect Workbook Structure", keys: "" },
+        { id: 212, ar: "قفل الخلايا", en: "Lock Cells", keys: "" },
+        { id: 213, ar: "إلغاء قفل الخلايا", en: "Unlock Cells", keys: "" },
+        { id: 214, ar: "إخفاء الصيغ عند الحماية", en: "Hide Formulas When Protected", keys: "" },
+        { id: 215, ar: "إظهار الصيغ عند الحماية", en: "Show Formulas When Protected", keys: "" },
         { id: 205, ar: "حفظ بكلمة مرور", en: "Save with password", keys: "Shift+F12" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
@@ -1450,6 +1481,15 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if (id >= 210 && id <= 215) {
+            if root.read-only || root.update-installing || root.dialog != "" { return; }
+            if id <= 211 { root.open-dialog(id == 210 ? "sheet-lock" : "book-lock",""); }
+            else if root.action(EditAction.commit,0) {
+                root.change-protection(id,"");
+                root.focus-work(false);
+            }
+            return;
+        }
         if (id >= 130 && id <= 142) {
             if (root.update-installing || (id != 130 && root.read-only) || !root.action(EditAction.commit,0)) { return; }
             if (id == 135 || (id >= 137 && id <= 141)) {
@@ -1843,6 +1883,12 @@ export component JadawelEditor inherits Window {
                 // A key that is held down answers nothing.
                 if (ev.text == Key.Return && (parameter-field.has-focus || secret.has-focus) && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if root.choosing-rights {
+                        let back = ev.modifiers.shift || ev.text == Key.Backtab;
+                        if back && secret.has-focus { confirm-button.focus(); return accept; }
+                        if !back && confirm-button.has-focus { secret.focus(); return accept; }
+                        return reject;
+                    }
                     root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
                 }
@@ -3076,14 +3122,14 @@ export component JadawelEditor inherits Window {
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 // Leave room for the formats below the file name.
-                property <length> message-y: root.file-dialog ? 122px : 86px;
+                property <length> message-y: root.choosing-rights ? 342px : root.file-dialog ? 122px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "shape" ? root.shape-title : root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
+                    text: root.dialog == "sheet-lock" ? root.sheet-action : root.dialog == "book-lock" ? root.book-action : root.dialog == "shape" ? root.shape-title : root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
@@ -3098,14 +3144,16 @@ export component JadawelEditor inherits Window {
                     visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     secret := Field {
-                        visible: root.dialog == "protect"; x: 8px; width: 424px; height: 100%;
+                        visible: root.dialog == "protect" || root.protecting; x: 8px; width: 424px; height: 100%;
                         input-type: InputType.password;
                         horizontal-alignment: root.ui-rtl ? right : left;
                         accessible-label: root.ui-rtl ? "كلمة المرور" : "Password";
-                        accessible-description: message-label.text;
+                        accessible-description: root.protecting
+                            ? (root.dialog == "sheet-lock" ? root.sheet-action : root.book-action) + ". " + message-label.text
+                            : message-label.text;
                     }
                     parameter-field := Field {
-                        visible: root.dialog != "protect";
+                        visible: root.dialog != "protect" && !root.protecting;
                         horizontal-alignment: root.dialog == "shape" && root.ui-rtl ? right : left;
                         accessible-label: root.dialog == "shape" ? root.shape-title
                             : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
@@ -3113,6 +3161,17 @@ export component JadawelEditor inherits Window {
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
                         accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
+                }
+                if root.choosing-rights: Label {
+                    x: 20px; y: 84px; width: 440px; height: 24px;
+                    text: root.ui-rtl ? "السماح لمستخدمي الورقة بما يلي" : "Allow users of this sheet to";
+                }
+                for allowed[i] in root.rights: Check {
+                    visible: root.choosing-rights;
+                    x: (i < 8) != root.ui-rtl ? 20px : 244px;
+                    y: 110px + mod(i,8) * 28px; width: 216px;
+                    text: root.permission-labels[i]; checked: allowed;
+                    toggled => { root.toggle-right(i); }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
                 if root.dialog == "online": Label {
@@ -3138,7 +3197,9 @@ export component JadawelEditor inherits Window {
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.dialog == "protect"
                         ? (root.ui-rtl ? "تُطبّق كلمة المرور على عمليات الحفظ التالية ويتوقف الاسترداد التلقائي." : "Applies to all subsequent saves. Automatic recovery will turn off.")
-                        : root.message != "" ? root.message : root.dialog == "pivot"
+                        : root.message != "" ? root.message
+                        : root.protecting ? (root.ui-rtl ? "أدخل كلمة المرور إن وُجدت أو اترك الحقل فارغًا. سيُمسح سجل التراجع." : "Enter a password or leave blank for none. This clears undo history.")
+                        : root.dialog == "pivot"
                         ? (root.ui-rtl ? "رقّم الأعمدة من ١. اكتب رقم حقل الصفوف ثم القيمة. المثال يحسب نسبة كل شهر من الإجمالي. أضف hijri للشهور الهجرية أو chart للرسم البياني."
                         : "Number selected columns from 1. Enter row field then value field. The example shows each month’s share of the total. Replace month with hijri for Hijri months. Add chart for a linked chart.")
                         : root.dialog == "links"

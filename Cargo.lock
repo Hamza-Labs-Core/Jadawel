@@ -2929,9 +2929,11 @@ dependencies = [
 name = "jadawel-core"
 version = "0.1.88"
 dependencies = [
+ "base64 0.22.1",
  "chardetng",
  "chrono",
  "encoding_rs",
+ "getrandom 0.3.4",
  "icu_collator",
  "icu_collator_data",
  "icu_collections",
@@ -2941,6 +2943,7 @@ dependencies = [
  "libm",
  "regex",
  "roxmltree",
+ "sha2 0.10.9",
  "statrs",
  "thiserror 2.0.21",
  "tracing",

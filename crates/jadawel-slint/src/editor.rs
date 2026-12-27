@@ -390,6 +390,91 @@ pub(crate) fn bind_editor_inner(
             }
         }
     });
+    let model = editor.clone();
+    let weak = win.as_weak();
+    let rights = Rc::new(VecModel::<bool>::default());
+    win.set_rights(ModelRc::from(rights.clone()));
+    let defaults = rights.clone();
+    win.on_reset_rights(move || {
+        use jadawel_core::edit::SheetPermission::{self, SelectLockedCells, SelectUnlockedCells};
+        defaults.set_vec(
+            SheetPermission::ALL
+                .into_iter()
+                .map(|p| matches!(p, SelectLockedCells | SelectUnlockedCells))
+                .collect::<Vec<_>>(),
+        );
+    });
+    win.on_toggle_right(move |index| {
+        let index = index as usize;
+        if let Some(value) = rights.row_data(index) {
+            rights.set_row_data(index, !value);
+        }
+    });
+    win.on_change_protection(move |id, password| {
+        use jadawel_core::edit::SheetPermission;
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let sheet = e.sheet;
+        let ar = w.get_ui_rtl();
+        let (result, en, arabic) = match id {
+            210 if e.current().protected => (
+                e.session.unprotect_sheet(sheet, &password),
+                "Sheet unprotected",
+                "أُلغيت حماية الورقة",
+            ),
+            210 => {
+                let allowed: Vec<_> = SheetPermission::ALL
+                    .into_iter()
+                    .zip(w.get_rights().iter())
+                    .filter_map(|(action, yes)| yes.then_some(action))
+                    .collect();
+                (
+                    e.session.protect_sheet(sheet, &allowed, &password),
+                    "Sheet protected",
+                    "تمت حماية الورقة",
+                )
+            }
+            211 if e.session.structure_protected() => (
+                e.session.unprotect_structure(&password),
+                "Workbook structure unprotected",
+                "أُلغيت حماية بنية المصنف",
+            ),
+            211 => (
+                e.session.protect_structure(&password),
+                "Workbook structure protected",
+                "تمت حماية بنية المصنف",
+            ),
+            212..=215 => {
+                let areas = e.picked_areas();
+                let patch = StylePatch {
+                    unlocked: (id <= 213).then_some(id == 213),
+                    hidden_formula: (id >= 214).then_some(id == 214),
+                    ..Default::default()
+                };
+                let result = e.session.for_each(&areas, |session, area| {
+                    let (r1, c1, r2, c2) = corners(area);
+                    session.set_range_style(sheet, r1, c1, r2, c2, &patch)
+                });
+                let (en, arabic) = match id {
+                    212 => ("Cells locked", "تم قفل الخلايا"),
+                    213 => ("Cells unlocked", "تم إلغاء قفل الخلايا"),
+                    214 => (
+                        "Formulas will be hidden when protected",
+                        "ستُخفى الصيغ عند حماية الورقة",
+                    ),
+                    _ => ("Formulas visible", "الصيغ ظاهرة"),
+                };
+                (result, en, arabic)
+            }
+            _ => return false,
+        };
+        if result.is_ok() {
+            e.info = Some(if ar { arabic } else { en }.into());
+        }
+        e.finish(&w, result)
+    });
     format::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
@@ -701,6 +786,9 @@ pub(crate) fn bind_editor_inner(
             Go::Click
         };
         let result = e.commit_here(&w).and_then(|()| {
+            if !e.session.can_select(e.sheet, row, col) {
+                return Err(invalid("This action is disabled on a protected sheet."));
+            }
             e.choose(extend, how, |e| e.select(row, col, extend));
             if !extend && !w.get_adds_area() && !w.get_read_only() {
                 if let Some(control) = e.current().control(e.session.workbook(), row, col, false) {
@@ -1260,6 +1348,9 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
+            "Incorrect or unsupported protection password." => "كلمة مرور الحماية غير صحيحة أو غير مدعومة.",
+            "Password exceeds 255 characters." => "تتجاوز كلمة المرور 255 حرفًا.",
+            "This action is disabled on a protected sheet." => "هذا الإجراء غير مسموح به في ورقة محمية.",
             "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
@@ -2634,6 +2725,9 @@ impl Editor {
     }
 
     fn select(&mut self, row: u32, col: u32, extend: bool) {
+        if !self.session.can_select(self.sheet, row, col) {
+            return;
+        }
         self.viewport.selection = Some(if extend {
             SelectionRange {
                 focus_row: row,
@@ -2698,6 +2792,26 @@ impl Editor {
         }
         if let Some(m) = self.layout.merged_range_at(r, c) {
             (r, c) = (m.start_row, m.start_col);
+        }
+        // Skip non-selectable cells on the way to the next input field.
+        if !self.session.can_select(self.sheet, r, c) && !extend {
+            let sheet = self.current();
+            let target = sheet
+                .cells
+                .keys()
+                .copied()
+                .filter(|&(row, col)| {
+                    ((dr == 0 && row == r && (if dc > 0 { col > c } else { col < c }))
+                        || (dc == 0 && col == c && (if dr > 0 { row > r } else { row < r })))
+                        && !sheet.is_row_hidden(row)
+                        && !sheet.is_col_hidden(col)
+                        && self.session.can_select(self.sheet, row, col)
+                })
+                .min_by_key(|&(row, col)| row.abs_diff(r) + col.abs_diff(c));
+            if let Some((row, col)) = target {
+                self.select(row, col, false);
+            }
+            return;
         }
         self.select(r, c, extend);
     }
@@ -3429,6 +3543,8 @@ impl Editor {
         ))));
         self.sync_sheet_tools(w);
         w.set_sheet_name(sheet.name.as_str().into());
+        w.set_sheet_protected(sheet.protected);
+        w.set_book_protected(self.session.structure_protected());
         let summary = sheet
             .charts
             .iter()

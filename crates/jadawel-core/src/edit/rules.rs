@@ -141,6 +141,7 @@ impl EditSession {
         areas: &[MergedRange],
         spec: &RuleSpec,
     ) -> Result<()> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         self.check_rule(spec)?;
@@ -153,6 +154,7 @@ impl EditSession {
 
     /// Give a copy first priority, preserving the source formula anchor and format.
     pub fn duplicate_format_rule(&mut self, sheet: usize, id: usize) -> Result<()> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         let rule = self.rule_by_id(sheet, id)?;
         if rule.is_pivot {
             return Err(refuse(PIVOT_MESSAGE));
@@ -175,6 +177,7 @@ impl EditSession {
         areas: &[MergedRange],
         spec: &RuleSpec,
     ) -> Result<()> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         let old = self.rule_by_id(sheet, id)?;
         if old.is_pivot {
             return Err(refuse(PIVOT_MESSAGE));
@@ -239,6 +242,7 @@ impl EditSession {
 
     /// Remove a rule from all of its cells.
     pub fn remove_format_rule(&mut self, sheet: usize, id: usize) -> Result<()> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         if self.rule_by_id(sheet, id)?.is_pivot {
             return Err(refuse(PIVOT_MESSAGE));
         }
@@ -261,6 +265,7 @@ impl EditSession {
         is_up: bool,
         selection: Option<&[MergedRange]>,
     ) -> Result<bool> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let mut rules = self.format_rules(sheet);
@@ -288,6 +293,7 @@ impl EditSession {
     /// Take these cells out of all rules, except for those of pivot tables. Returns whether
     /// there were any.
     pub fn clear_format_rules(&mut self, sheet: usize, areas: &[MergedRange]) -> Result<bool> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let old = crate::keep::alone(&self.wb, sheet);
@@ -301,6 +307,7 @@ impl EditSession {
 
     /// Remove all rules of a sheet, except for those of pivot tables.
     pub fn clear_sheet_format_rules(&mut self, sheet: usize) -> Result<bool> {
+        self.check_permission(sheet, crate::edit::SheetPermission::FormatCells)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let rules = self.format_rules(sheet).into_iter();

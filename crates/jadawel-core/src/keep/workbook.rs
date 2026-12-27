@@ -135,6 +135,20 @@ pub(super) fn write(
         views(plan, root, new, &now, &mut edits);
     }
 
+    let tag = "workbookProtection";
+    let previous = child(root, tag);
+    let current = child(new, tag);
+    if previous.map(raw) != current.map(raw) {
+        other = true;
+        let range = previous.map(|n| n.range()).unwrap_or_else(|| {
+            let at = place(root, &ORDER, tag);
+            at..at
+        });
+        edits.replace(
+            range,
+            current.map(|n| adopt(raw(n), root)).unwrap_or_default(),
+        );
+    }
     let macros = plan.lost.contains(LossKind::Macros);
     other |= names(root, new, &now, macros, &mut edits)?;
     if plan.views_dropped {

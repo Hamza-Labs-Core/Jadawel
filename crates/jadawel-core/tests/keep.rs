@@ -2475,3 +2475,154 @@ fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
     assert!(!gone.text(NOTES).contains("<comment "));
     assert!(!gone.text(VML).contains("<v:shape"));
 }
+
+#[test]
+fn protect_an_open_book_then_remove_both_passwords() {
+    use jadawel_core::edit::SheetPermission as P;
+    let before = Package::new();
+    let mut edit = open(&before);
+    let allowed = [
+        P::SelectUnlockedCells,
+        P::FormatRows,
+        P::InsertHyperlinks,
+        P::AutoFilter,
+        P::Scenarios,
+    ];
+    edit.set_cell_input(0, 0, 0, "=2+3").unwrap();
+    edit.set_range_style(
+        0,
+        0,
+        0,
+        0,
+        0,
+        &StylePatch {
+            hidden_formula: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    edit.set_range_style(
+        0,
+        0,
+        1,
+        2,
+        1,
+        &StylePatch {
+            unlocked: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    edit.protect_sheet(0, &allowed, "كلمة مرور").unwrap();
+    edit.protect_structure("Book 17").unwrap();
+    assert!(!edit.can_undo());
+    let after = save("new-protection", &before, &edit);
+    let xml = after.text(SALES);
+    for attr in [
+        r#"sheet="1""#,
+        r#"selectLockedCells="1""#,
+        r#"selectUnlockedCells="0""#,
+        r#"autoFilter="0""#,
+        r#"insertHyperlinks="0""#,
+        r#"algorithmName="SHA-512""#,
+        r#"spinCount="100000""#,
+    ] {
+        assert!(xml.contains(attr), "{attr}");
+    }
+    assert!(!xml.contains("كلمة مرور"));
+    assert!(after
+        .text(BOOK)
+        .contains(r#"workbookAlgorithmName="SHA-512""#));
+    assert!(after.text(BOOK).contains(r#"lockStructure="1""#));
+    let mut edit = open(&after);
+    let wb = edit.workbook();
+    let sheet = &wb.sheets[0];
+    for action in P::ALL {
+        assert_eq!(
+            sheet.allows(action),
+            allowed.contains(&action),
+            "{action:?}"
+        );
+    }
+    assert!(sheet.hides_formula(wb, sheet.get_cell(0, 0).unwrap()));
+    assert!(!edit.can_select(0, 0, 0));
+    assert!(edit.can_select(0, 2, 1));
+    assert!(edit.set_cell_input(0, 0, 0, "9").is_err());
+    edit.set_cell_input(0, 2, 1, "9").unwrap();
+    let rev = edit.revision();
+    assert!(edit.unprotect_sheet(0, "wrong").is_err());
+    assert!(edit.unprotect_structure("book 17").is_err());
+    assert_eq!(edit.revision(), rev);
+    assert!(edit.rename_sheet(0, "Other").is_err());
+    assert!(edit.move_sheet(0, 1).is_err());
+    assert!(edit.hide_sheet(0).is_err());
+    assert!(edit.add_sheet("Other", false).is_err());
+    assert!(edit.delete_sheet(0).is_err());
+    assert!(edit.duplicate_sheet(0).is_err());
+    edit.unprotect_sheet(0, "كلمة مرور").unwrap();
+    edit.unprotect_structure("Book 17").unwrap();
+    let removed = save("removed-protection", &after, &edit);
+    assert!(!removed.text(BOOK).contains("workbookProtection"));
+    assert!(!removed.text(SALES).contains("sheetProtection"));
+    let mut edit = open(&removed);
+    edit.rename_sheet(0, "Other").unwrap();
+    edit.set_cell_input(0, 0, 0, "9").unwrap();
+}
+
+#[test]
+fn permissions_are_independent_of_editing_cell_locks() {
+    use jadawel_core::edit::SheetPermission as P;
+    let mut e = EditSession::new_blank(false);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    let unlock = StylePatch {
+        unlocked: Some(true),
+        ..Default::default()
+    };
+    e.set_range_style(0, 0, 0, 1, 0, &unlock).unwrap();
+    e.set_cell_input(0, 0, 0, "2").unwrap();
+    e.set_cell_input(0, 1, 0, "1").unwrap();
+    e.protect_sheet(0, &[P::FormatRows, P::InsertColumns], "")
+        .unwrap();
+    assert!(e.is_dirty());
+    assert!(e.set_range_style(0, 0, 0, 0, 0, &bold).is_err());
+    assert!(e.set_col_width(0, 0, 80.).is_err());
+    assert!(e.insert_rows(0, 0, 1).is_err());
+    assert!(e.delete_rows(0, 0, 1).is_err());
+    assert!(e.delete_cols(0, 0, 1).is_err());
+    assert!(e.clear_filter(0).is_err());
+    assert!(e.sort_rows(0, 0, 1, 0, false).is_err());
+    e.set_row_height(0, 0, 25.).unwrap();
+    e.insert_cols(0, 2, 1).unwrap();
+    e.unprotect_sheet(0, "").unwrap();
+    e.protect_sheet(
+        0,
+        &[P::FormatCells, P::FormatColumns, P::Sort, P::DeleteRows],
+        "",
+    )
+    .unwrap();
+    e.set_range_style(0, 0, 0, 0, 0, &bold).unwrap();
+    assert!(e.set_range_style(0, 0, 1, 0, 1, &unlock).is_err());
+    assert!(e.delete_rows(0, 0, 1).is_err());
+    e.set_col_width(0, 0, 90.).unwrap();
+    e.sort_rows(0, 0, 1, 0, false).unwrap();
+    e.protect_structure("").unwrap();
+    let mut e = open_bytes(&write_xlsx(e.workbook()).unwrap());
+    assert!(e.structure_protected());
+    e.unprotect_structure("").unwrap();
+    e.unprotect_sheet(0, "").unwrap();
+}
+
+#[test]
+fn legacy_structure_only_change_survives_preserving_save() {
+    let before=Package::new().before(BOOK,"<sheets>",r#"<workbookProtection lockStructure="1" workbookPassword="83AF" lockRevision="1" revisionsPassword="1234"/>"#);
+    let mut edit = open(&before);
+    assert!(edit.unprotect_structure("").is_err());
+    edit.unprotect_structure("password").unwrap();
+    let out = Package::read(&write_xlsx(edit.workbook()).unwrap());
+    assert!(out.text(BOOK).contains(r#"revisionsPassword="1234""#));
+    assert!(!out.text(BOOK).contains("workbookPassword"));
+    assert!(!open(&out).structure_protected());
+}
