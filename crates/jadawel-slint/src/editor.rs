@@ -53,7 +53,7 @@ use slint::{
 
 use crate::download_mark::Mark;
 use crate::reopen::View;
-use crate::update::{UpdateBackend, UpdateHandle, UpdateInjection};
+use crate::update::{DriverFactory, UpdateHandle, UpdateInjection};
 use crate::{
     ClipboardProvider, EditAction as Action, JadawelEditor as Window, SystemClipboard,
     MAX_FIND_MATCHES,
@@ -229,7 +229,7 @@ pub fn open_editor_file(win: &Window, path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Connect a standalone editor to its journal using an injected [`UpdateBackend`]
+/// Connect a standalone editor to its journal using an injected [`DriverFactory`]
 /// and exit hook in the single production lifecycle (so window close, discard,
 /// save-path guards, and update handoff all share one updater instance).
 pub fn bind_editor_with_update_backend(
@@ -238,7 +238,7 @@ pub fn bind_editor_with_update_backend(
     source: Option<PathBuf>,
     config: UpdateConfig,
     installed: bool,
-    backend: Arc<dyn UpdateBackend>,
+    backend: DriverFactory,
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 ) -> Result<Rc<UpdateHandle>> {
     let document = crate::store::Document::default();
