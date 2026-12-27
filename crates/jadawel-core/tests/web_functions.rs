@@ -141,7 +141,7 @@ fn both_guides_explain_consent_and_saved_data() {
             "ENCODEURL",
             "FILTERXML",
             "IMAGE",
-            "F7",
+            "F9",
             "Esc",
             "CUBE",
             "WEBSERVICE",

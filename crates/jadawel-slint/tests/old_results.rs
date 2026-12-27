@@ -266,14 +266,14 @@ fn check_online_consent(rtl: bool) {
     w.on_open_picture(move |url| record.borrow_mut().push(url.to_string()));
     assert!(w.invoke_navigate(1, 0, false));
     assert_eq!(w.get_picture_address(), address);
-    assert!(w.get_old_note().contains("F7"));
-    press(&w, Key::F7);
+    assert!(w.get_old_note().contains("F9"));
+    press(&w, Key::F9);
     assert_eq!(w.get_dialog(), "online");
     assert_eq!(w.get_online_address(), address);
     press(&w, Key::Escape);
     assert!(opened.borrow().is_empty());
     w.invoke_focus_grid();
-    press(&w, Key::F7);
+    press(&w, Key::F9);
     press(&w, Key::Tab);
     press(&w, Key::Return);
     assert_eq!(opened.borrow().as_slice(), [address]);
@@ -284,7 +284,7 @@ fn check_online_consent(rtl: bool) {
     assert!(w.invoke_navigate(1, 0, false));
     assert_eq!(w.get_address(), "A4");
     assert!(w.get_picture_address().is_empty());
-    press(&w, Key::F7);
+    press(&w, Key::F9);
     assert_eq!(w.get_dialog(), "");
     assert_eq!(opened.borrow().len(), 1);
     w.hide().unwrap();

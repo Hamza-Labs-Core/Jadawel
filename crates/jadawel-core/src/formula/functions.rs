@@ -708,7 +708,7 @@ const FUNCTIONS: &[Function] = &[
     f("IFERROR", Logic, "value,value_if_error", "IFERROR(1/0,0)", "Another value in place of an error.", "قيمة أخرى بدل الخطأ."),
     f("IFNA", Logic, "value,value_if_na", "IFNA(NA(),\"None\")", "Another value in place of #N/A.", "قيمة أخرى بدل ‎#N/A."),
     f("IFS", Logic, "test1,value_if_true1,[test2],[value_if_true2],...2", "IFS(B2>150,\"High\",B2>100,\"Medium\")", "The value of the first condition that is true.", "قيمة أول شرط يتحقق."),
-    f("IMAGE", About, "url,[alt_text],[sizing],[height],[width]", "IMAGE(\"https://example.org/photo.png\",\"Photo\")", "Press F7 on the cell to review the HTTPS link before opening the picture in your browser.", "اضغط \u{2066}F7\u{2069} على الخلية لمراجعة الرابط قبل فتح الصورة في المتصفح."),
+    f("IMAGE", About, "url,[alt_text],[sizing],[height],[width]", "IMAGE(\"https://example.org/photo.png\",\"Photo\")", "Press F9 on the cell to review the HTTPS link before opening the picture in your browser.", "اضغط \u{2066}F9\u{2069} على الخلية لمراجعة الرابط قبل فتح الصورة في المتصفح."),
     f("INDEX", Lookup, "array,row,[col]", "INDEX(A2:C6,2,3)", "The cell in this row and column of a range.", "الخلية في هذا الصف والعمود من النطاق."),
     f("INDIRECT", Lookup, "ref_text,[a1_style]", "INDIRECT(\"B2\")", "The cell whose address is written in a text.", "الخلية التي عنوانها مكتوب في نص."),
     f("INT", Math, "number", "INT(7.8)", "Rounds down to a whole number.", "يقرّب إلى أسفل حتى عدد صحيح."),

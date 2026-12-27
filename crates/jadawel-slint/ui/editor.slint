@@ -2431,7 +2431,7 @@ export component JadawelEditor inherits Window {
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
                         if (ev.text == Key.F8 && ev.modifiers.shift) { root.add-areas(true); return accept; }
-                        if (ev.text == Key.F7 && root.picture-address != "") {
+                        if (ev.text == Key.F9 && root.picture-address != "") {
                             if !ev.repeat { root.review-picture(); }
                             return accept;
                         }
