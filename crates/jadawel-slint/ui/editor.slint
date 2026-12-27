@@ -22,6 +22,7 @@ import { NameManager } from "name-manager.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
+import { CleanupDialog } from "cleanup-dialog.slint";
 import { FilterForm, FilterDialog } from "filter-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
@@ -59,9 +60,10 @@ export enum EditAction {
     insert-cells, delete-cells, clear-all, clear-formats, clear-comments, clear-hyperlinks,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
+    prepare-cleanup, preview-split, remove-duplicates, split-columns, flash-fill,
     prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, custom-sort, insert-chart, sparkline, checkboxes, activate-control,
     set-print-area, clear-print-area,
-    paste, fill-down, fill-right, cut,
+    paste, fill-down, fill-right, fill-series, cut,
 }
 
 /// A slim scrollbar over the edge of the grid.
@@ -92,6 +94,91 @@ component ScrollThumb inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.go(self.position); }
         }
         moved => { if (self.pressed) { root.go(self.position); } }
+    }
+}
+
+// Construct the form only while open to keep editor startup within the Windows stack budget.
+component FillSeriesDialog inherits FocusScope {
+    in property <bool> ui-rtl;
+    in-out property <string> message;
+    in-out property <bool> series-rows;
+    in-out property <int> series-kind;
+    in-out property <int> series-unit;
+    in-out property <int> series-weekend;
+    in-out property <string> series-step;
+    in-out property <string> series-limit;
+    in-out property <string> series-lists;
+    callback apply-series();
+    callback save-lists(string) -> bool;
+    callback dismiss();
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    init => { series-axis.focus(); }
+    capture-key-pressed(ev) => {
+        if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+            let back = ev.modifiers.shift || ev.text == Key.Backtab;
+            if (back && series-axis.has-focus) { series-ok.focus(); return accept; }
+            if (!back && series-ok.has-focus) { series-axis.focus(); return accept; }
+        }
+        reject
+    }
+    Rectangle { background: Tokens.scrim; }
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        width: min(510px,parent.width - 16px); height: 436px;
+        x: (parent.width - self.width)/2; y: max(0px,(parent.height - self.height)/2);
+        title: root.ui-rtl ? "تعبئة سلسلة" : "Fill Series";
+        series-axis := DialogButton {
+            x: 18px; y: 50px; width: parent.width - 36px;
+            ghost: true; label: root.ui-rtl ? (root.series-rows ? "الاتجاه · صفوف" : "الاتجاه · أعمدة") : (root.series-rows ? "Series in · Rows" : "Series in · Columns");
+            clicked => { root.series-rows = !root.series-rows; }
+        }
+        DialogButton {
+            x: 18px; y: 86px; width: parent.width - 36px;
+            ghost: true; label: root.ui-rtl ? "النوع · " + ["تلقائي","خطي","نمو","تاريخ","اتجاه خطي","اتجاه أسي"][root.series-kind]
+                : "Type · " + ["AutoFill","Linear","Growth","Date","Linear trend","Exponential trend"][root.series-kind];
+            clicked => { root.series-kind = mod(root.series-kind + 1,6); }
+        }
+        DialogButton {
+            x: 18px; y: 122px; width: parent.width - 36px;
+            ghost: true; label: root.ui-rtl ? "وحدة التاريخ · " + ["يوم","يوم عمل","شهر","سنة"][root.series-unit]
+                : "Date unit · " + ["Day","Working day","Month","Year"][root.series-unit];
+            clicked => { root.series-kind = 3; root.series-unit = mod(root.series-unit + 1,4); }
+        }
+        DialogButton {
+            x: 18px; y: 158px; width: parent.width - 36px;
+            ghost: true; label: root.ui-rtl ? "العطلة · " + ["تلقائي (الجمعة والسبت)","السبت والأحد","الجمعة والسبت"][root.series-weekend]
+                : "Weekend · " + ["Auto (Sat–Sun)","Sat–Sun","Fri–Sat"][root.series-weekend];
+            clicked => { root.series-weekend = mod(root.series-weekend + 1,3); }
+        }
+        Label { x: 18px; y: 196px; width: parent.width - 36px; height: 24px; text: root.ui-rtl ? "الخطوة والحد الاختياري" : "Step and optional stop value"; }
+        Entry {
+            x: root.ui-rtl ? parent.width - 138px : 18px; y: 222px; width: 120px;
+            name: root.ui-rtl ? "الخطوة" : "Step value"; text <=> root.series-step; accepted => { root.apply-series(); }
+        }
+        Entry {
+            x: root.ui-rtl ? 18px : 148px; y: 222px; width: parent.width - 166px;
+            name: root.ui-rtl ? "الحد أو YYYY-MM-DD" : "Stop value or YYYY-MM-DD"; hint: true; text <=> root.series-limit; accepted => { root.apply-series(); }
+        }
+        Label { x: 18px; y: 258px; width: parent.width - 36px; height: 26px;
+            text: root.ui-rtl ? "قوائمي · أحمر، أخضر؛ صغير، كبير" : "My lists · Red, Green; Small, Large"; }
+        Entry {
+            x: 18px; y: 288px; width: parent.width - 36px; words: true;
+            name: root.ui-rtl ? "قوائمي" : "My lists"; text <=> root.series-lists;
+        }
+        Label { x: 18px; y: 320px; width: parent.width - 36px; height: 56px; wrap: word-wrap; accessible-live-region: polite; text: root.message; }
+        DialogButton {
+            x: root.ui-rtl ? parent.width - 158px : 18px; y: 386px; width: 140px;
+            ghost: true; label: root.ui-rtl ? "حفظ القوائم" : "Save lists";
+            clicked => {
+                root.message = root.save-lists(root.series-lists) ? (root.ui-rtl ? "حُفظت القوائم" : "Lists saved")
+                    : (root.ui-rtl ? "تعذر حفظ القوائم" : "Could not save lists");
+            }
+        }
+        DialogButton { x: root.ui-rtl ? 126px : parent.width - 226px; y: 386px; width: 100px;
+            ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
+        series-ok := DialogButton { x: root.ui-rtl ? 18px : parent.width - 118px; y: 386px; width: 100px;
+            primary: true; label: root.ui-rtl ? "تعبئة" : "Fill"; clicked => { root.apply-series(); } }
     }
 }
 
@@ -367,6 +454,10 @@ export component JadawelEditor inherits Window {
             MenuItem {
                 title: KitText.help;
                 activated => { MaktabHelp.open(""); }
+            }
+            MenuItem {
+                title: root.ui-rtl ? "تعبئة سلسلة…" : "Fill Series…";
+                activated => { root.open-series(); }
             }
             MenuSeparator {}
             MenuItem {
@@ -856,6 +947,37 @@ export component JadawelEditor inherits Window {
     in property <length> pane-width;
     in property <length> pane-height;
     in property <image> grid-image;
+    in property <length> series-x;
+    in property <length> series-y;
+    in-out property <bool> series-rows;
+    in-out property <int> series-kind;
+    in-out property <int> series-unit;
+    in-out property <int> series-weekend;
+    in-out property <string> series-step: "1";
+    in-out property <string> series-limit;
+    in-out property <string> series-lists;
+    callback saved-lists() -> string;
+    callback save-lists(string) -> bool;
+    callback next-saved-list(string) -> string;
+    callback save-sort-list(string) -> bool;
+    public function choose-saved-list() {
+        let next-value = root.next-saved-list(root.sort-detail);
+        if (next-value == "") {
+            root.message = root.ui-rtl ? "لا توجد قوائم محفوظة." : "No saved lists.";
+        } else {
+            root.sort-detail = next-value;
+            root.message = (root.ui-rtl ? "القائمة · " : "List · ") + next-value;
+        }
+    }
+    callback drag-series(float,float) -> bool;
+    public function open-series() {
+        if (root.update-installing || root.read-only || PrintState.open || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.series-lists = root.saved-lists();
+        root.dialog = "series";
+    }
+    public function apply-series() {
+        if (root.action(EditAction.fill-series,0)) { root.dismiss(); }
+    }
     in property <length> cell-x;
     in property <length> cell-y;
     in property <length> cell-width;
@@ -1732,6 +1854,9 @@ export component JadawelEditor inherits Window {
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
+        { id: 310, ar: "إزالة التكرارات", en: "Remove Duplicates", keys: "" },
+        { id: 311, ar: "تقسيم النص إلى أعمدة", en: "Text to Columns", keys: "" },
+        { id: 312, ar: "تعبئة سريعة", en: "Flash Fill", keys: "Ctrl+E" },
         { id: 121, ar: "إعادة تطبيق التصفية", en: "Reapply filter", keys: "" },
         { id: 122, ar: "نسخ الصفوف المطابقة", en: "Copy matching rows", keys: "" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
@@ -1762,6 +1887,7 @@ export component JadawelEditor inherits Window {
         { id: 43, ar: "لصق", en: "Paste", keys: "Ctrl+V" },
         { id: 44, ar: "لصق القيم فقط", en: "Paste values only", keys: "Ctrl+Shift+V" },
         { id: 45, ar: "تعبئة إلى الأسفل", en: "Fill down", keys: "Ctrl+D" },
+        { id: 240, ar: "تعبئة سلسلة", en: "Fill Series", keys: "Ctrl+Shift+D" },
         { id: 46, ar: root.fill-across-ar, en: root.fill-across-en, keys: "Ctrl+R" },
         { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
         { id: 50, ar: "تسطير", en: "Underline", keys: "Ctrl+U" },
@@ -1986,6 +2112,14 @@ export component JadawelEditor inherits Window {
             return;
         }
         if id == 35 { root.show-chart(); return; }
+        if id >= 310 && id <= 312 {
+            if root.read-only || root.update-installing || root.dialog != "" { return; }
+            if id == 312 { root.run-action(EditAction.flash-fill,0); return; }
+            if root.action(EditAction.prepare-cleanup,id - 310) {
+                root.dialog = id == 310 ? "dedup" : "split";
+            } else { root.leave-command(false); }
+            return;
+        }
         if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
         if id >= 270 && id <= 282 {
@@ -2033,6 +2167,7 @@ export component JadawelEditor inherits Window {
         if id >= 162 && id <= 164 { root.calculation-command(id); return; }
         if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
+        if (id == 240) { root.open-series(); return; }
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
         if (id == 158) {
@@ -2326,6 +2461,10 @@ export component JadawelEditor inherits Window {
             // On a Mac, Option with this key is an ellipsis.
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
+            if root.dialog == "dedup" || root.dialog == "split" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                return reject;
+            }
             if root.dialog == "custom-sort" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Return && ev.modifiers.control { root.sort-step(9); return accept; }
@@ -2368,6 +2507,10 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     if (pages.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
+                return reject;
+            }
+            if (root.dialog == "series") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 return reject;
             }
             if (root.dialog == "table") {
@@ -2596,6 +2739,7 @@ export component JadawelEditor inherits Window {
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if grid-keys.has-focus && !ev.modifiers.alt {
+                    if !ev.modifiers.shift && Keyboard.is(ev.text,"e","ث") { root.run-command(312); return accept; }
                     if ev.text == "+" || (ev.text == "=" && ev.modifiers.shift) { root.run-command(260); return accept; }
                     if ev.text == "-" && !ev.modifiers.shift { root.run-command(261); return accept; }
                 }
@@ -2763,6 +2907,12 @@ export component JadawelEditor inherits Window {
                 if tools.width >= 1100px: IconButton { x: tools.start(886px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
+                if tools.width >= 1100px: IconButton {
+                    x: tools.start(886px,28px); y: 8px; icon: JadawelIcons.fill-down;
+                    text: root.ui-rtl ? "تعبئة سلسلة" : "Fill Series";
+                    enabled: !root.update-installing && !root.read-only;
+                    clicked => { root.open-series(); }
+                }
                 // The page and the quick formats are at the opposite end.
                 if root.dark-theme: IconButton { x: tools.start(parent.width - 168px,28px); y: 8px; icon: root.page-dark ? AppIcons.white-page : AppIcons.dark-page; checked: root.page-dark; enabled: !root.update-installing;
                     text: root.page-dark ? (root.ui-rtl ? "صفحة بيضاء" : "White page") : (root.ui-rtl ? "صفحة داكنة" : "Dark page");
@@ -2914,15 +3064,15 @@ export component JadawelEditor inherits Window {
                         clicked => { if (mod(i, 4) == 0) { root.open-size(i == 0); } else { root.run-size(kind,""); } }
                     }
                     // Cut, copy, paste and paste values, then copy formatting, fill down and fill across.
-                    for id[i] in [47,41,43,44,82,45,46]: IconButton {
+                    for id[i] in [47,41,43,44,82,45,46,240]: IconButton {
                         private property <int> column: mod(i, 4);
                         x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
                         y: i < 4 ? 200px : 240px; size: 32px;
                         enabled: !root.update-installing && (id == 41 || !root.read-only);
                         icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.brush,JadawelIcons.fill-down,
-                            root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right][i];
-                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar][i]
-                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en][i];
+                            root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right,JadawelIcons.fill-down][i];
+                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar,"تعبئة سلسلة"][i]
+                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en,"Fill Series"][i];
                         checked: id == 82 && root.brush-cells != "";
                         clicked => { root.run-command(id); }
                     }
@@ -3100,7 +3250,7 @@ export component JadawelEditor inherits Window {
                             if (Keyboard.is(ev.text,"c","ؤ")) { if (ev.modifiers.shift) { root.press-brush(); } else { root.copy-selection(); } return accept; }
                             if (Keyboard.is(ev.text,"x","ء")) { root.run-action(EditAction.cut,0); return accept; }
                             if (Keyboard.is(ev.text,"v","ر")) { root.run-action(EditAction.paste,ev.modifiers.shift ? 1 : 0); return accept; }
-                            if (Keyboard.is(ev.text,"d","ي")) { root.run-action(EditAction.fill-down,0); return accept; }
+                            if (Keyboard.is(ev.text,"d","ي")) { if (ev.modifiers.shift) { root.open-series(); } else { root.run-action(EditAction.fill-down,0); } return accept; }
                             if (Keyboard.is(ev.text,"r","ق")) { root.run-action(EditAction.fill-right,0); return accept; }
                             if (ev.text == " ") { root.run-size("select-cols",""); return accept; }
                             if (Keyboard.is(ev.text,"a","ش")) { root.run-size("select-all",""); return accept; }
@@ -3280,6 +3430,24 @@ export component JadawelEditor inherits Window {
                     open => { root.open-list(); }
                 }
                 if ChartBox.selected: ChartOutline { keys: chart-keys.has-focus; }
+                Rectangle {
+                    visible: !root.read-only && !root.no-visible-cells && !root.inline-edit && root.dialog == "" && !root.update-installing && root.pointed == "";
+                    width: 10px; height: 10px; x: root.series-x - 5px; y: root.series-y - 5px;
+                    background: Tokens.accent; border-color: Tokens.base; border-width: 1px;
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: root.ui-rtl ? "تعبئة سلسلة" : "Fill Series";
+                    accessible-action-default => { root.open-series(); }
+                    TouchArea {
+                        mouse-cursor: MouseCursor.crosshair;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left
+                                && (abs(self.mouse-x - 5px) > 5px || abs(self.mouse-y - 5px) > 5px)) {
+                                root.drag-series((parent.x + self.mouse-x) / 1px,(parent.y + self.mouse-y) / 1px);
+                                if (root.dialog == "") { root.focus-grid(); }
+                            }
+                        }
+                    }
+                }
                 Tooltip { width: 100%; height: 100%; hovered: grid-pointer.has-hover && root.chart-hover != "" && root.dialog == ""; text: root.chart-hover; }
                 if CellSize.sizing: Rectangle {
                     x: CellSize.guide-column ? CellSize.guide - 1px : 0px; y: CellSize.guide-column ? 0px : CellSize.guide - 1px;
@@ -3799,6 +3967,13 @@ export component JadawelEditor inherits Window {
                 cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 432px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
+        if root.dialog == "dedup" || root.dialog == "split": CleanupDialog {
+            width: 100%; height: 100%;
+            splitting: root.dialog == "split"; sheet-rtl: root.sheet-rtl; message: root.message;
+            preview => { root.action(EditAction.preview-split,0); }
+            apply => { root.apply-data(root.dialog == "split" ? EditAction.split-columns : EditAction.remove-duplicates,0); }
+            cancel => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "custom-sort"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
@@ -3848,11 +4023,25 @@ export component JadawelEditor inherits Window {
                     clicked => { root.sort-kind = mode-index; }
                 }
                 if root.sort-kind == 8 || (root.sort-kind >= 1 && root.sort-kind <= 3): Entry {
-                    x: 18px; y: 270px; width: 568px; text <=> root.sort-detail; words: root.sort-kind == 8; hint: true;
+                    x: sort-card.edge(18px,self.width); y: 270px; width: root.sort-kind == 8 ? 308px : 568px; text <=> root.sort-detail; words: root.sort-kind == 8; hint: true;
                     name: root.sort-kind == 8 ? (root.ui-rtl ? "قيم مفصولة بفواصل" : "Comma-separated values")
                         : root.sort-kind == 3 ? (root.ui-rtl ? "مجموعة ورقم مثل 3Arrows:0" : "Icon set and index, e.g. 3Arrows:0")
                         : (root.ui-rtl ? "رمز اللون مثل #FF0000" : "Colour code, e.g. #FF0000");
                     accepted => { root.sort-step(9); }
+                }
+                if root.sort-kind == 8: DialogButton {
+                    x: sort-card.edge(332px,134px); y: 270px; width: 134px; ghost: true;
+                    label: root.ui-rtl ? "القائمة التالية" : "Next saved list";
+                    clicked => { root.choose-saved-list(); }
+                }
+                if root.sort-kind == 8: DialogButton {
+                    x: sort-card.edge(472px,114px); y: 270px; width: 114px; ghost: true;
+                    label: root.ui-rtl ? "حفظ القائمة" : "Save list";
+                    clicked => {
+                        root.message = root.save-sort-list(root.sort-detail)
+                            ? (root.ui-rtl ? "حُفظت القائمة" : "List saved")
+                            : (root.ui-rtl ? "تعذر حفظ القائمة" : "Could not save list");
+                    }
                 }
                 Check { x: sort-card.edge(18px,278px); y: 308px; width: 278px;
                     text: root.ui-rtl ? "بياناتي لها عناوين" : "My data has headers"; checked: root.sort-headers; toggled => { root.sort-headers = !root.sort-headers; } }
@@ -3863,7 +4052,7 @@ export component JadawelEditor inherits Window {
                 Check { x: sort-card.edge(308px,278px); y: 340px; width: 278px;
                     text: root.ui-rtl ? "تجاهل أل التعريف" : "Ignore leading ال"; checked: root.sort-article; toggled => { root.sort-article = !root.sort-article; } }
                 Label { x: 18px; y: 372px; width: 568px; height: 48px; wrap: word-wrap;
-                    text: root.message; color: Tokens.err-ink; accessible-live-region: polite; }
+                    text: root.message; accessible-live-region: polite; }
                 DialogButton { x: sort-card.edge(342px,116px); y: 428px; width: 116px;
                     label: root.ui-rtl ? "فرز" : "Sort"; clicked => { root.sort-step(9); } }
                 sort-cancel := DialogButton { x: sort-card.edge(470px,116px); y: 428px; width: 116px; ghost: true;
@@ -3927,6 +4116,21 @@ export component JadawelEditor inherits Window {
         pages := PageDialog {
             visible: root.dialog == "page"; width: 100%; height: 100%;
             done => { root.dismiss(); }
+        }
+        if root.dialog == "series": FillSeriesDialog {
+            width: 100%; height: 100%;
+            ui-rtl: root.ui-rtl;
+            message <=> root.message;
+            series-rows <=> root.series-rows;
+            series-kind <=> root.series-kind;
+            series-unit <=> root.series-unit;
+            series-weekend <=> root.series-weekend;
+            series-step <=> root.series-step;
+            series-limit <=> root.series-limit;
+            series-lists <=> root.series-lists;
+            save-lists(value) => { return root.save-lists(value); }
+            apply-series => { root.apply-series(); }
+            dismiss => { root.dismiss(); }
         }
         tables := TableDialog {
             visible: root.dialog == "table"; width: 100%; height: 100%; shade: root.page-shade;
@@ -4002,7 +4206,7 @@ export component JadawelEditor inherits Window {
             cancel => { root.dismiss(); }
         }
         Rectangle {
-            visible: !root.shifting && !root.summary-open && root.dialog != "" && root.dialog != "names" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: !root.shifting && !root.summary-open && root.dialog != "" && root.dialog != "names" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry" && root.dialog != "dedup" && root.dialog != "split" && root.dialog != "series"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

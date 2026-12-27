@@ -6,6 +6,7 @@ mod audit;
 mod auto_sum;
 mod brush;
 mod charts;
+mod cleanup;
 mod custom_sort;
 mod cut_numbers;
 mod entry_rules;
@@ -24,6 +25,7 @@ mod point_sheets;
 mod queries;
 mod replace;
 mod rules;
+mod series;
 mod shapes;
 mod sheets;
 mod size;
@@ -721,6 +723,7 @@ pub(crate) fn bind_editor_inner(
     spelling::bind(win, &editor);
     table::bind(win, &editor);
     page::bind(win, &editor);
+    cleanup::bind(win);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
@@ -911,6 +914,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let model = editor.clone();
+    series::bind(win, &editor);
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
             return false;
@@ -929,11 +933,7 @@ pub(crate) fn bind_editor_inner(
         let mut e = model.borrow_mut();
         w.set_moving_cut(false);
         let result = e.execute(&w, action, arg);
-        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING) {
-            w.set_dialog("large-edit".into());
-            return false;
-        }
-        e.finish(&w, result)
+        e.finish_range_action(&w, result)
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1447,6 +1447,14 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid series or seed values" => {
+                return if arabic {
+                    "تحقق من القيم الأولى والخطوة والحد ونطاق التعبئة."
+                } else {
+                    "Check the seed values, step, limit and fill range."
+                }
+                .into()
+            }
             "Invalid separator" => {
                 return if arabic {
                     "اختر حرفًا واحدًا غير علامة الاقتباس."
@@ -1671,6 +1679,11 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            jadawel_core::edit::cleanup::BAD_RANGE => "حدّد نطاقًا متصلًا بلا خلايا مدمجة أو رؤوس جدول أو صيغ صفيف.",
+            jadawel_core::edit::cleanup::NO_PATTERN => "أدخل مثالًا متسقًا بجانب البيانات واترك خلايا للتعبئة.",
+            cleanup::SEPARATOR => "أدخل فاصلًا واحدًا أو مواضع فصل متزايدة مثل 3، 8.",
+            cleanup::COLUMNS => "اختر عمودًا واحدًا على الأقل.",
+            cleanup::OVERWRITE => "تحتوي خلايا الوجهة على بيانات. اختر استبدال للمتابعة.",
             r if filter::in_arabic(r).is_some() => filter::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
@@ -2419,6 +2432,15 @@ impl Editor {
         }
     }
 
+    fn finish_range_action(&mut self, w: &Window, result: Result<()>) -> bool {
+        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING)
+        {
+            w.set_dialog("large-edit".into());
+            return false;
+        }
+        self.finish(w, result)
+    }
+
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
@@ -2560,6 +2582,11 @@ impl Editor {
             action,
             Sparkline
                 | InsertChart
+                | PrepareCleanup
+                | PreviewSplit
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2568,6 +2595,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | InsertCells
                 | DeleteCells
                 | InsertRow
@@ -2624,6 +2652,9 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            PrepareCleanup | PreviewSplit | RemoveDuplicates | SplitColumns | FlashFill => {
+                self.cleanup(w, action, arg)?;
             }
             CustomSort => {
                 if arg != 9 {
@@ -2726,6 +2757,11 @@ impl Editor {
                 self.notice = self.copy(w.get_ui_rtl(), true);
             }
             Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            FillSeries => self.series(
+                w,
+                jadawel_core::model::MergedRange::clamped(r, c, r2, c2),
+                arg,
+            )?,
             FillDown | FillRight => {
                 let direction = if action == FillDown {
                     FillDirection::Down
@@ -2935,6 +2971,9 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | CustomSort
                 | InsertCells
                 | DeleteCells
@@ -2945,6 +2984,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | Merge
                 | Unmerge
                 | Freeze
@@ -4219,6 +4259,13 @@ impl Editor {
             }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
+        let edge = x + raw_w * v.zoom;
+        w.set_series_x(if sheet.right_to_left {
+            v.width - edge
+        } else {
+            edge
+        });
+        w.set_series_y(y + raw_h * v.zoom);
         w.set_cell_width(cell_width);
         w.set_cell_height((raw_h * v.zoom).max(24.));
         w.set_cell_x(if sheet.right_to_left {

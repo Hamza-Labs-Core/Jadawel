@@ -8,6 +8,7 @@ mod axis;
 mod cells;
 pub use cells::ClearKind;
 mod cell_change;
+pub mod cleanup;
 pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
@@ -22,6 +23,7 @@ mod protection;
 pub mod queries;
 mod replace;
 mod rules;
+pub mod series;
 mod sheet_ranges;
 mod sheets;
 pub use protection::SheetPermission;
@@ -285,6 +287,9 @@ pub struct EditSession {
     eval_limits: EvalLimits,
     eval_time: Option<NaiveDateTime>,
     civil_date: Option<CivilDate>,
+    // Numeric input normally normalizes digits. Remember only the position and
+    // revision so a subsequent series can inherit the script, never the input.
+    indic_seed: Option<(u64, CellCoord)>,
     clock: Arc<dyn CalcClock>,
     recalc: RecalcReport,
     revision: u64,
@@ -354,6 +359,7 @@ impl EditSession {
             eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
+            indic_seed: None,
             clock: Arc::new(SystemClock),
             recalc,
             revision: 0,
@@ -1219,7 +1225,11 @@ impl EditSession {
         col: u32,
         raw: &str,
     ) -> Result<RecalcReport> {
-        self.put_input(sheet_idx, row, col, raw, true)
+        let report = self.put_input(sheet_idx, row, col, raw, true)?;
+        self.indic_seed = raw
+            .contains(['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'])
+            .then_some((self.revision, (sheet_idx, row, col)));
+        Ok(report)
     }
 
     /// The same. With `grows_table`, a table right above the cell gets its row.

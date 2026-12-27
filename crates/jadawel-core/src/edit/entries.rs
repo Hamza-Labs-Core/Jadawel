@@ -74,6 +74,15 @@ impl EntryTrial<'_> {
         self.session.paste(sheet, area, clip, mode)
     }
 
+    pub fn fill_series(
+        &mut self,
+        sheet: usize,
+        area: MergedRange,
+        spec: &series::Series<'_>,
+    ) -> Result<RecalcReport> {
+        self.session.fill_series(sheet, area, spec)
+    }
+
     pub fn fill_range(
         &mut self,
         sheet: usize,
