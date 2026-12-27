@@ -2,7 +2,7 @@
 
 ## Clean up a list
 
-Open the command field with <kbd>Ctrl+K</kbd>. Each command changes ordinary cells. Use <kbd>Ctrl+Z</kbd> to undo the whole operation or <kbd>Ctrl+Y</kbd> to redo it.
+Open the command field with <kbd>Ctrl+Shift+K</kbd>. Each command changes ordinary cells. Use <kbd>Ctrl+Z</kbd> to undo the whole operation or <kbd>Ctrl+Y</kbd> to redo it.
 
 - **Remove Duplicates** keeps the first matching row. Select the full rectangle so related columns move together. Check the columns to compare and turn off **My data has headers** if the first row contains data. Ignore Arabic vowel marks and kashida to match عَلِي and عـلي without changing the spelling you keep. The result counts exclude the header.
 - **Text to Columns** starts in the selected column. Pick a delimiter or enter a custom character. Choose the text qualifier for quoted fields and whether repeated delimiters count as one. Switch to **Fixed width** to enter character positions such as 3, 8. Check the preview and cycle each column through General, Text, DMY, MDY, YMD or Skip. Choose Text for 007. Output goes right on left-to-right sheets and left on right-to-left sheets. Confirm before replacing existing data.
@@ -338,10 +338,42 @@ Excel saves report filters and selected items in the pivot definition for new wo
 
 Select detail rows and leave the summary outside the selection. Press <kbd>Alt+Shift+Right</kbd> to group or <kbd>Alt+Shift+Left</kbd> to ungroup. Select whole columns for a column group. In right-to-left sheets the row controls appear on the right.
 
-Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
+Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+Shift+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
 
 ## Subtotals and consolidation
 
-Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
+Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+Shift+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
 
 Select an empty destination and choose **Consolidate**. Enter `SUM position A1:B4; Sheet2!A1:B4` to add matching positions. Replace `position` with `top`, `left` or `both` to match headings, row labels or both. Use SUM, AVERAGE, COUNT, MAX or MIN. The result is a snapshot.
+
+## Find a price with Goal Seek
+
+Suppose A1 holds the selling price, A2 holds the cost per item and A3 holds the quantity. Put `=(A1-A2)*A3` in B1 to calculate profit.
+
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Goal Seek**. Enter B1 as the formula cell, 500 as the target and A1 as the changing cell. Choose **Seek**. Review the proposed price and resulting profit, then choose **Apply**. Press <kbd>Esc</kbd> to leave the original price in place. If no solution converges, check the formula, try another starting price or change the target.
+
+Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between fields and buttons in these dialogs. Press <kbd>Enter</kbd> to activate a button. Use <kbd>Ctrl+Z</kbd> to undo an applied change.
+
+## Compare prices with a data table
+
+Keep the profit example above. Leave the result cells empty. Select the complete rectangle, including headings, press <kbd>Ctrl+Shift+K</kbd> and choose **Data Table**. Use one of these layouts.
+
+- To try prices down a column, put `=B1` in E1 and prices in D2:D5. Select D1:E5 and enter A1 as the column input. Leave the row input empty.
+- To try prices across a row, put `=B1` in D2 and prices in E1:H1. Select D1:H2 and enter A1 as the row input. Leave the column input empty.
+- To vary both price and quantity, put `=B1` in D1, prices in E1:H1 and quantities in D2:D5. Select D1:H5. The row input is A1 and the column input is A3.
+
+Choose **Create**. The original inputs stay in place. Change a heading to refresh results in Automatic mode. A table can have up to 4,096 results within the calculation budget. To remove it, clear the entire results rectangle together. Save as XLSX for an Excel data table or ODS for multiple operations.
+
+## Save and compare scenarios
+
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Scenario Manager**. Choose **New**, enter a name such as Weekend and enter `A1=12;A3=50` for the changing cells. To capture current values, enter just the addresses, as in `A1;A3`. Add a comment and choose **Add**. Each scenario holds up to 32 input cells on the current sheet.
+
+Use **Previous** and **Next** to review saved scenarios. Choose **Save changes** after editing, **Show** to apply saved values or **Delete** and **Confirm delete** to remove a scenario. Save as XLSX to keep the scenarios.
+
+Enter B1 under **Summary result cells** or separate several addresses with commas. Choose **Scenario Summary** for a new sheet comparing current values with each saved scenario. The summary is a snapshot. Generate it again after changes.
+
+## Forecast a series
+
+Select two columns of numeric data without headings, for example A2:B13. Use at least three observations at equal increasing time intervals. Press <kbd>Ctrl+Shift+K</kbd> and choose **Forecast Sheet**. Check the timeline and values ranges. Enter a later number or an end date such as `2027-06-30` and a confidence percentage such as 95.
+
+For seasonality, enter 1 for automatic detection, 0 for nonseasonal smoothing, or a cycle length such as 4 for quarterly observations with a yearly cycle. Include at least two full cycles. Enter `linear` for a straight trend. Choose **Create** for a linked worksheet with forecasts, lower and upper bounds and a line chart below the data. The final point is the last whole time step through the end you chose.

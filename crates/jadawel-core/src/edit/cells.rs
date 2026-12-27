@@ -208,6 +208,12 @@ impl EditSession {
                 .cells
                 .keys()
                 .chain(sheet.controls.keys())
+                .chain(
+                    sheet
+                        .scenarios
+                        .iter()
+                        .flat_map(|s| s.inputs.iter().map(|(at, _)| at)),
+                )
                 .any(|&(r, c)| !fits(r, c))
                 || (sheet.has_comments
                     && self.wb.annotations(sheet).keys().any(|&(r, c)| !fits(r, c))))
@@ -232,6 +238,7 @@ impl EditSession {
             };
             let sheet = &mut wb.sheets[index];
             sheet.moved = true;
+            sheet.remap_scenarios(place);
             sheet.cells = std::mem::take(&mut sheet.cells)
                 .into_iter()
                 .filter_map(|(pos, mut cell)| {

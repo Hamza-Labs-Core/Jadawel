@@ -9,6 +9,7 @@ fn main() {
 
     guide_build::embed("../../docs/guide");
     println!("cargo:rerun-if-changed=ui/text-options.slint");
+    println!("cargo:rerun-if-changed=ui/what-if.slint");
     println!("cargo:rerun-if-changed=ui/editor.slint");
     println!("cargo:rerun-if-changed=ui/cleanup-dialog.slint");
     println!("cargo:rerun-if-changed=ui/editor-caption.slint");

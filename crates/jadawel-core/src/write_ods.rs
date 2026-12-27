@@ -157,9 +157,11 @@ fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
     ))
 }
 
-fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
+fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell, operation: Option<&str>) {
     out.push_str("<table:table-cell");
-    if let Some(f) = &cell.formula {
+    if let Some(operation) = operation {
+        write!(out, r#" table:formula="{operation}""#).unwrap();
+    } else if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
     }
     let direction = match wb.style(cell.style_id).alignment.reading_order {
@@ -486,6 +488,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             .unwrap();
         }
         let mut rows = Groups::new(sheet, false);
+        let operations = crate::what_if::operations(sheet);
         let mut next_row = 0;
         let mut next_col = 0;
         // A note or picture can be the only content at a coordinate.
@@ -540,7 +543,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 .unwrap();
             }
             let start = out.len();
-            cell_xml(&mut out, wb, cell);
+            cell_xml(&mut out, wb, cell, operations.get(&pos).map(String::as_str));
             let note = (note_at == Some(pos)).then(|| notes.next().unwrap().1);
             if note.is_some() || cell.hyperlink.is_some() {
                 let tag = start + out[start..].find('>').unwrap();

@@ -187,6 +187,51 @@ fn a_plain_workbook_loses_nothing() {
 }
 
 #[test]
+fn scenario_losses_distinguish_native_inputs_from_unsupported_content() {
+    let plan = r#"<scenario name="Best" count="1" comment="ممتاز"><inputCells r="A1" val="5"/></scenario>"#;
+    let xml = format!("<scenarios>{plan}</scenarios>");
+    let session = open(&after_cells(&xml));
+    assert!(losses(&session).is_empty());
+    let scenarios = &session.workbook().sheets[1].scenarios;
+    assert_eq!(scenarios.len(), 1);
+    assert_eq!(scenarios[0].inputs, [((0, 0), "5".to_string())]);
+    assert_eq!(scenarios[0].comment, "ممتاز");
+    let saved = reopen(&write_xlsx(session.workbook()).unwrap());
+    assert_eq!(&saved.workbook().sheets[1].scenarios, scenarios);
+    assert!(losses(&saved).is_empty());
+    assert!(jadawel_core::losses::ods_omissions(session.workbook()).contains(&K::Scenarios));
+
+    for xml in [
+        format!(r#"<scenarios current="0">{plan}</scenarios>"#),
+        xml.replace(r#"val="5""#, r#"val="5" numFmtId="4""#),
+        format!(r#"<scenarios>{plan}<scenario name="Empty"/></scenarios>"#),
+        xml.replace(r#"count="1""#, r#"count="2""#),
+        xml.replace(r#"r="A1""#, r#"r="A0""#),
+    ] {
+        check(after_cells(&xml), &[(K::Scenarios, &[1])], &xml);
+    }
+}
+
+#[test]
+fn moving_inputs_preserves_excel_scenario_settings_until_a_definition_is_edited() {
+    let xml = r#"<scenarios current="0"><scenario name="Best" count="1"><inputCells r="A1" val="5" numFmtId="4"/></scenario></scenarios>"#;
+    let package = after_cells(xml);
+    let mut edit =
+        EditSession::open(&package.bytes(), Some("book.xlsx"), &Default::default()).unwrap();
+    edit.insert_rows(1, 0, 1).unwrap();
+    assert!(losses(&edit).is_empty());
+    let saved = Package::read(&write_xlsx(edit.workbook()).unwrap());
+    assert!(saved.text(ARABIC).contains(&xml.replace("A1", "A2")));
+    let mut plan = edit.workbook().sheets[1].scenarios[0].clone();
+    plan.comment = "Edited".into();
+    edit.save_scenario(1, Some(0), plan).unwrap();
+    assert_eq!(losses(&edit), [(K::Scenarios, vec![1])]);
+    let again = reopen(&write_xlsx(edit.workbook()).unwrap());
+    assert!(losses(&again).is_empty());
+    assert_eq!(again.workbook().sheets[1].scenarios[0].comment, "Edited");
+}
+
+#[test]
 fn each_element_of_a_sheet_that_is_lost_is_named_with_its_sheet() {
     let rule = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>"#;
     for (xml, kind) in [

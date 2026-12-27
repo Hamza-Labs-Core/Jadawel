@@ -34,6 +34,7 @@ mod spelling;
 mod table;
 mod unsaved_copy;
 mod views;
+mod what_if;
 
 use areas::Go;
 pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
@@ -789,6 +790,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     spelling::bind(win, &editor);
     table::bind(win, &editor);
+    what_if::bind(win, &editor);
     page::bind(win, &editor);
     cleanup::bind(win);
     filter::bind(win, &editor);

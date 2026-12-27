@@ -2452,6 +2452,10 @@ fn toolbar_preserves_quick_commands() {
         (280, "Ungroup Columns"),
         (281, "Show Column Detail"),
         (282, "Hide Column Detail"),
+        (290, "Goal Seek"),
+        (291, "Scenario Manager"),
+        (292, "Data Table"),
+        (293, "Forecast Sheet"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -2602,8 +2606,13 @@ fn toolbar_preserves_quick_commands() {
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
                 match command.id {
+                    18 => assert_eq!(command.ar.as_str(), "تجميد الأجزاء أو إلغاء تجميدها"),
                     165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
                     166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    290 => assert_eq!(command.ar.as_str(), "البحث عن الهدف"),
+                    291 => assert_eq!(command.ar.as_str(), "إدارة السيناريوهات"),
+                    292 => assert_eq!(command.ar.as_str(), "جدول البيانات"),
+                    293 => assert_eq!(command.ar.as_str(), "ورقة التنبؤ"),
                     _ => {}
                 }
             }
@@ -2658,6 +2667,10 @@ fn every_command_has_an_id_of_its_own() {
             (276, "Subtotal"),
             (278, "Consolidate"),
             (282, "Hide Column Detail"),
+            (290, "Goal Seek"),
+            (291, "Scenario Manager"),
+            (292, "Data Table"),
+            (293, "Forecast Sheet"),
             (310, "Remove Duplicates"),
             (311, "Text to Columns"),
             (312, "Flash Fill"),
@@ -3639,6 +3652,43 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         assert_eq!(w.get_draft(), "42");
         act(&w, A::Redo, 0);
         assert_eq!(w.get_draft(), "");
+    }
+}
+
+#[test]
+fn what_if_dialogs_are_keyboard_accessible_and_goal_cancel_is_inert() {
+    use jadawel_slint::WhatIf;
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input(0, 0, 0, "2").unwrap();
+    session.set_cell_input(0, 0, 1, "=A1*3").unwrap();
+    let w = editor(session);
+    let original = w.get_original();
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for (command, kind) in [
+            (290, "goal-seek"),
+            (291, "scenarios"),
+            (292, "data-table"),
+            (293, "forecast"),
+        ] {
+            w.invoke_run_command(command);
+            assert_eq!(w.get_dialog(), kind);
+            press(&w, Key::Tab);
+            if command == 290 {
+                let form = w.global::<WhatIf>();
+                form.set_set_cell("B1".into());
+                form.set_target("١٢".into());
+                form.set_changing("A1".into());
+                assert!(!form.invoke_run("seek".into()));
+                assert!(form.get_solved());
+                assert!(form
+                    .get_status()
+                    .contains(if rtl { "المقترحة" } else { "Input" }));
+            }
+            press(&w, Key::Escape);
+            assert_eq!(w.get_dialog(), "");
+            assert_eq!(w.get_original(), original);
+        }
     }
 }
 
