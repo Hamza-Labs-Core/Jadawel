@@ -72,6 +72,7 @@ const OLDER: &[&str] = &[
 /// among their other arguments are in here too.
 fn takes_each(name: &str) -> bool {
     EACH.contains(&name)
+        || math::SCALAR.contains(&name)
         || statistics::elementwise(name)
         || (engineering::FUNCTIONS.contains(&name) && !matches!(name, "IMSUM" | "IMPRODUCT"))
 }
@@ -255,6 +256,14 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "CEILING.MATH",
+    "FLOOR.MATH",
+    "CEILING.PRECISE",
+    "FLOOR.PRECISE",
+    "ISO.CEILING",
+    "AGGREGATE",
+    "ROMAN",
+    "BASE",
     "TAKE",
     "DROP",
     "EXPAND",
@@ -362,6 +371,10 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "XIRR" => index < 2,
         "FVSCHEDULE" => index == 1,
         "SUBTOTAL" => index > 0,
+        "AGGREGATE" => index >= 2,
+        "SERIESSUM" => index == 3,
+        "MMULT" | "MINVERSE" => true,
+        name if math::REDUCE.contains(&name) => true,
         "COUNTIF" | "INDEX" => index == 0,
         name if database::handles(name) => index != 1,
         "SUMIF" | "AVERAGEIF" => index != 1,
@@ -607,7 +620,7 @@ fn from_block(expr: &Expr) -> bool {
 
 /// Functions that make one value out of all that they are given.
 pub(super) fn is_total(name: &str) -> bool {
-    takes_whole(name, 0) && !needs_one(name)
+    takes_whole(name, 0) && !is_spilling(name) && !needs_one(name)
 }
 
 /// Functions that have a value for each one that they are asked for.
@@ -989,6 +1002,8 @@ impl EvalCtx<'_, '_> {
             "SORTBY" => self.sort_by(wb, at, args),
             "UNIQUE" => self.unique(wb, at, args),
             "SEQUENCE" => self.sequence(wb, at, args),
+            "MMULT" | "MINVERSE" | "MUNIT" | "MDETERM" => self.matrix(wb, at, name, args),
+            "AGGREGATE" => return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, args)),
             "RANDARRAY" => self.rand_array(wb, at, args),
             "FREQUENCY" => self.frequency(wb, at, args),
             "MODE.MULT" => self.modes(wb, at, args),
@@ -1565,21 +1580,12 @@ impl EvalCtx<'_, '_> {
         if from > to || whole && (from.fract() != 0. || to.fract() != 0.) {
             return Err(CellError::Value);
         }
-        // The same for each time that one recalculation comes by this cell.
-        let place = ((at.0 as u64) << 40) ^ (u64::from(at.1) << 16) ^ u64::from(at.2);
-        let mut state = self.seed ^ place.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut cells = Vec::with_capacity(rows * cols);
         for _ in 0..rows * cols {
             if let Some(error) = self.tick() {
                 return Err(error);
             }
-            // SplitMix64.
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut bits = state;
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            bits ^= bits >> 31;
-            let part = (bits >> 11) as f64 / (1u64 << 53) as f64;
+            let part = self.random_part(at);
             cells.push(CellValue::Number(if whole {
                 (from + (part * (to - from + 1.)).floor()).min(to)
             } else {

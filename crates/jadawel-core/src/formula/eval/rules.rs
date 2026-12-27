@@ -223,6 +223,7 @@ impl<'a> Checks<'a> {
             patterns: std::mem::take(&mut self.shared.patterns),
             circular: &self.none,
             seed: random_seed(),
+            draw: 0,
         };
         if moving::moves(wb, at, &expr, true) {
             expr = ctx.place(wb, at, &expr, false).0;

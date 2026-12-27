@@ -175,6 +175,19 @@ fn arrays() -> Workbook {
 }
 
 #[test]
+fn subtotal_and_aggregate_scan_the_range_relative_to_each_caller() {
+    let mut s = EditSession::from_workbook(arrays());
+    put(&mut s, "D5", "=SUBTOTAL(9,Pair)");
+    put(&mut s, "F5", "=AGGREGATE(9,0,Pair)");
+    assert_eq!(shown(&s, "D5"), "10");
+    assert_eq!(shown(&s, "F5"), "16");
+    put(&mut s, "E7", "11");
+    put(&mut s, "G6", "3");
+    assert_eq!(shown(&s, "D5"), "15");
+    assert_eq!(shown(&s, "F5"), "12");
+}
+
+#[test]
 fn dynamic_array_reads_a_relative_range_at_the_spill_anchor() {
     let mut s = EditSession::from_workbook(arrays());
     put(&mut s, "D5", "=Pair*2");
