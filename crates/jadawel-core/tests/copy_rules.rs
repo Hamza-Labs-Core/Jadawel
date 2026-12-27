@@ -163,18 +163,107 @@ fn rules_go_to_another_sheet_in_their_order() {
     assert_eq!(on(&again(&s), 1), on(&s, 1));
 }
 
-/// A color scale on more cells has other colors, so only cells beside it are added.
+fn population_rules() -> [RuleTest; 4] {
+    [
+        scale(),
+        RuleTest::bar(Color::rgb(8, 90, 20)),
+        RuleTest::icons("3Stars"),
+        RuleTest::Top {
+            rank: 1,
+            is_percent: false,
+            is_bottom: false,
+        },
+    ]
+}
+
+fn last_look(s: &mut EditSession) -> Option<std::sync::Arc<Look>> {
+    s.rules(0).unwrap().look(s.workbook(), (9, 0))
+}
+
 #[test]
-fn a_rule_that_compares_cells_only_grows_beside_itself() {
+fn disjoint_pastes_share_one_population_and_one_undo_step() {
+    for test in population_rules() {
+        let mut s = book();
+        add(&mut s, "A1:A10", test.clone());
+        let before = saved(&s);
+        let high = last_look(&mut s);
+        assert!(high.is_some());
+        let clip = copy(&s, "A1:A10");
+        assert_eq!(paste(&mut s, "F1", &clip).rules_left, 0);
+        let joined = [one(test, "A1:A10, F1:F10")];
+        assert_eq!(told(&s), joined);
+        assert!(Package::read(&saved(&s))
+            .text(SALES)
+            .contains(r#"sqref="A1:A10 F1:F10""#));
+        assert!(s.undo());
+        assert!(before == saved(&s));
+        assert!(s.redo());
+        assert_eq!(told(&s), joined);
+        paste(&mut s, "F1", &clip);
+        assert_eq!(told(&s), joined);
+        put(&mut s, "F10", "1000");
+        // A10 loses its maximum color, full bar, highest icon or top rank.
+        assert_ne!(last_look(&mut s), high);
+        let mut read = again(&s);
+        assert_eq!(told(&read), joined);
+        assert_eq!(last_look(&mut read), last_look(&mut s));
+    }
+}
+
+#[test]
+fn disjoint_areas_share_the_percentile_of_the_scale() {
+    let mut s = book();
+    let middle = Color::rgb(255, 255, 255);
+    add(
+        &mut s,
+        "A1:A10",
+        RuleTest::scale(&[Color::rgb(0, 0, 0), middle, Color::rgb(0, 0, 255)]),
+    );
+    let clip = copy(&s, "A1:A10");
+    paste(&mut s, "F1", &clip);
+    // The median of 1..10 and ten 20s is 15, so A10 is below the middle stop.
+    for row in 1..=10 {
+        put(&mut s, &format!("F{row}"), "20");
+    }
+    let look = last_look(&mut s).unwrap();
+    let ink = look.format.fill_color.unwrap();
+    // 9/14 of the way from black to white.
+    assert_eq!(ink, Color::rgb(164, 164, 164));
+}
+
+#[test]
+fn another_sheet_gets_an_independent_population_even_with_a_matching_rule() {
+    for test in population_rules() {
+        let mut s = book();
+        add(&mut s, "A1:A10", test.clone());
+        s.add_format_rule(1, &[at("A1:A10")], &spec(test.clone()))
+            .unwrap();
+        let high = last_look(&mut s);
+        let clip = copy(&s, "A1:A10");
+        assert_eq!(paste_on(&mut s, 1, "F1", &clip).rules_left, 0);
+        assert_eq!(on(&s, 1).len(), 2);
+        assert!(s.undo());
+        assert_eq!(on(&s, 1), [one(test.clone(), "A1:A10")]);
+        assert!(s.redo());
+        s.set_cell_input(1, 9, 5, "1000").unwrap();
+        let mut read = again(&s);
+        assert_eq!(told(&read), [one(test.clone(), "A1:A10")]);
+        assert_eq!(last_look(&mut read), high);
+        let mut rules = on(&read, 1);
+        rules.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(rules, [one(test.clone(), "A1:A10"), one(test, "F1:F10")]);
+    }
+}
+
+#[test]
+fn pasting_part_of_a_scale_extends_it_without_filling_the_gap() {
     let mut s = book();
     add(&mut s, "A1:A10", scale());
     let clip = copy(&s, "A1:A3");
     paste(&mut s, "A11", &clip);
     assert_eq!(told(&s), [one(scale(), "A1:A13")]);
     paste(&mut s, "F1", &clip);
-    let mut rules = told(&s);
-    rules.sort_by(|a, b| a.1.cmp(&b.1));
-    assert_eq!(rules, [one(scale(), "A1:A13"), one(scale(), "F1:F3")]);
+    assert_eq!(told(&s), [one(scale(), "A1:A13, F1:F3")]);
     assert_eq!(told(&again(&s)), told(&s));
 }
 
