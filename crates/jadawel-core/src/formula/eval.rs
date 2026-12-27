@@ -2298,6 +2298,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     Err(e) => return CellValue::Error(e),
                 };
                 if let Some((s, r1, c1, r2, c2)) = self.range_arg(wb, sheet_idx, &args[0]) {
+                    if self.totals.is_some()
+                        && !empty_matches
+                        && matches!(crit.target, CriteriaTarget::Number(_))
+                        && !matches!(crit.op, CriteriaOp::Eq | CriteriaOp::Ne)
+                    {
+                        return self
+                            .ordered_count(wb, (s, r1, c1, r2, c2), crit)
+                            .map_or_else(CellValue::Error, CellValue::Number);
+                    }
                     // Only the cells that exist are visited: the ones that do not are
                     // counted as area minus stored cells, like COUNTBLANK, so a criterion
                     // that matches blanks works on a whole column without walking it.

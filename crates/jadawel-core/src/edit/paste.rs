@@ -349,14 +349,16 @@ impl EditSession {
             if clip.widths.is_empty() || transpose {
                 return refuse("Copy columns in this workbook first.");
             }
-            self.push_undo_checkpoint();
-            for (i, col) in cols.enumerate() {
-                let spec = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
-                spec.width_px = Some(clip.widths[i % clip.widths.len()]);
-                spec.excel_width = None;
-                spec.hidden = false;
-                spec.fitted = false;
-            }
+            // The journal keeps column metadata in its workbook shell. No cell inputs change.
+            self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+                for (i, col) in cols.enumerate() {
+                    let spec = wb.sheets[sheet_idx].columns.entry(col).or_default();
+                    spec.width_px = Some(clip.widths[i % clip.widths.len()]);
+                    spec.excel_width = None;
+                    spec.hidden = false;
+                    spec.fitted = false;
+                }
+            })?;
             return Ok(report);
         }
         if matches!(mode, PasteMode::Picture | PasteMode::Notes) {

@@ -772,3 +772,41 @@ fn a_word_for_no_number_is_not_equal_to_numbers() {
         );
     }
 }
+
+#[test]
+fn running_ranks_share_sorted_runs() {
+    const ROWS: u32 = 10_000;
+    for name in ["COUNTIFS", "COUNTIF"] {
+        let mut book = EditSession::new_blank(false).workbook().clone();
+        let sheet = &mut book.sheets[0];
+        for row in 0..ROWS {
+            sheet.set_cell(
+                row,
+                0,
+                Cell {
+                    value: CellValue::Number(f64::from(ROWS - row)),
+                    ..Cell::default()
+                },
+            );
+            let col = 1;
+            sheet.set_cell(
+                row,
+                col,
+                formula(format!("{name}(A$1:A{0},\">\"&A{0})", row + 1)),
+            );
+        }
+        let report = recalculate_workbook(&mut book, &long_enough()).unwrap();
+        assert!(
+            !report.timed_out && report.steps_used < 250_000,
+            "{} steps",
+            report.steps_used
+        );
+        for row in 0..ROWS {
+            let col = 1;
+            assert_eq!(
+                book.sheets[0].get_cell(row, col).unwrap().value,
+                CellValue::Number(f64::from(row))
+            );
+        }
+    }
+}

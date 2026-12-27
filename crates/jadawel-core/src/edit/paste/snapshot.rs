@@ -166,24 +166,28 @@ impl EditSession {
         parts.rels=format!(r#"{rh}<{prefix}Relationship Id="rIdPaste{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/paste{id}.{ext}"/>{rt}"#).into();
         parts.files.insert(path.clone(), bytes.clone());
         parts.types.insert(format!("/{path}"), mime.into());
-        self.push_undo_checkpoint();
-        let sheet = &mut self.wb.sheets[index];
-        sheet.drawing_parts = Some(Arc::new(parts));
-        sheet.images.push(ImagePlaceholder {
-            name: format!("Snapshot {id}"),
-            target_part: Some(path),
-            picture: Some(Picture::new(bytes)),
-            anchor: DrawingAnchor {
-                from_row: row,
-                from_col: col,
-                to_row: target.end_row,
-                to_col: target.end_col,
-                width_px: Some(width as f32),
-                height_px: Some(height as f32),
+        self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+            if wb.drawing_change == DrawingChange::None {
+                wb.drawing_change = DrawingChange::Rewritten;
+            }
+            let sheet = &mut wb.sheets[index];
+            sheet.drawing_parts = Some(Arc::new(parts));
+            sheet.images.push(ImagePlaceholder {
+                name: format!("Snapshot {id}"),
+                target_part: Some(path),
+                picture: Some(Picture::new(bytes)),
+                anchor: DrawingAnchor {
+                    from_row: row,
+                    from_col: col,
+                    to_row: target.end_row,
+                    to_col: target.end_col,
+                    width_px: Some(width as f32),
+                    height_px: Some(height as f32),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        });
+            });
+        })?;
         Ok(())
     }
 }

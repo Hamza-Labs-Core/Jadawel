@@ -974,6 +974,36 @@ fn transposed_formulas_follow_their_inputs_and_links_stay_absolute() {
 }
 
 #[test]
+fn paste_special_trial_restores_cells_columns_and_drawings() {
+    use jadawel_core::{PasteOperation, PasteOptions};
+    let mut s = session(&[("A1", "2"), ("B2", "3")]);
+    s.set_col_widths(0, 0..=0, 140.).unwrap();
+    let clip = copy(&s, "A1");
+    let before = saved(&s);
+    let revision = s.revision();
+    let area = at("B2");
+    s.try_entries(0, |trial| {
+        trial.paste(0, area, &clip, PasteMode::ColumnWidths)?;
+        trial.paste(0, area, &clip, PasteMode::Picture)?;
+        trial.paste_special(
+            0,
+            area,
+            &clip,
+            PasteOptions {
+                operation: PasteOperation::Multiply,
+                ..Default::default()
+            },
+        )?;
+        Ok(vec![area])
+    })
+    .unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(saved(&s), before);
+    assert!(s.workbook().sheets[0].images.is_empty());
+    assert_eq!(shown(&s, "B2"), "3");
+}
+
+#[test]
 fn special_notes_and_snapshots_leave_cells_alone() {
     let mut wb = session(&[("A1", "12"), ("B2", "keep")]).workbook().clone();
     wb.sheets[0].comments.insert((0, 0), "note".into());
