@@ -2,7 +2,6 @@
 
 Jadawel does not have these features in this version.
 
-- **Drag to fill, or fill a series.** <kbd>Ctrl+D</kbd> and <kbd>Ctrl+R</kbd> repeat cells. They do not continue 1, 2, 3 or a list of days. See [Fill down or across](07-find-and-copy.md#fill-down-or-across).
 - **Paste everything of a cell.** Column widths and comments are not pasted. Conditional formatting and data validation are pasted within the same window, but not from another window or from Excel. There, add the rule again. See [Colors, bars and icons from rules](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [Rules for what may be typed](03-enter-and-edit.md#rules-for-what-may-be-typed).
 - **Show a very hidden sheet.** A sheet marked very hidden in the file stays hidden.
 - **Edit a workbook that is read only.** A workbook that is too large, or whose sheets are all hidden, opens for reading only.

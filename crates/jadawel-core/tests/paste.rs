@@ -871,3 +871,177 @@ fn clearing_several_areas_leaves_rows_that_a_filter_hides() {
     assert_eq!(shown(&s, "E1"), "1");
     assert!(s.workbook().sheets[0].is_row_hidden(2));
 }
+
+#[test]
+fn paste_number_formats_widths_and_formulas_independently() {
+    let mut s = session(&[("A1", "=2+3"), ("B1", "7")]);
+    restyle(
+        &mut s,
+        "A1",
+        StylePatch {
+            bold: Some(true),
+            num_fmt_code: Some(Some("0.00".into())),
+            ..Default::default()
+        },
+    );
+    s.set_col_widths(0, 0..=0, 140.).unwrap();
+    let clip = copy(&s, "A1");
+    s.paste(0, at("B1"), &clip, PasteMode::ColumnWidths)
+        .unwrap();
+    assert_eq!(s.workbook().sheets[0].col_width_px(1), 140.);
+    assert_eq!(shown(&s, "B1"), "7");
+    s.paste(0, at("B1"), &clip, PasteMode::ValuesAndNumberFormats)
+        .unwrap();
+    assert_eq!(shown(&s, "B1"), "5.00");
+    assert!(!style(&s, "B1").font.bold);
+    s.paste(0, at("B1"), &clip, PasteMode::Formulas).unwrap();
+    assert_eq!(formula(&s, "B1"), "2+3");
+    assert_eq!(shown(&s, "B1"), "5.00");
+    s.paste(0, at("B1"), &clip, PasteMode::Formats).unwrap();
+    assert!(style(&s, "B1").font.bold);
+    assert_eq!(formula(&s, "B1"), "2+3");
+}
+
+#[test]
+fn special_arithmetic_and_blanks_are_one_edit() {
+    use jadawel_core::{PasteOperation as Op, PasteOptions};
+    for (operation, result) in [
+        (Op::Add, 14.),
+        (Op::Subtract, 10.),
+        (Op::Multiply, 24.),
+        (Op::Divide, 6.),
+    ] {
+        let mut s = session(&[
+            ("A1", "2"),
+            ("A3", "0"),
+            ("B1", "12"),
+            ("B2", "keep"),
+            ("B3", "3"),
+        ]);
+        let clip = copy(&s, "A1:A3");
+        s.paste_special(
+            0,
+            at("B1"),
+            &clip,
+            PasteOptions {
+                operation,
+                skip_blanks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(value(&s, "B1"), CellValue::Number(result));
+        assert_eq!(shown(&s, "B2"), "keep");
+        if operation == Op::Divide {
+            assert_eq!(value(&s, "B3"), CellValue::Error(CellError::Div0));
+        }
+        assert!(s.undo());
+        assert_eq!(shown(&s, "B1"), "12");
+        assert!(s.redo());
+        assert_eq!(value(&s, "B1"), CellValue::Number(result));
+    }
+}
+
+#[test]
+fn transposed_formulas_follow_their_inputs_and_links_stay_absolute() {
+    use jadawel_core::PasteOptions;
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        put(&mut s, "A1", "6");
+        put(&mut s, "A2", "=A1*2");
+        let clip = copy(&s, "A1:A2");
+        let options = PasteOptions {
+            transpose: true,
+            ..Default::default()
+        };
+        let report = s.paste_special(0, at("C3"), &clip, options).unwrap();
+        assert_eq!(report.range, at("C3:D3"));
+        assert_eq!(formula(&s, "D3"), "C3*2");
+        s.paste_special(
+            0,
+            at("C5"),
+            &clip,
+            PasteOptions {
+                mode: PasteMode::Link,
+                ..options
+            },
+        )
+        .unwrap();
+        assert!(formula(&s, "D5").ends_with("!$A$2"));
+        put(&mut s, "A1", "7");
+        assert_eq!(value(&s, "D5"), CellValue::Number(14.));
+    }
+}
+
+#[test]
+fn paste_special_trial_restores_cells_columns_and_drawings() {
+    use jadawel_core::{PasteOperation, PasteOptions};
+    let mut s = session(&[("A1", "2"), ("B2", "3")]);
+    s.set_col_widths(0, 0..=0, 140.).unwrap();
+    let clip = copy(&s, "A1");
+    let before = saved(&s);
+    let revision = s.revision();
+    let area = at("B2");
+    s.try_entries(0, |trial| {
+        trial.paste(0, area, &clip, PasteMode::ColumnWidths)?;
+        trial.paste(0, area, &clip, PasteMode::Picture)?;
+        trial.paste_special(
+            0,
+            area,
+            &clip,
+            PasteOptions {
+                operation: PasteOperation::Multiply,
+                ..Default::default()
+            },
+        )?;
+        Ok(vec![area])
+    })
+    .unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(saved(&s), before);
+    assert!(s.workbook().sheets[0].images.is_empty());
+    assert_eq!(shown(&s, "B2"), "3");
+}
+
+#[test]
+fn special_notes_and_snapshots_leave_cells_alone() {
+    let mut wb = session(&[("A1", "12"), ("B2", "keep")]).workbook().clone();
+    wb.sheets[0].comments.insert((0, 0), "note".into());
+    wb.sheets[0].has_comments = true;
+    let mut s = EditSession::from_workbook(wb);
+    let clip = copy(&s, "A1");
+    s.paste(0, at("B2"), &clip, PasteMode::Notes).unwrap();
+    s.paste(0, at("B2"), &clip, PasteMode::Picture).unwrap();
+    assert_eq!(shown(&s, "B2"), "keep");
+    assert_eq!(s.workbook().cell_comment(0, 1, 1).as_deref(), Some("note"));
+    let ods = jadawel_core::write_ods(s.workbook()).unwrap();
+    let ods = jadawel_core::parse_bytes(
+        &ods,
+        Some("copy.ods"),
+        &jadawel_core::SecurityLimits::default(),
+    )
+    .unwrap();
+    for (format, wb) in [("XLSX", reopened(s.workbook())), ("ODS", ods)] {
+        let note = wb.cell_comment(0, 1, 1);
+        assert!(
+            note.as_deref().is_some_and(|text| text.ends_with("note")),
+            "{format} note missing at B2"
+        );
+        assert_eq!(wb.sheets[0].images.len(), 1, "{format}");
+        let anchor = &wb.sheets[0].images[0].anchor;
+        assert_eq!((anchor.from_row, anchor.from_col), (1, 1), "{format}");
+        assert!(wb.sheets[0].images[0].picture.is_some(), "{format}");
+
+        // Recopy the reopened note, excluding XLSX display metadata.
+        let mut again = EditSession::from_workbook(wb);
+        let clip = copy(&again, "B2");
+        again.paste(0, at("D4"), &clip, PasteMode::Notes).unwrap();
+        assert_eq!(
+            again.workbook().cell_comment(0, 3, 3).as_deref(),
+            Some("note"),
+            "{format}"
+        );
+    }
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].images.is_empty());
+}

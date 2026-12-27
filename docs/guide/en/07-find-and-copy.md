@@ -100,6 +100,14 @@ If you select only one row, <kbd>Ctrl+D</kbd> fills it from the row above. If yo
 
 If you select a whole column, it is filled down to the last row that has something in it.
 
+## Fill Series
+
+Type January or محرم and drag the corner handle down or across. Or select the seed and destination, press <kbd>Ctrl+Shift+D</kbd> and use <kbd>Tab</kbd> and <kbd>Space</kbd> to choose rows or columns and a type. Linear adds the step, Growth multiplies. Trends fit the leading numbers and replace them with the fitted values. The optional stop is inclusive.
+
+For dates choose days, working days, months or years. Enter a limit as YYYY-MM-DD. Working days skip Friday and Saturday in Arabic or Saturday and Sunday in English. Change Weekend to override it.
+
+For AutoFill, edit My lists and choose Save lists. Separate items with commas and lists with semicolons. Remove a list and save to delete it locally.
+
 ## When nothing is pasted
 
 - “Nothing to paste.” The clipboard is empty, or holds something that is not cells or text, such as a picture.
@@ -164,3 +172,9 @@ Open the command field with <kbd>Ctrl+Shift+K</kbd> and type “special”. Then
 What you can do with them is in [Select several areas](03-enter-and-edit.md#select-several-areas).
 
 More keys are in [Keyboard shortcuts](09-keyboard-shortcuts.md).
+
+## Paste Special
+
+Copy cells, select the first destination cell and press <kbd>Ctrl+Alt+V</kbd>. Use the arrow keys to choose what to paste. Press <kbd>Tab</kbd> to choose an operation or toggle **Skip blanks** and **Transpose** with <kbd>Space</kbd>. Press <kbd>Enter</kbd> to paste or <kbd>Esc</kbd> to cancel.
+
+**Divide** divides the destination by the copied number. **Paste link** follows changes in the source workbook’s cells. **Paste as picture** inserts a static snapshot.

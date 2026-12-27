@@ -172,7 +172,9 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
         _ => None,
     };
     let prefix = if date.is_some() { "date" } else { "cell" };
-    if date.is_some() || !direction.is_empty() {
+    if date.is_none() && cell.style_id > 0 && cell.style_id < wb.styles.len() {
+        write!(out, r#" table:style-name="cell{}""#, cell.style_id).unwrap();
+    } else if date.is_some() || !direction.is_empty() {
         write!(out, r#" table:style-name="{prefix}{direction}""#).unwrap();
     }
     match &cell.value {
@@ -212,6 +214,42 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
                 });
             }
             out.push_str("</text:p></table:table-cell>");
+        }
+    }
+}
+
+/// Open and close nested groups at sparse row and column boundaries.
+struct Groups {
+    kind: &'static str,
+    depth: u8,
+    folded: std::collections::BTreeSet<(u32, u8)>,
+}
+impl Groups {
+    fn new(sheet: &crate::Sheet, cols: bool) -> Self {
+        let folded = sheet
+            .groups(cols)
+            .into_iter()
+            .filter_map(|(a, _, s, d)| sheet.outline_line(cols, s).1.then_some((a, d)))
+            .collect();
+        Self {
+            kind: if cols { "column" } else { "row" },
+            depth: 0,
+            folded,
+        }
+    }
+    fn change(&mut self, out: &mut String, index: u32, depth: u8) {
+        while self.depth > depth {
+            write!(out, "</table:table-{}-group>", self.kind).unwrap();
+            self.depth -= 1;
+        }
+        while self.depth < depth {
+            let display = if self.folded.contains(&(index, self.depth)) {
+                r#" table:display="false""#
+            } else {
+                ""
+            };
+            write!(out, "<table:table-{}-group{display}>", self.kind).unwrap();
+            self.depth += 1;
         }
     }
 }
@@ -324,6 +362,7 @@ fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, Ce
 fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
+xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
 xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
 xmlns:dc="http://purl.org/dc/elements/1.1/"
@@ -339,6 +378,46 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 <style:style style:name="date" style:family="table-cell" style:data-style-name="iso"/>
 "#
     );
+    for (id, style) in wb.styles.iter().enumerate().skip(1) {
+        let weight = if style.font.bold { "bold" } else { "normal" };
+        let slope = if style.font.italic {
+            "italic"
+        } else {
+            "normal"
+        };
+        write!(out,r#"<style:style style:name="cell{id}" style:family="table-cell"><style:text-properties fo:font-weight="{weight}" fo:font-style="{slope}" fo:font-size="{}pt""#,style.font.size_pt).unwrap();
+        if let Some(color) = style.font.color {
+            write!(out, r##" fo:color="#{}""##, crate::chart_parts::rgb(color)).unwrap();
+        }
+        out.push_str("/>");
+        if let Some(color) = style.fill.background {
+            write!(
+                out,
+                r##"<style:table-cell-properties fo:background-color="#{}"/>"##,
+                crate::chart_parts::rgb(color)
+            )
+            .unwrap();
+        }
+        if let Some(mode) = match style.alignment.reading_order {
+            1 => Some("lr-tb"),
+            2 => Some("rl-tb"),
+            _ => None,
+        } {
+            write!(
+                out,
+                r#"<style:paragraph-properties style:writing-mode="{mode}"/>"#
+            )
+            .unwrap();
+        }
+        out.push_str("</style:style>");
+    }
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        for (&col, spec) in sheet.columns.iter() {
+            if let Some(px) = spec.width_px {
+                write!(out,r#"<style:style style:name="col{index}_{col}" style:family="table-column"><style:table-column-properties style:column-width="{}in"/></style:style>"#,px/96.).unwrap();
+            }
+        }
+    }
     for (suffix, mode) in [("Left", "lr-tb"), ("Right", "rl-tb")] {
         for (prefix, extra) in [("cell", ""), ("date", r#" style:data-style-name="iso""#)] {
             write!(out,r#"<style:style style:name="{prefix}{suffix}" style:family="table-cell"{extra}><style:paragraph-properties style:writing-mode="{mode}"/></style:style>"#).unwrap();
@@ -348,7 +427,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     let c = wb.calculation;
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
-    for sheet in &wb.sheets {
+    for (index, sheet) in wb.sheets.iter().enumerate() {
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
         let (absolute, pictures) = frames(sheet, paths)?;
@@ -369,15 +448,54 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         if !absolute.is_empty() {
             write!(out, "<table:shapes>{absolute}</table:shapes>").unwrap();
         }
-        write!(
-            out,
-            r#"<table:table-column table:number-columns-repeated="{width}"/>"#
-        )
-        .unwrap();
+        // Columns carry a width, an outline level or both. The rest need no style.
+        let mut columns = Groups::new(sheet, true);
+        let mut start = 0;
+        for (&col, spec) in sheet.columns.iter() {
+            if spec.width_px.is_none() && spec.outline == 0 {
+                continue;
+            }
+            if col > start {
+                columns.change(&mut out, start, 0);
+                write!(
+                    out,
+                    r#"<table:table-column table:number-columns-repeated="{}"/>"#,
+                    col - start
+                )
+                .unwrap();
+            }
+            columns.change(&mut out, col, spec.outline);
+            if spec.width_px.is_some() {
+                write!(
+                    out,
+                    r#"<table:table-column table:style-name="col{index}_{col}"/>"#
+                )
+                .unwrap();
+            } else {
+                out.push_str("<table:table-column/>");
+            }
+            start = col + 1;
+        }
+        columns.change(&mut out, start, 0);
+        if width > start {
+            write!(
+                out,
+                r#"<table:table-column table:number-columns-repeated="{}"/>"#,
+                width - start
+            )
+            .unwrap();
+        }
+        let mut rows = Groups::new(sheet, false);
         let mut next_row = 0;
         let mut next_col = 0;
         // A note or picture can be the only content at a coordinate.
         let mut notes = notes.into_iter().peekable();
+        // Pictures and outlined rows can exist without any populated cells.
+        let mut details = sheet
+            .rows
+            .iter()
+            .filter_map(|(&row, spec)| (spec.outline > 0).then_some((row, 0)))
+            .peekable();
         let mut cells = sheet.cells.iter().peekable();
         let mut frames = pictures.into_iter().peekable();
         let empty = Cell::default();
@@ -385,10 +503,16 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             let cell_at = cells.peek().map(|(pos, _)| **pos);
             let frame_at = frames.peek().map(|(pos, _)| *pos);
             let note_at = notes.peek().map(|(pos, _)| *pos);
-            let Some(pos @ (row, col)) = cell_at.into_iter().chain(frame_at).chain(note_at).min()
+            let Some(pos @ (row, col)) = cell_at
+                .into_iter()
+                .chain(frame_at)
+                .chain(note_at)
+                .chain(details.peek().copied())
+                .min()
             else {
                 break;
             };
+            let _ = details.next_if_eq(&pos);
             let cell = if cell_at == Some(pos) {
                 cells.next().unwrap().1
             } else {
@@ -399,8 +523,10 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                     out.push_str("</table:table-row>");
                 }
                 if row > next_row {
+                    rows.change(&mut out, next_row, 0);
                     write!(out,r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,row-next_row).unwrap();
                 }
+                rows.change(&mut out, row, sheet.outline_line(false, row).0);
                 out.push_str("<table:table-row>");
                 next_row = row + 1;
                 next_col = 0;
@@ -487,6 +613,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             out.push_str("<table:table-row><table:table-cell/>");
         }
         out.push_str("</table:table-row>");
+        rows.change(&mut out, 0, 0);
         write_names(&mut out, &sheet.name, sheet.local_names.iter(), limit)?;
         out.push_str("</table:table>");
     }

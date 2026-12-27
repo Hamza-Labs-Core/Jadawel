@@ -276,8 +276,27 @@ pub fn parse_ods_from_zip(
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
 
-        for child in table.children().filter(|n| n.is_element()) {
+        // Descend only through table line containers, never into nested cell tables.
+        let mut closed = HashMap::new();
+        let mut stack = vec![table.children()];
+        while let Some(nodes) = stack.last_mut() {
+            let Some(child) = nodes.next() else {
+                stack.pop();
+                continue;
+            };
+            if !child.is_element() {
+                continue;
+            }
             match child.tag_name().name() {
+                "table-header-rows"
+                | "table-header-columns"
+                | "table-rows"
+                | "table-columns"
+                | "table-row-group"
+                | "table-column-group" => {
+                    stack.push(child.children());
+                    continue;
+                }
                 "shapes" => {
                     for node in child.children().filter(Node::is_element) {
                         if let Some(frame) = node
@@ -291,7 +310,26 @@ pub fn parse_ods_from_zip(
                             sheet.lost_drawings = true;
                         }
                     }
+                    continue;
                 }
+                "table-row" | "table-column" => {}
+                _ => continue,
+            }
+            let cols = child.tag_name().name() == "table-column";
+            let group = if cols {
+                "table-column-group"
+            } else {
+                "table-row-group"
+            };
+            let ancestors = || {
+                child
+                    .ancestors()
+                    .take_while(move |n| *n != table)
+                    .filter(move |n| n.tag_name().name() == group)
+            };
+            let outline = ancestors().count().min(7) as u8;
+            let start = if cols { col_cursor } else { row_cursor };
+            match child.tag_name().name() {
                 "table-column" => {
                     let repeat = attr_local(child, "number-columns-repeated")
                         .and_then(|s| s.parse::<u32>().ok())
@@ -306,10 +344,10 @@ pub fn parse_ods_from_zip(
                     let default_style_id = attr_local(child, "default-cell-style-name")
                         .and_then(|s| style_map.get(s).copied());
 
-                    if width_px.is_some() || hidden || default_style_id.is_some() {
+                    if outline > 0 || width_px.is_some() || hidden || default_style_id.is_some() {
                         let capped = repeat
                             .min(MAX_EXCEL_COLS.saturating_sub(col_cursor))
-                            .min(1024);
+                            .min(if outline > 0 { MAX_EXCEL_COLS } else { 1024 });
                         if capped < repeat
                             && col_cursor.saturating_add(repeat) <= limits.max_col_index
                         {
@@ -350,30 +388,44 @@ pub fn parse_ods_from_zip(
                         limits,
                     )?;
                 }
-                "table-header-rows" | "table-row-group" => {
-                    for row_node in child
-                        .children()
-                        .filter(|n| n.is_element() && n.tag_name().name() == "table-row")
-                    {
-                        parse_ods_row(
-                            row_node,
-                            &mut row_cursor,
-                            &mut filtered,
-                            &mut sheet,
-                            &style_map,
-                            &row_styles,
-                            date_style,
-                            date_1904,
-                            &mut seen_merges,
-                            &mut total_cells,
-                            &mut styled_cells,
-                            &mut total_bytes,
-                            &mut repeat_work,
-                            limits,
-                        )?;
-                    }
-                }
                 _ => {}
+            }
+            if outline == 0 {
+                continue;
+            }
+            let end = if cols {
+                col_cursor.min(MAX_EXCEL_COLS)
+            } else {
+                row_cursor.min(MAX_EXCEL_ROWS)
+            };
+            let mut hidden = false;
+            for ancestor in ancestors() {
+                if matches!(attr_local(ancestor, "display"), Some("false" | "0")) {
+                    closed.insert(ancestor.id(), (cols, end));
+                    hidden = true;
+                }
+            }
+            if end.saturating_sub(start) > crate::edit::MAX_RANGE_EDIT_CELLS as u32 {
+                return Err(JadawelError::SecurityLimit("ODS outline too large".into()));
+            }
+            for index in start..end {
+                if cols {
+                    let spec = sheet.columns.entry(index).or_default();
+                    spec.outline = outline;
+                    spec.hidden |= hidden;
+                } else {
+                    let spec = sheet.rows.entry(index).or_default();
+                    spec.outline = outline;
+                    spec.hidden |= hidden;
+                }
+            }
+        }
+        for (cols, end) in closed.into_values() {
+            if cols && end < MAX_EXCEL_COLS {
+                sheet.columns.entry(end).or_default().collapsed = true;
+            }
+            if !cols && end < MAX_EXCEL_ROWS {
+                sheet.rows.entry(end).or_default().collapsed = true;
             }
         }
 

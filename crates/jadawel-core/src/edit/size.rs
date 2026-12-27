@@ -359,7 +359,7 @@ impl EditSession {
         self.check_coords(sheet_idx, *rows.end(), 0)
     }
 
-    fn check_cols(&self, sheet_idx: usize, cols: &RangeInclusive<u32>) -> Result<()> {
+    pub(super) fn check_cols(&self, sheet_idx: usize, cols: &RangeInclusive<u32>) -> Result<()> {
         self.check_permission(sheet_idx, crate::edit::SheetPermission::FormatColumns)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, *cols.start())?;

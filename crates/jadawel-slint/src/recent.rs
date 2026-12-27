@@ -421,7 +421,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            i_slint_backend_testing::init_no_event_loop();
+            crate::test_backend::init_platform(false);
             RESOLVE.set(|path| path.canonicalize());
             let name = format!("jadawel-recent-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(name);

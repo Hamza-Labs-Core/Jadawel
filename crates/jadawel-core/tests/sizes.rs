@@ -713,3 +713,152 @@ fn a_whole_column_is_filled_down_to_the_last_used_row() {
     assert_eq!(cell.formula.as_deref(), Some("C1*2"));
     assert_eq!(sheet(&s).cells.len(), 10);
 }
+
+#[test]
+fn folded_outlines_survive_both_excel_paths_and_ods() {
+    use jadawel_core::edit::outline::Outline;
+    let mut s = session();
+    s.set_cell_input(0, 2, 2, "summary").unwrap();
+    let base = save(s.workbook());
+    for keep in [true, false] {
+        let mut wb = open(&base);
+        if !keep {
+            wb.forget_source();
+        }
+        let mut s = EditSession::from_workbook(wb);
+        for cols in [false, true] {
+            s.outline(0, cols, 0, 1, Outline::Group).unwrap();
+            s.outline(0, cols, 2, 2, Outline::Detail(false)).unwrap();
+        }
+        let bytes = save(s.workbook());
+        let ods = jadawel_core::write_ods(s.workbook()).unwrap();
+        for wb in [
+            open(&bytes),
+            parse_bytes(&ods, Some("groups.ods"), &SecurityLimits::default()).unwrap(),
+        ] {
+            let sh = &wb.sheets[0];
+            assert_eq!(sh.outline_depths(), [1, 1]);
+            assert!(sh.rows[&2].collapsed && sh.columns[&2].collapsed);
+            assert!(sh.rows[&0].hidden && sh.columns[&1].hidden);
+            let mut edit = EditSession::from_workbook(wb);
+            edit.outline(0, false, 2, 2, Outline::Detail(true)).unwrap();
+            assert!(!sheet(&edit).is_row_hidden(1));
+            assert!(sheet(&edit).is_col_hidden(1));
+            edit.outline(0, false, 0, 0, Outline::Clear).unwrap();
+            assert_eq!(sheet(&edit).outline_depths(), [0, 0]);
+        }
+    }
+}
+
+#[test]
+fn automatic_outlines_and_mirrored_level_buttons() {
+    use jadawel_core::edit::outline::Outline;
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        s.set_cell_input(0, 2, 0, "=SUM(A1:A2)").unwrap();
+        s.set_cell_input(0, 0, 2, "=SUBTOTAL(9,A1:B1)").unwrap();
+        s.outline(0, false, 0, 0, Outline::Auto).unwrap();
+        assert_eq!(sheet(&s).outline_depths(), [1, 1]);
+        s.outline(0, false, 0, 0, Outline::Level(1)).unwrap();
+        let vp = Viewport {
+            width: 800.,
+            height: 400.,
+            show_headers: true,
+            ..Viewport::default()
+        };
+        let dl = GridLayout::for_editor(sheet(&s)).build_display_list(
+            s.workbook(),
+            sheet(&s),
+            &vp,
+            &MetricTextMeasurer,
+        );
+        let plus = dl
+            .outline
+            .iter()
+            .find(|m| !m.columns && m.symbol == "+")
+            .unwrap();
+        assert_eq!(plus.rect.x > 400., rtl);
+        assert!(dl.outline.iter().any(|m| m.columns && m.symbol == "2"));
+        s.outline(0, false, 0, 0, Outline::Level(2)).unwrap();
+        assert!(!sheet(&s).is_row_hidden(0));
+        s.outline(0, true, 0, 1, Outline::Ungroup).unwrap();
+        assert_eq!(sheet(&s).outline_depths(), [1, 0]);
+    }
+}
+
+#[test]
+fn subtotal_steps_and_nested_visibility() {
+    use jadawel_core::{edit::outline::Outline, CellValue};
+    let mut s = session();
+    for (r, (name, amount)) in [
+        ("Region", "Value"),
+        ("East", "2"),
+        ("East", "4"),
+        ("West", "9"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.set_cell_input(0, r as u32, 0, name).unwrap();
+        s.set_cell_input(0, r as u32, 1, amount).unwrap();
+    }
+    let a = MergedRange::clamped(0, 0, 3, 1);
+    s.subtotals(0, a, 1, 2, "SUM", false).unwrap();
+    assert_eq!(
+        sheet(&s).cells[&(3, 1)].formula.as_deref(),
+        Some("SUBTOTAL(9,B2:B3)")
+    );
+    assert_eq!(sheet(&s).cells[&(6, 1)].value, CellValue::Number(15.));
+    assert!(s.undo());
+    assert_eq!(sheet(&s).cells.len(), 8);
+    assert!(s.redo());
+    s.outline(0, false, 3, 3, Outline::Detail(false)).unwrap();
+    s.outline(0, false, 6, 6, Outline::Detail(false)).unwrap();
+    s.outline(0, false, 6, 6, Outline::Detail(true)).unwrap();
+    assert!(sheet(&s).is_row_hidden(1));
+    assert!(!sheet(&s).is_row_hidden(4));
+    s.remove_subtotals(0, a).unwrap();
+    assert_eq!(sheet(&s).cells.len(), 8);
+    assert_eq!(sheet(&s).outline_depths(), [0, 0]);
+    assert!(s.undo());
+    assert_eq!(sheet(&s).cells[&(6, 1)].value, CellValue::Number(15.));
+}
+
+#[test]
+fn consolidate_reorders_labels_and_rejects_overwrite() {
+    use jadawel_core::CellValue;
+    let mut s = session();
+    s.add_sheet("Other data", true).unwrap();
+    for (i, key, x, y) in [(0, "North", "2", "4"), (1, "North", "8", "6")] {
+        s.set_cell_input(i, 0, 1, if i == 0 { "Q1" } else { "Q2" })
+            .unwrap();
+        s.set_cell_input(i, 0, 2, if i == 0 { "Q2" } else { "Q1" })
+            .unwrap();
+        s.set_cell_input(i, 1, 0, key).unwrap();
+        s.set_cell_input(i, 1, 1, x).unwrap();
+        s.set_cell_input(i, 1, 2, y).unwrap();
+    }
+    let command = "AVERAGE both A1:C2; 'Other data'!A1:C2";
+    s.consolidate(0, 4, 0, command).unwrap();
+    assert_eq!(sheet(&s).cells[&(5, 1)].value, CellValue::Number(4.));
+    assert_eq!(sheet(&s).cells[&(5, 2)].value, CellValue::Number(6.));
+    assert!(s.consolidate(0, 4, 0, command).is_err());
+    assert!(s.undo());
+    assert!(sheet(&s).get_cell(5, 1).is_none());
+    s.consolidate(0, 4, 0, "SUM position B2:C2; 'Other data'!B2:C2")
+        .unwrap();
+    assert_eq!(sheet(&s).cells[&(4, 0)].value, CellValue::Number(10.));
+}
+
+#[test]
+fn reopening_a_group_keeps_manually_hidden_detail() {
+    use jadawel_core::edit::outline::Outline;
+    let mut s = session();
+    s.hide_rows(0, 1..=1).unwrap();
+    s.outline(0, false, 0, 2, Outline::Group).unwrap();
+    for show in [false, true] {
+        s.outline(0, false, 3, 3, Outline::Detail(show)).unwrap();
+    }
+    assert!(sheet(&s).is_row_hidden(1));
+    assert!(!sheet(&s).is_row_hidden(2));
+}

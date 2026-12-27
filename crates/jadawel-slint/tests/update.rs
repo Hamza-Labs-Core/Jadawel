@@ -4,6 +4,8 @@
 
 #[path = "support/palette.rs"]
 mod palette;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -69,7 +71,7 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
     if !has_debug_info() {
         return;
     }
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
@@ -169,7 +171,7 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
 
 #[test]
 fn editor_update_installing_freezes_mutations_and_unfreezes_cleanly() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
@@ -208,7 +210,7 @@ fn editor_update_installing_freezes_mutations_and_unfreezes_cleanly() {
 /// The question about unsaved changes, driven as the updater drives it.
 #[test]
 fn the_question_before_an_update_saves_through_the_save_dialog() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
@@ -277,7 +279,7 @@ fn the_question_before_an_update_saves_through_the_save_dialog() {
 /// Escape and Return on the banner call off an update that waits for windows.
 #[test]
 fn an_update_that_waits_can_be_called_off_from_the_banner() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
