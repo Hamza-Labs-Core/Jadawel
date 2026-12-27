@@ -59,6 +59,8 @@ fn harvest(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
     let w = JadawelEditor::new().unwrap();
     let clipboard = std::sync::Arc::new(MemoryClipboard::new());
     bind_editor_with_clipboard(&w, session, None, clipboard).unwrap();
@@ -72,8 +74,6 @@ fn window(session: EditSession, rtl: bool) -> JadawelEditor {
 }
 
 fn shown(rtl: bool) -> JadawelEditor {
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
     window(harvest(rtl), rtl)
 }
 
@@ -426,7 +426,10 @@ fn the_pane_changes_the_chart() {
     // The series.
     assert!(run("row", 1, ""));
     assert!(run("up", 0, ""));
-    assert_eq!((form.get_row(), form.get_name().as_str()), (0, "=C1"));
+    assert_eq!(
+        (form.get_selected_index(), form.get_name().as_str()),
+        (0, "=C1")
+    );
     assert!(run("remove", 0, ""));
     assert_eq!(form.get_series_count(), 1);
     // Selected cells become a new one.
@@ -543,8 +546,6 @@ fn a_reference_begins_at_the_left_and_a_name_where_it_reads_from() {
 
 #[test]
 fn a_selected_chart_lets_go_to_another_sheet() {
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
     let mut session = harvest(false);
     session.add_sheet("Other", false).unwrap();
     let w = window(session, false);
@@ -721,8 +722,6 @@ fn a_sheet_without_charts_says_so() {
         (false, "There are no charts on this sheet."),
         (true, "لا توجد مخططات في هذه الورقة."),
     ] {
-        thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-        STARTED.with(|()| ());
         let w = window(EditSession::new_blank(rtl), rtl);
         for command in [NEXT, CHANGE] {
             w.set_message("".into());
@@ -817,5 +816,51 @@ fn chart_analysis_and_more_types_in_both_languages() {
         assert_eq!(form.get_kind(), 23);
         assert!(run("kind", 17));
         assert_eq!(form.get_kind(), 17);
+    }
+}
+
+#[test]
+fn modern_chart_commands_announce_and_edit_in_either_language() {
+    for ar in [false, true] {
+        let mut session = EditSession::new_blank(ar);
+        for (r, (name, v)) in [("Item", "Units"), ("أ", "7"), ("ب", "3"), ("ج", "2")]
+            .into_iter()
+            .enumerate()
+        {
+            session.set_cell_input(0, r as u32, 0, name).unwrap();
+            session.set_cell_input(0, r as u32, 1, v).unwrap();
+        }
+        let w = window(session, ar);
+        assert!(w.invoke_navigate(3, 1, true));
+        press(&w, &[Key::Alt.into(), Key::F1.into()]);
+        assert_eq!(w.get_dialog(), "chart");
+        let _ = element(&w, if ar { "السابق" } else { "Prev" });
+        key(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
+        w.invoke_run_command(240);
+        w.invoke_run_command(NEXT);
+        let name = w.global::<ChartBox>().get_name();
+        assert!(
+            name.contains(if ar { "شلال" } else { "Waterfall" }),
+            "{name}"
+        );
+        assert!(
+            name.contains(if ar { "الرصيد" } else { "Balance" }),
+            "{name}"
+        );
+        key(&w, Key::Return);
+        let form = w.global::<ChartForm>();
+        assert!(form.get_open());
+        assert_eq!(form.get_totals().row_count(), 3);
+        assert!(form.invoke_run("subtotal".into(), 2, "".into()));
+        assert!(form.invoke_run("kind".into(), 1, "".into()));
+        assert!(form.get_histogram());
+        assert!(form.invoke_run("bins".into(), 1, "".into()));
+        assert_eq!(form.get_binning(), 1);
+        assert_eq!(form.get_kinds().row_count(), 7);
+        for i in 2..7 {
+            assert!(form.invoke_run("kind".into(), i, "".into()));
+            assert_eq!(form.get_kind(), i);
+        }
     }
 }

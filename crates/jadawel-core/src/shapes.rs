@@ -153,6 +153,11 @@ impl Reader<'_> {
         }
         let tag = n.tag_name().name();
         if tag == "AlternateContent" {
+            // An extended chart already has a live model. Its picture would
+            // cover the plot and would intercept clicks after reopening.
+            if depth == 0 && crate::chart_ex::frame(n).is_some() {
+                return;
+            }
             if let Some(fallback) = child(n, "Fallback") {
                 for item in fallback.children().filter(Node::is_element) {
                     self.visit(item, anchor, part, depth + 1)

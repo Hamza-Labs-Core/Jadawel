@@ -24,6 +24,13 @@ fn chart_plots_change_with_their_sources_in_both_directions() {
             ChartKind::Radar,
             ChartKind::ScatterSmooth,
             ChartKind::Bubble,
+            ChartKind::Waterfall,
+            ChartKind::Histogram,
+            ChartKind::Pareto,
+            ChartKind::BoxWhisker,
+            ChartKind::Treemap,
+            ChartKind::Sunburst,
+            ChartKind::Funnel,
         ] {
             let mut session = EditSession::new_blank(rtl);
             for (r, name, value) in [

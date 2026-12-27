@@ -217,7 +217,13 @@ pub(crate) fn color(node: Node<'_, '_>, theme: &[Color]) -> Option<Color> {
 pub(crate) fn colors(doc: &Document<'_>, kind: ChartKind, theme: &[Color]) -> Vec<Option<Color>> {
     let mut colors = Vec::new();
     let pie = kind == ChartKind::Pie;
-    let name = if pie { "dPt" } else { "ser" };
+    let name = if pie {
+        "dPt"
+    } else if kind.modern() {
+        "series"
+    } else {
+        "ser"
+    };
     let nodes = doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == name);

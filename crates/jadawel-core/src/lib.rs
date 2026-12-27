@@ -13,8 +13,10 @@ mod arabic_order;
 pub mod calculation;
 pub mod chart;
 pub mod chart_edit;
+mod chart_ex;
 pub mod chart_look;
 mod chart_parts;
+mod chart_picture;
 mod chart_xml;
 pub mod clipboard;
 pub mod clock;
@@ -37,6 +39,7 @@ pub mod layout;
 pub mod logging;
 pub mod losses;
 pub mod model;
+pub mod modern_chart;
 #[cfg(not(target_arch = "wasm32"))]
 mod new_name;
 mod number_code;

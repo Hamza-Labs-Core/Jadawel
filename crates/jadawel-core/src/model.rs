@@ -813,12 +813,28 @@ pub enum ChartKind {
     StockVolumeOhlc,
     Combo,
     Surface,
+    Waterfall,
+    Histogram,
+    Pareto,
+    BoxWhisker,
+    Treemap,
+    Sunburst,
+    Funnel,
+    RegionMap,
 
     #[default]
     Unknown,
 }
 
 impl ChartKind {
+    pub fn modern(self) -> bool {
+        use ChartKind::*;
+        matches!(
+            self,
+            Waterfall | Histogram | Pareto | BoxWhisker | Treemap | Sunburst | Funnel | RegionMap
+        )
+    }
+
     pub fn base(self) -> Self {
         use ChartKind::*;
         match self {
@@ -850,7 +866,8 @@ impl ChartKind {
     pub fn accepts(self, count: usize) -> bool {
         use ChartKind::*;
         match self {
-            Unknown | Surface => false,
+            Unknown | Surface | RegionMap => false,
+            Waterfall | Histogram | Pareto | Funnel => count == 1,
             StockHlc => count == 3,
             StockOhlc | StockVolumeHlc => count == 4,
             StockVolumeOhlc => count == 5,
@@ -892,6 +909,14 @@ impl ChartKind {
             Self::StockVolumeOhlc => "Volume and OHLC",
             Self::Combo => "Column and line, second axis",
             Self::Surface => "Surface",
+            Self::Waterfall => "Waterfall",
+            Self::Histogram => "Histogram",
+            Self::Pareto => "Pareto",
+            Self::BoxWhisker => "Box and whisker",
+            Self::Treemap => "Treemap",
+            Self::Sunburst => "Sunburst",
+            Self::Funnel => "Funnel",
+            Self::RegionMap => "Map data",
             Self::Unknown => "Chart",
         }
     }
@@ -926,6 +951,7 @@ pub enum Errors {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChartSeries {
     pub group: ChartKind,
+    pub modern: crate::modern_chart::Options,
     pub secondary: bool,
     pub size_formula: Option<String>,
     pub sizes: Vec<f64>,

@@ -79,7 +79,7 @@ pub fn chart_descriptions(sheet: &Sheet) -> Vec<Option<String>> {
         .children()
         .filter(is_anchor)
         .flat_map(|n| n.children())
-        .filter(|n| n.has_tag_name("graphicFrame"))
+        .filter_map(crate::chart_ex::frame)
     {
         let Some(path) = chart_id(frame).and_then(|id| target(&rels, id, "xl/drawings")) else {
             continue;

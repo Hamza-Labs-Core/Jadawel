@@ -50,6 +50,9 @@ const LEAST_SIZE: f64 = 32.;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChartChange {
     Kind(ChartKind),
+    Binning(crate::modern_chart::Bins),
+    /// Toggle a zero-based waterfall point between change and subtotal.
+    Subtotal(usize),
     Trendline(usize, Option<Trend>, bool, bool),
     ErrorBars(usize, Option<Errors>),
     DataTable(bool),
@@ -331,9 +334,9 @@ impl Charts {
         let mut next = 0;
         for anchor in doc.root_element().children().filter(is_anchor) {
             for object in anchor.children().filter(Node::is_element) {
-                if object.tag_name().name() != "graphicFrame" {
+                let Some(object) = crate::chart_ex::frame(object) else {
                     continue;
-                }
+                };
                 let path = chart_id(object).and_then(|id| target(&rels, id, "xl/drawings"));
                 if path.is_none() || path.as_ref() != self.paths.get(next) {
                     continue;
@@ -512,7 +515,11 @@ fn block_of(book: &Workbook, sheet: &Sheet, chart: &ChartModel) -> Option<(Strin
     let at = |formula: &Option<String>| source(book, sheet, formula.as_deref()?);
     let first = chart.series.first()?;
     let last = chart.series.last()?;
-    let (of, names) = at(&first.categories_formula)?;
+    let (of, names) = match &first.categories_formula {
+        Some(f) => crate::chart::source_block(book, sheet, f)?,
+        None if chart.kind.modern() => at(&first.values_formula)?,
+        None => return None,
+    };
     let (_, end) = at(&last.size_formula).or_else(|| at(&last.values_formula))?;
     let (_, start) = at(&first.name_formula)?;
     let (top, left) = (
@@ -521,12 +528,23 @@ fn block_of(book: &Workbook, sheet: &Sheet, chart: &ChartModel) -> Option<(Strin
     );
     let block = MergedRange::clamped(top, left, end.end_row, end.end_col);
     let is_same = |in_rows: &bool| {
-        let Some(mut series) = series_of(book, of, block, ChartKind::Column, *in_rows) else {
+        let Some(mut series) = series_of(
+            book,
+            of,
+            block,
+            if chart.kind.modern() {
+                chart.kind
+            } else {
+                ChartKind::Column
+            },
+            *in_rows,
+        ) else {
             return false;
         };
         crate::chart::configure(chart.kind, &mut series);
         let same = |a: &Option<String>, b: &Option<String>| match (at(a), at(b)) {
             (Some((one, a)), Some((two, b))) => std::ptr::eq(one, two) && a == b,
+            (None, None) if chart.kind.modern() => a == b,
             _ => false,
         };
         series.len() == chart.series.len()
@@ -689,7 +707,12 @@ impl EditSession {
             let mut used = chart_parts::reserved(wb);
             used.extend(charts.paths.iter().map(|path| path.to_ascii_lowercase()));
             let prefix = format!("chart{}", index + 1);
-            let file = chart_parts::allocate(&mut used, &prefix, &mut 1);
+            let extended = crate::chart_ex::is_extended(&copy.xml);
+            let file = if extended {
+                chart_parts::allocate_extended(&mut used, &mut 1)
+            } else {
+                chart_parts::allocate(&mut used, &prefix, &mut 1)
+            };
             let path = format!("xl/charts/{file}");
 
             // Excel refuses two charts with one file for their colors. Pictures can be shared.
@@ -758,6 +781,7 @@ impl EditSession {
             let frame = Frame {
                 anchor: &anchor,
                 path: &path,
+                extended,
                 name: copy.name.as_deref(),
                 description: copy.description.as_deref(),
             };
@@ -824,22 +848,29 @@ impl EditSession {
                 (name, color(at, true))
             })
         });
-        let changeable = match sheet.chart_parts.get(chart) {
-            Some(part) => xml::changeable(part),
-            // It was made here.
-            None => Changeable {
-                data: !model.series.is_empty(),
-                axes: !model.series.is_empty()
-                    && !matches!(
-                        model.kind,
-                        ChartKind::Pie
-                            | ChartKind::Doughnut
-                            | ChartKind::Combo
-                            | ChartKind::StockVolumeHlc
-                            | ChartKind::StockVolumeOhlc
-                    )
-                    && !model.kind.xy(),
-            },
+        let changeable = if model.kind.modern() {
+            Changeable {
+                data: model.kind != ChartKind::RegionMap && !model.series.is_empty(),
+                axes: false,
+            }
+        } else {
+            match sheet.chart_parts.get(chart) {
+                Some(part) => xml::changeable(part),
+                // It was made here.
+                None => Changeable {
+                    data: !model.series.is_empty(),
+                    axes: !model.series.is_empty()
+                        && !matches!(
+                            model.kind,
+                            ChartKind::Pie
+                                | ChartKind::Doughnut
+                                | ChartKind::Combo
+                                | ChartKind::StockVolumeHlc
+                                | ChartKind::StockVolumeOhlc
+                        )
+                        && !model.kind.xy(),
+                },
+            }
         };
         let (range, in_rows) = block_of(book, sheet, model).unzip();
         Some(ChartInfo {
@@ -948,7 +979,20 @@ fn change_part(
     change: &ChartChange,
 ) -> Result<()> {
     use ChartChange as C;
-    let can = xml::changeable(part);
+    let modern = model.kind.modern();
+    if model.kind == ChartKind::RegionMap
+        || matches!(change, C::Kind(k) if k.modern() != modern || *k == ChartKind::RegionMap)
+    {
+        return Err(refused(CHART_FIXED_MESSAGE));
+    }
+    let can = if modern {
+        Changeable {
+            data: !model.series.is_empty(),
+            axes: false,
+        }
+    } else {
+        xml::changeable(part)
+    };
     let is_allowed = match change {
         C::Title(_) | C::Legend(_) => true,
         C::AxisShown(..)
@@ -984,6 +1028,125 @@ fn change_part(
             .ok_or_else(|| refused(message))
     };
     let has_numbers = |series: &ChartSeries| series.missing.len() < series.cached_values.len();
+    if modern {
+        let mut new = model.clone();
+        match change {
+            C::Title(t) => {
+                new.title = text(t);
+                new.look.has_no_title = new.title.is_none();
+            }
+            C::Legend(place) => {
+                new.look.legend = *place;
+                new.show_legend = *place != LegendPlace::Hidden;
+            }
+            C::Labels(show) => new.look.labels = Some(*show),
+            C::Color(at, c) => new.series.get_mut(*at).ok_or_else(gone)?.modern.color = Some(*c),
+            C::Kind(k) => {
+                new.kind = *k;
+            }
+            C::Binning(bins) if matches!(new.kind, ChartKind::Histogram | ChartKind::Pareto) => {
+                use crate::modern_chart::Bins;
+                if matches!(bins, Bins::Count(0) | Bins::Count(513..))
+                    || matches!(bins, Bins::Width(w) if *w <= 0. || !w.is_finite())
+                {
+                    return Err(refused(CHART_RANGE_MESSAGE));
+                }
+                let s = new.series.first_mut().ok_or_else(gone)?;
+                if *bins == Bins::Category
+                    && s.categories_formula.is_none()
+                    && s.cached_categories.is_empty()
+                {
+                    return Err(refused(CHART_LABELS_MESSAGE));
+                }
+                s.modern.bins = *bins;
+            }
+            C::Subtotal(i) if new.kind == ChartKind::Waterfall => {
+                let s = new.series.first_mut().ok_or_else(gone)?;
+                if *i >= s.cached_values.len() {
+                    return Err(refused(CHART_RANGE_MESSAGE));
+                }
+                if !s.modern.subtotals.remove(i) {
+                    s.modern.subtotals.insert(*i);
+                }
+            }
+            C::Range { cells, in_rows } => {
+                let (of, r) =
+                    read_block(book, sheet, cells).ok_or_else(|| refused(CHART_RANGE_MESSAGE))?;
+                let (rows, cols) = (r.end_row - r.start_row, r.end_col - r.start_col);
+                let (points, series) = if *in_rows { (cols, rows) } else { (rows, cols) };
+                if points > MAX_POINTS || series > MAX_SERIES {
+                    return Err(refused(CHART_RANGE_MESSAGE));
+                }
+                new.series = series_of(book, of, r, new.kind, *in_rows)
+                    .ok_or_else(|| refused(CHART_RANGE_MESSAGE))?;
+            }
+            C::SeriesName(at, t) => {
+                let s = new.series.get_mut(*at).ok_or_else(gone)?;
+                (s.name, s.name_formula) = named(t);
+            }
+            C::SeriesValues(at, t) => {
+                new.series.get_mut(*at).ok_or_else(gone)?.values_formula =
+                    Some(line(t, CHART_CELLS_MESSAGE)?.0);
+            }
+            C::Categories(t) => {
+                let formula = if t.trim().is_empty() {
+                    None
+                } else {
+                    Some(line(t, CHART_LABELS_MESSAGE)?.0)
+                };
+                for s in &mut new.series {
+                    s.categories_formula = formula.clone();
+                    s.cached_categories.clear();
+                    s.modern.parents.clear();
+                }
+            }
+            C::AddSeries { name, values } if new.series.len() < MAX_SERIES as usize => {
+                let (name, name_formula) = named(name);
+                let values_formula = Some(line(values, CHART_CELLS_MESSAGE)?.0);
+                let mut s = new.series.first().cloned().ok_or_else(gone)?;
+                s.name = name;
+                s.name_formula = name_formula;
+                s.values_formula = values_formula;
+                s.modern.color = None;
+                new.series.push(s);
+            }
+            C::RemoveSeries(at) if *at < new.series.len() && new.series.len() > 1 => {
+                new.series.remove(*at);
+            }
+            C::SwapSeries(at) if *at < new.series.len().saturating_sub(1) => {
+                new.series.swap(*at, *at + 1)
+            }
+            _ => return Err(refused(CHART_FIXED_MESSAGE)),
+        }
+        if matches!(change, C::Title(_) | C::Legend(_)) {
+            *part = crate::chart_ex::set_caption(part, &new, matches!(change, C::Title(_)))
+                .ok_or_else(gone)?;
+            return Ok(());
+        }
+        if !new.kind.accepts(new.series.len())
+            || (new.kind != ChartKind::BoxWhisker && new.series.len() != 1)
+        {
+            return Err(refused(CHART_RANGE_MESSAGE));
+        }
+        crate::chart::configure(new.kind, &mut new.series);
+        let new = new.workbook_cache(book, sheet);
+        if new.series.iter().any(|s| s.too_large || !has_numbers(s)) {
+            return Err(refused(CHART_CELLS_MESSAGE));
+        }
+        if matches!(
+            new.kind,
+            ChartKind::Funnel | ChartKind::Treemap | ChartKind::Sunburst
+        ) && new
+            .series
+            .iter()
+            .flat_map(|s| &s.cached_values)
+            .any(|v| *v < 0.)
+        {
+            return Err(refused(CHART_RANGE_MESSAGE));
+        }
+        *part = crate::chart_ex::generate(&new);
+        return Ok(());
+    }
     let ordinary = |k| {
         matches!(
             k,
@@ -1013,6 +1176,7 @@ fn change_part(
             .ok_or_else(|| refused(CHART_FIXED_MESSAGE))
     };
     match change {
+        C::Binning(_) | C::Subtotal(_) => Err(refused(CHART_FIXED_MESSAGE)),
         C::DataTable(on) => xml::analysis(part, 0, "dTable", on.then_some(chart_parts::TABLE)),
         C::Trendline(at, t, eq, r2) => {
             analysis(*at)?;

@@ -9,6 +9,15 @@ pub(crate) fn source<'a>(
     sheet: &'a Sheet,
     formula: &str,
 ) -> Option<(&'a Sheet, MergedRange)> {
+    source_block(book, sheet, formula)
+        .filter(|(_, range)| range.start_col == range.end_col || range.start_row == range.end_row)
+}
+
+pub(crate) fn source_block<'a>(
+    book: &'a Workbook,
+    sheet: &'a Sheet,
+    formula: &str,
+) -> Option<(&'a Sheet, MergedRange)> {
     if let Some(start) = formula.find('[') {
         use crate::table_xml::{parse_sref_items, SrefItem};
         let (name, tail) = formula.split_at(start);
@@ -54,8 +63,7 @@ pub(crate) fn source<'a>(
         (sheet, formula)
     };
     let range = parse_range_ref(address)?;
-    let is_line = range.start_col == range.end_col || range.start_row == range.end_row;
-    is_line.then_some((source, range))
+    Some((source, range))
 }
 
 /// The cells of a series, one under or beside the other.
@@ -147,6 +155,9 @@ impl ChartModel {
         let mut points_left = 262_144usize;
         let mut bytes_left = 8 * 1024 * 1024usize;
         for series in &mut result.series {
+            if series.too_large && self.kind.modern() {
+                break;
+            }
             series.too_large = false;
             if let Some(f) = &series.name_formula {
                 series.name = source(book, sheet, f)
@@ -165,13 +176,46 @@ impl ChartModel {
             let labels = series
                 .categories_formula
                 .as_deref()
-                .and_then(|f| source(book, sheet, f));
+                .and_then(|f| source_block(book, sheet, f))
+                .filter(|(_, r)| {
+                    self.kind.modern() || r.start_col == r.end_col || r.start_row == r.end_row
+                });
             if series.categories_formula.as_deref().is_some_and(broken_ref) {
                 series.cached_categories.clear();
+                series.modern.parents.clear();
             }
             if let Some((src, range)) = values.or(labels) {
                 let line = Line::of(range);
-                let labels = labels.map(|(sheet, range)| (sheet, Line::of(range)));
+                // chartEx stores a rectangular hierarchy in one category formula.
+                let mut levels = Vec::new();
+                if let Some((ls, r)) = labels {
+                    let rows = series.modern.in_rows;
+                    let depth = if !self.kind.modern() {
+                        1
+                    } else if rows {
+                        r.end_row - r.start_row + 1
+                    } else {
+                        r.end_col - r.start_col + 1
+                    };
+                    if depth > 64 {
+                        series.too_large = true;
+                        break;
+                    }
+                    for i in 0..depth {
+                        let mut level = r;
+                        if self.kind.modern() {
+                            if rows {
+                                level.start_row += i;
+                                level.end_row = level.start_row;
+                            } else {
+                                level.start_col += i;
+                                level.end_col = level.start_col;
+                            }
+                        }
+                        levels.push((ls, Line::of(level)));
+                    }
+                }
+                let labels = levels.pop();
                 let count = line.count as usize;
                 let sizes = series
                     .size_formula
@@ -184,11 +228,20 @@ impl ChartModel {
                 let xy = series.group.xy() || self.kind.xy();
                 if values.is_some() {
                     series.cached_values.clear();
+                    if let Some(classes) = &mut series.modern.map_classes {
+                        classes.clear();
+                    }
                     series.missing.clear();
                 }
                 if labels.is_some() {
                     series.cached_categories.clear();
+                    series.modern.parents = vec![Vec::new(); levels.len()];
                 }
+                let subtotals = if values.is_some() && !include_hidden && !series.plot_hidden {
+                    std::mem::take(&mut series.modern.subtotals)
+                } else {
+                    Default::default()
+                };
                 let Some(left) = points_left.checked_sub(count) else {
                     series.too_large = true;
                     break;
@@ -201,6 +254,9 @@ impl ChartModel {
                     if !include_hidden && !series.plot_hidden && line.hides(src, index) {
                         continue;
                     }
+                    if subtotals.contains(&(index as usize)) {
+                        series.modern.subtotals.insert(series.cached_values.len());
+                    }
                     if let Some((ss, sl)) = sizes {
                         let (row, col) = sl.at(index);
                         let size = if index < sl.count {
@@ -212,6 +268,15 @@ impl ChartModel {
                     }
                     if values.is_some() {
                         let (row, col) = line.at(index);
+                        if let Some(classes) = &mut series.modern.map_classes {
+                            let text = src.formatted_cell_text(row, col, book);
+                            let Some(left) = bytes_left.checked_sub(text.len() + 24) else {
+                                series.too_large = true;
+                                break;
+                            };
+                            bytes_left = left;
+                            classes.push(text);
+                        }
                         let cell = src.get_cell(row, col).map(|c| &c.value);
                         let number = cell.and_then(|v| v.as_f64()).filter(|v| v.is_finite());
                         if number.is_none()
@@ -221,6 +286,23 @@ impl ChartModel {
                             series.missing.insert(series.cached_values.len());
                         }
                         series.cached_values.push(number.unwrap_or_default());
+                    }
+                    for ((ls, level), names) in levels.iter().zip(&mut series.modern.parents) {
+                        let (row, col) = level.at(index);
+                        let label = if index < level.count {
+                            ls.formatted_cell_text(row, col, book)
+                        } else {
+                            String::new()
+                        };
+                        let Some(left) = bytes_left.checked_sub(label.len() + 24) else {
+                            series.too_large = true;
+                            break;
+                        };
+                        bytes_left = left;
+                        names.push(label);
+                    }
+                    if series.too_large {
+                        break;
                     }
                     if let Some((ls, names)) = labels {
                         let label = if index < names.count {
@@ -250,6 +332,8 @@ impl ChartModel {
             for s in &mut result.series {
                 s.cached_values.clear();
                 s.cached_categories.clear();
+                s.modern.parents.clear();
+                s.modern.map_classes = None;
             }
         }
         // Without a title of its own, a chart has that of its first series.
@@ -311,18 +395,46 @@ pub(crate) fn series_of(
 ) -> Option<Vec<ChartSeries>> {
     let (top, left) = (range.start_row, range.start_col);
     let (bottom, right) = (range.end_row, range.end_col);
-    if top >= bottom || left >= right {
+    let samples = matches!(
+        kind,
+        ChartKind::Histogram | ChartKind::Pareto | ChartKind::BoxWhisker
+    );
+    let (points, series) = if in_rows {
+        (right - left, bottom - top)
+    } else {
+        (bottom - top, right - left)
+    };
+    if points == 0 || (series == 0 && !samples) {
         return None;
     }
+    let tree = matches!(kind, ChartKind::Treemap | ChartKind::Sunburst);
     let area = |r1, c1, r2, c2| MergedRange::clamped(r1, c1, r2, c2);
     let categories = match in_rows {
-        true => area(top, left + 1, top, right),
-        false => area(top + 1, left, bottom, left),
+        true => area(top, left + 1, if tree { bottom - 1 } else { top }, right),
+        false => area(top + 1, left, bottom, if tree { right - 1 } else { left }),
     };
-    let lines = match in_rows {
-        true => top + 1..=bottom,
-        false => left + 1..=right,
+    // A box plot can also start with a column of measurements, with
+    // no separate labels column at all.
+    let first = Line::of(categories);
+    let no_labels = series == 0
+        || (kind == ChartKind::BoxWhisker
+            && (0..first.count).all(|i| {
+                let (r, c) = first.at(i);
+                sheet
+                    .get_cell(r, c)
+                    .and_then(|cell| cell.value.as_f64())
+                    .is_some()
+            }));
+    let (start, end) = if in_rows {
+        (top, bottom)
+    } else {
+        (left, right)
     };
+    let lines = (if tree {
+        end
+    } else {
+        start + u32::from(!no_labels)
+    })..=end;
     let mut series = Vec::new();
     for line in lines {
         let (name, values) = match in_rows {
@@ -330,14 +442,34 @@ pub(crate) fn series_of(
             false => ((top, line), area(top + 1, line, bottom, line)),
         };
         let mut any = false;
+        let mut modern = crate::modern_chart::Options {
+            in_rows: kind.modern() && in_rows,
+            ..Default::default()
+        };
         let cells = Line::of(values);
         for index in 0..cells.count {
             let (row, col) = cells.at(index);
             if let Some(n) = sheet.get_cell(row, col).and_then(|c| c.value.as_f64()) {
-                if kind == ChartKind::Pie && n < 0. {
+                if kind == ChartKind::Waterfall {
+                    let (r, c) = Line::of(categories).at(index);
+                    let label = sheet.formatted_cell_text(r, c, book);
+                    if matches!(
+                        label.trim().to_lowercase().as_str(),
+                        "total"
+                            | "subtotal"
+                            | "grand total"
+                            | "المجموع"
+                            | "الإجمالي"
+                            | "المجموع الفرعي"
+                            | "الإجمالي الفرعي"
+                    ) {
+                        modern.subtotals.insert(index as usize);
+                    }
+                }
+                if (kind == ChartKind::Pie || tree || kind == ChartKind::Funnel) && n < 0. {
                     return None;
                 }
-                any |= kind != ChartKind::Pie || n > 0.;
+                any |= !(kind == ChartKind::Pie || tree || kind == ChartKind::Funnel) || n > 0.;
             }
         }
         if !any {
@@ -346,7 +478,8 @@ pub(crate) fn series_of(
         series.push(ChartSeries {
             name: Some(sheet.formatted_cell_text(name.0, name.1, book)),
             name_formula: Some(cells_text(sheet, area(name.0, name.1, name.0, name.1))),
-            categories_formula: Some(cells_text(sheet, categories)),
+            modern,
+            categories_formula: (!no_labels).then(|| cells_text(sheet, categories)),
             values_formula: Some(cells_text(sheet, values)),
             ..Default::default()
         });
@@ -371,9 +504,16 @@ impl EditSession {
         };
         let book = self.workbook();
         let sheet = book.sheets.get(index).ok_or_else(invalid)?;
-        if !kind.accepts(range.end_col.saturating_sub(range.start_col) as usize)
-            || range.start_row >= range.end_row
-            || range.start_col >= range.end_col
+        let single = matches!(
+            kind,
+            ChartKind::Histogram | ChartKind::Pareto | ChartKind::BoxWhisker
+        ) && range.start_col == range.end_col;
+        if !kind.accepts(if single {
+            1
+        } else {
+            range.end_col.saturating_sub(range.start_col) as usize
+        }) || range.start_row >= range.end_row
+            || (range.start_col >= range.end_col && !single)
             || range.end_row >= MAX_EXCEL_ROWS
             || range.end_col >= MAX_EXCEL_COLS
             || range.end_row - range.start_row > MAX_POINTS
@@ -388,7 +528,7 @@ impl EditSession {
         }
         let mut series = series_of(book, sheet, range, kind, false).ok_or_else(invalid)?;
         configure(kind, &mut series);
-        let wide = range.end_row - range.start_row > 6 || series.len() > 1;
+        let wide = kind.modern() || range.end_row - range.start_row > 6 || series.len() > 1;
         let rows = if wide { 17 } else { 13 };
         let cols = if wide { 10 } else { 5 };
         let from_row = (range.end_row + 2).min(MAX_EXCEL_ROWS - rows - 1);
@@ -396,7 +536,11 @@ impl EditSession {
         let mut chart = ChartModel {
             kind,
             title: series.first().and_then(|s| s.name.clone()),
-            show_legend: series.len() > 1 || kind == ChartKind::Pie,
+            show_legend: series.len() > 1
+                || matches!(
+                    kind,
+                    ChartKind::Pie | ChartKind::Waterfall | ChartKind::Pareto
+                ),
             series,
             anchor: DrawingAnchor {
                 from_row,
@@ -418,7 +562,12 @@ impl EditSession {
             chart.anchor.from_row += rows + 2;
             chart.anchor.to_row += rows + 2;
         }
-        let chart = chart.resolved(book, sheet);
+        // A subtotal index refers to the complete range, including hidden rows.
+        let chart = if kind.modern() {
+            chart.workbook_cache(book, sheet)
+        } else {
+            chart.resolved(book, sheet)
+        };
         self.append_chart(index, chart);
         Ok(())
     }

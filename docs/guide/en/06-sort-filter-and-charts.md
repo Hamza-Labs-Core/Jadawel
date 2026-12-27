@@ -206,7 +206,7 @@ Double-click a chart, or select it and press <kbd>Enter</kbd>. You can also run 
 
 | Setting | What it does |
 | --- | --- |
-| **Type** | Column, line, area or pie |
+| **Type** | Switch between compatible chart types |
 | **Title** | The text above the chart. Leave it empty for no title |
 | **Legend** | Where the names of the series are, or none |
 | **Show values on the chart** | Writes the number at every point. A pie chart shows percentages |
@@ -235,6 +235,24 @@ For stock, start with dates, then high, low and close in order. For OHLC, insert
 
 Select a series and choose **Trend line**. Try linear, exponential, logarithmic, polynomial, power or moving average. For fitted curves you can show the equation and R². Under **Error bars**, choose fixed, percentage, standard deviation, standard error or custom. Enter custom plus and minus amounts in point order, for example `2 3 / 1 2`. Choose **None** to remove a line or bars. Toggle **Chart data table** to show values below the plot.
 - A chart that two sheets of a file share can be moved, but not changed. Copy it, and change the copy.
+
+### Totals, distributions and hierarchies
+
+Select the headings and data, then run a command such as **Insert Waterfall**. You can also press <kbd>Alt+F1</kbd>, use <kbd>Tab</kbd> to reach **Prev** or **Next**, and press <kbd>Enter</kbd> on the insert button for the type you want.
+
+| Chart | How to arrange and read the data |
+| --- | --- |
+| **Waterfall** | Put a label beside each change. For example, start with 100, add 30, subtract 10 and enter 120 on a row named Total. Connectors follow the balance. Use **Toggle subtotal** to draw a value from zero and continue from that amount. |
+| **Histogram** | Select one column of measurements with a heading. Automatic bins use Scott’s rule. Choose 5, 10 or 20 bins, or include a column of labels and use **By category** to sum the values for each label. |
+| **Pareto** | The largest bars come first. Read the line against the percentage scale to see how much the first few bars account for. |
+| **Box and whisker** | Use one headed column of measurements, or put repeated group names beside the measurements. The box spans the middle half. The line marks the median, the cross marks the mean and circles show outliers beyond the whiskers. |
+| **Treemap** | Put broad groups first, then smaller groups and finally a positive value. For example, use region, product and sales. The area of each rectangle shows its share. |
+| **Sunburst** | Use the same columns as for a treemap. Read groups from the center outwards, one ring per level. |
+| **Funnel** | Put stages in process order with a non-negative count beside each. The centered bars show where the biggest drop occurs. |
+
+Run **Next chart** to hear the chart name and a summary with a screen reader. Press <kbd>Enter</kbd> to change the title, data range or type in the pane. With Arabic active or a right-to-left sheet, categories and legend entries start on the right. Save as XLSX to include the editable chart and a picture for older readers.
+
+An Excel map opens as a table of regions and values. Jadawel works offline and does not send place names to a geocoding service or download map tiles. You can change the source cells and resize the frame to see more rows. Saving keeps the original map definition.
 
 ## Pictures
 

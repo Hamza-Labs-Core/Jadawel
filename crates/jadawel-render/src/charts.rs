@@ -919,6 +919,15 @@ impl Plot<'_, '_> {
 /// A name in the legend, its color, and the part of a pie.
 type Name = (String, Color, Option<String>);
 
+impl jadawel_core::modern_chart::Canvas for Plot<'_, '_> {
+    fn shape(&mut self, path: tiny_skia::Path, color: Color, width: f32) {
+        self.path(Some(path), color, width);
+    }
+    fn label(&mut self, rect: Rect, text: &str, bold: bool) {
+        self.text(rect, text, 8.5, bold, HorizontalAlign::Center);
+    }
+}
+
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plot(
@@ -997,6 +1006,18 @@ impl Renderer {
                 true,
                 HorizontalAlign::Center,
             );
+        } else if chart.kind.modern() {
+            jadawel_core::modern_chart::draw(
+                &mut p,
+                chart,
+                body,
+                z,
+                rtl,
+                theme.arabic,
+                theme.dark,
+                theme.ink,
+                theme.paper,
+            );
         } else if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
             p.pie(body, chart);
         } else if !matches!(
@@ -1062,6 +1083,9 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
             continue;
         };
         let n = first.cached_categories.len();
+        if chart.kind.modern() {
+            continue;
+        }
         if chart.kind == ChartKind::Pie {
             let (cx, cy, radius, _) = pie_layout(body(*rect, chart, z), chart, z, *rtl);
             let total: f64 = first.cached_values.iter().map(|n| n.abs()).sum();

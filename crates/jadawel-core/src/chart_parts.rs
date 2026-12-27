@@ -92,8 +92,21 @@ pub(crate) fn allocate(
     }
 }
 
+pub(crate) fn allocate_extended(used: &mut HashSet<String>, next: &mut usize) -> String {
+    loop {
+        let file = format!("chartEx{next}.xml");
+        *next += 1;
+        if !used.contains(&format!("xl/charts/_rels/{file}.rels").to_ascii_lowercase())
+            && used.insert(format!("xl/charts/{file}").to_ascii_lowercase())
+        {
+            return file;
+        }
+    }
+}
+
 pub(crate) fn paths(wb: &Workbook) -> Vec<Vec<String>> {
     let mut used = reserved(wb);
+    let mut extended = 1;
     wb.sheets
         .iter()
         .enumerate()
@@ -102,7 +115,11 @@ pub(crate) fn paths(wb: &Workbook) -> Vec<Vec<String>> {
             names.truncate(sheet.charts.len());
             let mut next = names.len() + 1;
             while names.len() < sheet.charts.len() {
-                let file = allocate(&mut used, &format!("chart{}", idx + 1), &mut next);
+                let file = if sheet.charts[names.len()].kind.modern() {
+                    allocate_extended(&mut used, &mut extended)
+                } else {
+                    allocate(&mut used, &format!("chart{}", idx + 1), &mut next)
+                };
                 names.push(format!("xl/charts/{file}"));
             }
             names
@@ -154,6 +171,7 @@ pub(crate) struct Frame<'a> {
     pub anchor: &'a DrawingAnchor,
     /// Its part in the file.
     pub path: &'a str,
+    pub extended: bool,
     /// Without it, the number of the object names it.
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
@@ -176,6 +194,7 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
         .skip(sheet.chart_paths.len())
         .map(|(chart, path)| Frame {
             anchor: &chart.anchor,
+            extended: chart.kind.modern(),
             path,
             name: None,
             description: None,
@@ -254,10 +273,24 @@ pub(crate) fn append_frames(
             .description
             .map(|text| format!(r#" descr="{}""#, attr(text)));
         let description = description.unwrap_or_default();
-        write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"{description}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
+        let (ns, tag, kind) = if frame.extended {
+            (crate::chart_ex::CX, "cx:chart", crate::chart_ex::REL)
+        } else {
+            (
+                C,
+                "c:chart",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+            )
+        };
+        let declaration = if frame.extended {
+            format!(r#" xmlns:cx="{ns}""#)
+        } else {
+            String::new()
+        };
+        write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"{description}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{ns}"{declaration}><{tag} r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
         write!(
             rels,
-            r#"<{prefix}Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
+            r#"<{prefix}Relationship Id="rId{id}" Type="{kind}" Target="../{}"/>"#,
             frame.path.trim_start_matches("xl/")
         )
         .unwrap();
@@ -705,6 +738,15 @@ impl SaveRoom {
         }
     }
 
+    pub(crate) fn picture(&mut self, growth: usize) -> Result<()> {
+        if growth > self.bytes || growth > self.packed {
+            return Err(crate::edit::drawings_too_large());
+        }
+        self.bytes -= growth;
+        self.packed -= growth;
+        Ok(())
+    }
+
     /// Take the room for a part that grows, unless there is not enough left.
     fn take(&mut self, path: &str, grown: usize) -> bool {
         let uses = self.uses.get(&path.to_ascii_lowercase()).copied();
@@ -918,6 +960,7 @@ pub(crate) fn generate(
         for series in &mut chart.series {
             series.cached_values.clear();
             series.cached_categories.clear();
+            series.modern.parents.clear();
             series.sizes.clear();
             series.missing.clear();
         }
@@ -928,7 +971,13 @@ pub(crate) fn generate(
             .get(i)
             .and_then(|e| e.as_deref())
             .unwrap_or(stored);
+        if chart.kind.modern() {
+            return Ok(crate::chart_ex::refresh(raw, &chart, original_chart));
+        }
         return original(raw, &chart, original_chart);
+    }
+    if chart.kind.modern() {
+        return Ok(crate::chart_ex::generate(&chart));
     }
     // A model supplied without a DrawingML part may have only series references.
     // Keep the original column fallback here, after imported parts have been handled.
@@ -1315,11 +1364,15 @@ pub(crate) fn copy_targets(sheet: &mut Sheet, wb: &Workbook) {
         let Some(i) = sheet.chart_paths.iter().position(|p| p == &path) else {
             continue;
         };
-        let file = allocate(
-            &mut used,
-            &format!("copy{}", wb.sheets.len() + 1),
-            &mut next,
-        );
+        let file = if sheet.charts[i].kind.modern() {
+            allocate_extended(&mut used, &mut next)
+        } else {
+            allocate(
+                &mut used,
+                &format!("copy{}", wb.sheets.len() + 1),
+                &mut next,
+            )
+        };
         if let Some(old) = path.rsplit('/').next() {
             if let Some(bytes) = drawing.files.remove(&format!("xl/charts/_rels/{old}.rels")) {
                 drawing
