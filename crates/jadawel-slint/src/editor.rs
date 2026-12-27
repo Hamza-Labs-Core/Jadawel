@@ -20,6 +20,7 @@ mod replace;
 mod rules;
 mod sheets;
 mod size;
+mod sparklines;
 mod table;
 mod unsaved_copy;
 
@@ -128,7 +129,15 @@ pub fn bind_editor_with_desktop(
     desktop: crate::print::Desktop,
 ) -> Result<()> {
     let document = crate::store::Document::default();
-    let _ = bind_editor_inner(win, session, source, document, None, clipboard, desktop)?;
+    let _ = bind_editor_inner(
+        win,
+        session,
+        source,
+        (document, None),
+        None,
+        clipboard,
+        desktop,
+    )?;
     Ok(())
 }
 
@@ -137,15 +146,19 @@ pub fn bind_editor_with_desktop(
 pub struct OpenedFile {
     pub(crate) path: PathBuf,
     pub(crate) session: EditSession,
-    pub(crate) document: crate::store::Document,
+    pub(crate) document: (crate::store::Document, Option<crate::password::Password>),
 }
 
 impl OpenedFile {
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_with_csv(path, false)
+        Self::read_with_csv(path, false, None)?.ok_or(JadawelError::UnsupportedFormat)
     }
 
-    pub(crate) fn read_with_csv(path: &Path, decimal_comma: bool) -> Result<Self> {
+    pub(crate) fn read_with_csv(
+        path: &Path,
+        decimal_comma: bool,
+        prompt: Option<bool>,
+    ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
         let limits = jadawel_core::SecurityLimits::default();
@@ -160,16 +173,31 @@ impl OpenedFile {
             )));
         }
         let name = path.file_name().and_then(|n| n.to_str());
-        Ok(Self {
+        let unlocked = if msoffice_crypto::is_cfb_office(&bytes) {
+            let rtl = prompt.ok_or(JadawelError::UnsupportedFormat)?;
+            let Some(pair) = crate::password::prompt(&bytes, rtl)? else {
+                return Ok(None);
+            };
+            Some(pair)
+        } else {
+            None
+        };
+        let input = unlocked
+            .as_ref()
+            .map_or(bytes.as_slice(), |(_, plain)| plain.as_slice());
+        Ok(Some(Self {
             session: EditSession::from_workbook(jadawel_core::parser::parse_bytes_with_csv_region(
-                &bytes,
+                input,
                 name,
                 &limits,
                 decimal_comma.then(crate::region::region),
             )?),
-            document: crate::store::Document::from_input(path, bytes),
+            document: (
+                crate::store::Document::from_input(path, bytes),
+                unlocked.map(|(password, _)| password),
+            ),
             path: path.to_owned(),
-        })
+        }))
     }
 
     pub fn session(&self) -> &EditSession {
@@ -215,7 +243,7 @@ pub fn bind_editor_with_update_backend(
         win,
         session,
         source,
-        document,
+        (document, None),
         Some(UpdateInjection {
             config,
             installed,
@@ -232,7 +260,7 @@ pub(crate) fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
-    document: crate::store::Document,
+    (document, password): (crate::store::Document, Option<crate::password::Password>),
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
     desktop: crate::print::Desktop,
@@ -274,6 +302,7 @@ pub(crate) fn bind_editor_inner(
         mark.add_to(found.path());
     }
     let mut state = Editor {
+        password,
         recovered,
         layout: GridLayout::for_editor(sheet),
         document,
@@ -341,6 +370,12 @@ pub(crate) fn bind_editor_inner(
     let offer = (state.recovered.as_ref()).map(|found| found.message(win.get_ui_rtl()));
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
+    let model = editor.clone();
+    win.on_protect(move |value| {
+        let mut editor = model.borrow_mut();
+        editor.stop_recovery();
+        editor.password = Some(crate::password::Password::new(value.as_str()));
+    });
     format::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
@@ -427,6 +462,13 @@ pub(crate) fn bind_editor_inner(
     formula_help::bind(win, &editor);
     auto_sum::bind(win, &editor);
     charts::bind(win, &editor);
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_prepare_sparkline(move || {
+        if let Some(w) = weak.upgrade() {
+            model.borrow().sync_sparkline(&w);
+        }
+    });
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1028,6 +1070,27 @@ const ENTRIES_LEFT: (&str, &str) = (
 
 pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
+    if let MalformedContent(reason) = err {
+        match reason.as_str() {
+            "protected export" => {
+                return if arabic {
+                    "لا يمكن حماية ملفات CSV أو TSV. اختر Excel."
+                } else {
+                    "CSV and TSV cannot be protected. Choose Excel."
+                }
+                .into()
+            }
+            "encryption failed" => {
+                return if arabic {
+                    "تعذّر تشفير المصنف."
+                } else {
+                    "Could not encrypt the workbook."
+                }
+                .into()
+            }
+            _ => {}
+        }
+    }
     if let SecurityLimit(reason) = err {
         if reason.starts_with("refusing to save inside installation directory") {
             return if arabic {
@@ -1111,6 +1174,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
+            "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
             "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
@@ -1326,6 +1390,7 @@ enum Cut {
 }
 
 struct Editor {
+    password: Option<crate::password::Password>,
     /// Offered once, until it is answered.
     recovered: Option<crate::store::Recovered>,
     document: crate::store::Document,
@@ -1524,12 +1589,12 @@ impl Editor {
             }
             warning.push_str(crate::save_text::stale(rtl));
         }
-        let bytes = write_excel(book, kind)?;
+        let bytes = self.encode(write_excel(book, kind)?)?;
         let stamp = maktab_kit::recovery::stamp(&bytes);
         let sheets = book.sheets.len();
-        let reads_back = |data: &[u8]| {
-            EditSession::open(data, Some("book.xlsx"), &Default::default())
-                .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
+        let reads_back = |data: &[u8]| match &self.password {
+            Some(password) => password.verify(data, sheets),
+            None => crate::password::readable(data, sheets),
         };
         let restored = self.restored_bytes(&bytes);
         let done = self
@@ -1550,6 +1615,13 @@ impl Editor {
             Err(crate::store::Stop::Failed) => return Err(invalid(crate::store::failure(rtl))),
         }
         Ok(())
+    }
+
+    fn encode(&self, plain: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.password {
+            Some(password) => password.seal(plain),
+            None => Ok(plain),
+        }
     }
 
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
@@ -1587,6 +1659,7 @@ impl Editor {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
+                let bytes = self.encode(bytes)?;
                 self.put(path, &bytes, replace, w)?;
                 let stamp = maktab_kit::recovery::stamp(&bytes);
                 self.document.saved(path.to_owned(), bytes);
@@ -1598,8 +1671,11 @@ impl Editor {
                 w.set_other_format(false);
             }
             _ if kind.is_some() => {
-                let bytes = write_excel(book, kind.unwrap_or_default())?;
+                let bytes = self.encode(write_excel(book, kind.unwrap_or_default())?)?;
                 self.put(path, &bytes, replace, w)?;
+            }
+            "csv" | "tsv" if export && self.password.is_some() => {
+                return Err(JadawelError::MalformedContent("protected export".into()));
             }
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
@@ -1970,7 +2046,8 @@ impl Editor {
         }
         if matches!(
             action,
-            InsertChart
+            Sparkline
+                | InsertChart
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2001,6 +2078,7 @@ impl Editor {
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            Sparkline => self.apply_sparkline(w, arg)?,
             InsertChart => {
                 use jadawel_core::model::{ChartKind, MergedRange};
                 let kind = [
@@ -2260,6 +2338,7 @@ impl Editor {
                 | FontSize
                 | FontFamily
                 | Format
+                | Sparkline
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -3223,6 +3302,7 @@ impl Editor {
         let look = self.viewport.selection.and(self.layout.look(book, r, c));
         let icon = look.as_ref().and_then(|look| look.icon);
         let (place, count) = icon.map_or((0, 0), |icon| icon.place);
+        self.sync_sparkline(w);
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
         let bar = look.as_ref().and_then(|look| look.bar);

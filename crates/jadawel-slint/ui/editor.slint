@@ -34,7 +34,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart,
+    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart, sparkline,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
@@ -424,9 +424,24 @@ export component JadawelEditor inherits Window {
     in property <bool> next-column;
     in property <int> filter-column;
     in property <string> filter-heading;
+    in-out property <string> spark-range;
+    in-out property <string> spark-weight;
+    in-out property <string> spark-color;
+    in-out property <string> spark-mark;
+    in-out property <bool> spark-high;
+    in-out property <bool> spark-low;
+    in-out property <bool> spark-first;
+    in-out property <bool> spark-last;
+    in-out property <bool> spark-negative;
+    in-out property <bool> spark-all;
+    in-out property <bool> spark-shared;
+    in-out property <bool> spark-rtl;
+    in property <string> spark-note;
+    callback prepare-sparkline();
     function show-chart() {
         if (root.update-asking) { return; }
         root.message = "";
+        root.prepare-sparkline();
         root.dialog = "chart";
         columns-chart.focus();
     }
@@ -967,6 +982,11 @@ export component JadawelEditor inherits Window {
     function jump-cell(kind: string, extend: bool) {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
+    callback protect(string);
+    function focus-parameter() {
+        if root.dialog == "protect" { secret.focus(); }
+        else { parameter-field.focus(); }
+    }
     public function open-dialog(kind: string, value: string) {
         if (root.update-installing || (root.update-asking && kind != "save")) { return; }
         if (root.closing && kind != "save" && kind != "discard") { return; }
@@ -982,6 +1002,10 @@ export component JadawelEditor inherits Window {
             root.formats-open = false;
             if (kind == "discard") {
                 unsaved.ask();
+            } else if (kind == "protect") {
+                root.message = "";
+                secret.text = "";
+                secret.focus();
             } else if (kind == "delete") {
                 cancel-button.focus();
             } else {
@@ -1018,11 +1042,11 @@ export component JadawelEditor inherits Window {
     }
     function cycle-dialog(backwards: bool) {
         if (cancel-button.has-focus) {
-            if (backwards && !root.buttons-only) { parameter-field.focus(); }
+            if (backwards && !root.buttons-only) { root.focus-parameter(); }
             else { confirm-button.focus(); }
         } else if (confirm-button.has-focus) {
             if (backwards || root.buttons-only) { cancel-button.focus(); }
-            else { parameter-field.focus(); }
+            else { root.focus-parameter(); }
         } else if (backwards) { confirm-button.focus(); }
         else { cancel-button.focus(); }
     }
@@ -1044,6 +1068,7 @@ export component JadawelEditor inherits Window {
         } else { root.focus-grid(); }
     }
     public function dismiss() {
+        secret.text = "";
         unsaved.open = false;
         if (root.dialog == "recover") {
             recovered.open = false;
@@ -1066,6 +1091,13 @@ export component JadawelEditor inherits Window {
         root.focus-work(online);
     }
     public function confirm() {
+        if root.dialog == "protect" && !root.update-installing {
+            if secret.text == "" { secret.focus(); return; }
+            root.protect(secret.text);
+            root.dismiss();
+            root.save-as();
+            return;
+        }
         if (root.update-installing) { return; }
         if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
             root.confirming-stale = true;
@@ -1148,6 +1180,7 @@ export component JadawelEditor inherits Window {
         { id: 200, ar: "فتح ملف", en: "Open a file", keys: "Ctrl+O" },
         { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
         { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
+        { id: 205, ar: "حفظ بكلمة مرور", en: "Save with password", keys: "Shift+F12" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
@@ -1417,6 +1450,7 @@ export component JadawelEditor inherits Window {
         if (id == 0) { root.quick-save(false); }
         else if (id == 49) { root.start-new(); }
         else if (id == 200) { root.start-open(); }
+        else if id == 205 { root.open-dialog("protect",""); }
         else if id == 101 { root.save-as(); }
         else if (id == 1) { root.export(); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
@@ -1600,6 +1634,7 @@ export component JadawelEditor inherits Window {
             if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
+                if ev.modifiers.alt && ev.text == Key.F1 { spark-range-field.focus(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
                     if ev.modifiers.shift || ev.text == Key.Backtab {
                         if columns-chart.has-focus { cancel-chart.focus(); return accept; }
@@ -1607,7 +1642,7 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
-            if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart();return accept;}
+            if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart(); if ev.modifiers.shift { spark-range-field.focus(); } return accept;}
             // On a Mac, Option with this key is an ellipsis.
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
@@ -1675,7 +1710,7 @@ export component JadawelEditor inherits Window {
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 // A key that is held down answers nothing.
-                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
+                if (ev.text == Key.Return && (parameter-field.has-focus || secret.has-focus) && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
@@ -1692,7 +1727,7 @@ export component JadawelEditor inherits Window {
             if (EntryPick.open) { return reject; }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus) && root.open-list()) { return accept; }
-            if ev.text == Key.F12 { root.save-as(); return accept; }
+            if ev.text == Key.F12 { if ev.modifiers.shift { root.open-dialog("protect",""); } else { root.save-as(); } return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
                 && Keyboard.is(ev.text,"p","ح")) { root.print(); return accept; }
@@ -2193,7 +2228,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2621,7 +2656,7 @@ export component JadawelEditor inherits Window {
             visible: root.dialog == "chart"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => {accept} }
             Rectangle {
-                width: 480px; height: 260px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                width: 480px; height: 436px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
                 accessible-role: groupbox; accessible-label: root.ui-rtl ? "إدراج مخطط" : "Insert chart";
                 Label { x: 18px; y: 10px; width: 444px; height: 32px; font-weight: 600; text: root.ui-rtl ? "إدراج مخطط" : "Insert chart"; }
@@ -2647,8 +2682,94 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "مساحي" : "Area";
                     clicked => { root.apply-data(EditAction.insert-chart,3); }
                 }
-                Label { x: 18px; y: 152px; height: 58px; width: 444px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; }
-                cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 212px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
+                Label { x: 18px; y: 155px; width: 444px; height: 26px; font-weight: 600;
+                    text: root.ui-rtl ? "خط المؤشر في الخلية النشطة" : "Sparkline in the active cell"; }
+                Label { x: root.ui-rtl ? 300px : 18px; y: 181px; width: 162px; height: 26px; text: root.ui-rtl ? "النطاق مثل A1:C1" : "Range e.g. A1:C1"; }
+                Rectangle { x: root.ui-rtl ? 300px : 18px; y: 208px; width: 162px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-range-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-range;
+                        accessible-label: root.ui-rtl ? "النطاق مثل A1:C1" : "Range e.g. A1:C1";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 200px : 184px; y: 181px; width: 96px; height: 26px; text: root.ui-rtl ? "لون الخط" : "Series RGB"; }
+                Rectangle { x: root.ui-rtl ? 200px : 184px; y: 208px; width: 96px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-color-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-color;
+                        accessible-label: root.ui-rtl ? "لون الخط" : "Series RGB";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 100px : 284px; y: 181px; width: 96px; height: 26px; text: root.ui-rtl ? "لون العلامات" : "Marker RGB"; }
+                Rectangle { x: root.ui-rtl ? 100px : 284px; y: 208px; width: 96px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-mark-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-mark;
+                        accessible-label: root.ui-rtl ? "لون العلامات" : "Marker RGB";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                Label { x: root.ui-rtl ? 18px : 384px; y: 181px; width: 78px; height: 26px; text: root.ui-rtl ? "السُمك" : "Weight (pt)"; }
+                Rectangle { x: root.ui-rtl ? 18px : 384px; y: 208px; width: 78px; height: 30px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    spark-weight-field := Field { x: 4px; width: parent.width - 8px; height: 100%; text <=> root.spark-weight;
+                        accessible-label: root.ui-rtl ? "السُمك" : "Weight (pt)";
+                        accessible-description: root.ui-rtl ? "اختر نوع خط المؤشر للتطبيق" : "Choose a sparkline type to apply changes"; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-high ? "✓ " : "") + (root.ui-rtl ? "الأعلى" : "High");
+                    clicked => { root.spark-high = !root.spark-high; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-low ? "✓ " : "") + (root.ui-rtl ? "الأدنى" : "Low");
+                    clicked => { root.spark-low = !root.spark-low; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-first ? "✓ " : "") + (root.ui-rtl ? "الأول" : "First");
+                    clicked => { root.spark-first = !root.spark-first; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 244px; width: 108px; ghost: true;
+                    label: (root.spark-last ? "✓ " : "") + (root.ui-rtl ? "الأخير" : "Last");
+                    clicked => { root.spark-last = !root.spark-last; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-negative ? "✓ " : "") + (root.ui-rtl ? "السالب" : "Negative");
+                    clicked => { root.spark-negative = !root.spark-negative; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-all ? "✓ " : "") + (root.ui-rtl ? "الكل" : "All");
+                    clicked => { root.spark-all = !root.spark-all; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-shared ? "✓ " : "") + (root.ui-rtl ? "محور مشترك" : "Shared axis");
+                    clicked => { root.spark-shared = !root.spark-shared; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 280px; width: 108px; ghost: true;
+                    label: (root.spark-rtl ? "✓ " : "") + (root.ui-rtl ? "يمين إلى يسار" : "Right to left");
+                    clicked => { root.spark-rtl = !root.spark-rtl; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "خطي" : "Line";
+                    clicked => { root.apply-data(EditAction.sparkline,0); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "أعمدة" : "Column";
+                    clicked => { root.apply-data(EditAction.sparkline,1); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "ربح وخسارة" : "Win/loss";
+                    clicked => { root.apply-data(EditAction.sparkline,2); }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 320px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "مسح" : "Clear";
+                    clicked => { root.apply-data(EditAction.sparkline,3); }
+                }
+                Label { x: 18px; y: 354px; height: 36px; width: 444px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; }
+                cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 392px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
         filters := FilterDialog {
@@ -2743,7 +2864,8 @@ export component JadawelEditor inherits Window {
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
+                    text: root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
+                        : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
@@ -2754,7 +2876,15 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
+                    secret := Field {
+                        visible: root.dialog == "protect"; x: 8px; width: 424px; height: 100%;
+                        input-type: InputType.password;
+                        horizontal-alignment: root.ui-rtl ? right : left;
+                        accessible-label: root.ui-rtl ? "كلمة المرور" : "Password";
+                        accessible-description: message-label.text;
+                    }
                     parameter-field := Field {
+                        visible: root.dialog != "protect";
                         accessible-label: root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
                         accessible-description: root.dialog == "links" ? message-label.text + "\n" + root.omissions : "";
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
@@ -2769,7 +2899,9 @@ export component JadawelEditor inherits Window {
                 }
                 message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
-                    text: root.message != "" ? root.message : root.dialog == "links"
+                    text: root.dialog == "protect"
+                        ? (root.ui-rtl ? "تُطبّق كلمة المرور على عمليات الحفظ التالية ويتوقف الاسترداد التلقائي." : "Applies to all subsequent saves. Automatic recovery will turn off.")
+                        : root.message != "" ? root.message : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")

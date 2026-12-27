@@ -299,7 +299,7 @@ fn fail_command(message: &str) -> ! {
 
 /// Ends the app with an error of its window.
 fn fail_window(message: &str) -> ! {
-    error!(message, "could not open the window");
+    error!("could not open the window");
     console::fail(APP, message);
     fail();
 }

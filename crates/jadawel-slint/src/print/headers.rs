@@ -44,11 +44,11 @@ impl Fields {
         count: usize,
         scale: f32,
         theme: &[Color],
-    ) -> ([Vec<RichTextRun>; 3], bool) {
+    ) -> ([Vec<RichTextRun>; 3], [bool; 3]) {
         let mut sections = [Vec::new(), Vec::new(), Vec::new()];
         let mut fonts: [FontStyle; 3] = std::array::from_fn(|_| FontStyle::default());
         let mut section: usize = 1;
-        let mut picture = false;
+        let mut picture = [false; 3];
         let mut text = String::new();
         let flush = |runs: &mut Vec<RichTextRun>, text: &mut String, font: &FontStyle| {
             if !text.is_empty() {
@@ -83,7 +83,7 @@ impl Fields {
                 'Z' => text.push_str(&self.directory),
                 'F' => text.push_str(&self.file),
                 'A' => text.push_str(sheet),
-                'G' => picture = true,
+                'G' => picture[section] = true,
                 _ => {
                     flush(&mut sections[section], &mut text, font);
                     match code {
@@ -160,7 +160,7 @@ mod tests {
     fn fields_do_not_interpret_inserted_codes() {
         let (runs, picture) =
             fields().expand("&L&Z&F&C&A && &P/&N&R&D &T&&G", "A&P", 2, 7, 1., &[]);
-        assert!(!picture);
+        assert_eq!(picture, [false; 3]);
         assert_eq!(
             runs.map(|r| r[0].text.to_string()),
             ["/work/A&B.xlsx", "A&P & 2/7", "2026-12-26 08:09&G"]
@@ -177,7 +177,7 @@ mod tests {
             0.5,
             &[],
         );
-        assert!(picture);
+        assert_eq!(picture, [false, false, true]);
         let font = runs[0][0].font.as_ref().unwrap();
         assert_eq!(&*font.family, "Arial");
         assert_eq!(font.size_pt, 7.);

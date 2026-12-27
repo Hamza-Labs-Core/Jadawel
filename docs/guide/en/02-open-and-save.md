@@ -104,7 +104,7 @@ Point at a cell to read its note or discussion. You can also select the cell wit
 
 When you save as XLSX, the file keeps authors, times, replies and whether a discussion is resolved. Notes and replies follow their cells when you sort rows or insert or delete rows or columns. Deleting the cell itself removes its discussion.
 
-Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
+Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as pivot tables and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
 
 Some things cannot stay. Jadawel names them before it saves, with their sheets:
 
@@ -137,16 +137,16 @@ In the File menu, turn on **Decimal comma in CSV and TSV** for files such as `1.
 4. Choose the paper and the scale. **Fit to width** puts all columns on one page. **Repeat headings** prints the heading rows on every page. **Gridlines** prints the lines between the cells.
 5. Click **Print**, or click **Save as PDF** and choose a name.
 
-If the file has **Headers and footers**, they appear in the preview, on paper and in the PDF. Clear **Headers and footers** to leave them out for this job. The file keeps its settings. Check the preview before sharing a PDF, since a field can show the folder path as well as the file name. The first page and even pages can have their own text.
+If the file has **Headers and footers**, they appear in the preview, on paper and in the PDF. Clear **Headers and footers** to leave them out for this job. The file keeps its settings. Check the preview before sharing a PDF, since a field can show the folder path as well as the file name. The first page and even pages can have their own text and pictures. A header or footer can show a logo, the page number and total page count, the date and time, and the sheet name.
 
-If something will not look right on paper, a line above the pages says so: results that may be out of date, numbers that do not fit their column, pictures in headers and footers, a print area made by a formula, or cells to print that are all hidden. A result that may be out of date has a small orange corner on paper too.
+If something will not look right on paper, a line above the pages says so: results that may be out of date, numbers that do not fit their column, a picture that could not be printed, a print area made by a formula, or cells to print that are all hidden. A result that may be out of date has a small orange corner on paper too.
 
 The PDF keeps the text, so you can search and copy it, in Arabic too. A right-to-left sheet starts on the right.
 
 Limits of printing:
 
 - Hidden sheets, rows and columns are not printed.
-- Pictures in headers and footers are not printed. Shapes and text boxes are not printed.
+- Shapes and text boxes are not printed.
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch. A PDF you save keeps the text as text.
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.
@@ -177,3 +177,11 @@ On Linux there is no question at a shutdown, only the copy of your work that com
 ## A file does not open
 
 A message box shows **Error opening**, the path of the file and the reason, in English. Jadawel does not open a window. The file may be damaged, too large (more than 64 MB without its pictures), or not a spreadsheet. Open it in the program that made it and save a copy as `.xlsx`. See [Fixing problems](11-fix-problems.md).
+
+## Passwords for Excel files
+
+Choose **File → Save with password** or press `Shift+F12`. Enter a new password, press `Enter`, then choose a new Excel file. Keep the password somewhere safe. Jadawel cannot recover it.
+
+Applying the password turns off automatic recovery and protects subsequent Excel saves in this window, even if you cancel the file picker. The original file remains unchanged until you replace it. Save frequently with `Ctrl+S`. CSV and TSV export is unavailable while protected.
+
+Open a protected workbook as usual. Type the password and press `Enter`. If it is incorrect, try again or press `Esc` to cancel. Jadawel opens Standard and Agile files and saves with Agile encryption.

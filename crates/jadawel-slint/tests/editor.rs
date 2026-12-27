@@ -75,6 +75,30 @@ fn keyboard_focus_announces_the_read_only_pivot_range_in_both_languages() {
 }
 
 #[test]
+fn sparkline_controls_announce_edits_and_undo() {
+    let w = editor(EditSession::new_blank(false));
+    let labelled = |label: &str| {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+            .next()
+            .is_some()
+    };
+    assert!(labelled("A1 "));
+    w.set_spark_range("B1:D1".into());
+    w.set_spark_high(true);
+    act(&w, A::Sparkline, 0);
+    assert!(w.get_spark_note().contains("B1:D1"));
+    assert!(w.get_spark_high());
+    assert!(labelled(&format!("A1 {} ", w.get_spark_note())));
+    act(&w, A::Sparkline, 3);
+    assert!(w.get_spark_note().is_empty());
+    assert!(labelled("A1 "));
+    act(&w, A::Undo, 0);
+    assert!(w.get_spark_note().contains("B1:D1"));
+    act(&w, A::Redo, 0);
+    assert!(w.get_spark_note().is_empty());
+}
+
+#[test]
 fn protected_formula_stays_out_of_the_editor_and_keyboard_edits_are_refused() {
     let file = package::Package::new()
         .format(
@@ -2252,6 +2276,7 @@ fn toolbar_preserves_quick_commands() {
         (49, "New workbook"),
         (0, "Save"),
         (101, "Save as"),
+        (205, "Save with password"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
@@ -2839,4 +2864,26 @@ fn a_column_that_grew_is_drawn_wider_at_once() {
 #[test]
 fn a_frozen_column_that_grew_is_drawn_wider_at_once() {
     grows_at_once(true);
+}
+
+#[test]
+fn protected_save_as_and_overwrite_keep_the_password() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("salary.xlsx");
+    let w = editor(EditSession::new_blank(true));
+    let password = "رواتب-2026";
+    w.invoke_protect(password.into());
+    w.set_parameter(path.to_str().unwrap().into());
+    act(&w, A::Save, 0);
+    let first = std::fs::read(&path).unwrap();
+    assert!(msoffice_crypto::is_cfb_office(&first));
+    input(&w, "1234");
+    w.invoke_quick_save(false);
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(first, saved);
+    let plain = msoffice_crypto::decrypt_ooxml(&saved, password).unwrap();
+    assert!(EditSession::open(&plain, Some("book.xlsx"), &Default::default()).is_ok());
+    w.set_parameter(folder.path().join("salary.csv").to_str().unwrap().into());
+    assert!(!w.invoke_action(A::Export, 0));
+    assert!(!folder.path().join("salary.csv").exists());
 }

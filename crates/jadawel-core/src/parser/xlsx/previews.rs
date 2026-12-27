@@ -98,7 +98,16 @@ pub(super) fn read(
     if let Some(path) = path {
         legacy_pictures(&path, zip, preserved, limits, sheet, &names, &shown);
     }
+    if let Some(path) = root
+        .children()
+        .find(|n| n.has_tag_name("legacyDrawingHF"))
+        .and_then(|n| attr_any_ns(n, "id"))
+        .and_then(|id| target(dir, rels, id, "/vmlDrawing"))
+    {
+        margin_pictures(&path, zip, preserved, limits, sheet);
+    }
     trace!(
+        margin_pictures = sheet.page_parts.pictures.len(),
         count = sheet.images.len() - before,
         "read embedded previews"
     );
@@ -113,16 +122,7 @@ fn legacy_pictures(
     names: &HashMap<&str, &str>,
     shown: &HashSet<&str>,
 ) {
-    let Some(links) = preserved
-        .read(zip, &rels_path_of(path), limits)
-        .and_then(|c| c.text)
-    else {
-        return;
-    };
-    let Ok(rels) = parse_rels(&links, limits) else {
-        return;
-    };
-    let Some(xml) = preserved.read(zip, path, limits).and_then(|c| c.text) else {
+    let Some((xml, rels)) = vml_parts(path, zip, preserved, limits) else {
         return;
     };
     let Ok(doc) = parse_xml_safe(path, &xml, limits) else {
@@ -171,5 +171,114 @@ fn legacy_pictures(
                 .attribute("style")
                 .is_some_and(|s| s.contains("visibility:hidden")),
         });
+    }
+}
+
+fn vml_parts(
+    path: &str,
+    zip: &mut SafeZip,
+    preserved: &mut PreservedParts,
+    limits: &SecurityLimits,
+) -> Option<(Arc<str>, HashMap<String, RelEntry>)> {
+    let links = preserved.read(zip, &rels_path_of(path), limits)?.text?;
+    let rels = parse_rels(&links, limits).ok()?;
+    Some((preserved.read(zip, path, limits)?.text?, rels))
+}
+
+fn points(style: &str, key: &str) -> Option<f32> {
+    let value = style
+        .split(';')
+        .filter_map(|item| item.split_once(':'))
+        .find(|(name, _)| name.trim() == key)?
+        .1
+        .trim();
+    let (number, factor) = [
+        ("pt", 1.),
+        ("px", 0.75),
+        ("in", 72.),
+        ("cm", 72. / 2.54),
+        ("mm", 72. / 25.4),
+    ]
+    .into_iter()
+    .find_map(|(unit, factor)| Some((value.strip_suffix(unit)?, factor)))
+    .unwrap_or((value, 0.75));
+    let length = number.trim().parse::<f32>().ok()? * factor;
+    (length.is_finite() && length > 0.).then_some(length)
+}
+
+fn margin_pictures(
+    path: &str,
+    zip: &mut SafeZip,
+    preserved: &mut PreservedParts,
+    limits: &SecurityLimits,
+    sheet: &mut Sheet,
+) {
+    let Some((xml, rels)) = vml_parts(path, zip, preserved, limits) else {
+        return;
+    };
+    let Ok(doc) = parse_xml_safe(path, &xml, limits) else {
+        return;
+    };
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    for shape in doc.descendants().filter(|n| n.has_tag_name("shape")) {
+        let Some(id) = shape.attribute("id") else {
+            continue;
+        };
+        let id = id.to_ascii_uppercase();
+        let Some((slot, variant)) = id.split_at_checked(2) else {
+            continue;
+        };
+        if !matches!(slot, "LH" | "CH" | "RH" | "LF" | "CF" | "RF")
+            || !matches!(variant, "" | "FIRST" | "EVEN")
+        {
+            continue;
+        }
+        let style = shape.attribute("style").unwrap_or_default();
+        let (Some(width), Some(height)) = (points(style, "width"), points(style, "height")) else {
+            continue;
+        };
+        let Some(image) = shape.children().find(|n| n.has_tag_name("imagedata")) else {
+            continue;
+        };
+        let link = attr_any_ns(image, "relid").or_else(|| attr_any_ns(image, "id"));
+        let Some(part) = link.and_then(|id| target(dir, &rels, id, "/image")) else {
+            continue;
+        };
+        let Some(data) = preserved.read(zip, &part, limits) else {
+            continue;
+        };
+        sheet.page_parts.pictures.insert(
+            id,
+            crate::page_setup::MarginPicture {
+                picture: crate::picture::Picture::new(data.bytes),
+                width,
+                height,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::points;
+
+    #[test]
+    fn vml_dimensions_use_paper_points_and_reject_bad_sizes() {
+        assert_eq!(
+            points("position:absolute; width: 96px; height:1in", "width"),
+            Some(72.)
+        );
+        assert_eq!(points("height:1in", "height"), Some(72.));
+        assert_eq!(points("height:12.5pt", "height"), Some(12.5));
+        for bad in [
+            "width:0",
+            "width:-9pt",
+            "width:NaN",
+            "width:inf",
+            "width:30%",
+            "height:42pt",
+        ] {
+            assert_eq!(points(bad, "width"), None);
+        }
     }
 }
