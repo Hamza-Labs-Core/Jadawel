@@ -199,20 +199,105 @@ fn places_of(text: &[char], marks: &[Vec<char>]) -> Option<Vec<(usize, usize)>> 
     Some(found)
 }
 
-/// The number with commas between the thousands that a text is, such as `-1,234.5`.
-fn with_thousands(text: &str) -> Option<f64> {
-    let digits = text.trim().trim_start_matches(['+', '-']);
-    let (whole, rest) = digits.split_once('.').unwrap_or((digits, ""));
-    let mut groups = whole.split(',');
-    let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    let first = groups.next().filter(|g| (1..=3).contains(&g.len()))?;
-    let others: Vec<&str> = groups.collect();
-    let fits = !others.is_empty()
-        && is_digits(first)
-        && is_digits(rest)
-        && others.iter().all(|g| g.len() == 3 && is_digits(g));
-    let number = text.trim().replace(',', "").parse::<f64>().ok();
-    number.filter(|n| fits && n.is_finite())
+/// Formula text only. File numbers and formula tokens always use a point.
+/// Microsoft Support, "TRIM function", distinguishes ASCII space from NBSP (160).
+/// VALUE doesn't specify trimming fixed spaces. Only trust them as known group marks.
+fn regional_number(wb: &Workbook, text: &str) -> Option<Attempt<f64>> {
+    let [decimal, group] = own_signs(wb);
+    let text = text.trim_matches(' ');
+    let digits = dates::plain_digits(text);
+    let text = digits.as_deref().unwrap_or(text);
+    let (number, percent) = match text.strip_suffix('%') {
+        Some(n) => (n.trim_end_matches(' '), true),
+        None => (text, false),
+    };
+    let (mantissa, exponent) = number.split_at(number.find(['e', 'E']).unwrap_or(number.len()));
+    if has_odd_space(exponent) {
+        return None;
+    }
+    let (whole, part) = match decimal.and_then(|d| mantissa.split_once(d)) {
+        Some((whole, part)) => (whole, Some(part)),
+        None => (mantissa, None),
+    };
+    let unsigned = whole.trim_start_matches(['+', '-']);
+    let mut groups = unsigned.split(|c| Some(c) == group);
+    let first = groups.next()?;
+    let digits_only = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let grouped = first.len() != unsigned.len();
+    if !digits_only(first)
+        || part.is_some_and(|s| !digits_only(s))
+        || (grouped
+            && (!(1..=3).contains(&first.len()) || !groups.all(|g| g.len() == 3 && digits_only(g))))
+    {
+        if has_odd_space(text)
+            || (text.contains(char::is_numeric)
+                && text.contains(['.', ',', ' ', '\'', '’', '٫', '٬']))
+        {
+            return None;
+        }
+        return Some(Err(CellError::Value));
+    }
+    let mut plain = whole.to_owned();
+    if let Some(mark) = group {
+        plain.retain(|c| c != mark);
+    }
+    if let Some(part) = part {
+        plain.push('.');
+        plain.push_str(part);
+    }
+    plain.push_str(exponent);
+    Some(number_in(&plain).map(|n| if percent { n / 100. } else { n }))
+}
+
+/// Microsoft Support, "TEXT function", Thousands separator: copy the local
+/// Custom format code. Only translate syntax, never quoted or escaped literals.
+fn file_format(wb: &Workbook, format: &str) -> Option<String> {
+    let [decimal, group] = own_signs(wb);
+    if !format.contains('0') && numfmt::is_date_time_format(format) {
+        return Some(format.to_owned());
+    }
+    let mut code = String::with_capacity(format.len());
+    let mut chars = format.chars().peekable();
+    let mut end = None;
+    let mut after_digit = false;
+    while let Some(c) = chars.next() {
+        let placeholder = |c| matches!(c, '#' | '0' | '?');
+        if let Some(close) = end {
+            code.push(c);
+            if c == close {
+                end = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '[' => {
+                end = Some(if c == '[' { ']' } else { '"' });
+                code.push(c);
+            }
+            '\\' | '_' | '*' => {
+                code.push(c);
+                code.extend(chars.next());
+            }
+            _ if Some(c) == decimal => code.push('.'),
+            _ if Some(c) == group
+                && (!c.is_whitespace()
+                    || (after_digit && chars.peek().copied().is_some_and(placeholder))) =>
+            {
+                code.push(',')
+            }
+            '.' | ',' => return None,
+            _ if group.is_none()
+                && after_digit
+                && chars.peek().copied().is_some_and(placeholder)
+                && (c.is_whitespace() || matches!(c, '\'' | '’')) =>
+            {
+                return None
+            }
+            _ => code.push(c),
+        }
+        after_digit = placeholder(c);
+    }
+    Some(code)
 }
 
 /// A value as `ARRAYTOTEXT` writes it. `None` if that is not described.
@@ -277,6 +362,21 @@ fn number_value(text: &str, decimal: char, group: char) -> Attempt<Option<f64>> 
 }
 
 impl EvalCtx<'_, '_> {
+    pub(super) fn coerce_number(&mut self, wb: &Workbook, v: &CellValue) -> Attempt<f64> {
+        match v {
+            CellValue::Empty => Ok(0.),
+            CellValue::Number(n) => Ok(*n),
+            CellValue::Bool(b) => Ok(if *b { 1. } else { 0. }),
+            CellValue::Error(e) => Err(*e),
+            CellValue::Text(_) | CellValue::RichText(_) => {
+                match regional_number(wb, &v.to_plain_string()) {
+                    Some(result) => result,
+                    None => self.not_described(),
+                }
+            }
+        }
+    }
+
     pub(super) fn text_function(
         &mut self,
         wb: &Workbook,
@@ -328,7 +428,8 @@ impl EvalCtx<'_, '_> {
             None | Some(Expr::Missing) => return Ok(false),
             Some(arg) => arg,
         };
-        match coerce_number(&self.only_value(wb, at, arg)?)? {
+        let value = self.only_value(wb, at, arg)?;
+        match self.coerce_number(wb, &value)? {
             0. => Ok(false),
             1. => Ok(true),
             _ => self.not_described(),
@@ -602,15 +703,13 @@ impl EvalCtx<'_, '_> {
                     CellValue::Bool(_) => Err(CellError::Value),
                     text => {
                         let text = text.to_plain_string();
-                        if has_odd_space(&text) {
-                            return self.not_described();
-                        }
-                        match dates::read(&text, wb.date_1904) {
-                            dates::Meant::Number(number) => Ok(CellValue::Number(number)),
-                            dates::Meant::Text => Err(CellError::Value),
-                            dates::Meant::Unsure => match with_thousands(&text) {
-                                Some(number) => Ok(CellValue::Number(number)),
-                                None => self.not_described(),
+                        match regional_number(wb, &text) {
+                            Some(Ok(n)) => Ok(CellValue::Number(n)),
+                            _ if has_odd_space(&text) => self.not_described(),
+                            result => match dates::value_moment(&text, wb.date_1904) {
+                                dates::Meant::Number(n) => Ok(CellValue::Number(n)),
+                                dates::Meant::Text if result.is_some() => Err(CellError::Value),
+                                _ => self.not_described(),
                             },
                         }
                     }
@@ -702,7 +801,30 @@ impl EvalCtx<'_, '_> {
                 let value = self.value(wb, at, value)?;
                 self.unsupported |= unknown(&value);
                 let format = self.text_arg(wb, at, format)?;
-                let shown = numfmt::format_value(&value, Some(&format), wb.date_1904);
+                let value = match &value {
+                    CellValue::Text(_) | CellValue::RichText(_) => {
+                        match regional_number(wb, &value.to_plain_string()) {
+                            Some(Ok(n)) => CellValue::Number(n),
+                            Some(Err(_)) => value,
+                            None => return self.not_described(),
+                        }
+                    }
+                    _ => value,
+                };
+                let Some(code) = file_format(wb, &format) else {
+                    return self.not_described();
+                };
+                let mut signs = wb.region.signs();
+                if let Some(group) = own_signs(wb)[1] {
+                    signs.thousands = group;
+                }
+                let shown = numfmt::format_value_with(&value, Some(&code), wb.date_1904, signs);
+                if wb.region.has_decimal_comma.is_none()
+                    && shown.text.contains('.')
+                    && code.eq_ignore_ascii_case("general")
+                {
+                    return self.not_described();
+                }
                 Ok(bounded_text(shown.text))
             }
             ("VALUETOTEXT" | "ARRAYTOTEXT", [value] | [value, _]) => {
@@ -1093,6 +1215,7 @@ impl EvalCtx<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SourceFormat;
 
     #[test]
     fn functions_are_in_order() {
@@ -1101,17 +1224,14 @@ mod tests {
 
     #[test]
     fn numbers_with_commas_are_read_only_in_groups_of_three() {
-        assert_eq!(with_thousands("-1,234,567.5"), Some(-1_234_567.5));
-        for text in [
-            "1,2",
-            "1,2345",
-            "1234,567",
-            ",123",
-            "12",
-            "--1,234",
-            "1,234.5,6",
-        ] {
-            assert_eq!(with_thousands(text), None, "{text}");
+        let mut wb = Workbook::new("Groups", SourceFormat::Xlsx);
+        wb.region.has_decimal_comma = Some(false);
+        wb.region.thousands = Some(',');
+        assert_eq!(regional_number(&wb, "-1,234,567.5"), Some(Ok(-1_234_567.5)));
+        assert_eq!(regional_number(&wb, "12"), Some(Ok(12.)));
+        assert_eq!(regional_number(&wb, "--1,234"), Some(Err(CellError::Value)));
+        for text in ["1,2", "1,2345", "1234,567", ",123", "1,234.5,6"] {
+            assert_eq!(regional_number(&wb, text), None, "{text}");
         }
     }
 
@@ -1130,5 +1250,22 @@ mod tests {
             assert_eq!(place(&text, &parts, 0, &mut 0), found, "{wanted}");
         }
         assert_eq!(parts_of("a~b"), None);
+    }
+
+    #[test]
+    fn literal_marks_and_partial_region_information() {
+        let mut wb = Workbook::new("Signs", SourceFormat::Xlsx);
+        assert_eq!(
+            file_format(&wb, r#"0"."\,0"#).as_deref(),
+            Some(r#"0"."\,0"#)
+        );
+        assert_eq!(file_format(&wb, "0,0"), None);
+        wb.region.has_decimal_comma = Some(true);
+        assert_eq!(regional_number(&wb, "1,5e2"), Some(Ok(150.)));
+        assert_eq!(regional_number(&wb, "1.234"), None);
+        wb.region.thousands = Some('\u{a0}');
+        assert_eq!(regional_number(&wb, "1\u{a0}234,5"), Some(Ok(1234.5)));
+        assert_eq!(regional_number(&wb, "1\u{a0}23"), None);
+        assert_eq!(regional_number(&wb, "\u{a0}123"), None);
     }
 }

@@ -95,7 +95,7 @@ impl EvalCtx<'_, '_> {
                     }
                     for value in &numbers.cells {
                         self.unsupported |= unknown(value);
-                        let n = coerce_number(value)?.trunc();
+                        let n = self.coerce_number(wb, value)?.trunc();
                         let i = n.abs() as usize;
                         if i == 0 || i > len {
                             return Err(CellError::Value);

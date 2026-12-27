@@ -703,15 +703,20 @@ const NAMES: Known = Known {
     children: &[("definedName", Child::Known(&NAME))],
 };
 const NAME: Known = Known {
-    attributes: &["name", "localSheetId", "hidden", "space"],
+    attributes: &[
+        "name",
+        "localSheetId",
+        "hidden",
+        "space",
+        "comment",
+        "customMenu",
+        "description",
+        "help",
+        "statusBar",
+        "publishToServer",
+        "workbookParameter",
+    ],
     lost: &[
-        ("comment", K::Names, &[""]),
-        ("customMenu", K::Names, &[""]),
-        ("description", K::Names, &[""]),
-        ("help", K::Names, &[""]),
-        ("statusBar", K::Names, &[""]),
-        ("publishToServer", K::Names, OFF),
-        ("workbookParameter", K::Names, OFF),
         ("function", K::Macros, OFF),
         ("vbProcedure", K::Macros, OFF),
         ("xlm", K::Macros, OFF),
