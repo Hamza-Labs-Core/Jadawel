@@ -2421,6 +2421,18 @@ impl GridLayout {
                     }
                 }
 
+                if sheet.has_comments && wb.has_cell_comment(sheet, anchor_r, anchor_c) {
+                    let size = (7.0 * zoom).min(rect.w).min(rect.h);
+                    let x = if sheet.right_to_left {
+                        rect.x
+                    } else {
+                        rect.x + rect.w - size
+                    };
+                    overlay_cmds.push(DisplayCommand::FillRect {
+                        rect: Rect::new(x, rect.y, size, size),
+                        color: Color::rgb(204, 46, 66),
+                    });
+                }
                 if find_set.contains(&(anchor_r, anchor_c)) {
                     let is_current = vp.current_find_match == Some((anchor_r, anchor_c));
                     overlay_cmds.push(DisplayCommand::DrawFindHighlight { rect, is_current });

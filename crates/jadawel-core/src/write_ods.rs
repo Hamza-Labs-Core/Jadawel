@@ -365,6 +365,7 @@ fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
 xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
 xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
+xmlns:dc="http://purl.org/dc/elements/1.1/"
 xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
@@ -427,21 +428,14 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
     for (index, sheet) in wb.sheets.iter().enumerate() {
+        let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
-        let (absolute, mut pictures) = frames(sheet, paths)?;
-        // An annotation and a drawing can share an otherwise empty cell.
-        for (&at, text) in &sheet.comments {
-            write!(
-                pictures.entry(at).or_default(),
-                "<office:annotation><text:p>{}</text:p></office:annotation>",
-                escape(text)
-            )
-            .unwrap();
-        }
+        let (absolute, pictures) = frames(sheet, paths)?;
         let width = sheet
             .cells
             .keys()
             .chain(pictures.keys())
+            .chain(notes.keys())
             .map(|&(_, c)| c + 1)
             .max()
             .unwrap_or(1);
@@ -494,6 +488,8 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         let mut rows = Groups::new(sheet, false);
         let mut next_row = 0;
         let mut next_col = 0;
+        // A note or picture can be the only content at a coordinate.
+        let mut notes = notes.into_iter().peekable();
         // Pictures and outlined rows can exist without any populated cells.
         let mut details = sheet
             .rows
@@ -506,9 +502,11 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         loop {
             let cell_at = cells.peek().map(|(pos, _)| **pos);
             let frame_at = frames.peek().map(|(pos, _)| *pos);
+            let note_at = notes.peek().map(|(pos, _)| *pos);
             let Some(pos @ (row, col)) = cell_at
                 .into_iter()
                 .chain(frame_at)
+                .chain(note_at)
                 .chain(details.peek().copied())
                 .min()
             else {
@@ -541,7 +539,60 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 )
                 .unwrap();
             }
+            let start = out.len();
             cell_xml(&mut out, wb, cell);
+            let note = (note_at == Some(pos)).then(|| notes.next().unwrap().1);
+            if note.is_some() || cell.hyperlink.is_some() {
+                let tag = start + out[start..].find('>').unwrap();
+                let inside = if out.as_bytes()[tag - 1] == b'/' {
+                    out.truncate(tag - 1);
+                    out.push('>');
+                    let inside = out.len();
+                    out.push_str("</table:table-cell>");
+                    inside
+                } else {
+                    tag + 1
+                };
+                if let Some(link) = &cell.hyperlink {
+                    let href = if link.is_external {
+                        link.target.to_string()
+                    } else {
+                        let target = link.target.trim_start_matches('#');
+                        target.rsplit_once('!').map_or_else(
+                            || format!("#{target}"),
+                            |(sheet, at)| format!("#{sheet}.{at}"),
+                        )
+                    };
+                    let open = format!(
+                        r#"<text:a xlink:type="simple" xlink:href="{}">"#,
+                        escape(&href)
+                    );
+                    if out[inside..].starts_with("<text:p>") {
+                        let end = inside + out[inside..].find("</text:p>").unwrap();
+                        out.insert_str(end, "</text:a>");
+                        out.insert_str(inside + "<text:p>".len(), &open);
+                    } else {
+                        out.insert_str(
+                            inside,
+                            &format!(
+                                "<text:p>{open}{}</text:a></text:p>",
+                                escape(&cell.value.to_plain_string())
+                            ),
+                        );
+                    }
+                }
+                if let Some(note) = note {
+                    let author = sheet
+                        .note_authors
+                        .get(&(row, col))
+                        .map_or("Jadawel", |a| a.as_ref());
+                    let body = note
+                        .split('\n')
+                        .map(|line| format!("<text:p>{}</text:p>", escape(line)))
+                        .collect::<String>();
+                    out.insert_str(inside,&format!("<office:annotation><dc:creator>{}</dc:creator>{body}</office:annotation>",escape(author)));
+                }
+            }
             if frame_at == Some(pos) {
                 let picture = frames.next().unwrap().1;
                 if out.ends_with("/>") {

@@ -2,6 +2,8 @@
 //! UI integration tests for the in-app update banner, bilingual "Check for updates"
 //! command palette entry, and the question about unsaved changes in `JadawelEditor`.
 
+#[path = "support/palette.rs"]
+mod palette;
 #[path = "support/platform.rs"]
 mod test_platform;
 
@@ -103,7 +105,7 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
         ui.set_dark_theme(dark);
         let t = ui.global::<KitText>();
         let before = checks.get();
-        click_label(&ui, &t.get_command_field_label());
+        click_label(&ui, palette::command_label(&ui));
         type_text(ui.window(), &t.get_check_for_updates());
         press_key(ui.window(), Key::Return);
         assert_eq!(

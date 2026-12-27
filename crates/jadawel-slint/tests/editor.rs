@@ -1,4 +1,7 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
+#[path = "support/palette.rs"]
+mod palette;
+
 use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
 use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
@@ -778,13 +781,21 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
-        assert!(w.get_omissions().contains(feature));
-    }
+    let en = w.get_omissions();
+    assert!(
+        en.contains("Pictures, charts or shapes that cannot be kept: \u{2068}Other\u{2069}"),
+        "{en}"
+    );
+    assert!(!en.contains("Links in cells"), "{en}");
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(!w.get_omissions().contains("المخططات"));
+    let ar = w.get_omissions();
+    assert!(
+        ar.contains("صور أو مخططات أو أشكال لا يمكن الاحتفاظ بها: \u{2068}Other\u{2069}"),
+        "{ar}"
+    );
+    assert!(!ar.contains("الروابط في الخلايا"), "{ar}");
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
@@ -1879,8 +1890,8 @@ fn title_bar_commands_and_saved_state() {
         1
     );
     assert_eq!(w.invoke_filter(named, "chart".into()).row_count(), 0);
-    // Ctrl+K and F6 leave the grid's editing state alone.
-    ctrl(&w, "k");
+    // Ctrl+Shift+K and F6 leave the grid's editing state alone.
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, Key::F6);
     w.invoke_focus_grid();
@@ -2084,13 +2095,7 @@ fn every_title_bar_control_answers_a_click() {
         w.invoke_focus_grid();
 
         // The command field opens the palette, and a command in it runs.
-        click_label(
-            &w,
-            t(
-                "بحث أو أمر سريع (Ctrl+K)",
-                "Search or run a command (Ctrl+K)",
-            ),
-        );
+        click_label(&w, palette::command_label(&w));
         assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
         let rail = w.get_rail_open();
         // Narrow the list to the command, as a user types it.
@@ -2141,7 +2146,7 @@ fn every_title_bar_control_answers_a_click() {
 fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     let w = editor(EditSession::new_blank(true));
     // Escape closes the palette and the keys go back to the grid.
-    ctrl(&w, "k");
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, "7");
     assert_eq!(w.get_draft(), "7");
@@ -2530,6 +2535,8 @@ fn toolbar_preserves_quick_commands() {
         (225, "Circular References"),
         (226, "Watch Window"),
         (227, "Add Watch"),
+        (235, "Cell hyperlink"),
+        (236, "Cell comment or note"),
         (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
@@ -2637,6 +2644,8 @@ fn every_command_has_an_id_of_its_own() {
             (229, "New from Template"),
             (230, "Insert Picture"),
             (231, "Edit Picture Alt Text"),
+            (235, "Cell hyperlink"),
+            (236, "Cell comment or note"),
             (240, "Fill Series"),
             (250, "Paste Special"),
             (260, "Insert cells"),
@@ -3453,6 +3462,89 @@ fn custom_sort_keyboard_and_levels() {
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
     }
+}
+
+#[test]
+fn keyboard_cell_details_are_accessible_and_return_to_grid() {
+    let w = editor(EditSession::new_blank(true));
+    w.set_ui_rtl(true);
+    ctrl(&w, "k");
+    assert_eq!(w.get_dialog(), "cell-link");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "عنوان الرابط")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("https://example.org".into());
+    press(&w, Key::Tab);
+    w.set_detail_label("رابط".into());
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    w.invoke_run_command(235);
+    assert_eq!(w.get_detail_text(), "https://example.org");
+    press(&w, Key::Escape);
+    let text: SharedString = Key::Shift.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    press(&w, Key::F2);
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    assert_eq!(w.get_dialog(), "cell-note");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "نص التعليق")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("ملاحظة".into());
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(236);
+    assert_eq!(w.get_detail_text(), "ملاحظة");
+    press(&w, Key::Escape);
+    ctrl(&w, "z");
+    assert_eq!(w.get_discussion(), "");
+    ctrl(&w, "y");
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(264);
+    assert_eq!(w.get_discussion(), "");
+    w.invoke_run_command(236);
+    assert!(!w.get_detail_exists());
+    press(&w, Key::Escape);
+    ctrl(&w, "z");
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(265);
+    w.invoke_run_command(235);
+    assert!(!w.get_detail_exists());
+    press(&w, Key::Escape);
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    ctrl(&w, "z");
+    w.invoke_run_command(235);
+    assert_eq!(w.get_detail_text(), "https://example.org");
+    press(&w, Key::Escape);
+}
+
+#[test]
+fn opening_links_confirms_only_external_addresses() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    let open = |address: &str| {
+        w.invoke_run_command(235);
+        w.set_detail_text(address.into());
+        for _ in 0..3 {
+            press(&w, Key::Tab);
+        }
+        press(&w, Key::Return);
+    };
+    open("javascript:alert(1)");
+    assert_eq!(w.get_dialog(), "cell-link");
+    press(&w, Key::Escape);
+    open("mailto:hello@example.org");
+    assert_eq!(w.get_dialog(), "online");
+    assert_eq!(w.get_online_address(), "mailto:hello@example.org");
+    press(&w, Key::Escape);
+    open("Sheet1!B3");
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]

@@ -462,13 +462,12 @@ fn shortcut_opens_the_rule_gallery() {
 fn the_pane_works_with_the_keyboard_alone() {
     let w = numbers();
     let form = w.global::<RuleForm>();
-    let control: SharedString = Key::Control.into();
-    w.window().dispatch_event(WindowEvent::KeyPressed {
-        text: control.clone(),
-    });
-    press(&w, "k");
+    let alt: SharedString = Key::Alt.into();
     w.window()
-        .dispatch_event(WindowEvent::KeyReleased { text: control });
+        .dispatch_event(WindowEvent::KeyPressed { text: alt.clone() });
+    press(&w, "q");
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: alt });
     write(&w, "Conditional formatting");
     press(&w, Key::Return);
     assert!(form.get_open());

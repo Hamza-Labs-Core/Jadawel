@@ -9,6 +9,7 @@ import {
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     RecoveredAnswer, RecoveredDialog, MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
+import { LinkDialog, CommentDialog } from "cell-details.slint";
 import { TextExport } from "text-options.slint";
 import { StyleDialog } from "style-dialog.slint";
 import { TitleBar } from "editor-caption.slint";
@@ -1626,6 +1627,21 @@ export component JadawelEditor inherits Window {
         }
     }
     in property <string> picture-address;
+    in-out property <string> detail-text;
+    in-out property <string> detail-label;
+    in-out property <bool> detail-exists;
+    callback cell-details(string,string) -> bool;
+    callback external-cell-link(string) -> bool;
+    callback launch-cell-link(string);
+    private property <bool> reviewing-cell;
+    function detail-action(operation:string) {
+        if operation == "cancel" { root.dismiss(); root.focus-grid(); return; }
+        if !root.cell-details(root.dialog,operation) { return; }
+        let external = operation == "open" && root.external-cell-link(root.detail-text);
+        root.dismiss();
+        root.focus-grid();
+        if external { root.ask-online(root.detail-text); root.reviewing-cell = true; }
+    }
     callback open-picture(string);
     private property <bool> reviewing-picture;
     function review-picture() {
@@ -1652,6 +1668,7 @@ export component JadawelEditor inherits Window {
         root.online-later = "";
         root.formats-open = false;
         root.message = "";
+        root.reviewing-cell = false;
         root.reviewing-picture = false;
         root.online-address = address;
         root.dialog = "online";
@@ -1739,7 +1756,7 @@ export component JadawelEditor inherits Window {
             let address = root.online-address;
             let picture = root.reviewing-picture;
             root.dismiss();
-            if picture { root.open-picture(address); } else { root.open-online(address); }
+            if root.reviewing-cell { root.launch-cell-link(address); } else if picture { root.open-picture(address); } else { root.open-online(address); }
         }
         else if root.summary-open {
             if (CellSize.apply(root.dialog,root.parameter)) { root.dismiss(); }
@@ -2016,6 +2033,8 @@ export component JadawelEditor inherits Window {
         { id: 225, ar: "المراجع الدائرية", en: "Circular References", keys: "" },
         { id: 226, ar: "نافذة المراقبة", en: "Watch Window", keys: "" },
         { id: 227, ar: "إضافة مراقبة", en: "Add Watch", keys: "" },
+        { id: 235, ar: "ارتباط تشعبي للخلية", en: "Cell hyperlink", keys: "Ctrl+K" },
+        { id: 236, ar: "تعليق أو ملاحظة للخلية", en: "Cell comment or note", keys: "Shift+F2" },
         { id: 228, ar: "إظهار الصيغ", en: "Show Formulas", keys: "Ctrl+`" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
         { id: 95, ar: "جمع تلقائي", en: "AutoSum", keys: "Alt+=" },
@@ -2122,6 +2141,12 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if id == 235 || id == 236 {
+            if root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
+            let kind = id == 235 ? "cell-link" : "cell-note";
+            if root.cell-details(kind,"load") { root.message = ""; root.dialog = kind; }
+            return;
+        }
         if id == 250 {
             if root.read-only || root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
             root.menu = 0;
@@ -2508,7 +2533,7 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
-            if (root.dialog == "large-edit" || root.dialog == "templates" || root.picture-question) { return reject; }
+            if (root.dialog == "large-edit" || root.dialog == "templates" || root.dialog == "cell-note" || root.dialog == "cell-link" || root.picture-question) { return reject; }
             if root.shifting {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.UpArrow || ev.text == Key.DownArrow {
@@ -2722,6 +2747,13 @@ export component JadawelEditor inherits Window {
             }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus) && root.open-list()) { return accept; }
+            if ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.shift && Keyboard.is(ev.text,"q","ض") {
+                if !ev.repeat { titlebar.open-palette(); }
+                return accept;
+            }
+            if ev.text == Key.F2 && ev.modifiers.shift && !ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta {
+                if !ev.repeat { root.run-command(236); } return accept;
+            }
             if ev.text == Key.F7 { if !ev.repeat { root.check-spelling(); } return accept; }
             if ev.text == Key.F12 { if ev.modifiers.shift { root.open-dialog("protect",""); } else { root.save-as(); } return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
@@ -2852,7 +2884,7 @@ export component JadawelEditor inherits Window {
                 if (!ev.modifiers.shift && (ev.text == "9" || ev.text == "٩")) { root.run-size("hide-rows",""); return accept; }
                 if (!ev.modifiers.shift && (ev.text == "0" || ev.text == "٠")) { root.run-size("hide-cols",""); return accept; }
                 if (Keyboard.is(ev.text,"y","غ")) { root.run-action(EditAction.redo,0); return accept; }
-                if (Keyboard.is(ev.text,"k","ن")) { titlebar.open-palette(); return accept; }
+                if (Keyboard.is(ev.text,"k","ن")) { if ev.modifiers.shift { titlebar.open-palette(); } else if !ev.repeat { root.run-command(235); } return accept; }
                 return reject;
             }
             if (ev.text == Key.F6) {
@@ -3204,11 +3236,13 @@ export component JadawelEditor inherits Window {
                                     clicked => { if (!root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
                             }
                             Rectangle { height: 8px; }
-                            HorizontalLayout {
-                                alignment: root.ui-rtl ? end : start;
-                                IconButton { icon: JadawelIcons.freeze; size: 30px; checked: root.frozen; enabled: !root.update-installing;
+                            Rectangle {
+                                width: 214px; height: 30px;
+                                IconButton { x: root.ui-rtl ? parent.width - self.width : 0px; icon: JadawelIcons.freeze; size: 30px; checked: root.frozen; enabled: !root.update-installing;
                                     text: root.frozen ? (root.ui-rtl ? "إلغاء تجميد الأجزاء" : "Unfreeze panes") : (root.ui-rtl ? "تجميد الأجزاء" : "Freeze panes");
                                     clicked => { root.run-action(EditAction.freeze,0); } }
+                                Tool { x: root.ui-rtl ? 98px : 38px; width: 78px; label: root.ui-rtl ? "رابط" : "Link"; tip: self.label + " (Ctrl+K)"; clicked => { root.run-command(235); } }
+                                Tool { x: root.ui-rtl ? 2px : 124px; width: 88px; label: root.ui-rtl ? "تعليق" : "Comment"; tip: self.label + " (Shift+F2)"; clicked => { root.run-command(236); } }
                             }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
@@ -4171,6 +4205,18 @@ export component JadawelEditor inherits Window {
             }
             cancel => { root.leave-colours(); }
         }
+        if root.dialog == "cell-link" : LinkDialog {
+            width: 100%; height: 100%; rtl: root.ui-rtl; exists: root.detail-exists;
+            value <=> root.detail-text; display <=> root.detail-label; error: root.message;
+            locked: root.read-only;
+            run(operation) => { root.detail-action(operation); }
+        }
+        if root.dialog == "cell-note" : CommentDialog {
+            width: 100%; height: 100%; rtl: root.ui-rtl; exists: root.detail-exists;
+            value <=> root.detail-text; display <=> root.detail-label; error: root.message;
+            locked: root.read-only;
+            run(operation) => { root.detail-action(operation); }
+        }
         text-settings := TextExport {
             visible: root.dialog == "text-export"; width: 100%; height: 100%; ar: root.ui-rtl;
             apply(choice,custom,coding) => {
@@ -4299,7 +4345,7 @@ export component JadawelEditor inherits Window {
             cancel => { root.dismiss(); }
         }
         Rectangle {
-            visible: !root.shifting && root.dialog != "" && root.dialog != "names" && root.dialog != "paste-special" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry" && !root.summary-open && root.dialog != "dedup" && root.dialog != "split" && root.dialog != "series"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: !root.shifting && root.dialog != "" && root.dialog != "names" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "cell-note" && root.dialog != "cell-link" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry" && root.dialog != "paste-special" && !root.summary-open && root.dialog != "dedup" && root.dialog != "split" && root.dialog != "series"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
@@ -4323,6 +4369,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : root.dialog == "online" && root.reviewing-cell ? (root.ui-rtl ? "فتح هذا الرابط في تطبيق خارجي؟" : "Open this link in an external app?")
                         : root.dialog == "online" && root.reviewing-picture ? (root.ui-rtl ? "هل تريد فتح رابط الصورة في المتصفح؟" : "Open this picture link in your browser?")
                         : (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?"); }
                 Rectangle {

@@ -255,7 +255,7 @@ Jadawel shows the pictures of a workbook where the file puts them, over the cell
 - For a picture in a cell, the formula field shows the word “Picture” and its description.
 - A large picture can take a moment to appear. You can go on working.
 
-To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
+To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+Shift+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
 
 - Click the picture or run **Next picture**. Drag the middle to move it or a handle to resize it.
 - Use the arrow keys to move. Hold <kbd>Shift</kbd> to resize or add <kbd>Ctrl</kbd> for one-pixel steps. On a right-to-left sheet, <kbd>Shift+←</kbd> makes the picture wider.
@@ -285,7 +285,7 @@ Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also 
 
 ## Shapes and text boxes
 
-To point to a chart, select the cell where the arrow should start. Press <kbd>Ctrl+K</kbd>, choose **Insert arrow** and press <kbd>Enter</kbd>. Select another cell and use **Insert text box** to add a note. Enter the text and press <kbd>Enter</kbd>. Arabic text starts on the right. You can also insert a rectangle, ellipse or line.
+To point to a chart, select the cell where the arrow should start. Press <kbd>Ctrl+Shift+K</kbd>, choose **Insert arrow** and press <kbd>Enter</kbd>. Select another cell and use **Insert text box** to add a note. Enter the text and press <kbd>Enter</kbd>. Arabic text starts on the right. You can also insert a rectangle, ellipse or line.
 
 - **Next shape** cycles through the objects. The screen reader announces the kind, position in the list, name, text, cell and size. A new shape is selected automatically.
 - To move the selected object, go to the destination cell and run **Move shape to active cell**. For **Resize shape**, type width and height in pixels separated by a space, such as `180 90`.
@@ -296,20 +296,20 @@ Save as XLSX to keep the drawings. Group members and stored SmartArt previews ar
 
 ## Sales by month as a percentage of the total
 
-Select a rectangle with headings and at least one data row. For example, select Date, Region, Sales and Cost in that order. Dates must be spreadsheet dates. Press <kbd>Ctrl+K</kbd>, choose **Create pivot table**, type `1 3 month grand slicer=2 timeline=1 chart` and press <kbd>Enter</kbd>. Each month now shows its share of the sales in the current filter. January sales of 40 and February sales of 60 give 40% and 60%.
+Select a rectangle with headings and at least one data row. For example, select Date, Region, Sales and Cost in that order. Dates must be spreadsheet dates. Press <kbd>Ctrl+Shift+K</kbd>, choose **Create pivot table**, type `1 3 month grand slicer=2 timeline=1 chart` and press <kbd>Enter</kbd>. Each month now shows its share of the sales in the current filter. January sales of 40 and February sales of 60 give 40% and 60%.
 
 - Count columns from 1 inside the selection. The first number groups rows and the second gives the values to sum. Use `3-4` for sales less cost. A calculation can combine two columns with `+`, `-`, `*` or `/`. Calculation errors contribute zero.
 - Group by `year`, `quarter`, `month`, `day` or `hijri` for Umm al-Qura months. In Arabic the report opens right to left with Arabic month names. For numbers, `bin=20` groups values from 0 up to but excluding 20, then 20 up to 40, and so on. Use `desc` to reverse the order.
 - Add `columns=2` to compare regions across the page, or `then=2` for a second row field. Use `compact` to combine labels, `outline` to show each outer label once or `tabular` to repeat it. Add `accent` for colored headings.
 - Choose `sum`, `grand`, `row` or `column` for amounts or percentages of the grand, row or column total. A zero denominator gives zero. Use `difference` for change from the preceding row (zero for the first) or `running` for cumulative amounts.
 - With `slicer=2`, select B1 and run **Open the list of the cell** to choose a region. With `timeline=1`, choose the first and last dates in D1 and F1. Clear an input to remove that limit. The figures and optional column chart update together. Groups without matches show zero.
-- Select a figure and run **Show pivot details** from <kbd>Ctrl+K</kbd>. A new sheet lists the matching records for that group before percentage or running calculations.
+- Select a figure and run **Show pivot details** from <kbd>Ctrl+Shift+K</kbd>. A new sheet lists the matching records for that group before percentage or running calculations.
 
 Save as XLSX. Jadawel writes worksheet formulas, dropdowns and a range chart. Excel recalculates the formulas. Excel PivotTable Refresh and native slicer objects are unavailable. Create a fresh report after changing grouping keys or adding records. Leave the hidden calculation rows in place. The report supports up to 10,000 source rows, 256 fields, 50,000 source data cells and 10,000 result values. Charts support up to 12 series and 4,096 groups.
 
 ## Get data from files and folders
 
-Press <kbd>Ctrl+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type the full path and press <kbd>Enter</kbd> to read it. Jadawel puts values on a new sheet starting at A1. The first row must have a distinct, nonempty heading for each column.
+Press <kbd>Ctrl+Shift+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type the full path and press <kbd>Enter</kbd> to read it. Jadawel puts values on a new sheet starting at A1. The first row must have a distinct, nonempty heading for each column.
 
 - Enter a CSV or TSV path such as C:\Sales\April.csv. Arabic text can use UTF-8, UTF-16 or Windows-1256.
 - For an XLSX or ODS workbook, append a vertical bar and the sheet name, as in C:\Sales\April.xlsx|Orders. You can also specify an Excel table name. Leave the name off to use the first visible sheet.
@@ -317,7 +317,7 @@ Press <kbd>Ctrl+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type th
 
 ### Review and refresh
 
-Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to review each path, destination, row count and status. Cached means the saved data is on screen. Opening this list or a workbook does not read the sources. Excel provider connections and linked workbooks appear for reference.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to review each path, destination, row count and status. Cached means the saved data is on screen. Opening this list or a workbook does not read the sources. Excel provider connections and linked workbooks appear for reference.
 
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
@@ -325,7 +325,7 @@ Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel
 
 ## Summarize records by field
 
-Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
+Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+Shift+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
 
 For Region, Product and Sales, enter `rows=1,2 values=3:sum,3:average`. Swap the row numbers to group by product first. Try `rows=1 columns=2 values=3:sum filter=1:East at=F1` for one region on the same sheet. Omit `at=F1` for a new sheet. Separate filter items with a vertical bar. Use `count` for nonempty records, `numbers` for numeric records, or `min` and `max` for extremes.
 

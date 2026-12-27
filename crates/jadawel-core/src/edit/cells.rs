@@ -107,6 +107,7 @@ impl EditSession {
             }
             if matches!(kind, All | Comments) {
                 sheet.comments.retain(|&(r, c), _| !selected(r, c));
+                sheet.note_authors.retain(|&(r, c), _| !selected(r, c));
                 if sheet.has_comments {
                     let step = Step::ClearNotes {
                         sheet: sheet.name.clone(),
@@ -206,12 +207,10 @@ impl EditSession {
             && (sheet
                 .cells
                 .keys()
-                .chain(sheet.comments.keys())
                 .chain(sheet.controls.keys())
                 .any(|&(r, c)| !fits(r, c))
                 || (sheet.has_comments
-                    && crate::keep::comment_cells(&self.wb, sheet)
-                        .is_some_and(|v| v.iter().any(|r| !fits(r.start_row, r.start_col)))))
+                    && self.wb.annotations(sheet).keys().any(|&(r, c)| !fits(r, c))))
         {
             return Err(overflow());
         }
@@ -243,6 +242,10 @@ impl EditSession {
                 .collect();
             recompute_sheet_extents(sheet);
             sheet.comments = std::mem::take(&mut sheet.comments)
+                .into_iter()
+                .filter_map(|(p, v)| Some((place(p)?, v)))
+                .collect();
+            sheet.note_authors = std::mem::take(&mut sheet.note_authors)
                 .into_iter()
                 .filter_map(|(p, v)| Some((place(p)?, v)))
                 .collect();

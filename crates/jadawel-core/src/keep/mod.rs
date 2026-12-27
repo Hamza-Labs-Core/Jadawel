@@ -168,10 +168,10 @@ struct CommentPositions {
 
 impl Comments {
     pub(crate) fn current(wb: &Workbook, sheet: &Sheet, at: (u32, u32)) -> Option<(u32, u32)> {
-        if !sheet.moved {
+        if wb.steps.is_empty() && sheet.copied.is_none() {
             return Some(at);
         }
-        match steps::track_of(wb, sheet)?.cell(at.0, at.1) {
+        match steps::track_of(wb, sheet)?.note(at.0, at.1) {
             steps::Fate::Stays(place) => Some(place),
             _ => None,
         }
@@ -233,18 +233,119 @@ impl std::fmt::Debug for Comments {
 }
 
 impl Workbook {
+    /// Only explicit web or email destinations can reach the desktop opener.
+    pub fn safe_external_link(address: &str) -> bool {
+        if address.len() > 2048
+            || address.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c,'"'|'\\'|'<'|'>'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+        {
+            return false;
+        }
+        let lower = address.to_ascii_lowercase();
+        if lower.contains("%0a") || lower.contains("%0d") || lower.contains("%00") {
+            return false;
+        }
+        if let Some(mail) = lower.strip_prefix("mailto:") {
+            return mail
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .split_once('@')
+                .is_some_and(|(user, host)| {
+                    !user.is_empty()
+                        && !user.starts_with('-')
+                        && !host.is_empty()
+                        && !host.contains(['@', '/'])
+                });
+        }
+        let Some(rest) = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = match host.split_once(':') {
+            Some((name, port)) if port.parse::<u16>().is_ok() => name,
+            Some(_) => return false,
+            None => host,
+        };
+        host.split('.').all(|s| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+    }
+
+    /// Gather sparse annotations once for ODS, including cells with no value.
+    pub(crate) fn annotations<'a>(&self, sheet: &'a Sheet) -> BTreeMap<(u32, u32), &'a str> {
+        let mut notes = BTreeMap::new();
+        if let Some(kept) = &sheet.kept {
+            for body in &kept.comments.bodies {
+                if let Some(at) = Comments::current(self, sheet, body.at) {
+                    notes
+                        .entry(at)
+                        .or_insert(&kept.comments.text[&body.at][body.range.clone()]);
+                }
+            }
+        }
+        for (&at, text) in &sheet.comments {
+            if text.is_empty() {
+                notes.remove(&at);
+            } else {
+                notes.insert(at, text.as_ref());
+            }
+        }
+        notes
+    }
+
+    /// Body of the original post, without the author, date or replies.
+    pub fn comment_body(&self, index: usize, row: u32, col: u32) -> Option<String> {
+        let sheet = self.sheets.get(index)?;
+        if let Some(text) = sheet.comments.get(&(row, col)) {
+            return (!text.is_empty()).then(|| text.to_string());
+        }
+        let notes = &sheet.kept.as_ref()?.comments;
+        let body = notes
+            .bodies
+            .iter()
+            .find(|b| Comments::current(self, sheet, b.at) == Some((row, col)))?;
+        Some(
+            notes
+                .text
+                .get(&body.at)?
+                .get(body.range.clone())?
+                .to_owned(),
+        )
+    }
+
     /// Plain text for the editor. The original XML remains authoritative on save.
     pub fn cell_comment(&self, index: usize, row: u32, col: u32) -> Option<String> {
         let sheet = self.sheets.get(index)?;
         if let Some(note) = sheet.comments.get(&(row, col)) {
-            return Some(note.to_string());
+            return (!note.is_empty()).then(|| note.to_string());
         }
+        self.original_comment(sheet, row, col).cloned()
+    }
+
+    pub(crate) fn has_cell_comment(&self, sheet: &Sheet, row: u32, col: u32) -> bool {
+        sheet.comments.get(&(row, col)).map_or_else(
+            || self.original_comment(sheet, row, col).is_some(),
+            |t| !t.is_empty(),
+        )
+    }
+
+    fn original_comment<'a>(&self, sheet: &'a Sheet, row: u32, col: u32) -> Option<&'a String> {
         let comments = &sheet.kept.as_ref()?.comments;
         if comments.text.is_empty() {
             return None;
         }
         if self.steps.is_empty() && sheet.copied.is_none() {
-            return comments.text.get(&(row, col)).cloned();
+            return comments.text.get(&(row, col));
         }
         let track = steps::track_of(self, sheet)?;
         let mut cache = comments.positions.lock().ok()?;
@@ -264,10 +365,7 @@ impl Workbook {
             }
             cache.steps = steps.map(Arc::downgrade).collect();
         }
-        comments
-            .text
-            .get(cache.originals.get(&(row, col))?)
-            .cloned()
+        comments.text.get(cache.originals.get(&(row, col))?)
     }
 }
 
@@ -602,46 +700,8 @@ pub(crate) fn reserved_pivots(wb: &Workbook) -> std::collections::HashSet<usize>
     ids
 }
 
-fn ready(wb: &Workbook) -> Option<&Source> {
+pub(crate) fn ready(wb: &Workbook) -> Option<&Source> {
     wb.source.as_deref().filter(|s| !s.bytes.is_empty())
-}
-
-/// Resolve original notes and threaded comments through the same edits as saving.
-pub(crate) fn comment_cells(
-    wb: &Workbook,
-    sheet: &Sheet,
-) -> Option<Vec<crate::model::MergedRange>> {
-    if !sheet.comments.is_empty() {
-        return Some(
-            sheet
-                .comments
-                .keys()
-                .map(|&(r, c)| crate::model::MergedRange::clamped(r, c, r, c))
-                .collect(),
-        );
-    }
-    let track = steps::track_of(wb, sheet)?;
-    let mut archive = Archive::open(&ready(wb)?.bytes)?;
-    let mut cells = Vec::new();
-    for link in archive.links(sheet.kept.as_ref()?.part()) {
-        if link.external || !(link.is("comments") || link.is("threadedComment")) {
-            continue;
-        }
-        let xml = archive.text(&link.part?.to_ascii_lowercase())?;
-        let doc = roxmltree::Document::parse(&xml).ok()?;
-        for node in doc
-            .descendants()
-            .filter(|n| matches!(n.tag_name().name(), "comment" | "threadedComment"))
-        {
-            let Some((r, c)) = node.attribute("ref").and_then(crate::model::parse_cell_ref) else {
-                continue;
-            };
-            if let steps::Fate::Stays((r, c)) = track.note(r, c) {
-                cells.push(crate::model::MergedRange::clamped(r, c, r, c));
-            }
-        }
-    }
-    Some(cells)
 }
 
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.

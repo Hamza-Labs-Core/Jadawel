@@ -80,7 +80,7 @@ fn click(ui: &JadawelEditor, label: &str) {
 /// Open the command field, type `query` and run the first command.
 fn run_command(ui: &JadawelEditor, query: &str) {
     ui.invoke_focus_grid();
-    press(ui, &[Key::Control.into(), "k".into()]);
+    press(ui, &[Key::Alt.into(), "q".into()]);
     for c in query.chars() {
         press(ui, &[c.into()]);
     }
@@ -312,7 +312,7 @@ fn the_keys_of_settings_and_help_work_all_over_the_window() {
         }),
         ("command field", &|| {
             ui.invoke_focus_grid();
-            press(&ui, &[Key::Control.into(), "k".into()]);
+            press(&ui, &[Key::Alt.into(), "q".into()]);
         }),
         ("update bar", &|| {
             ui.invoke_enter_update_banner();

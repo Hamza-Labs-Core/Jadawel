@@ -14,7 +14,7 @@ To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+
 
 ## Protect a sheet or the workbook
 
-1. Select the input cells. Press <kbd>Ctrl+K</kbd> and choose **Unlock Cells**. Cells start locked. Use **Lock Cells** to reverse this choice.
+1. Select the input cells. Press <kbd>Ctrl+Shift+K</kbd> and choose **Unlock Cells**. Cells start locked. Use **Lock Cells** to reverse this choice.
 2. For formulas that should show only their results, select them and choose **Hide Formulas When Protected**. **Show Formulas When Protected** reverses this setting.
 3. Open the command palette again and choose **Protect Sheet**. Enter an optional password. Check the actions people may use. Leave **Select unlocked cells** checked for a form. Use <kbd>Tab</kbd> to move, <kbd>Space</kbd> to toggle a box, then choose **Apply**.
 4. To keep the sheet names, order and visibility fixed, choose **Protect Workbook Structure**. It can have its own password. Save as XLSX.
@@ -213,7 +213,7 @@ Use `=PIVOTBY(A2:A20,C2:C20,B2:B20,SUM)` for one column per month. Format `=PERC
 
 A formula such as `=[1]Data!B2*A1` uses the value stored for B2 in the first linked workbook’s cache. Changing A1 recalculates the result without opening another file. If a value is missing or the reference is unsupported, Jadawel keeps the saved result or shows `#UNKNOWN!` when there is none.
 
-Press <kbd>Ctrl+K</kbd> and choose **Linked workbooks** to see the numbered files. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to read the list or <kbd>Esc</kbd> to close it. To refresh existing cached cells, type the number, a space and the full path of the source workbook, then press <kbd>Enter</kbd>. Choose a trusted file with matching sheet names. Saving keeps the original link destination, even when you refresh from a local copy.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Linked workbooks** to see the numbered files. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to read the list or <kbd>Esc</kbd> to close it. To refresh existing cached cells, type the number, a space and the full path of the source workbook, then press <kbd>Enter</kbd>. Choose a trusted file with matching sheet names. Saving keeps the original link destination, even when you refresh from a local copy.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
 
@@ -507,7 +507,7 @@ Type a formula in a cell and press <kbd>Enter</kbd>. Use the Engineering categor
 
 ## Audit a formula
 
-Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
+Select a cell and press <kbd>Ctrl+Shift+K</kbd> to search for a command.
 
 - **Trace Precedents** outlines the cells and ranges used by the formula. The arrows point towards the formula. **Trace Dependents** points to formulas that use the selection's active cell. A dashed arrow means another sheet. Choose a row with the arrow keys and press <kbd>Enter</kbd> to jump to its address. **Remove Arrows** clears the drawing.
 - **Evaluate Formula** shows one calculation at a time. For `=B1+2*3`, read B1, then the product, then the sum. Use <kbd>Enter</kbd> to advance and <kbd>Page Up</kbd> to go back.
@@ -519,7 +519,7 @@ Watches and arrows last only in this session. Saving an Excel or ODS workbook ke
 
 ## Calculation options
 
-Press <kbd>Ctrl+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. Excel what-if data tables retain their cached results in Jadawel.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. Excel what-if data tables retain their cached results in Jadawel.
 
 In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</kbd> to update this sheet using cached values from other sheets. Press <kbd>F9</kbd> to update the workbook. On a linked picture, use **Calculate workbook** from the command list because <kbd>F9</kbd> reviews its link.
 
@@ -539,10 +539,20 @@ To name several ranges, select the headings and data together. Choose **Create N
 
 ## Insert, delete or clear cells
 
-Select a cell or rectangle. Press <kbd>Ctrl++</kbd> or <kbd>Ctrl+Shift+=</kbd> to insert, or <kbd>Ctrl+-</kbd> to delete. You can also open the structure pane or press <kbd>Ctrl+K</kbd> and choose **Insert cells** or **Delete cells**.
+Select a cell or rectangle. Press <kbd>Ctrl++</kbd> or <kbd>Ctrl+Shift+=</kbd> to insert, or <kbd>Ctrl+-</kbd> to delete. You can also open the structure pane or press <kbd>Ctrl+Shift+K</kbd> and choose **Insert cells** or **Delete cells**.
 
 Use <kbd>Tab</kbd> to choose a direction, **Entire row** or **Entire column**. Press <kbd>Enter</kbd> to apply or <kbd>Esc</kbd> to cancel. Inserting shifts cells down or toward later columns. On a right-to-left sheet, B moves left to C. Deleting pulls cells up or toward earlier columns. A reference to a deleted cell becomes `#REF!`.
 
 If a shift would split a merge, table or array, select the whole block or use entire rows or columns. Unprotect the sheet first and make sure there is room at the edge.
 
 To leave cells in place, press <kbd>Delete</kbd> for **Clear contents**. The command list also offers **Clear formats**, **Clear comments and notes**, **Clear hyperlinks** and **Clear all**. Clearing formats removes conditional formatting too. Clearing all also removes validation. Press <kbd>Ctrl+Z</kbd> to undo the selection in one step.
+
+## Cell links and comments
+
+Select a cell and press <kbd>Ctrl+K</kbd> or choose **Link** in the inspector. Enter an HTTP or HTTPS web address, an email address such as mailto:info@example.org, or a destination such as `Sheet2!A1` or `'ورقة ١'!B3`. Leave the display text blank to keep the current value, or enter text to replace it. Choose **Save**.
+
+To follow a link, press <kbd>Ctrl+K</kbd> and choose **Open**. A workbook reference takes you directly to the cell. Review the address before confirming an external link. Choose **Remove** to keep the cell value and delete the link.
+
+Press <kbd>Shift+F2</kbd> or choose **Comment**. Write or edit the note and press <kbd>Ctrl+Enter</kbd> to save. A red corner marks the cell. Select it to read the discussion. In a thread, editing changes the first post and preserves replies. **Remove** deletes the whole discussion.
+
+Use <kbd>Tab</kbd> to move between controls and <kbd>Esc</kbd> to cancel. Press <kbd>Ctrl+Z</kbd> to undo or <kbd>Ctrl+Y</kbd> to redo. Save as XLSX to retain threaded replies or ODS for plain notes.

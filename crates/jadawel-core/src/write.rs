@@ -1892,13 +1892,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
     }
     for (idx, sheet) in wb.sheets.iter().enumerate() {
-        let binary = matches!(
-            wb.source_format,
-            crate::SourceFormat::Xls | crate::SourceFormat::Xlsb
-        );
-        let notes = !sheet.comments.is_empty();
+        let notes = crate::keep::ready(wb).is_none() && !sheet.comments.is_empty();
         let margin_images = !sheet.page_parts.pictures.is_empty();
-        let links = binary && sheet.cells.values().any(|c| c.hyperlink.is_some());
+        let links =
+            crate::keep::ready(wb).is_none() && sheet.cells.values().any(|c| c.hyperlink.is_some());
         let sheet_tables = &prepared_tables_by_sheet[idx];
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
@@ -2507,12 +2504,33 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
             let mut cw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
             cw.charge_nodes(5)?;
-            cw.push_str(&format!(r#"<comments xmlns="{SS_NS}"><authors><author>Jadawel</author></authors><commentList>"#))?;
+            cw.push_str(&format!(
+                r#"<comments xmlns="{SS_NS}"><authors><author>Jadawel</author>"#
+            ))?;
+            let mut authors = std::collections::BTreeMap::new();
+            authors.insert("Jadawel", 0usize);
+            for name in sheet.note_authors.values() {
+                let next = authors.len();
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    authors.entry(name.as_ref())
+                {
+                    cw.charge_nodes(2)?;
+                    slot.insert(next);
+                    cw.push_str("<author>")?;
+                    cw.write_escaped_text(name)?;
+                    cw.push_str("</author>")?;
+                }
+            }
+            cw.push_str("</authors><commentList>")?;
             for (&(row, col), text) in &sheet.comments {
                 cw.charge_nodes(4)?;
                 let cell = cell_ref_a1(row, col);
+                let author = sheet
+                    .note_authors
+                    .get(&(row, col))
+                    .map_or(0, |name| authors[name.as_ref()]);
                 cw.push_str(&format!(
-                    r#"<comment ref="{cell}" authorId="0"><text><t xml:space="preserve">"#
+                    r#"<comment ref="{cell}" authorId="{author}"><text><t xml:space="preserve">"#
                 ))?;
                 cw.write_escaped_text(text)?;
                 cw.push_str("</t></text></comment>")?;

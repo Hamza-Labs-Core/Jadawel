@@ -640,6 +640,10 @@ fn ods_pictures_in_empty_and_populated_cells_have_frames_and_media_after_each_sa
     use jadawel_core::write_ods;
     let mut session = EditSession::new_blank(true);
     session.set_cell_input(0, 1, 1, "نص").unwrap();
+    session
+        .set_hyperlink(0, 1, 1, Some("https://example.org"), "")
+        .unwrap();
+    session.set_comment(0, 1, 1, Some("ملاحظة & وصف")).unwrap();
     for (cell, name) in [((1, 1), "first"), ((1, 1), "second"), ((200, 10), "third")] {
         let i = session
             .insert_picture(0, cell, name, PNG.to_vec(), (120, 60))
@@ -672,6 +676,18 @@ fn ods_pictures_in_empty_and_populated_cells_have_frames_and_media_after_each_sa
         }
         assert!(sheet.right_to_left);
         assert_eq!(sheet.formatted_cell_text(1, 1, book), "نص");
+        assert_eq!(book.comment_body(0, 1, 1).as_deref(), Some("ملاحظة & وصف"));
+        assert_eq!(
+            sheet
+                .get_cell(1, 1)
+                .unwrap()
+                .hyperlink
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref(),
+            "https://example.org"
+        );
         for image in &sheet.images {
             assert_eq!(&*image.picture.as_ref().unwrap().bytes, PNG);
             assert_eq!(parts.parts[image.target_part.as_deref().unwrap()], PNG);
