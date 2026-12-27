@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, Field, DialogButton } from "widgets.slint";
+
+export global Accessibility {
+    in-out property <bool> open;
+    in property <int> count;
+    in property <int> start;
+    in property <[string]> rows;
+    in property <int> position;
+    in property <string> summary;
+    in property <string> repair;
+    in property <bool> needs-text;
+    callback visit(int, bool, string) -> bool;
+}
+
+export component AccessibilityPane inherits VerticalLayout {
+    callback leave();
+    in property <bool> editable;
+    out property <bool> typing: answer.has-focus || findings.has-focus;
+    private property <bool> found: Accessibility.count > 0;
+    private property <bool> ar: Tokens.rtl;
+    changed ar => { if (Accessibility.open) { root.enter(); } }
+    padding: 14px;
+    spacing: 8px;
+
+    public function enter() { root.visit(0, false); }
+    function visit(step: int, fix: bool) {
+        if (Accessibility.visit(step, fix, answer.text)) { answer.text = ""; }
+        findings.focus();
+    }
+
+    Label {
+        text: root.ar ? "التحقق من إمكانية الوصول" : "Check accessibility";
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+    findings := FocusScope {
+        height: cards.preferred-height;
+        accessible-role: list;
+        accessible-item-count: Accessibility.rows.length;
+        accessible-label: root.found ? report.text + " · " + Accessibility.summary : Accessibility.summary;
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.leave(); return accept; }
+            if (ev.text == Key.DownArrow) { root.visit(1,false); return accept; }
+            if (ev.text == Key.UpArrow) { root.visit(-1,false); return accept; }
+            if (ev.text == Key.Return && root.found && root.editable) {
+                if (Accessibility.needs-text) { answer.focus(); } else { apply.focus(); }
+                return accept;
+            }
+            reject
+        }
+        cards := VerticalLayout {
+            width: 216px; spacing: 4px;
+            report := Label {
+                text: root.found ? "" + (Accessibility.position + 1) + (root.ar ? " من " : " of ") + Accessibility.count : Accessibility.summary;
+                wrap: word-wrap;
+            }
+            for row[i] in Accessibility.rows: Rectangle {
+                property <int> delta: Accessibility.start + i - Accessibility.position;
+                height: item.preferred-height + 16px;
+                border-radius: 6px;
+                border-width: self.delta == 0 ? 2px : 1px;
+                background: self.delta == 0 ? Tokens.accent-soft : transparent;
+                border-color: self.delta == 0 ? Tokens.focus : Tokens.border-card;
+                accessible-role: list-item;
+                accessible-label: row;
+                accessible-item-selected: self.delta == 0;
+                accessible-action-default => { if (self.delta != 0) { root.visit(self.delta,false); } }
+                item := Text {
+                    x: 8px; y: 8px; width: 200px; height: self.preferred-height;
+                    wrap: word-wrap; text: row; color: Tokens.ink-body; font-size: 12px;
+                    horizontal-alignment: root.ar ? right : left;
+                }
+                TouchArea { clicked => { if (parent.delta != 0) { root.visit(parent.delta,false); } } }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        DialogButton {
+            width: 105px;
+            label: root.ar ? "التالي" : "Previous";
+            available: root.ar ? Accessibility.position + 1 < Accessibility.count : Accessibility.position > 0;
+            clicked => { root.visit(root.ar ? 1 : -1,false); }
+        }
+        DialogButton {
+            width: 105px;
+            label: root.ar ? "السابق" : "Next";
+            available: root.ar ? Accessibility.position > 0 : Accessibility.position + 1 < Accessibility.count;
+            clicked => { root.visit(root.ar ? -1 : 1,false); }
+        }
+    }
+    Label {
+        visible: root.found && Accessibility.needs-text;
+        text: Accessibility.repair;
+    }
+    Rectangle {
+        visible: root.found && Accessibility.needs-text;
+        height: 34px;
+        border-width: 1px; border-color: answer.has-focus ? Tokens.focus : Tokens.border-card;
+        answer := Field {
+            x: 6px; width: 204px; height: 100%;
+            accessible-label: Accessibility.repair;
+            read-only: !root.editable;
+            accepted => { if (apply.available) { root.visit(0,true); } }
+        }
+    }
+    apply := DialogButton {
+        width: 216px;
+        visible: root.found;
+        primary: true;
+        available: root.editable && (!Accessibility.needs-text || answer.text != "");
+        label: Accessibility.repair;
+        clicked => { root.visit(0,true); }
+    }
+    DialogButton {
+        width: 216px;
+        label: root.ar ? "إغلاق" : "Close";
+        clicked => { root.leave(); }
+    }
+}

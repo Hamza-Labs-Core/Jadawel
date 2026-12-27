@@ -390,7 +390,7 @@ impl Editor {
         true
     }
 
-    fn select_chart(&mut self, chart: usize) {
+    pub(super) fn select_chart(&mut self, chart: usize) {
         if self.charts.shown.is_some_and(|shown| shown != chart) {
             self.charts.shown = Some(chart);
             self.charts.row = 0;
@@ -1056,6 +1056,11 @@ impl Editor {
             true => format!("{kind}{title}، {at} من {all}"),
             false => format!("{kind}{title}, {at} of {all}"),
         };
+        if let Some(Some(description)) =
+            jadawel_core::chart_edit::accessibility::chart_descriptions(sheet).get(at - 1)
+        {
+            name.push_str(&format!(" · \u{2068}{description}\u{2069}"));
+        }
         let note = self.charts.moving.filter(|m| m.has_moved).map(|moving| {
             let [x, y, width, height] = moving.now;
             let cell = format_cell_ref(self.layout.row_at_y(y), self.layout.col_at_x(x));

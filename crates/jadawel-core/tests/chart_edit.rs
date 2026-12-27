@@ -1062,3 +1062,30 @@ fn spelling_in_chart_and_cell_is_one_ordinary_edit() {
         3
     );
 }
+
+#[test]
+fn checker_writes_chart_alt_text_on_the_drawing_frame() {
+    use jadawel_core::chart_edit::accessibility::Problem;
+    let mut session = open(ONE);
+    let finding = session
+        .workbook()
+        .accessibility_findings()
+        .into_iter()
+        .find(|f| f.problem == Problem::Chart(0))
+        .unwrap();
+    let description = "المبيعات < ٢٠٠ & growing";
+    session.fix_accessibility(finding, description).unwrap();
+    assert!(session.undo());
+    assert!(session
+        .workbook()
+        .accessibility_findings()
+        .contains(&finding));
+    assert!(session.redo());
+    let (again, parts) = saved(&session);
+    let xml = text(&parts, DRAWING);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    assert!(doc
+        .descendants()
+        .any(|n| n.has_tag_name("cNvPr") && n.attribute("descr") == Some(description)));
+    assert!(!again.workbook().accessibility_findings().contains(&finding));
+}

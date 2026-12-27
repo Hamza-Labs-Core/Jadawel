@@ -409,6 +409,7 @@ pub struct Alignment {
 /// Complete resolved cell style record.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CellStyle {
+    pub checkbox: bool,
     pub named: Option<Arc<str>>,
     pub theme_fill: Option<crate::styles::Link>,
     pub theme_ink: Option<crate::styles::Link>,
@@ -872,6 +873,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
     pub show_gridlines: bool,
@@ -1007,6 +1009,7 @@ impl Sheet {
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
             columns: Columns::default(),

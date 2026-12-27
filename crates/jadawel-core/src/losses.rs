@@ -1028,8 +1028,12 @@ impl Unkept {
             let mut found = KindSet::default();
             walk(xf, &XF, &mut found);
             for ext in child(xf, "extLst").into_iter().flat_map(elements) {
-                let boxes = child(ext, "xfComplement").is_some();
-                found.insert(if boxes { K::CellCheckboxes } else { K::Other });
+                if !ext
+                    .children()
+                    .any(|n| n.has_tag_name((crate::controls::NS, "xfComplement")))
+                {
+                    found.insert(K::Other);
+                }
             }
             for (attribute, list) in [
                 ("fontId", &fonts),

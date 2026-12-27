@@ -707,6 +707,15 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
+    use crate::controls::{BAG, MIME, PATH, REL};
+    let add_boxes =
+        wb.styles.iter().any(|s| s.checkbox) && !book_links.iter().any(|l| l.kind == REL);
+    if add_boxes {
+        book_links.push(Link {
+            kind: REL.into(),
+            ..Link::new(new_id(&mut book_ids), "FeaturePropertyBag", PATH)
+        });
+    }
     // All parts that belong to the new file.
     let mut package = Package {
         plan: &mut plan,
@@ -719,6 +728,10 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         BOOK,
         book.map_or(Body::Source, |xml| Body::New(xml.into_bytes())),
     );
+    if add_boxes {
+        package.add(PATH, Body::New(BAG.as_bytes().to_vec()));
+        package.types.insert(PATH.to_ascii_lowercase(), MIME.into());
+    }
     if update_theme {
         let bytes = package.rebuilt.bytes(theme)?;
         package.put(theme, bytes);
