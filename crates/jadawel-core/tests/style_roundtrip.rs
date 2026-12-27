@@ -242,3 +242,16 @@ fn all_rotation_codes_and_reading_orders_survive_rebuilding() {
         assert_eq!(a.reading_order, (code % 3) as u8);
     }
 }
+
+#[test]
+fn rebuilt_alignment_has_canonical_order_and_no_default_flags() {
+    let out = roundtrip(
+        "",
+        "<patternFill patternType=\"none\"/>",
+        "<border/>",
+        r#"<alignment readingOrder="2" indent="2" shrinkToFit="1" wrapText="1" textRotation="135" vertical="top" horizontal="right"/>"#,
+    );
+    let xml = out.text("xl/styles.xml");
+    assert!(xml.contains(r#"<alignment horizontal="right" vertical="top" textRotation="135" wrapText="1" indent="2" shrinkToFit="1" readingOrder="2"/>"#));
+    assert!(!xml.contains(r#"readingOrder="0""#));
+}

@@ -173,6 +173,15 @@ impl ChartModel {
                 let line = Line::of(range);
                 let labels = labels.map(|(sheet, range)| (sheet, Line::of(range)));
                 let count = line.count as usize;
+                let sizes = series
+                    .size_formula
+                    .as_deref()
+                    .and_then(|f| source(book, sheet, f))
+                    .map(|(src, r)| (src, Line::of(r)));
+                if sizes.is_some() {
+                    series.sizes.clear();
+                }
+                let xy = series.group.xy() || self.kind.xy();
                 if values.is_some() {
                     series.cached_values.clear();
                     series.missing.clear();
@@ -192,6 +201,15 @@ impl ChartModel {
                     if !include_hidden && !series.plot_hidden && line.hides(src, index) {
                         continue;
                     }
+                    if let Some((ss, sl)) = sizes {
+                        let (row, col) = sl.at(index);
+                        let size = if index < sl.count {
+                            ss.get_cell(row, col).and_then(|c| c.value.as_f64())
+                        } else {
+                            None
+                        };
+                        series.sizes.push(size.unwrap_or_default());
+                    }
                     if values.is_some() {
                         let (row, col) = line.at(index);
                         let cell = src.get_cell(row, col).map(|c| &c.value);
@@ -207,7 +225,14 @@ impl ChartModel {
                     if let Some((ls, names)) = labels {
                         let label = if index < names.count {
                             let (row, col) = names.at(index);
-                            ls.formatted_cell_text(row, col, book)
+                            if xy {
+                                ls.get_cell(row, col)
+                                    .and_then(|c| c.value.as_f64())
+                                    .map(|x| x.to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                ls.formatted_cell_text(row, col, book)
+                            }
                         } else {
                             String::new()
                         };
@@ -248,6 +273,33 @@ pub(crate) fn cells_text(sheet: &Sheet, range: MergedRange) -> String {
     }
 }
 
+pub(crate) fn configure(kind: ChartKind, series: &mut Vec<ChartSeries>) {
+    use ChartKind::*;
+    if kind == Bubble && series.len() == 2 && series[0].size_formula.is_none() {
+        let size = series.remove(1);
+        series[0].size_formula = size.values_formula;
+        series[0].sizes = size.cached_values;
+    }
+    let last = series.len().saturating_sub(1);
+    for (i, s) in series.iter_mut().enumerate() {
+        (s.group, s.secondary) = match kind {
+            Combo if i == last => (Line, true),
+            Combo => (Column, false),
+            StockVolumeHlc | StockVolumeOhlc if i == 0 => (Column, false),
+            StockVolumeHlc => (StockHlc, true),
+            StockVolumeOhlc => (StockOhlc, true),
+            _ => (kind, false),
+        };
+        if kind != Bubble {
+            s.size_formula = None;
+            s.sizes.clear();
+        }
+        if !s.group.supports_analysis() {
+            s.trend = None;
+            s.errors = None;
+        }
+    }
+}
 /// The series in a range whose first row has their names and whose first column has the
 /// categories, or the other way round for series in rows. `None` without numbers for each.
 pub(crate) fn series_of(
@@ -319,10 +371,8 @@ impl EditSession {
         };
         let book = self.workbook();
         let sheet = book.sheets.get(index).ok_or_else(invalid)?;
-        if !matches!(
-            kind,
-            ChartKind::Column | ChartKind::Area | ChartKind::Line | ChartKind::Pie
-        ) || range.start_row >= range.end_row
+        if !kind.accepts(range.end_col.saturating_sub(range.start_col) as usize)
+            || range.start_row >= range.end_row
             || range.start_col >= range.end_col
             || range.end_row >= MAX_EXCEL_ROWS
             || range.end_col >= MAX_EXCEL_COLS
@@ -336,7 +386,8 @@ impl EditSession {
         if !crate::chart_parts::has_room_for_chart(book) {
             return Err(crate::edit::drawings_too_large());
         }
-        let series = series_of(book, sheet, range, kind, false).ok_or_else(invalid)?;
+        let mut series = series_of(book, sheet, range, kind, false).ok_or_else(invalid)?;
+        configure(kind, &mut series);
         let wide = range.end_row - range.start_row > 6 || series.len() > 1;
         let rows = if wide { 17 } else { 13 };
         let cols = if wide { 10 } else { 5 };

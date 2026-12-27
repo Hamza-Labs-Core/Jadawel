@@ -19,6 +19,11 @@ fn chart_plots_change_with_their_sources_in_both_directions() {
             ChartKind::Line,
             ChartKind::Area,
             ChartKind::Pie,
+            ChartKind::Bar,
+            ChartKind::Doughnut,
+            ChartKind::Radar,
+            ChartKind::ScatterSmooth,
+            ChartKind::Bubble,
         ] {
             let mut session = EditSession::new_blank(rtl);
             for (r, name, value) in [

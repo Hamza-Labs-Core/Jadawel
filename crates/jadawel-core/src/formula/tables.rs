@@ -145,9 +145,11 @@ fn plain(name: &str) -> &str {
 pub(crate) fn let_names(expr: &Expr, found: &mut Vec<String>) {
     match expr {
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => let_names(expr, found),
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, rest } => {
             let_names(left, found);
-            let_names(right, found);
+            for (_, right) in rest {
+                let_names(right, found);
+            }
         }
         Expr::Call { name, args } => {
             for (index, arg) in args.iter().enumerate() {
@@ -207,9 +209,11 @@ fn resolve_beside(
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => {
             resolve_beside(wb, at, expr, own, allowance);
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, rest } => {
             resolve_beside(wb, at, left, own, allowance);
-            resolve_beside(wb, at, right, own, allowance);
+            for (_, right) in rest {
+                resolve_beside(wb, at, right, own, allowance);
+            }
         }
         Expr::Call { name, args } => {
             let known = own.len();

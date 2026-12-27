@@ -164,7 +164,16 @@ export component FormatPane inherits VerticalLayout {
     VerticalLayout {
         padding: 14px;
         spacing: 6px;
-        Caption { height: 18px; text: Tokens.rtl ? "المحاذاة" : "Alignment"; }
+        Rectangle {
+            height: 18px;
+            Caption { width: 100%; height: 18px; text: Tokens.rtl ? "المحاذاة" : "Alignment"; }
+            DialogButton {
+                x: Tokens.rtl ? 0px : parent.width - self.width; y: -3px;
+                width: 112px; height: 24px; ghost: true; available: root.enabled;
+                label: Tokens.rtl ? "تنسيق الخلايا…" : "Format Cells…";
+                clicked => { root.more-formats(); }
+            }
+        }
         Segments {
             for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.side == i; enabled: root.enabled;
                 icon: [JadawelIcons.align-auto, FormatIcons.align-start, FormatIcons.align-center, FormatIcons.align-end][i];

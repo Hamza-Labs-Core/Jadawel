@@ -161,9 +161,9 @@ pub enum Expr {
         expr: Box<Expr>,
     },
     Binary {
-        op: BinaryOp,
         left: Box<Expr>,
-        right: Box<Expr>,
+        /// Apply each operator and operand in source order, without a recursive left spine.
+        rest: Vec<(BinaryOp, Expr)>,
     },
     Call {
         name: String,
@@ -677,7 +677,7 @@ fn collect_expr_deps_budgeted(
             max_duration,
             name_depth,
         ),
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, rest } => {
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
@@ -689,18 +689,20 @@ fn collect_expr_deps_budgeted(
                 start,
                 max_duration,
                 name_depth,
-            ) || collect_expr_deps_budgeted(
-                wb,
-                formula_cells,
-                current_sheet,
-                right,
-                out,
-                steps,
-                max_steps,
-                start,
-                max_duration,
-                name_depth,
-            )
+            ) || rest.iter().any(|(_, right)| {
+                collect_expr_deps_budgeted(
+                    wb,
+                    formula_cells,
+                    current_sheet,
+                    right,
+                    out,
+                    steps,
+                    max_steps,
+                    start,
+                    max_duration,
+                    name_depth,
+                )
+            })
         }
         Expr::Call { name, args } => {
             for (index, a) in args.iter().enumerate() {
@@ -824,7 +826,7 @@ fn collect_expr_deps_with_deadline(
             deadline,
             name_depth,
         ),
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, rest } => {
             if collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,
@@ -839,18 +841,23 @@ fn collect_expr_deps_with_deadline(
             )? {
                 return Ok(true);
             }
-            collect_expr_deps_with_deadline(
-                wb,
-                formula_cells,
-                current_sheet,
-                right,
-                out,
-                shared,
-                steps,
-                max_steps,
-                deadline,
-                name_depth,
-            )
+            for (_, right) in rest {
+                if collect_expr_deps_with_deadline(
+                    wb,
+                    formula_cells,
+                    current_sheet,
+                    right,
+                    out,
+                    shared,
+                    steps,
+                    max_steps,
+                    deadline,
+                    name_depth,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         Expr::Call { name, args } => {
             for (index, a) in args.iter().enumerate() {
