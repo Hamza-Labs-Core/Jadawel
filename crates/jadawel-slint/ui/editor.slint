@@ -1313,7 +1313,7 @@ export component JadawelEditor inherits Window {
         { id: 115, ar: "القيمة المخالفة التالية", en: "Next value that does not fit", keys: "" },
         { id: 116, ar: "إزالة الدوائر", en: "Clear circles", keys: "" },
         { id: 117, ar: "فتح قائمة الخلية", en: "Open the list of the cell", keys: "Alt+↓" },
-        { id: 158, ar: "التحقق من إمكانية الوصول", en: "Check accessibility", keys: "" },
+        { id: 160, ar: "التحقق من إمكانية الوصول", en: "Check accessibility", keys: "" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
         { id: 95, ar: "جمع تلقائي", en: "AutoSum", keys: "Alt+=" },
         { id: 96, ar: "إدراج دالة", en: "Insert function", keys: "Shift+F3" },
@@ -1466,7 +1466,7 @@ export component JadawelEditor inherits Window {
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
-        if (id == 158) {
+        if (id == 160) {
             if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
             root.close-rules();
             Accessibility.open = true;
