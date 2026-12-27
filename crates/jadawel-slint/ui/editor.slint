@@ -57,6 +57,7 @@ component PageBoundaries inherits Rectangle {
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size, font-family,
+    insert-cells, delete-cells, clear-all, clear-formats, clear-comments, clear-hyperlinks,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
     prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, custom-sort, insert-chart, sparkline, checkboxes, activate-control,
@@ -92,6 +93,43 @@ component ScrollThumb inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.go(self.position); }
         }
         moved => { if (self.pressed) { root.go(self.position); } }
+    }
+}
+
+component ShiftCellsDialog inherits Rectangle {
+    in property <bool> inserting;
+    in property <bool> ui-rtl;
+    in property <string> sideways-label;
+    in property <string> message;
+    in property <int> choice;
+    callback shift-selection(int);
+    callback dismiss();
+    width: 100%; height: 100%; background: Tokens.scrim;
+    function focus-choice() {
+        if root.choice == 0 { shift-vertical.focus(); }
+        else if root.choice == 1 { shift-sideways.focus(); }
+        else if root.choice == 2 { entire-rows.focus(); }
+        else if root.choice == 3 { entire-columns.focus(); }
+        else { cancel-shift.focus(); }
+    }
+    init => { root.focus-choice(); }
+    changed choice => { root.focus-choice(); }
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        width: 360px; height: 320px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+        title: root.inserting ? (root.ui-rtl ? "إدراج خلايا" : "Insert cells") : (root.ui-rtl ? "حذف خلايا" : "Delete cells");
+        shift-vertical := DialogButton { x: 20px; y: 44px; width: 320px;
+            label: root.inserting ? (root.ui-rtl ? "إزاحة الخلايا لأسفل" : "Shift cells down") : (root.ui-rtl ? "إزاحة الخلايا لأعلى" : "Shift cells up");
+            clicked => { root.shift-selection(0); } }
+        shift-sideways := DialogButton { x: 20px; y: 84px; width: 320px; ghost: true;
+            label: root.sideways-label; clicked => { root.shift-selection(1); } }
+        entire-rows := DialogButton { x: 20px; y: 124px; width: 320px; ghost: true;
+            label: root.ui-rtl ? "صف كامل" : "Entire row"; clicked => { root.shift-selection(2); } }
+        entire-columns := DialogButton { x: 20px; y: 164px; width: 320px; ghost: true;
+            label: root.ui-rtl ? "عمود كامل" : "Entire column"; clicked => { root.shift-selection(3); } }
+        Label { x: 20px; y: 202px; height: 64px; width: 320px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; accessible-live-region: assertive; }
+        cancel-shift := DialogButton { x: 20px; y: 270px; width: 320px; ghost: true;
+            label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
     }
 }
 
@@ -593,6 +631,15 @@ export component JadawelEditor inherits Window {
     in-out property <bool> spark-rtl;
     in property <string> spark-note;
     callback prepare-sparkline();
+    private property <bool> inserting: root.dialog == "insert-cells";
+    private property <int> shift-choice;
+    private property <bool> shifting: root.inserting || root.dialog == "delete-cells";
+    out property <string> sideways-label: root.inserting != root.sheet-rtl
+        ? (root.ui-rtl ? "إزاحة الخلايا لليمين" : "Shift cells right")
+        : (root.ui-rtl ? "إزاحة الخلايا لليسار" : "Shift cells left");
+    function shift-selection(choice: int) {
+        root.apply-data(root.inserting ? EditAction.insert-cells : EditAction.delete-cells,choice);
+    }
     private property <int> more-chart: 0;
     private property <[string]> more-types: root.ui-rtl ? ["شريطي","شريطي مكدس","شريطي مكدس ١٠٠٪","أعمدة مكدسة","أعمدة مكدسة ١٠٠٪","خطي مكدس","خطي مكدس ١٠٠٪","مساحي مكدس","مساحي مكدس ١٠٠٪","مبعثر بنقاط","مبعثر بخطوط مستقيمة","مبعثر بخطوط منحنية","حلقي","راداري","فقاعي","أعلى وأدنى وإغلاق","افتتاح وأعلى وأدنى وإغلاق","حجم وأعلى وأدنى وإغلاق","حجم وافتتاح وأعلى وأدنى وإغلاق","أعمدة وخط بمحور ثانٍ"] : ["Bar","Stacked bar","100% stacked bar","Stacked column","100% stacked column","Stacked line","100% stacked line","Stacked area","100% stacked area","Scatter markers","Straight scatter","Smooth scatter","Doughnut","Radar","Bubble","High-low-close","Open-high-low-close","Volume and HLC","Volume and OHLC","Column and line, second axis"];
     function show-chart() {
@@ -1528,6 +1575,12 @@ export component JadawelEditor inherits Window {
         { id: 13, ar: "حذف عمود", en: "Delete column", keys: "" },
         { id: 14, ar: "دمج الخلايا", en: "Merge cells", keys: "" },
         { id: 15, ar: "فك الدمج", en: "Unmerge", keys: "" },
+        { id: 260, ar: "إدراج خلايا", en: "Insert cells", keys: "Ctrl++" },
+        { id: 261, ar: "حذف خلايا", en: "Delete cells", keys: "Ctrl+-" },
+        { id: 262, ar: "مسح الكل", en: "Clear all", keys: "" },
+        { id: 263, ar: "مسح التنسيقات", en: "Clear formats", keys: "" },
+        { id: 264, ar: "مسح التعليقات والملاحظات", en: "Clear comments and notes", keys: "" },
+        { id: 265, ar: "مسح الارتباطات التشعبية", en: "Clear hyperlinks", keys: "" },
         { id: 16, ar: "مسح المحتوى", en: "Clear contents", keys: "Delete" },
         { id: 17, ar: "تبديل اتجاه الورقة (RTL ↔ LTR)", en: "Switch sheet direction (RTL ↔ LTR)", keys: "" },
         { id: 173, ar: "خطوط الشبكة", en: "Gridlines", keys: "" },
@@ -1775,6 +1828,17 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if id >= 260 && id <= 265 {
+            if root.read-only || root.update-installing || root.update-asking || root.dialog != "" || root.choosing { return; }
+            if id >= 262 {
+                root.run-action([EditAction.clear-all,EditAction.clear-formats,EditAction.clear-comments,EditAction.clear-hyperlinks][id - 262],0);
+            } else if root.action(EditAction.commit,0) {
+                root.message = "";
+                root.shift-choice = 0;
+                root.dialog = id == 260 ? "insert-cells" : "delete-cells";
+            }
+            return;
+        }
         if id >= 229 && id <= 231 {
             if root.update-installing || root.update-asking || root.dialog != "" || root.choosing { return; }
             if id == 229 {
@@ -2135,6 +2199,17 @@ export component JadawelEditor inherits Window {
                 return accept;
             }
             if (root.dialog == "large-edit" || root.dialog == "templates" || root.picture-question) { return reject; }
+            if root.shifting {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.UpArrow || ev.text == Key.DownArrow {
+                    let back = ev.modifiers.shift || ev.text == Key.Backtab || ev.text == Key.UpArrow;
+                    root.shift-choice = mod(root.shift-choice + (back ? 4 : 1),5);
+                } else if !ev.repeat && (ev.text == Key.Return || ev.text == " ") {
+                    if root.shift-choice == 4 { root.dismiss(); }
+                    else { root.shift-selection(root.shift-choice); }
+                }
+                return accept;
+            }
             if root.what-if-open {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 return reject;
@@ -2425,6 +2500,10 @@ export component JadawelEditor inherits Window {
                 if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && !root.has-lines(root.draft)) { return accept; }
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
+                if grid-keys.has-focus && !ev.modifiers.alt {
+                    if ev.text == "+" || (ev.text == "=" && ev.modifiers.shift) { root.run-command(260); return accept; }
+                    if ev.text == "-" && !ev.modifiers.shift { root.run-command(261); return accept; }
+                }
                 if ev.modifiers.shift && (Keyboard.is(ev.text,"l","م")) { root.show-filter(0); return accept; }
                 if (!ev.modifiers.shift && !ev.modifiers.alt && (Keyboard.is(ev.text,"t","ف") || Keyboard.is(ev.text,"l","م"))) { root.open-table(); return accept; }
                 if (ev.modifiers.shift && (Keyboard.is(ev.text,"u","ع"))) {
@@ -2709,7 +2788,13 @@ export component JadawelEditor inherits Window {
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
-                    content-width: self.width; content-height: max(self.height, 280px);
+                    content-width: self.width; content-height: max(self.height, 520px);
+                    for id[i] in [260,261,262,263,264,265]: DialogButton {
+                        x: 0px; y: 280px + i * 40px; width: 204px; ghost: true;
+                        label: root.ui-rtl ? ["إدراج خلايا","حذف خلايا","مسح الكل","مسح التنسيقات","مسح التعليقات والملاحظات","مسح الارتباطات التشعبية"][i]
+                            : ["Insert cells","Delete cells","Clear all","Clear formats","Clear comments and notes","Clear hyperlinks"][i];
+                        clicked => { root.run-command(id); }
+                    }
                     // Rows, columns, then cells, one icon each, from the start edge.
                     for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: IconButton {
                         private property <int> column: i < 4 ? mod(i, 2) : i - 4;
@@ -3461,6 +3546,15 @@ export component JadawelEditor inherits Window {
                 }
             }
         }
+        if root.shifting: ShiftCellsDialog {
+            inserting: root.inserting;
+            ui-rtl: root.ui-rtl;
+            sideways-label: root.sideways-label;
+            message: root.message;
+            choice: root.shift-choice;
+            shift-selection(index) => { root.shift-selection(index); }
+            dismiss => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "chart"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => {accept} }
@@ -3803,7 +3897,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "names" && !root.what-if-open && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: !root.shifting && root.dialog != "" && root.dialog != "names" && !root.what-if-open && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

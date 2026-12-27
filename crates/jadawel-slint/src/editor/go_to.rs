@@ -5,7 +5,8 @@ use crate::Places;
 use jadawel_core::model::{format_cell_ref, MergedRange};
 use jadawel_core::SpecialMetadata;
 use jadawel_core::{
-    find_places, named_places, search_key, shown_part, special_cells, NoPlace, NoSpecial, Special,
+    find_places_at, named_places_at, search_key, shown_part, special_cells, NoPlace, NoSpecial,
+    Special,
 };
 
 const UNKNOWN: &str = "There is no cell, name, table or sheet called that.";
@@ -40,6 +41,7 @@ struct Named {
 pub(super) struct Names {
     revision: u64,
     sheet: usize,
+    active: (u32, u32),
     all: Vec<Named>,
 }
 
@@ -69,7 +71,11 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         };
         let mut e = model.borrow_mut();
         let result = e.commit_here(&w).and_then(|()| e.go_to(&typed));
-        tracing::debug!(success = result.is_ok(), "Go To destination");
+        tracing::debug!(
+            success = result.is_ok(),
+            sheet = e.sheet,
+            "Go To destination"
+        );
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -90,7 +96,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 
 impl Editor {
     fn go_to(&mut self, typed: &str) -> Result<()> {
-        let places = find_places(self.session.workbook(), self.sheet, typed);
+        let places = find_places_at(self.session.workbook(), self.sheet, self.active(), typed);
         let places = places.map_err(|why| {
             invalid(match why {
                 NoPlace::Unknown => UNKNOWN,
@@ -218,13 +224,16 @@ impl Editor {
         self.reveal();
     }
 
-    /// The names of the workbook. They are read again only after a change.
+    /// Relative destinations change even when only the selection moves.
     fn names(&mut self) -> &[Named] {
         let (revision, sheet) = (self.session.revision(), self.sheet);
+        let active = self.active();
         let known = self.names.take();
-        let known = known.filter(|names| (names.revision, names.sheet) == (revision, sheet));
+        let known = known.filter(|names| {
+            (names.revision, names.sheet, names.active) == (revision, sheet, active)
+        });
         let names = known.unwrap_or_else(|| {
-            let all = named_places(self.session.workbook(), sheet);
+            let all = named_places_at(self.session.workbook(), sheet, active);
             let all = all.into_iter().map(|(name, places)| Named {
                 key: search_key(&name),
                 name: name.into(),
@@ -236,6 +245,7 @@ impl Editor {
             Names {
                 revision,
                 sheet,
+                active,
                 all: all.collect(),
             }
         });

@@ -536,3 +536,13 @@ Start with a letter, an underscore or a backslash. Use at most 255 characters an
 Use the filter to cycle through all names, errors, workbook names and worksheet names. Select a name with the arrow keys. Press <kbd>Enter</kbd> to edit and again to save. A rename updates the formulas that use the name. Press <kbd>Delete</kbd> in the list to remove a name. Press <kbd>Esc</kbd> to close, then <kbd>Ctrl+Z</kbd> to undo the entire change.
 
 To name several ranges, select the headings and data together. Choose **Create Names from Selection**, mark the edges with headings and choose **Create**. The headings stay outside the ranges. Spaces and punctuation become underscores. If two headings produce the same name, change one heading and try again.
+
+## Insert, delete or clear cells
+
+Select a cell or rectangle. Press <kbd>Ctrl++</kbd> or <kbd>Ctrl+Shift+=</kbd> to insert, or <kbd>Ctrl+-</kbd> to delete. You can also open the structure pane or press <kbd>Ctrl+K</kbd> and choose **Insert cells** or **Delete cells**.
+
+Use <kbd>Tab</kbd> to choose a direction, **Entire row** or **Entire column**. Press <kbd>Enter</kbd> to apply or <kbd>Esc</kbd> to cancel. Inserting shifts cells down or toward later columns. On a right-to-left sheet, B moves left to C. Deleting pulls cells up or toward earlier columns. A reference to a deleted cell becomes `#REF!`.
+
+If a shift would split a merge, table or array, select the whole block or use entire rows or columns. Unprotect the sheet first and make sure there is room at the edge.
+
+To leave cells in place, press <kbd>Delete</kbd> for **Clear contents**. The command list also offers **Clear formats**, **Clear comments and notes**, **Clear hyperlinks** and **Clear all**. Clearing formats removes conditional formatting too. Clearing all also removes validation. Press <kbd>Ctrl+Z</kbd> to undo the selection in one step.

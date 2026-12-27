@@ -2759,3 +2759,28 @@ fn custom_sort_maps_cell_rules_and_links() {
     assert!(s.redo());
     check(save("custom-redo", &package, &s), "B4");
 }
+
+#[test]
+fn partial_shift_and_clear_notes_survive_excel_save() {
+    let package = everything();
+    let mut s = open(&package);
+    s.shift_cells(1, first_cell(), true, false).unwrap();
+    let moved = save("shift-one-cell", &package, &s);
+    let sheet = moved.text(ARABIC);
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A2:A11">"#));
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="B1:B10">"#));
+    assert!(sheet.contains(r#"<dataValidation type="list" allowBlank="1" sqref="A2">"#));
+    assert!(moved
+        .text("xl/comments1.xml")
+        .contains(r#"<comment ref="A2""#));
+    let a2 = MergedRange::clamped(1, 0, 1, 0);
+    s.clear_selected(1, &[a2], jadawel_core::edit::ClearKind::Comments)
+        .unwrap();
+    let after = save("clear-one-note", &package, &s);
+    assert!(!after.text("xl/comments1.xml").contains("<comment "));
+    assert!(after.text(ARABIC).contains(r#"<cellWatch r="A2""#));
+    assert!(s.undo());
+    assert!(s.workbook().cell_comment(1, 1, 0).is_some());
+    assert!(s.redo());
+    assert!(s.workbook().cell_comment(1, 1, 0).is_none());
+}

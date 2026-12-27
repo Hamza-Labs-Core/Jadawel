@@ -264,7 +264,7 @@ impl DependencyGraph {
             if collect_expr_deps_budgeted(
                 wb,
                 &formula_cells,
-                coord.0,
+                coord,
                 expr,
                 &mut cell_deps,
                 &mut steps,
@@ -345,7 +345,7 @@ impl DependencyGraph {
                 if collect_expr_deps_with_deadline(
                     wb,
                     &formula_cells,
-                    coord.0,
+                    coord,
                     expr,
                     &mut cell_deps,
                     &mut shared,
@@ -590,7 +590,7 @@ fn add_range_deps(
 /// Whether an argument is nothing but such cells. The formula can be in one of them.
 fn is_only_located(
     wb: &Workbook,
-    sheet: usize,
+    at: CellCoord,
     function: &str,
     args: &[Expr],
     index: usize,
@@ -598,13 +598,11 @@ fn is_only_located(
     asks_where(function, args, index)
         && match &args[index] {
             Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
-            Expr::Name(name) => wb.resolve_name(sheet, name).is_some_and(|(scope, def)| {
-                wb.parse_formula(def, NAME_PARSE_DEPTH)
-                    .is_ok_and(|mut def| {
-                        tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
-                        matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })
-                    })
-            }),
+            Expr::Name(name) => {
+                tables::definition(wb, at, name, NAME_PARSE_DEPTH).is_some_and(|(_, def)| {
+                    matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })
+                })
+            }
             _ => false,
         }
 }
@@ -613,7 +611,7 @@ fn is_only_located(
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
     formula_cells: &FormulaCells,
-    current_sheet: usize,
+    at: CellCoord,
     expr: &Expr,
     out: &mut Vec<CellCoord>,
     steps: &mut usize,
@@ -634,7 +632,7 @@ fn collect_expr_deps_budgeted(
                     Some(idx) => idx,
                     None => return false,
                 },
-                None => current_sheet,
+                None => at.0,
             };
             out.push((s_idx, *row, *col));
             false
@@ -651,7 +649,7 @@ fn collect_expr_deps_budgeted(
                     Some(idx) => idx,
                     None => return false,
                 },
-                None => current_sheet,
+                None => at.0,
             };
             // Only formula cells inside the range can create formula-to-formula
             // edges or cycles.
@@ -673,7 +671,7 @@ fn collect_expr_deps_budgeted(
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => collect_expr_deps_budgeted(
             wb,
             formula_cells,
-            current_sheet,
+            at,
             expr,
             out,
             steps,
@@ -686,7 +684,7 @@ fn collect_expr_deps_budgeted(
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
-                current_sheet,
+                at,
                 left,
                 out,
                 steps,
@@ -698,7 +696,7 @@ fn collect_expr_deps_budgeted(
                 collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
-                    current_sheet,
+                    at,
                     right,
                     out,
                     steps,
@@ -711,13 +709,13 @@ fn collect_expr_deps_budgeted(
         }
         Expr::Call { name, args } => {
             for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, current_sheet, name, args, index) {
+                if is_only_located(wb, at, name, args, index) {
                     continue;
                 }
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
-                    current_sheet,
+                    at,
                     a,
                     out,
                     steps,
@@ -737,17 +735,13 @@ fn collect_expr_deps_budgeted(
             if name_depth >= MAX_NAME_DEPTH {
                 return false;
             }
-            let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
+            let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return false;
             };
-            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
-                return false;
-            };
-            tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
-                scope,
+                (scope, at.1, at.2),
                 &sub,
                 out,
                 steps,
@@ -765,7 +759,7 @@ fn collect_expr_deps_budgeted(
 fn collect_expr_deps_with_deadline(
     wb: &Workbook,
     formula_cells: &FormulaCells,
-    current_sheet: usize,
+    at: CellCoord,
     expr: &Expr,
     out: &mut Vec<CellCoord>,
     shared: &mut SharedRanges,
@@ -786,7 +780,7 @@ fn collect_expr_deps_with_deadline(
                     Some(idx) => idx,
                     None => return Ok(false),
                 },
-                None => current_sheet,
+                None => at.0,
             };
             out.push((s_idx, *row, *col));
             formula_cells.reaching_into((s_idx, *row, *col, *row, *col), &mut shared.reaching);
@@ -806,7 +800,7 @@ fn collect_expr_deps_with_deadline(
                     Some(idx) => idx,
                     None => return Ok(false),
                 },
-                None => current_sheet,
+                None => at.0,
             };
             let range: RangeKey = (s_idx, *start_row, *start_col, *end_row, *end_col);
             add_range_deps(
@@ -822,7 +816,7 @@ fn collect_expr_deps_with_deadline(
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => collect_expr_deps_with_deadline(
             wb,
             formula_cells,
-            current_sheet,
+            at,
             expr,
             out,
             shared,
@@ -835,7 +829,7 @@ fn collect_expr_deps_with_deadline(
             if collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,
-                current_sheet,
+                at,
                 left,
                 out,
                 shared,
@@ -850,7 +844,7 @@ fn collect_expr_deps_with_deadline(
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
-                    current_sheet,
+                    at,
                     right,
                     out,
                     shared,
@@ -866,13 +860,13 @@ fn collect_expr_deps_with_deadline(
         }
         Expr::Call { name, args } => {
             for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, current_sheet, name, args, index) {
+                if is_only_located(wb, at, name, args, index) {
                     continue;
                 }
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
-                    current_sheet,
+                    at,
                     a,
                     out,
                     shared,
@@ -890,17 +884,13 @@ fn collect_expr_deps_with_deadline(
             if name_depth >= MAX_NAME_DEPTH {
                 return Ok(false);
             }
-            let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
+            let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
-            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
-                return Ok(false);
-            };
-            tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
             collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,
-                scope,
+                (scope, at.1, at.2),
                 &sub,
                 out,
                 shared,
