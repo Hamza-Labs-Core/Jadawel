@@ -277,10 +277,12 @@ fn check_online_consent(rtl: bool) {
     press(&w, Key::Tab);
     press(&w, Key::Return);
     assert_eq!(opened.borrow().as_slice(), [address]);
-    assert!(w.invoke_navigate(2, 0, false));
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A3");
     let note = plain(w.get_old_note());
     assert!(note.contains("WEBSERVICE") && note.contains(if rtl { "إكسل" } else { "Excel" }));
-    assert!(w.invoke_navigate(3, 0, false));
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A4");
     assert!(w.get_picture_address().is_empty());
     press(&w, Key::F7);
     assert_eq!(w.get_dialog(), "");
