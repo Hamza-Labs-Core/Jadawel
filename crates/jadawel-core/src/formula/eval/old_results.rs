@@ -73,6 +73,7 @@ impl EvalCtx<'_, '_> {
 
     /// Get ready for the next formula.
     pub(super) fn begin(&mut self) {
+        self.draw = 0;
         self.unsupported = false;
         self.limit_hit = false;
         self.lacks.now = None;
