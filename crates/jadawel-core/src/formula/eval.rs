@@ -515,6 +515,7 @@ fn recalculate_once(
     }
 
     let mut ctx = EvalCtx {
+        audit: None,
         limits,
         now,
         deadline,
@@ -1092,6 +1093,17 @@ pub fn evaluate_formula_str_at(
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
 ) -> CellValue {
+    evaluate_with_steps(wb, (sheet_idx, row, col), formula, limits, now, None)
+}
+
+pub(super) fn evaluate_with_steps(
+    wb: &Workbook,
+    (sheet_idx, row, col): CellCoord,
+    formula: &str,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+    audit: Option<&mut Vec<String>>,
+) -> CellValue {
     let mut expr = match wb.parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
@@ -1105,6 +1117,7 @@ pub fn evaluate_formula_str_at(
     };
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
+        audit,
         limits,
         now,
         deadline: &mut deadline,
@@ -1170,6 +1183,7 @@ pub fn evaluate_formula_str_with_clock(
     settle_lines(wb, at, &mut expr, None);
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
+        audit: None,
         limits,
         now,
         deadline: &mut deadline,
@@ -1248,6 +1262,7 @@ fn bounded_text(s: String) -> CellValue {
 }
 
 struct EvalCtx<'a, 'c> {
+    audit: Option<&'a mut Vec<String>>,
     limits: &'a EvalLimits,
     now: Option<NaiveDateTime>,
     deadline: &'a mut MonotonicDeadline<'c>,
@@ -1519,6 +1534,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return CellValue::Error(self.hit_limit());
         }
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
+        if let Some(log) = self.audit.as_deref_mut() {
+            super::audit::record(log, expr, &val);
+        }
         self.depth -= 1;
         val
     }
@@ -2847,7 +2865,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             | "DOLLARFR" | "DURATION" | "INTRATE" | "ISPMT" | "MDURATION" | "ODDFPRICE"
             | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICE" | "PRICEDISC" | "PRICEMAT"
             | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELD" | "YIELDDISC"
-            | "YIELDMAT" => self.financial(wb, (sheet_idx, cur_row, cur_col), name, args),
+            | "YIELDMAT" | "PMT" | "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" | "PV" | "FV"
+            | "NPER" | "RATE" | "NPV" | "IRR" | "MIRR" | "XNPV" | "XIRR" | "EFFECT" | "NOMINAL"
+            | "RRI" | "PDURATION" | "FVSCHEDULE" | "SLN" | "SYD" | "DB" | "DDB" | "VDB" => {
+                self.financial(wb, (sheet_idx, cur_row, cur_col), name, args)
+            }
             "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
             | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
             | "EOMONTH" | "DATEDIF" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS"

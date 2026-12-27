@@ -226,6 +226,7 @@ pub(super) fn guess(
     }
     let none = HashSet::new();
     let mut ctx = EvalCtx {
+        audit: None,
         limits,
         now,
         deadline,

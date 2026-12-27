@@ -198,6 +198,7 @@ impl<'a> Checks<'a> {
         let mut expr = wb.parse_formula(formula, self.limits.max_depth).ok()?;
         tables::resolve(wb, at, &mut expr);
         let mut ctx = EvalCtx {
+            audit: None,
             limits: &self.limits,
             now: self.now,
             deadline: &mut self.deadline,

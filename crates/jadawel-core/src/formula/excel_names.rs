@@ -275,7 +275,7 @@ impl OwnFunctions {
     pub(crate) fn in_formulas<'a>(formulas: impl Iterator<Item = &'a str>) -> Self {
         let mut names = BTreeSet::new();
         for formula in formulas {
-            for_each_call(formula, |_, name| {
+            for_each_plain_call(formula, |_, name| {
                 if is_prefixed(name) {
                     names.insert(name.to_ascii_uppercase());
                 }
@@ -289,34 +289,6 @@ impl OwnFunctions {
         names.is_some_and(|names| names.contains(&name.to_ascii_uppercase()))
     }
 
-    /// Store Excel math calls as typed, after identifying any VBA functions
-    /// that need the plain spelling for themselves. Leave other file syntax intact.
-    pub(crate) fn import_math(&self, formula: &mut Arc<str>) {
-        if !formula.contains('_') {
-            return;
-        }
-        let mut out = String::new();
-        let mut done = 0;
-        for_each_call(formula, |at, name| {
-            let Some(plain) = without(name, FUNCTION) else {
-                return;
-            };
-            if is_prefixed(plain)
-                && !self.has(plain)
-                && super::functions::function(plain)
-                    .is_some_and(|f| f.kind == super::functions::Kind::Math)
-            {
-                out.push_str(&formula[done..at]);
-                out.push_str(plain);
-                done = at + name.len();
-            }
-        });
-        if done != 0 {
-            out.push_str(&formula[done..]);
-            *formula = out.into();
-        }
-    }
-
     /// The formula with a name for these functions that no function of Excel has.
     pub(crate) fn marked<'a>(&self, formula: &'a str) -> Cow<'a, str> {
         if self.0.is_none() {
@@ -324,7 +296,7 @@ impl OwnFunctions {
         }
         let mut out = String::new();
         let mut done = 0;
-        for_each_call(formula, |at, name| {
+        for_each_plain_call(formula, |at, name| {
             if self.has(name) {
                 out.push_str(&formula[done..at]);
                 out.push_str(USER_DEFINED);
@@ -336,7 +308,15 @@ impl OwnFunctions {
     }
 }
 
-/// Find function calls and their positions, skipping quoted text and qualified names.
+/// Find the functions that are called without a prefix, and where their names are.
+fn for_each_plain_call(formula: &str, mut found: impl FnMut(usize, &str)) {
+    for_each_call(formula, |at, name| {
+        if plain_function(name) == name {
+            found(at, name);
+        }
+    });
+}
+
 fn for_each_call(formula: &str, mut found: impl FnMut(usize, &str)) {
     if !formula.contains('(') {
         return;
@@ -352,6 +332,32 @@ fn for_each_call(formula: &str, mut found: impl FnMut(usize, &str)) {
         }
         before = formula[i..i + len].chars().next_back();
         i += len;
+    }
+}
+
+/// Store math and modern financial calls as typed. Leave other file spellings
+/// intact, including Excel calls that would otherwise resolve to workbook macros.
+pub(crate) fn import_math_and_financial_calls(formula: &mut Arc<str>, own: &OwnFunctions) {
+    if !formula.contains('_') {
+        return;
+    }
+    let mut out = String::new();
+    let mut done = 0;
+    for_each_call(formula, |at, name| {
+        let Some(plain) = without(name, FUNCTION) else {
+            return;
+        };
+        let math = is_prefixed(plain)
+            && super::functions::function(plain)
+                .is_some_and(|f| f.kind == super::functions::Kind::Math);
+        if (math || same(plain, "RRI") || same(plain, "PDURATION")) && !own.has(plain) {
+            out.push_str(&formula[done..at]);
+            done = at + FUNCTION.len();
+        }
+    });
+    if done > 0 {
+        out.push_str(&formula[done..]);
+        *formula = out.into();
     }
 }
 
@@ -660,6 +666,24 @@ mod tests {
     }
 
     #[test]
+    fn math_and_financial_import_only_changes_unambiguous_calls() {
+        let file = r#"_xlfn.PDURATION(_xlfn.RRI(2,100,_xlfn.CEILING.MATH(120.5)),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#;
+        let mut formula: Arc<str> = file.into();
+        import_math_and_financial_calls(&mut formula, &OwnFunctions::default());
+        assert_eq!(
+            &*formula,
+            r#"PDURATION(RRI(2,100,CEILING.MATH(120.5)),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#
+        );
+        assert_eq!(to_file(&formula), file);
+
+        let own = OwnFunctions::in_formulas(["RRI(1)"].into_iter());
+        let mut formula: Arc<str> = "_xlfn.RRI(2,100,121)+Sheet1!_xlfn.PDURATION(1)".into();
+        let before = formula.clone();
+        import_math_and_financial_calls(&mut formula, &own);
+        assert_eq!(formula, before);
+    }
+
+    #[test]
     fn functions_of_the_macros_are_told_from_those_of_excel() {
         let formulas = [
             "SUM(1)+TextJoin(A1)",
@@ -762,7 +786,7 @@ mod tests {
         let mut formula: Arc<str> =
             r#"BASE(5,2)&_xlfn.BASE(5,2)&"_xlfn.SEC(1)"&_xlfn.SEC(1)"#.into();
         let file = formula.clone();
-        own.import_math(&mut formula);
+        import_math_and_financial_calls(&mut formula, &own);
         assert_eq!(
             &*formula,
             r#"BASE(5,2)&_xlfn.BASE(5,2)&"_xlfn.SEC(1)"&SEC(1)"#
