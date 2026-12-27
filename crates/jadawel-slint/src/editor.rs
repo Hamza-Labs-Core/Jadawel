@@ -157,6 +157,9 @@ fn assign_pivot(command: &str, n: i32, zone: i32) -> String {
     words.push(format!("values={}", axes[2].join(",")));
     words.extend(axes[3].iter().map(|v| format!("filter={v}")));
     words.extend(extra);
+    if command.starts_with("edit ") {
+        words.insert(0, "edit".into());
+    }
     words.join(" ")
 }
 
@@ -613,8 +616,13 @@ pub(crate) fn bind_editor_inner(
     win.on_prepare_pivot(move || {
         let Some(w) = weak.upgrade() else { return };
         let e = model.borrow();
-        let a = e.pivot_source();
-        let sheet = &e.session.workbook().sheets[e.sheet];
+        let (r, c) = e.active();
+        let (source, a, layout) = e.session.pivot_layout(e.sheet, r, c).map_or_else(
+            || (e.sheet, e.pivot_source(), "rows=1 values=2:sum".to_owned()),
+            |(source, area, spec)| (source, area, format!("edit {spec}")),
+        );
+        w.set_pivot_initial(layout.into());
+        let sheet = &e.session.workbook().sheets[source];
         let names = (a.start_col..=a.end_col)
             .map(|c| {
                 let name = sheet
@@ -3869,6 +3877,9 @@ impl Editor {
             .viewport
             .selection
             .and_then(|_| book.pivot_ranges(sheet).find(|area| area.contains(r, c)));
+        w.set_pivot_editable(
+            pivot.is_some() && self.session.pivot_layout(self.sheet, r, c).is_some(),
+        );
         w.set_pivot_range(
             pivot
                 .map(|area| {

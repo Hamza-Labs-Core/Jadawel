@@ -10,7 +10,7 @@ use super::R;
 use crate::losses::LossKind;
 
 /// The order of the parts of a workbook.
-const ORDER: [&str; 18] = [
+pub(super) const ORDER: [&str; 18] = [
     "fileVersion",
     "fileSharing",
     "workbookPr",

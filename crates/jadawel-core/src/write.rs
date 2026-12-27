@@ -1658,13 +1658,23 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     // Imported packages retain their own pivot IDs, relationships and opaque extensions.
     let mut pivots = Vec::new();
-    if wb.source.is_none() {
+    if wb
+        .sheets
+        .iter()
+        .any(|s| s.summaries.values().any(|p| p.origin.is_none()))
+    {
+        let reserved = crate::keep::reserved_pivots(wb);
+        let mut next = 1;
         for (index, target) in wb.sheets.iter().enumerate() {
-            for pivot in target.summaries.values() {
+            for pivot in target.summaries.values().filter(|p| p.origin.is_none()) {
                 let Some(source) = wb.sheets.iter().find(|s| s.name == pivot.source) else {
                     continue;
                 };
-                let id = pivots.len() + 1;
+                while reserved.contains(&next) {
+                    next += 1;
+                }
+                let id = next;
+                next += 1;
                 pivots.push((index, id));
                 let a = pivot.range;
                 let width = a.end_col - a.start_col + 1;
@@ -1706,6 +1716,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.push_str(&format!(
                     r#""/></cacheSource><cacheFields count="{width}">"#
                 ))?;
+                let mut shared = BTreeMap::new();
                 for c in a.start_col..=a.end_col {
                     w.push_str(r#"<cacheField name=""#)?;
                     w.write_escaped_attr(
@@ -1714,7 +1725,48 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             .map(|cell| cell.value.to_plain_string())
                             .unwrap_or_default(),
                     )?;
-                    w.push_str(r#""/>"#)?;
+                    if pivot.filters.contains_key(&c) {
+                        let mut ids = HashMap::new();
+                        let mut values = Vec::new();
+                        for r in a.start_row + 1..=a.end_row {
+                            let v = source
+                                .get_cell(r, c)
+                                .map_or(&CellValue::Empty, |cell| &cell.value);
+                            let key = v.to_plain_string();
+                            if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
+                            {
+                                slot.insert(values.len());
+                                values.push(v);
+                            }
+                        }
+                        w.charge_nodes(1 + values.len())?;
+                        w.push_str(&format!(r#""><sharedItems count="{}">"#, values.len()))?;
+                        for v in values {
+                            match v {
+                                CellValue::Empty => w.push_str("<m/>")?,
+                                CellValue::Number(n) => {
+                                    w.push_str(&format!(r#"<n v="{}"/>"#, number(*n)))?
+                                }
+                                CellValue::Bool(b) => {
+                                    w.push_str(&format!(r#"<b v="{}"/>"#, u8::from(*b)))?
+                                }
+                                CellValue::Error(e) => {
+                                    w.push_str(&format!(r#"<e v="{}"/>"#, saved_error(*e)))?
+                                }
+                                _ => {
+                                    w.push_str(r#"<s v=""#)?;
+                                    w.write_escaped_attr(&crate::xml_text::to_file(
+                                        &v.to_plain_string(),
+                                    ))?;
+                                    w.push_str(r#""/>"#)?;
+                                }
+                            }
+                        }
+                        w.push_str("</sharedItems></cacheField>")?;
+                        shared.insert(c, ids);
+                    } else {
+                        w.push_str(r#""/>"#)?;
+                    }
                 }
                 w.push_str("</cacheFields></pivotCacheDefinition>")?;
                 start(&mut zip, format!("xl/pivotCache/pivotCacheRecords{id}.xml"))?;
@@ -1726,6 +1778,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 for r in a.start_row + 1..=a.end_row {
                     w.push_str("<r>")?;
                     for c in a.start_col..=a.end_col {
+                        if let Some(ids) = shared.get(&c) {
+                            let key = source
+                                .get_cell(r, c)
+                                .map(|cell| cell.value.to_plain_string())
+                                .unwrap_or_default();
+                            w.push_str(&format!(r#"<x v="{}"/>"#, ids[&key]))?;
+                            continue;
+                        }
                         match source.get_cell(r, c).map(|cell| &cell.value) {
                             None | Some(CellValue::Empty) => w.push_str("<m/>")?,
                             Some(CellValue::Number(n)) => {
@@ -1759,17 +1819,36 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         + pivot.measures.len(),
                 )?;
                 w.push_str(&format!(r#"<pivotTableDefinition xmlns="{SS_NS}" name="JadawelPivot{id}" cacheId="{id}" dataCaption="Values"><location ref="{}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="{width}">"#,rect(pivot.output)))?;
+                let mut pages = vec![];
                 for c in a.start_col..=a.end_col {
                     w.push_str("<pivotField")?;
                     if pivot.rows.contains(&c) {
                         w.push_str(r#" axis="axisRow""#)?;
                     } else if pivot.columns.contains(&c) {
                         w.push_str(r#" axis="axisCol""#)?;
+                    } else if pivot.filters.contains_key(&c) {
+                        pages.push(c - a.start_col);
+                        w.push_str(r#" axis="axisPage" multipleItemSelectionAllowed="1""#)?;
                     }
                     if pivot.measures.iter().any(|m| m.0 == c) {
                         w.push_str(r#" dataField="1""#)?;
                     }
-                    w.push_str("/>")?;
+                    if let Some(ids) = shared.get(&c) {
+                        w.charge_nodes(1 + ids.len())?;
+                        w.push_str(&format!(r#"><items count="{}">"#, ids.len()))?;
+                        let mut visible = vec![pivot.filters[&c].is_empty(); ids.len()];
+                        for v in &pivot.filters[&c] {
+                            if let Some(&i) = ids.get(v) {
+                                visible[i] = true;
+                            }
+                        }
+                        for (i, show) in visible.into_iter().enumerate() {
+                            w.push_str(&format!(r#"<item x="{i}" h="{}"/>"#, u8::from(!show)))?;
+                        }
+                        w.push_str("</items></pivotField>")?;
+                    } else {
+                        w.push_str("/>")?;
+                    }
                 }
                 w.push_str("</pivotFields>")?;
                 for (tag, fields, values) in [
@@ -1787,6 +1866,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         }
                         w.push_str(&format!("</{tag}>"))?;
                     }
+                }
+                if !pages.is_empty() {
+                    w.charge_nodes(pages.len() + 1)?;
+                    w.push_str(&format!(r#"<pageFields count="{}">"#, pages.len()))?;
+                    for fld in pages {
+                        w.push_str(&format!(r#"<pageField fld="{fld}" hier="-1"/>"#))?;
+                    }
+                    w.push_str("</pageFields>")?;
                 }
                 w.push_str(&format!(r#"<dataFields count="{}">"#, pivot.measures.len()))?;
                 for (c, op, name) in &pivot.measures {

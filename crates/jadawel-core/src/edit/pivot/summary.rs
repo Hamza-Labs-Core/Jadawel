@@ -131,6 +131,36 @@ fn fingerprint(sheet: &Sheet, a: MergedRange) -> u64 {
 }
 
 impl EditSession {
+    /// The editable layout and original headings at the current report cell.
+    pub fn pivot_layout(
+        &self,
+        index: usize,
+        r: u32,
+        c: u32,
+    ) -> Option<(usize, MergedRange, String)> {
+        let sheet = self.wb.sheets.get(index)?;
+        if sheet.protected || sheet.copied.is_some() || sheet.moved {
+            return None;
+        }
+        let report = sheet
+            .summaries
+            .iter()
+            .find(|(key, p)| {
+                **key == (r, c)
+                    || p.output.contains(r, c)
+                    || (p.output.start_row == r + 1
+                        && p.output.start_col == c
+                        && value(sheet, r, c).to_plain_string().starts_with("Pivot/2 "))
+            })?
+            .1;
+        let source = self
+            .wb
+            .sheets
+            .iter()
+            .position(|s| s.name == report.source)?;
+        Some((source, report.range, report.command()))
+    }
+
     pub(super) fn pivot_summary(
         &mut self,
         index: usize,
@@ -144,44 +174,85 @@ impl EditSession {
         let mut dest = None;
         let mut prior = None;
         let stored;
+        let mut origin = None;
         let mut spec = command;
         if command == "refresh" || command.starts_with("edit ") {
             let sheet = &self.wb.sheets[index];
-            let (r, c) = (selected.start_row, selected.start_col);
-            stored = value(sheet, r, c).to_plain_string();
-            let mut parts = stored
-                .strip_prefix("Pivot/2 ")
-                .ok_or_else(bad)?
-                .splitn(3, ' ');
-            let coords = parts
-                .next()
-                .ok_or_else(bad)?
-                .split(',')
-                .map(str::parse::<u32>)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| bad())?;
-            let &[sid, top, left, bottom, right, last, end] = coords.as_slice() else {
-                return Err(bad());
-            };
-            source = sid as usize;
-            a = MergedRange::clamped(top, left, bottom, right);
-            if last <= r
-                || end < c
-                || last >= MAX_EXCEL_ROWS
-                || end >= MAX_EXCEL_COLS
-                || u64::from(last - r) * u64::from(end - c + 1) > MAX_EDIT_WORKBOOK_CELLS as u64
-            {
-                return Err(bad());
+            let (r, c) = sheet
+                .summaries
+                .iter()
+                .find(|(_, p)| {
+                    p.origin.is_none() && p.output.contains(selected.start_row, selected.start_col)
+                })
+                .map_or((selected.start_row, selected.start_col), |(key, _)| *key);
+            if let Some(report) = sheet.summaries.values().find(|p| {
+                p.origin.is_some()
+                    && (p.output.contains(r, c)
+                        || (p.output.start_col == c
+                            && p.output.start_row == r + 1
+                            && value(sheet, r, c).to_plain_string().starts_with("Pivot/2 ")))
+            }) {
+                let mut imported = report.origin.clone().ok_or_else(bad)?;
+                if sheet.moved
+                    || sheet.copied.is_some()
+                    || sheet.protected
+                    || !self
+                        .wb
+                        .pivot_ranges(sheet)
+                        .any(|area| area == imported.protected)
+                {
+                    return Err(bad());
+                }
+                imported.dirty = true;
+                origin = Some(imported);
+                source = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .position(|sh| sh.name == report.source)
+                    .ok_or_else(bad)?;
+                a = report.range;
+                prior = Some(report.output);
+                dest = Some((report.output.start_row, report.output.start_col));
+                stored = report.command();
+                spec = command.strip_prefix("edit ").unwrap_or(&stored);
+            } else {
+                stored = value(sheet, r, c).to_plain_string();
+                let mut parts = stored
+                    .strip_prefix("Pivot/2 ")
+                    .ok_or_else(bad)?
+                    .splitn(3, ' ');
+                let coords = parts
+                    .next()
+                    .ok_or_else(bad)?
+                    .split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| bad())?;
+                let &[sid, top, left, bottom, right, last, end] = coords.as_slice() else {
+                    return Err(bad());
+                };
+                source = sid as usize;
+                a = MergedRange::clamped(top, left, bottom, right);
+                if last <= r
+                    || end < c
+                    || last >= MAX_EXCEL_ROWS
+                    || end >= MAX_EXCEL_COLS
+                    || u64::from(last - r) * u64::from(end - c + 1) > MAX_EDIT_WORKBOOK_CELLS as u64
+                {
+                    return Err(bad());
+                }
+                let old = MergedRange::clamped(r, c, last, end);
+                if parts.next().and_then(|s| s.parse::<u64>().ok()) != Some(fingerprint(sheet, old))
+                {
+                    return Err(occupied());
+                }
+                prior = Some(old);
+                dest = Some((r, c));
+                spec = command
+                    .strip_prefix("edit ")
+                    .unwrap_or(parts.next().ok_or_else(bad)?);
             }
-            let old = MergedRange::clamped(r, c, last, end);
-            if parts.next().and_then(|s| s.parse::<u64>().ok()) != Some(fingerprint(sheet, old)) {
-                return Err(occupied());
-            }
-            prior = Some(old);
-            dest = Some((r, c));
-            spec = command
-                .strip_prefix("edit ")
-                .unwrap_or(parts.next().ok_or_else(bad)?);
         }
         self.check_permission(source, crate::edit::SheetPermission::PivotTables)?;
         let s = self
@@ -224,7 +295,21 @@ impl EditSession {
                 "at" if prior.is_none() => dest = Some(parse_cell_ref(v).ok_or_else(bad)?),
                 "filter" => {
                     let (n, items) = v.split_once(':').ok_or_else(bad)?;
-                    filters.push((field(n)?, items.split('|').collect::<Vec<_>>()));
+                    if items == "*" {
+                        filters.push((field(n)?, Vec::new()));
+                        continue;
+                    }
+                    filters.push((
+                        field(n)?,
+                        items
+                            .split('|')
+                            .map(|v| {
+                                v.replace("%20", " ")
+                                    .replace("%7C", "|")
+                                    .replace("%25", "%")
+                            })
+                            .collect::<Vec<_>>(),
+                    ));
                 }
                 "values" => {
                     for item in v.split(',') {
@@ -262,10 +347,9 @@ impl EditSession {
         let mut vertical = BTreeSet::new();
         let mut horizontal = BTreeSet::new();
         for r in a.start_row + 1..=a.end_row {
-            if filters
-                .iter()
-                .any(|(c, items)| !items.contains(&value(s, r, *c).to_plain_string().as_str()))
-            {
+            if filters.iter().any(|(c, items)| {
+                !items.is_empty() && !items.contains(&value(s, r, *c).to_plain_string())
+            }) {
                 continue;
             }
             let y = axis(s, r, &rows);
@@ -295,7 +379,14 @@ impl EditSession {
         let ys = ordered(vertical);
         let xs = ordered(horizontal);
         let (r, c) = dest.unwrap_or_default();
-        let last = r + 1 + ys.len() as u32;
+        let header = r + u32::from(origin.is_none());
+        let last = header + ys.len() as u32;
+        if prior.is_some_and(|p| {
+            u64::from(p.end_row - p.start_row + 1) * u64::from(p.end_col - p.start_col + 1)
+                > MAX_EDIT_WORKBOOK_CELLS as u64
+        }) {
+            return Err(bad());
+        }
         let end = c + (xs.len() * measures.len()) as u32;
         if last >= MAX_EXCEL_ROWS
             || end >= MAX_EXCEL_COLS
@@ -309,7 +400,17 @@ impl EditSession {
         } else {
             let target = &self.wb.sheets[index];
             for rect in [Some(area), prior].into_iter().flatten() {
-                self.check_unlocked(target, rect)?;
+                if let Some(ref imported) = origin {
+                    if self.wb.pivot_ranges(target).any(|other| {
+                        other != imported.protected
+                            && Some(other) != prior
+                            && ranges_intersect(other, rect)
+                    }) {
+                        return Err(occupied());
+                    }
+                } else {
+                    self.check_unlocked(target, rect)?;
+                }
                 if target
                     .tables
                     .iter()
@@ -325,7 +426,7 @@ impl EditSession {
             }
             for rr in r..=last {
                 for cc in c..=end {
-                    if rr == r && cc != c {
+                    if rr < header && cc != c {
                         continue;
                     }
                     if target.comments.contains_key(&(rr, cc))
@@ -347,7 +448,7 @@ impl EditSession {
         };
         put(
             &mut out,
-            r + 1,
+            header,
             c,
             V::text(
                 rows.iter()
@@ -368,7 +469,7 @@ impl EditSession {
                 };
                 put(
                     &mut out,
-                    r + 1,
+                    header,
                     cc,
                     V::text(format!("{prefix}{title} {}", heading(n))),
                     0,
@@ -376,7 +477,7 @@ impl EditSession {
             }
         }
         for (i, y) in ys.into_iter().enumerate() {
-            let rr = r + 2 + i as u32;
+            let rr = header + 1 + i as u32;
             put(&mut out, rr, c, V::text(label(&y, rows.len(), rtl)), 0);
             for (j, x) in xs.iter().enumerate() {
                 if let Some(stats) = groups.get(&(y.clone(), x.clone())) {
@@ -397,22 +498,26 @@ impl EditSession {
             .filter(|v| !v.starts_with("at="))
             .collect::<Vec<_>>()
             .join(" ");
-        let marker = format!(
-            "Pivot/2 {source},{},{},{},{},{last},{end} {} {spec}",
-            a.start_row,
-            a.start_col,
-            a.end_row,
-            a.end_col,
-            fingerprint(&out, area)
-        );
-        put(&mut out, r, c, V::text(marker), 0);
-        if filters.is_empty() {
+        if origin.is_none() {
+            let marker = format!(
+                "Pivot/2 {source},{},{},{},{},{last},{end} {} {spec}",
+                a.start_row,
+                a.start_col,
+                a.end_row,
+                a.end_col,
+                fingerprint(&out, area)
+            );
+            put(&mut out, r, c, V::text(marker), 0);
+        }
+        {
             out.summaries.insert(
                 (r, c),
                 crate::model::PivotSummary {
+                    origin,
+                    filters: filters.into_iter().collect(),
                     source: s.name.clone(),
                     range: a,
-                    output: MergedRange::clamped(r + 1, c, last, end),
+                    output: MergedRange::clamped(header, c, last, end),
                     rows,
                     columns: cols,
                     measures: measures
@@ -441,7 +546,7 @@ impl EditSession {
             {
                 let mut keys: BTreeSet<_> = out.cells.keys().copied().collect();
                 if let Some(old) = prior {
-                    for rr in r + 1..=old.end_row {
+                    for rr in header..=old.end_row {
                         for cc in c..=old.end_col {
                             if self.wb.sheets[index].get_cell(rr, cc).is_some() {
                                 keys.insert((rr, cc));
@@ -470,7 +575,7 @@ impl EditSession {
                 sheet.summaries.remove(&(r, c));
                 sheet.summaries.extend(out.summaries);
                 if let Some(old) = prior {
-                    for rr in r + 1..=old.end_row {
+                    for rr in header..=old.end_row {
                         for cc in c..=old.end_col {
                             sheet.cells.remove(&(rr, cc));
                         }

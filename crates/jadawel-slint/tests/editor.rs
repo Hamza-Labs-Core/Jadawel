@@ -8,8 +8,13 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
 
+fn init_editor_backend() {
+    thread_local! {static INIT:std::sync::Once=const{std::sync::Once::new()};}
+    INIT.with(|once| once.call_once(i_slint_backend_testing::init_no_event_loop));
+}
+
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    init_editor_backend();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -2189,7 +2194,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_editor_backend();
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2565,7 +2570,7 @@ fn every_command_has_an_id_of_its_own() {
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_editor_backend();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2582,7 +2587,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    i_slint_backend_testing::init_no_event_loop();
+    init_editor_backend();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2620,7 +2625,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_editor_backend();
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -3293,5 +3298,51 @@ fn custom_sort_keyboard_and_levels() {
         assert_eq!(w.get_sort_count(), 1);
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn pivot_keyboard_uses_logical_field_order_and_announces_the_zones() {
+    for rtl in [false, true] {
+        let mut e = EditSession::new_blank(rtl);
+        for (c, name) in ["Region", "Sales", "Product"].into_iter().enumerate() {
+            e.set_cell_input(0, 0, c as u32, name).unwrap();
+        }
+        let w = editor(e);
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(1, 2, true));
+        w.invoke_run_command(155);
+        let labels = if rtl {
+            ["الصفوف", "الأعمدة", "القيم", "عوامل التصفية"]
+        } else {
+            ["Rows", "Columns", "Values", "Filters"]
+        };
+        let positions = labels.map(|label| {
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .find(|e| e.size().width > 0.)
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .absolute_position()
+                .x
+        });
+        assert_eq!(positions[0] > positions[3], rtl);
+        let input = if rtl {
+            "حقل الصفوف والقيمة والخيارات"
+        } else {
+            "Row field, measure and options"
+        };
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, input)
+                .next()
+                .is_some()
+        );
+        press(&w, Key::UpArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=1,3 values=2:sum");
+        press(&w, Key::DownArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=3,1 values=2:sum");
+        ctrl(&w, "2");
+        assert_eq!(w.get_parameter(), "rows=3 columns=1 values=2:sum");
+        press(&w, Key::Escape);
     }
 }
