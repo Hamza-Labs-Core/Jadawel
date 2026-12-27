@@ -81,7 +81,7 @@ pub use paste::{
 use sheet_ranges::{Ends, SheetChange};
 
 pub use crate::filter::CONDITION_LENGTH_MESSAGE;
-pub use replace::{ReplaceIn, ReplaceReport};
+pub use replace::{ReplaceIn, ReplaceReport, TextPlace};
 pub use rules::{read_rule_areas, rule_areas_text};
 pub use sheets::HIDE_LAST_SHEET_MESSAGE;
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};

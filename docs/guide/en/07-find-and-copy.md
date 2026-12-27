@@ -1,5 +1,17 @@
 # Find, replace, copy and paste
 
+## Check spelling
+
+Press <kbd>F7</kbd> or run **Check spelling** in the command field. Jadawel checks Arabic and English together in the active sheet’s text cells, comments, notes and chart labels. It skips formulas. For a chart label linked to a cell, correct the source cell.
+
+The dialog announces the location and word and shows the surrounding text. Edit the suggestion and press <kbd>Enter</kbd> to **Change** it. Use <kbd>Tab</kbd> or <kbd>Shift+Tab</kbd> to reach the other actions.
+
+- **Change all** corrects every identical word on the sheet in one undo step.
+- **Ignore** skips this occurrence. **Ignore all** skips that spelling until you close the review.
+- **Add to dictionary** remembers the word on this computer for Jadawel and Nosos.
+
+Press <kbd>Esc</kbd> to stop. Corrections stay in the workbook as ordinary text. Use **Undo** or **Redo** after closing the dialog. Dictionary additions are separate from workbook edits.
+
 ## Find in a sheet
 
 1. Press <kbd>Ctrl+F</kbd>, or run **Find in sheet** from the command field.

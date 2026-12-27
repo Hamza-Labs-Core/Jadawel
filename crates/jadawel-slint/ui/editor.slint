@@ -772,7 +772,7 @@ export component JadawelEditor inherits Window {
                 || Keyboard.is(text,"f","ب") || Keyboard.is(text,"h","ا") || Keyboard.is(text,"g","ل")
                 || Keyboard.is(text,"n","ى") || Keyboard.is(text,"o","خ") || Keyboard.is(text,"p","ح")
                 || (shift && (Keyboard.is(text,"u","ع") || text == "9" || text == "٩" || text == "(" || text == ")"))
-                || text == Key.F3 || text == Key.F5 || text == Key.F6 || text == Key.F12
+                || text == Key.F3 || text == Key.F5 || text == Key.F6 || text == Key.F7 || text == Key.F12
                 || text == Key.Control || text == Key.Shift || text == Key.Alt || text == Key.Meta;
             return !goes-on;
         }
@@ -973,6 +973,22 @@ export component JadawelEditor inherits Window {
     function go-to-special(kind: string) {
         Places.special(kind);
         root.focus-work(false);
+    }
+    in-out property <string> spell-prompt;
+    in-out property <string> spell-replacement;
+    in-out property <string> spell-context;
+    in-out property <string> spell-status;
+    callback spell(string) -> bool;
+    function check-spelling() {
+        if (root.read-only || root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.dialog = "spelling";
+        root.spell-step("start");
+    }
+    function spell-step(action: string) {
+        if root.spell(action) {
+            spell-field.focus();
+            spell-field.select-all();
+        } else { root.dismiss(); }
     }
     public function open-replace() {
         find-card.replacing = true;
@@ -1263,8 +1279,8 @@ export component JadawelEditor inherits Window {
         { id: 152, ar: "تحديد خاص: التنسيق الشرطي", en: "Go to special: conditional formats", keys: "" },
         { id: 153, ar: "تحديد خاص: التحقق من صحة البيانات", en: "Go to special: data validation", keys: "" },
         { id: 154, ar: "تحديد خاص: المنطقة الحالية", en: "Go to special: current region", keys: "" },
-        { id: 158, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
-        { id: 159, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
+        { id: 159, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
+        { id: 160, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
         { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
@@ -1304,6 +1320,7 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 161, ar: "تدقيق إملائي", en: "Check spelling", keys: "F7" },
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
@@ -1463,6 +1480,7 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
+        if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
@@ -1496,7 +1514,7 @@ export component JadawelEditor inherits Window {
         }
         if (id == 119) { root.run-chart("next"); return; }
         if (id == 120) { root.open-chart(); return; }
-        if (id == 158 || id == 159) { root.run-action(EditAction.checkboxes,id == 158 ? 1 : 0); return; }
+        if (id == 159 || id == 160) { root.run-action(EditAction.checkboxes,id == 159 ? 1 : 0); return; }
         if (id == 118) { root.go-to-special("picture"); return; }
         if (id >= 90 && id <= 94) {
             root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
@@ -1788,6 +1806,23 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if (root.dialog == "spelling") {
+                if ev.text == Key.Escape { root.spell-step("cancel"); return accept; }
+                if ev.text == Key.Return && spell-field.has-focus { if !ev.repeat { root.spell-step("change"); } return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    let back = ev.modifiers.shift || ev.text == Key.Backtab;
+                    if spell-field.has-focus { if back { spell-cancel.focus(); } else { spell-change.focus(); } return accept; }
+                    if spell-change.has-focus { if back { spell-field.focus(); } else { spell-change-all.focus(); } return accept; }
+                    if spell-change-all.has-focus { if back { spell-change.focus(); } else { spell-ignore.focus(); } return accept; }
+                    if spell-ignore.has-focus { if back { spell-change-all.focus(); } else { spell-ignore-all.focus(); } return accept; }
+                    if spell-ignore-all.has-focus { if back { spell-ignore.focus(); } else { spell-add.focus(); } return accept; }
+                    if spell-add.has-focus { if back { spell-ignore-all.focus(); } else { spell-cancel.focus(); } return accept; }
+                    if spell-cancel.has-focus { if back { spell-add.focus(); } else { spell-field.focus(); } return accept; }
+                    spell-field.focus();
+                    return accept;
+                }
+                return reject;
+            }
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 // A key that is held down answers nothing.
@@ -1808,6 +1843,7 @@ export component JadawelEditor inherits Window {
             if (EntryPick.open) { return reject; }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus) && root.open-list()) { return accept; }
+            if ev.text == Key.F7 { if !ev.repeat { root.check-spelling(); } return accept; }
             if ev.text == Key.F12 { if ev.modifiers.shift { root.open-dialog("protect",""); } else { root.save-as(); } return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
@@ -2558,6 +2594,12 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: root.notice;
+                    accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: SheetTools.group-status;
                     accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
@@ -2749,6 +2791,54 @@ export component JadawelEditor inherits Window {
             }
         }
 
+        Rectangle {
+            visible: root.dialog == "spelling"; width: 100%; height: 100%; background: Tokens.scrim;
+            TouchArea { scroll-event(ev) => {accept} }
+            Rectangle {
+                width: 500px; height: 292px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
+                accessible-role: groupbox; accessible-label: root.ui-rtl ? "تدقيق إملائي" : "Check spelling";
+                Label { x: 18px; y: 10px; width: 464px; height: 32px; font-weight: 600;
+                    text: (root.ui-rtl ? "تدقيق إملائي · " : "Check spelling · ") + root.spell-prompt;
+                    accessible-live-region: polite; accessible-label: self.text; }
+                Label { x: 18px; y: 44px; width: 464px; height: 46px; wrap: word-wrap; text: root.spell-context; }
+                Label { x: 18px; y: 90px; width: 464px; height: 24px; text: root.ui-rtl ? "البديل" : "Replace with"; }
+                Rectangle {
+                    x: 18px; y: 116px; width: 464px; height: 32px; background: Tokens.base; border-radius: 6px;
+                    border-width: 1px; border-color: spell-field.has-focus ? Tokens.focus : Tokens.border-control;
+                    spell-field := Field {
+                        x: 8px; width: 448px; height: 100%; text <=> root.spell-replacement;
+                        accessible-label: (root.ui-rtl ? "البديل · " : "Replace with · ") + root.spell-prompt;
+                        accessible-description: root.spell-context;
+                    }
+                }
+                Label { x: 18px; y: 150px; width: 464px; height: 30px; text: root.spell-status; accessible-live-region: polite; }
+                spell-change := DialogButton {
+                    x: root.ui-rtl ? 370px : 18px; y: 184px; width: 112px; ghost: false;
+                    label: root.ui-rtl ? "تغيير" : "Change"; clicked => { root.spell-step("change"); }
+                }
+                spell-change-all := DialogButton {
+                    x: root.ui-rtl ? 252px : 136px; y: 184px; width: 112px; ghost: true;
+                    label: root.ui-rtl ? "تغيير الكل" : "Change all"; clicked => { root.spell-step("change-all"); }
+                }
+                spell-ignore := DialogButton {
+                    x: root.ui-rtl ? 134px : 254px; y: 184px; width: 112px; ghost: true;
+                    label: root.ui-rtl ? "تجاهل" : "Ignore"; clicked => { root.spell-step("ignore"); }
+                }
+                spell-ignore-all := DialogButton {
+                    x: root.ui-rtl ? 16px : 372px; y: 184px; width: 112px; ghost: true;
+                    label: root.ui-rtl ? "تجاهل الكل" : "Ignore all"; clicked => { root.spell-step("ignore-all"); }
+                }
+                spell-add := DialogButton {
+                    x: root.ui-rtl ? 252px : 18px; y: 232px; width: 230px; ghost: true;
+                    label: root.ui-rtl ? "إضافة إلى القاموس" : "Add to dictionary"; clicked => { root.spell-step("add"); }
+                }
+                spell-cancel := DialogButton {
+                    x: root.ui-rtl ? 18px : 370px; y: 232px; width: 112px; ghost: true;
+                    label: root.ui-rtl ? "إغلاق" : "Close"; clicked => { root.spell-step("cancel"); }
+                }
+            }
+        }
         Rectangle {
             visible: root.dialog == "chart"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => {accept} }
@@ -2953,7 +3043,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
