@@ -2,6 +2,8 @@
 //! Ranks, spread, percentiles and the line through some points: `LARGE`, `RANK`, `STDEV`,
 //! `PERCENTILE`, `CORREL`, `FORECAST` and the like. What Microsoft does not describe keeps
 //! the result of the file.
+mod prediction;
+mod probability;
 use super::arrays::unknown;
 use super::lookup::Attempt;
 use super::*;
@@ -62,7 +64,15 @@ const MAX_HELD: usize = 2_000_000;
 const SMALLEST: f64 = 1e-290;
 
 pub(super) fn is_known(name: &str) -> bool {
-    FUNCTIONS.binary_search(&name).is_ok()
+    FUNCTIONS.binary_search(&name).is_ok() || probability::handles(name)
+}
+
+pub(super) fn elementwise(name: &str) -> bool {
+    probability::handles(name)
+        && !matches!(
+            name,
+            "LINEST" | "LOGEST" | "GROWTH" | "KURT" | "SKEW" | "SKEW.P"
+        )
 }
 
 /// Whether a function takes this argument as a whole, not one cell of it at a time.
@@ -77,15 +87,33 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         | "SLOPE" | "FREQUENCY" => index < 2,
         "TREND" => index < 3,
         "MODE.MULT" => true,
-        name => is_known(name),
+        "GROWTH" => index < 3,
+        "LINEST"
+        | "LOGEST"
+        | "PROB"
+        | "T.TEST"
+        | "TTEST"
+        | "F.TEST"
+        | "FTEST"
+        | "CHISQ.TEST"
+        | "CHITEST"
+        | "STEYX"
+        | "FORECAST.ETS.STAT"
+        | "FORECAST.ETS.SEASONALITY" => index < 2,
+        "FORECAST.ETS" | "FORECAST.ETS.CONFINT" => index == 1 || index == 2,
+        "Z.TEST" | "ZTEST" => index == 0,
+        "KURT" | "SKEW" | "SKEW.P" => true,
+        name => FUNCTIONS.binary_search(&name).is_ok(),
     }
 }
 
 /// Whether a function that takes its first argument as a whole can still have several
 /// results, as in `LARGE(A1:A9,{1,2,3})`.
 pub(super) fn has_several(name: &str) -> bool {
-    matches!(name, "FREQUENCY" | "MODE.MULT" | "TREND")
-        || takes_whole(name, 0) && !takes_whole(name, 1)
+    matches!(
+        name,
+        "FREQUENCY" | "MODE.MULT" | "TREND" | "LINEST" | "LOGEST" | "GROWTH"
+    ) || takes_whole(name, 0) && !takes_whole(name, 1)
 }
 
 /// Whether text and logical values in cells count as numbers.
@@ -293,6 +321,7 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<f64> {
         match (name, args) {
             (_, []) => self.not_described(),
+            _ if probability::handles(name) => self.probability(wb, at, name, args),
             ("LARGE" | "SMALL", [list, place]) => {
                 let list = self.ranked_numbers(wb, at, list)?;
                 let place = self.single_number(wb, at, place)?;

@@ -598,3 +598,18 @@ fn small_numbers_keep_their_digits_in_the_status_bar() {
     assert_eq!(w.get_selection_smallest(), "1");
     assert_eq!(w.get_selection_largest(), "4");
 }
+
+#[test]
+fn normal_distribution_announces_the_active_argument_in_both_languages() {
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl);
+        go(&w, 5, 3);
+        write(&w, "=NORM.DIST(0,");
+        let name = w.global::<FormulaHelp>().get_argument();
+        assert!(name.contains(if rtl { "المتوسط" } else { "mean" }));
+        assert!(says(&w, &format!("NORM.DIST: {name}")));
+        write(&w, "0,1,TRUE)");
+        key(&w, Key::Return);
+        assert!(!w.get_inline_edit());
+    }
+}

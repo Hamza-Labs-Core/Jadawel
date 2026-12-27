@@ -12,6 +12,7 @@ pub(super) use lambda::named_lambda;
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
 const SPILLING: &[&str] = &[
+    "GROWTH",
     "FILTER",
     "FILTERXML",
     "RANDARRAY",
@@ -54,6 +55,7 @@ const SPILLING: &[&str] = &[
 
 /// Those that older versions of Excel have, for formulas with a fixed block of cells.
 const OLDER: &[&str] = &[
+    "GROWTH",
     "FREQUENCY",
     "LINEST",
     "LOGEST",
@@ -222,6 +224,17 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "GROWTH",
+    "LINEST",
+    "LOGEST",
+    "BETA.DIST",
+    "BETADIST",
+    "BETAINV",
+    "BETA.INV",
+    "FORECAST.ETS",
+    "FORECAST.ETS.STAT",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
     "ADDRESS",
     "CHOOSE",
     "DCOUNT",
@@ -327,7 +340,7 @@ fn needs_cells(name: &str) -> bool {
 /// Whether `SUMPRODUCT` in a formula without Ctrl+Shift+Enter calls a function for each
 /// value of a block.
 pub(super) fn is_each_in_product(name: &str) -> bool {
-    EACH.contains(&name) && !NOT_IN_PRODUCTS.contains(&name)
+    (EACH.contains(&name) || statistics::elementwise(name)) && !NOT_IN_PRODUCTS.contains(&name)
 }
 
 /// Whether an argument that is left out is known to mean what it means here.
@@ -898,6 +911,7 @@ impl EvalCtx<'_, '_> {
             "FREQUENCY" => self.frequency(wb, at, args),
             "MODE.MULT" => self.modes(wb, at, args),
             "TREND" => self.trend(wb, at, args),
+            "GROWTH" | "LINEST" | "LOGEST" => self.regression(wb, at, name, args),
             "TEXTSPLIT" => self.text_split(wb, at, args),
             "REGEXEXTRACT" if args.len() == 3 || args.len() == 4 => {
                 match self.setting(wb, at, args, 2, 0.) {
@@ -1205,6 +1219,7 @@ impl EvalCtx<'_, '_> {
                 // What other functions do with a block is not known here.
                 let known = database::handles(name)
                     || EACH.contains(&name)
+                    || statistics::elementwise(name)
                     || name.starts_with("HIJRI")
                     || name.starts_with("GREGORIAN");
                 self.unsupported |= !known;
