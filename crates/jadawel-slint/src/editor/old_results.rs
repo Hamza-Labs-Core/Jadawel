@@ -2,7 +2,7 @@
 //! Results that may be out of date: what a cell says about it, and the pane that lists them.
 use super::*;
 use crate::{OldResults, OldRow};
-use jadawel_core::formula::OldResult;
+use jadawel_core::formula::{functions::function, parse_formula, Expr, OldResult};
 
 /// The list shows this many cells at a time.
 const PAGE: usize = 200;
@@ -59,6 +59,12 @@ impl Editor {
     }
 
     fn reason(&self, why: &OldResult, ar: bool) -> String {
+        if let OldResult::Function(name) = why {
+            if let Some(call) = function(plain_name(name)).filter(|f| f.requires_external_source())
+            {
+                return format!("{} — {}", whole(call.name), call.note(ar));
+            }
+        }
         match (why, ar) {
             (OldResult::Function(name), false) => {
                 format!(
@@ -102,6 +108,65 @@ impl Editor {
             false => "This result may be out of date.",
         };
         Some(format!("{start} {}", self.reason(why, ar)))
+    }
+
+    // On first open there may be no recalculation report yet. Inspect the
+    // stored call without evaluating any argument or exposing hidden formulas.
+    pub(super) fn external_call(
+        &self,
+        row: u32,
+        col: u32,
+        ar: bool,
+    ) -> Option<(String, Option<String>)> {
+        let book = self.session.workbook();
+        let sheet = book.sheets.get(self.sheet)?;
+        let cell = sheet.get_cell(row, col)?;
+        let formula = cell.formula.as_deref()?;
+        if sheet.hides_formula(book, cell) {
+            return None;
+        }
+        let (name, _) = formula.split_once('(')?;
+        let call = function(plain_name(name.trim())).filter(|f| f.requires_external_source())?;
+        let note = format!("{} — {}", whole(call.name), call.note(ar));
+        if call.name != "IMAGE" {
+            return Some((note, None));
+        }
+        let address = (|| {
+            let Expr::Call { name, args } = parse_formula(formula, 64).ok()? else {
+                return None;
+            };
+            if name != "IMAGE" || args.len() > 5 {
+                return None;
+            }
+            let url = match args.first()? {
+                Expr::Text(text) => text.clone(),
+                Expr::CellRef {
+                    sheet: None,
+                    row,
+                    col,
+                } => {
+                    let source = sheet.get_cell(*row, *col)?;
+                    if sheet.hides_formula(book, source) {
+                        return None;
+                    }
+                    source.value.to_plain_string()
+                }
+                _ => return None,
+            };
+            crate::shared::picture_address(&url).then_some(url)
+        })();
+        if address.is_none() {
+            return Some((
+                if ar {
+                    "تحتاج الصورة إلى رابط آمن في الصيغة أو في خلية من هذه الورقة."
+                } else {
+                    "IMAGE needs an HTTPS address in quotes or in a cell on this sheet."
+                }
+                .into(),
+                None,
+            ));
+        }
+        Some((note, address))
     }
 
     /// The cells of the list: first those with a reason of their own.

@@ -7,6 +7,7 @@ use super::patterns::Pattern;
 use super::*;
 
 mod local;
+mod web;
 
 const FUNCTIONS: &[&str] = &[
     "ARRAYTOTEXT",
@@ -17,6 +18,7 @@ const FUNCTIONS: &[&str] = &[
     "CODE",
     "DBCS",
     "DOLLAR",
+    "ENCODEURL",
     "EXACT",
     "FIND",
     "FINDB",
@@ -352,6 +354,8 @@ impl EvalCtx<'_, '_> {
             None => name,
         };
         match (name, args) {
+            ("ENCODEURL", [text]) => web::encode_url(&self.text_arg(wb, at, text)?),
+            ("ENCODEURL", _) => Err(CellError::Value),
             ("LEN", [text]) => {
                 let chars = self.letters(wb, at, text)?;
                 if chars.iter().any(|&c| is_double(c)) {

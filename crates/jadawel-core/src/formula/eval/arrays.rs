@@ -14,6 +14,7 @@ pub(super) use lambda::named_lambda;
 const SPILLING: &[&str] = &[
     "GROWTH",
     "FILTER",
+    "FILTERXML",
     "RANDARRAY",
     "REGEXEXTRACT",
     "SEQUENCE",
@@ -75,6 +76,7 @@ fn takes_each(name: &str) -> bool {
 }
 
 const EACH: &[&str] = &[
+    "ENCODEURL",
     "ABS",
     "ADDRESS",
     "ASC",
@@ -907,6 +909,7 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
             "SORTBY" => self.sort_by(wb, at, args),

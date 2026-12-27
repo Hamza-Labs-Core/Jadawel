@@ -746,7 +746,10 @@ pub(crate) fn bind_editor_inner(
                     .workbook()
                     .cell_comment(editor.sheet, row, col),
                 editor.narrow_note(row, col, ar),
-                editor.old_note(row, col, ar),
+                editor
+                    .external_call(row, col, ar)
+                    .map(|(note, _)| note)
+                    .or_else(|| editor.old_note(row, col, ar)),
             ];
             let notes: Vec<String> = notes.into_iter().flatten().collect();
             (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")))
@@ -3494,7 +3497,10 @@ impl Editor {
         );
         w.set_by_rule(look.is_some());
         let old = self.viewport.selection;
-        let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
+        let external = old.and_then(|_| self.external_call(r, c, w.get_ui_rtl()));
+        let (note, address) = external.unzip();
+        w.set_picture_address(address.flatten().unwrap_or_default().into());
+        let old = note.or_else(|| old.and_then(|_| self.old_note(r, c, w.get_ui_rtl())));
         w.set_old_note(old.unwrap_or_default().into());
         let pivot = self
             .viewport

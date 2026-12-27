@@ -76,6 +76,14 @@ To look for a function, click **Insert function** beside the formula bar, or pre
 
 The list has only functions that Jadawel can work out.
 
+## Web data and pictures
+
+`=ENCODEURL("a b")` gives `a%20b`. It encodes text locally, including Arabic letters. If A1 contains XML, `=FILTERXML(A1,"//item")` lists the matching values down the column. You can use child paths, a leading `//`, `*`, positions such as `[2]`, attribute tests such as `[@id='a']`, and a final `/@id` or `/text()`. Invalid XML or no matches gives `#VALUE!`. Other XPath features may need Excel.
+
+For `=IMAGE(A1,"Photo")`, put an HTTPS picture address in A1 on the same sheet or use a quoted address. Select the formula cell and press <kbd>F9</kbd> or choose **View link**. Review the address. Press <kbd>Esc</kbd> to cancel, or <kbd>Tab</kbd> then <kbd>Enter</kbd> to open it in your browser. Only open sites you trust. Opening or recalculating the workbook makes no request.
+
+`CUBEVALUE` and the other `CUBE` functions, `WEBSERVICE`, `STOCKHISTORY`, `RTD`, `CALL` and `TRANSLATE` keep the result saved in the file. Select the cell to read or hear the explanation. The value can be out of date. Refresh it in Excel with access to the required service or internet connection. Jadawel never runs a program named in a formula.
+
 ## Add up numbers
 
 1. Select the cell under a column of numbers, or at the end of a row.
