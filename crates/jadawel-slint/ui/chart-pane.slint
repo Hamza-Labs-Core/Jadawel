@@ -10,6 +10,7 @@ export struct ChartRow { text: string, cells: string, color: color }
 /// The chart that is selected on the grid.
 export global ChartBox {
     in property <bool> selected;
+    in property <bool> picture;
     /// The pointer holds it.
     in property <bool> held;
     in property <length> at-x;
