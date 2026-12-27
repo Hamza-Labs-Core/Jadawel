@@ -1641,7 +1641,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
-                eval_unary(*op, &v)
+                self.eval_unary(wb, *op, &v)
             }
             Expr::Binary { left, rest } => {
                 let mut lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
@@ -1674,7 +1674,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if let CellValue::Error(e) = rv {
                         return CellValue::Error(e);
                     }
-                    lv = eval_binary(*op, lv, rv);
+                    lv = self.eval_binary(wb, *op, lv, rv);
                 }
                 lv
             }
@@ -1797,7 +1797,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(n) => out.push(*n),
                     CellValue::Bool(b) if !by_ref => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Text(_) | CellValue::RichText(_) if !by_ref => {
-                        match coerce_number(v) {
+                        match self.coerce_number(wb, v) {
                             Ok(n) => out.push(n),
                             Err(_) => return Err(CellError::Value),
                         }
@@ -3237,7 +3237,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg);
         // It may come from a name. No function may take it for a number out of range.
         self.unsupported |= unknown(&val);
-        coerce_number(&val).ok()
+        self.coerce_number(wb, &val).ok()
     }
 
     fn eval_text_arg(
@@ -3256,20 +3256,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 val.to_plain_string()
             })
             .unwrap_or_default()
-    }
-}
-
-fn coerce_number(v: &CellValue) -> std::result::Result<f64, CellError> {
-    match v {
-        CellValue::Empty => Ok(0.0),
-        CellValue::Number(n) => Ok(*n),
-        CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        CellValue::Text(s) => number_in(s),
-        CellValue::RichText(runs) => {
-            let s: String = runs.iter().map(|r| r.text.as_ref()).collect();
-            number_in(&s)
-        }
-        CellValue::Error(e) => Err(*e),
     }
 }
 
@@ -3298,34 +3284,72 @@ fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {
     }
 }
 
-fn eval_unary(op: UnaryOp, v: &CellValue) -> CellValue {
-    if let CellValue::Error(e) = v {
-        return CellValue::Error(*e);
+impl EvalCtx<'_, '_> {
+    fn eval_unary(&mut self, wb: &Workbook, op: UnaryOp, v: &CellValue) -> CellValue {
+        if let CellValue::Error(e) = v {
+            return CellValue::Error(*e);
+        }
+        let Ok(n) = self.coerce_number(wb, v) else {
+            return CellValue::Error(CellError::Value);
+        };
+        match op {
+            UnaryOp::Neg => CellValue::Number(-n),
+            UnaryOp::Pos => CellValue::Number(n),
+            UnaryOp::Percent => CellValue::Number(n / 100.0),
+        }
     }
-    let Ok(n) = coerce_number(v) else {
-        return CellValue::Error(CellError::Value);
-    };
-    match op {
-        UnaryOp::Neg => CellValue::Number(-n),
-        UnaryOp::Pos => CellValue::Number(n),
-        UnaryOp::Percent => CellValue::Number(n / 100.0),
+
+    fn eval_binary(
+        &mut self,
+        wb: &Workbook,
+        op: BinaryOp,
+        lv: CellValue,
+        rv: CellValue,
+    ) -> CellValue {
+        match op {
+            BinaryOp::Concat => {
+                let ls = lv.to_plain_string();
+                let rs = rv.to_plain_string();
+                if ls.chars().count().saturating_add(rs.chars().count()) > MAX_CELL_TEXT_CHARS {
+                    return CellValue::Error(CellError::Value);
+                }
+                CellValue::Text(Arc::from(format!("{ls}{rs}")))
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                let (Ok(a), Ok(b)) = (self.coerce_number(wb, &lv), self.coerce_number(wb, &rv))
+                else {
+                    return CellValue::Error(CellError::Value);
+                };
+                let res = match op {
+                    BinaryOp::Add => a + b,
+                    BinaryOp::Sub => a - b,
+                    BinaryOp::Mul => a * b,
+                    BinaryOp::Div => {
+                        if b == 0.0 {
+                            return CellValue::Error(CellError::Div0);
+                        }
+                        a / b
+                    }
+                    BinaryOp::Pow => a.powf(b),
+                    _ => unreachable!(),
+                };
+                if res.is_finite() {
+                    CellValue::Number(res)
+                } else {
+                    CellValue::Error(CellError::Num)
+                }
+            }
+            _ => compare_binary(op, &lv, &rv),
+        }
     }
 }
 
-fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
+fn compare_binary(op: BinaryOp, lv: &CellValue, rv: &CellValue) -> CellValue {
     match op {
-        BinaryOp::Concat => {
-            let ls = lv.to_plain_string();
-            let rs = rv.to_plain_string();
-            if ls.chars().count().saturating_add(rs.chars().count()) > MAX_CELL_TEXT_CHARS {
-                return CellValue::Error(CellError::Value);
-            }
-            CellValue::Text(Arc::from(format!("{ls}{rs}")))
-        }
-        BinaryOp::Eq => CellValue::Bool(values_equal(&lv, &rv)),
-        BinaryOp::Neq => CellValue::Bool(!values_equal(&lv, &rv)),
+        BinaryOp::Eq => CellValue::Bool(values_equal(lv, rv)),
+        BinaryOp::Neq => CellValue::Bool(!values_equal(lv, rv)),
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-            let ord = compare_values(&lv, &rv);
+            let ord = compare_values(lv, rv);
             let res = match op {
                 BinaryOp::Lt => ord < 0,
                 BinaryOp::Lte => ord <= 0,
@@ -3335,29 +3359,7 @@ fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
             };
             CellValue::Bool(res)
         }
-        _ => {
-            let (Ok(a), Ok(b)) = (coerce_number(&lv), coerce_number(&rv)) else {
-                return CellValue::Error(CellError::Value);
-            };
-            let res = match op {
-                BinaryOp::Add => a + b,
-                BinaryOp::Sub => a - b,
-                BinaryOp::Mul => a * b,
-                BinaryOp::Div => {
-                    if b == 0.0 {
-                        return CellValue::Error(CellError::Div0);
-                    }
-                    a / b
-                }
-                BinaryOp::Pow => a.powf(b),
-                _ => unreachable!(),
-            };
-            if res.is_finite() {
-                CellValue::Number(res)
-            } else {
-                CellValue::Error(CellError::Num)
-            }
-        }
+        _ => unreachable!(),
     }
 }
 

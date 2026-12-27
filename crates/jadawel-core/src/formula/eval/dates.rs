@@ -134,6 +134,19 @@ fn read_as(text: &str, date_1904: bool, reads: Reads) -> Meant {
     if let Some(n) = text.strip_suffix('%').and_then(|t| number(t.trim_end())) {
         return Meant::Number(n / 100.);
     }
+    read_moment(text, date_1904, reads)
+}
+
+pub(super) fn value_moment(text: &str, date_1904: bool) -> Meant {
+    let digits = plain_digits(text);
+    read_moment(
+        digits.as_deref().unwrap_or(text).trim_matches(' '),
+        date_1904,
+        Reads::Any,
+    )
+}
+
+fn read_moment(text: &str, date_1904: bool, reads: Reads) -> Meant {
     match moment(text, date_1904, reads) {
         Said::Moment(at) => Meant::Number(at.day.unwrap_or(0) as f64 + at.time.unwrap_or(0.)),
         Said::Text => Meant::Text,
@@ -655,7 +668,7 @@ impl EvalCtx<'_, '_> {
     fn as_date_number(&mut self, wb: &Workbook, value: &CellValue) -> Attempt<f64> {
         if !matches!(value, CellValue::Text(_) | CellValue::RichText(_)) {
             self.unsupported |= unknown(value);
-            return coerce_number(value);
+            return self.coerce_number(wb, value);
         }
         match read_as(&value.to_plain_string(), wb.date_1904, Reads::Date) {
             Meant::Number(n) => Ok(n),
@@ -956,7 +969,7 @@ impl EvalCtx<'_, '_> {
             }
             value => {
                 self.unsupported |= !matches!(value, CellValue::Number(_));
-                weekend(coerce_number(value)?.trunc()).ok_or(CellError::Num)
+                weekend(self.coerce_number(wb, value)?.trunc()).ok_or(CellError::Num)
             }
         }
     }
