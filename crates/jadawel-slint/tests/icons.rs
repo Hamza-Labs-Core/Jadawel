@@ -67,15 +67,12 @@ where
     state.get_visible().then(|| state.get_text().to_string())
 }
 
-fn init_platform() {
-    thread_local! {
-        static READY: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
-    }
-    READY.with(|ready| *ready.get_or_init(i_slint_backend_testing::init_no_event_loop));
-}
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
 
 fn editor() -> JadawelEditor {
-    init_platform();
+    init_platform(false);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     maktab_kit::settings::start_in(None, Default::default());
@@ -343,7 +340,7 @@ fn viewer_tip(win: &ViewerWindow) -> Option<String> {
 }
 
 fn viewer() -> (ViewerDriver, ViewerWindow) {
-    init_platform();
+    init_platform(false);
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(Sheet::new("S"));
     let ctrl = ViewerDriver::with_clipboard(wb, Arc::new(MemoryClipboard::new()));

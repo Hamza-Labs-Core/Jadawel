@@ -7,15 +7,16 @@ use jadawel_slint::{bind_editor, CellFormat, EditAction as A, JadawelEditor, Too
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
+
 fn editor(session: EditSession) -> JadawelEditor {
-    window(session)
+    window(session, false)
 }
 
-fn window(session: EditSession) -> JadawelEditor {
-    thread_local! {
-        static READY: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
-    }
-    READY.with(|ready| *ready.get_or_init(i_slint_backend_testing::init_no_event_loop));
+fn window(session: EditSession, software: bool) -> JadawelEditor {
+    init_platform(software);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1440., 1000.));
@@ -300,15 +301,6 @@ fn pictures_of_the_pane() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    // The testing backend with the renderer of the app, which can draw.
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
@@ -336,7 +328,7 @@ fn pictures_of_the_pane() {
                     .unwrap();
             }
         }
-        let w = window(session);
+        let w = window(session, true);
         w.window()
             .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
         // The test adapter takes the physical size, and the logical one apart.
