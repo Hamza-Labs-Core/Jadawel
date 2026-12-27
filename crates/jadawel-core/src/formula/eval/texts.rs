@@ -1215,6 +1215,7 @@ impl EvalCtx<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SourceFormat;
 
     #[test]
     fn functions_are_in_order() {
@@ -1223,17 +1224,14 @@ mod tests {
 
     #[test]
     fn numbers_with_commas_are_read_only_in_groups_of_three() {
-        assert_eq!(with_thousands("-1,234,567.5"), Some(-1_234_567.5));
-        for text in [
-            "1,2",
-            "1,2345",
-            "1234,567",
-            ",123",
-            "12",
-            "--1,234",
-            "1,234.5,6",
-        ] {
-            assert_eq!(with_thousands(text), None, "{text}");
+        let mut wb = Workbook::new("Groups", SourceFormat::Xlsx);
+        wb.region.has_decimal_comma = Some(false);
+        wb.region.thousands = Some(',');
+        assert_eq!(regional_number(&wb, "-1,234,567.5"), Some(Ok(-1_234_567.5)));
+        assert_eq!(regional_number(&wb, "12"), Some(Ok(12.)));
+        assert_eq!(regional_number(&wb, "--1,234"), Some(Err(CellError::Value)));
+        for text in ["1,2", "1,2345", "1234,567", ",123", "1,234.5,6"] {
+            assert_eq!(regional_number(&wb, text), None, "{text}");
         }
     }
 
@@ -1253,12 +1251,6 @@ mod tests {
         }
         assert_eq!(parts_of("a~b"), None);
     }
-}
-
-#[cfg(test)]
-mod regional_tests {
-    use super::*;
-    use crate::model::SourceFormat;
 
     #[test]
     fn literal_marks_and_partial_region_information() {
