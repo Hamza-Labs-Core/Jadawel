@@ -433,7 +433,39 @@ impl EditSession {
             );
         }
         if dest.is_some() {
-            self.run_recalc_transaction(ArrayBudgetProjection::None, move |wb| {
+            let change = if self
+                .wb
+                .sheets
+                .iter()
+                .all(|sh| sh.cells.values().all(|cell| cell.formula.is_none()))
+            {
+                let mut keys: BTreeSet<_> = out.cells.keys().copied().collect();
+                if let Some(old) = prior {
+                    for rr in r + 1..=old.end_row {
+                        for cc in c..=old.end_col {
+                            if self.wb.sheets[index].get_cell(rr, cc).is_some() {
+                                keys.insert((rr, cc));
+                            }
+                        }
+                    }
+                }
+                let replaced = keys
+                    .iter()
+                    .filter(|key| self.wb.sheets[index].cells.contains_key(*key))
+                    .count();
+                if self.total_cells() - replaced + out.cells.len() > MAX_EDIT_WORKBOOK_CELLS {
+                    return Err(bad());
+                }
+                let change =
+                    crate::edit::cell_change::CellChange::report(&mut self.wb, index, keys);
+                if change.size() > MAX_HISTORY_BYTES {
+                    return Err(bad());
+                }
+                Some(change)
+            } else {
+                None
+            };
+            let apply = move |wb: &mut crate::Workbook| {
                 let sheet = &mut wb.sheets[index];
                 sheet.summaries.remove(&(r, c));
                 sheet.summaries.extend(out.summaries);
@@ -447,7 +479,14 @@ impl EditSession {
                 for ((rr, cc), cell) in out.cells {
                     sheet.set_cell(rr, cc, cell);
                 }
-            })?;
+            };
+            if let Some(change) = change {
+                let size = change.size();
+                apply(&mut self.wb);
+                self.record_summary(UndoState::Cells(Box::new(change)), size);
+            } else {
+                self.run_recalc_transaction(ArrayBudgetProjection::None, apply)?;
+            }
             return Ok(index);
         }
         let size = out.cells.len() * std::mem::size_of::<crate::Cell>()
@@ -464,19 +503,22 @@ impl EditSession {
         {
             return Err(bad());
         }
+        self.record_summary(UndoState::AppendPivot(None), size);
+        self.wb.sheets.push(out);
+        Ok(self.wb.sheets.len() - 1)
+    }
+    fn record_summary(&mut self, state: UndoState, size: usize) {
         for ev in self.redo_stack.drain(..) {
             self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
         }
         self.history_bytes += size;
         self.undo_stack.push_back(UndoEntry {
-            state: UndoState::AppendPivot(None),
+            state,
             recalc: self.recalc.clone(),
             revision: self.revision,
             approx_bytes: size,
         });
         self.trim_history();
         self.revision = self.alloc_revision();
-        self.wb.sheets.push(out);
-        Ok(self.wb.sheets.len() - 1)
     }
 }

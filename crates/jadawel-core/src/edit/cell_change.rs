@@ -26,6 +26,30 @@ fn changed(old: &Sheet, new: &Sheet) -> Changed {
 }
 
 impl CellChange {
+    /// Save only cells owned by a report. The caller has ruled out dependent formulas.
+    pub(super) fn report(
+        wb: &mut Workbook,
+        index: usize,
+        at: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Self {
+        let mut cells = vec![Vec::new(); wb.sheets.len()];
+        let sheet = &wb.sheets[index];
+        cells[index] = at
+            .into_iter()
+            .map(|key| (key, sheet.cells.get(&key).cloned()))
+            .collect();
+        let maps: Vec<_> = wb
+            .sheets
+            .iter_mut()
+            .map(|s| std::mem::take(&mut s.cells))
+            .collect();
+        let shell = wb.clone();
+        for (s, map) in wb.sheets.iter_mut().zip(maps) {
+            s.cells = map;
+        }
+        Self { shell, cells }
+    }
+
     /// What leads from `new` back to `old`. Both have the same sheets.
     pub(super) fn between(mut old: Workbook, new: &Workbook) -> Self {
         let sheets = old.sheets.iter().zip(&new.sheets);
