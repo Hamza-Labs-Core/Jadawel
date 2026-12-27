@@ -235,6 +235,7 @@ struct UndoEntry {
 /// Interactive spreadsheet editing session wrapping a [`Workbook`] with live recalculation
 /// and bounded undo/redo history.
 pub struct EditSession {
+    force_calculation: bool,
     wb: Workbook,
     eval_limits: EvalLimits,
     eval_time: Option<NaiveDateTime>,
@@ -302,6 +303,7 @@ impl EditSession {
         };
         Self {
             wb,
+            force_calculation: false,
             eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
@@ -392,7 +394,75 @@ impl EditSession {
         Ok(())
     }
 
+    pub fn set_calculation(&mut self, options: crate::calculation::Calculation) -> Result<()> {
+        self.ensure_editable()?;
+        if options.count == 0 || !options.delta.is_finite() || options.delta < 0. {
+            return Err(JadawelError::MalformedContent(
+                "Invalid iteration limits".into(),
+            ));
+        }
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| wb.calculation = options)?;
+        Ok(())
+    }
+
+    /// Evaluate this sheet against the last saved values of the other sheets.
+    pub fn calculate_sheet(&mut self, index: usize) -> Result<()> {
+        if index >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent("Missing sheet".into()));
+        }
+        let mut view = self.wb.clone();
+        for (s, sheet) in view.sheets.iter_mut().enumerate() {
+            if s != index {
+                for cell in sheet.cells.values_mut() {
+                    cell.formula = None;
+                }
+            }
+        }
+        std::mem::swap(&mut self.wb, &mut view);
+        let result = self.calculate_now();
+        std::mem::swap(&mut self.wb, &mut view);
+        let mut report = result?;
+        let old = Arc::make_mut(&mut report.old_results);
+        old.retain(|at, _| at.0 == index);
+        old.extend(
+            self.wb
+                .old_results
+                .iter()
+                .filter(|(at, _)| at.0 != index)
+                .map(|(at, v)| (*at, v.clone())),
+        );
+        self.push_undo_checkpoint();
+        self.wb.old_results = report.old_results.clone();
+        self.wb.sheets[index] = view.sheets.swap_remove(index);
+        self.wb.circular_path = view.circular_path;
+        self.wb.needs_calculation = report.timed_out
+            || (self.wb.needs_calculation
+                && self
+                    .wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| i != index && s.cells.values().any(|c| c.formula.is_some())));
+        self.recalc = report;
+        Ok(())
+    }
+
+    fn deferred(&self) -> bool {
+        !self.force_calculation && self.wb.calculation.mode == crate::calculation::Mode::Manual
+    }
+
     fn recalculate(&mut self) -> Result<RecalcReport> {
+        if self.deferred() {
+            self.wb.needs_calculation = true;
+            self.wb.circular_path.clear();
+            return Ok(RecalcReport {
+                old_results: self.wb.old_results.clone(),
+                ..Default::default()
+            });
+        }
+        self.calculate_now()
+    }
+    fn calculate_now(&mut self) -> Result<RecalcReport> {
         let report = self.calculate_values()?;
         // Filter keys can depend on cells anywhere in the workbook. Check the
         // evaluated results, then refresh visibility-dependent subtotals once.
@@ -460,7 +530,9 @@ impl EditSession {
     pub fn recalculate_with_date(&mut self, date: Option<CivilDate>) -> Result<RecalcReport> {
         let prev_date = self.civil_date;
         self.civil_date = date;
+        self.force_calculation = true;
         let res = self.run_recalc_transaction(ArrayBudgetProjection::None, |_| {});
+        self.force_calculation = false;
         self.civil_date = prev_date;
         res
     }
@@ -474,7 +546,7 @@ impl EditSession {
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.note_inputs();
-        let res = self.recalculate();
+        let res = self.calculate_now();
         self.civil_date = prev_date;
         match res {
             Ok(report) => {
@@ -823,7 +895,9 @@ impl EditSession {
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
             // An edit sees what somebody typed, and no results in cells of their own.
-            spill::retract(&mut self.wb);
+            if !self.deferred() {
+                spill::retract(&mut self.wb);
+            }
             let _ = mutate(&mut self.wb, false);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
@@ -868,7 +942,9 @@ impl EditSession {
                 self.clock.as_ref(),
                 proj,
             )?;
-            spill::retract(&mut self.wb);
+            if !self.deferred() {
+                spill::retract(&mut self.wb);
+            }
             let rollback_token = mutate(&mut self.wb, true);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {

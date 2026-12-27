@@ -163,7 +163,7 @@ pub fn format_value_with(
             let plain: String = runs.iter().map(|r| r.text.as_ref()).collect();
             format_text_section(&plain, code)
         }
-        CellValue::Number(n) => format_number(*n, code, date_1904, signs),
+        CellValue::Number(n) => format_number(*n, code, date_1904, signs, &mut None),
     }
 }
 
@@ -472,7 +472,22 @@ fn parse_bracket_color(lower: &str) -> Option<Color> {
     }
 }
 
-fn format_number(value: f64, code: &str, date_1904: bool, signs: Signs) -> FormattedCell {
+/// Use exactly the section, percent scaling and optional digits used by the display.
+pub(crate) fn as_shown(value: f64, code: &str) -> f64 {
+    let mut places = None;
+    format_number(value, code, false, Signs::default(), &mut places);
+    places.map_or(value, |digits| {
+        decimal::round(value, digits, Rounding::Nearest)
+    })
+}
+
+fn format_number(
+    value: f64,
+    code: &str,
+    date_1904: bool,
+    signs: Signs,
+    places: &mut Option<i32>,
+) -> FormattedCell {
     if !value.is_finite() {
         return FormattedCell {
             text: "#NUM!".to_string(),
@@ -585,7 +600,7 @@ fn format_number(value: f64, code: &str, date_1904: bool, signs: Signs) -> Forma
     let minus = auto_negative_sign && value < 0.0;
     let mut text = match format_fraction_pattern(value.abs(), effective_fmt, minus) {
         Some(fraction) => fraction,
-        None => format_numeric_pattern(num_val, effective_fmt, minus, signs),
+        None => format_numeric_pattern(num_val, effective_fmt, minus, signs, places),
     };
     if hints.arabic_digits {
         text = hijri::to_arabic_indic_digits(&text);
@@ -1046,6 +1061,7 @@ fn format_numeric_pattern(
     pattern: &str,
     prepend_minus: bool,
     signs: Signs,
+    places: &mut Option<i32>,
 ) -> String {
     let mut prefix = String::new();
     let mut suffix = String::new();
@@ -1191,6 +1207,7 @@ fn format_numeric_pattern(
             exp_min_digits,
         ))
     } else {
+        *places = Some(max_frac_digits.min(350) as i32 + scale);
         let rounded = mag.fixed(max_frac_digits);
         let (int_part, frac_part) = match rounded.split_once('.') {
             Some((a, b)) => (a, b),

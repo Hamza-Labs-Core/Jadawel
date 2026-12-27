@@ -94,6 +94,26 @@ pub fn parse_ods_from_zip(
         .read_utf8("content.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
     let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
+    const TABLE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+    if let Some(n) = content_doc
+        .descendants()
+        .find(|n| n.has_tag_name((TABLE_NS, "calculation-settings")))
+    {
+        if let Some(i) = n
+            .children()
+            .find(|i| i.has_tag_name((TABLE_NS, "iteration")))
+        {
+            wb.calculation = crate::calculation::Calculation::limits(
+                i.attribute((TABLE_NS, "steps")),
+                i.attribute((TABLE_NS, "maximum-difference")),
+            );
+            wb.calculation.iterate = i.attribute((TABLE_NS, "status")) == Some("enable");
+        }
+        wb.calculation.full_precision = !matches!(
+            n.attribute((TABLE_NS, "precision-as-shown")),
+            Some("true" | "1")
+        );
+    }
 
     collect_ods_styles(
         content_doc.root_element(),
