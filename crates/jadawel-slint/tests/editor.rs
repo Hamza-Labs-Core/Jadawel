@@ -2321,6 +2321,27 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
 }
 
 #[test]
+fn queries_require_confirmation_and_keep_cached_data_on_failure() {
+    let w = editor(EditSession::new_blank(false));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.csv");
+    std::fs::write(&file, b"name,value\nA,1").unwrap();
+    w.invoke_run_command(170);
+    assert!(w.invoke_run_query(true, file.to_str().unwrap().into()));
+    w.invoke_dismiss();
+    std::fs::remove_file(file).unwrap();
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(172);
+        assert!(w.get_omissions().contains("data.csv"));
+        assert!(w.get_omissions().contains("A1:B2"));
+        assert!(!w.invoke_run_query(false, w.get_parameter()));
+        assert!(!w.get_message().is_empty());
+        w.invoke_dismiss();
+    }
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
@@ -2361,6 +2382,9 @@ fn toolbar_preserves_quick_commands() {
         (127, "Cut sheet to another workbook"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
+        (170, "Get Data"),
+        (171, "Queries & Connections"),
+        (172, "Refresh All"),
         (128, "Linked workbooks"),
         (21, "Delete sheet"),
         (22, "Zoom in"),
@@ -2382,6 +2406,7 @@ fn toolbar_preserves_quick_commands() {
         (35, "Insert chart"),
         (200, "Open a file"),
         (40, "Find in sheet"),
+        (206, "Page setup…"),
         (110, "Print or save as PDF…"),
         (111, "Set print area"),
         (112, "Clear print area"),

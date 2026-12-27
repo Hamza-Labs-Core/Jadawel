@@ -13,6 +13,7 @@ mod format;
 mod paint;
 mod paste;
 mod pivot;
+pub mod queries;
 mod replace;
 mod rules;
 mod sheet_ranges;
@@ -3361,6 +3362,23 @@ impl EditSession {
             frozen_rows,
             frozen_cols,
         };
+        Ok(())
+    }
+
+    /// Apply all page settings as a single undoable change.
+    pub fn set_page_settings(
+        &mut self,
+        index: usize,
+        settings: &crate::page_setup::PageSettings,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, 0, 0)?;
+        let old = self.wb.sheets[index].page_settings();
+        let (areas, titles) = settings
+            .validate(&old)
+            .ok_or_else(|| crate::JadawelError::MalformedContent("Invalid page settings".into()))?;
+        self.push_undo_checkpoint();
+        settings.apply(&mut self.wb.sheets[index], &old, &areas, titles);
         Ok(())
     }
 
