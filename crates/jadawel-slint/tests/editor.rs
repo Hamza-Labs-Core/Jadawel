@@ -2456,6 +2456,15 @@ fn toolbar_preserves_quick_commands() {
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
         (158, "Check accessibility"),
+        (220, "Trace Precedents"),
+        (221, "Trace Dependents"),
+        (222, "Remove Arrows"),
+        (223, "Evaluate Formula"),
+        (224, "Error Checking"),
+        (225, "Circular References"),
+        (226, "Watch Window"),
+        (227, "Add Watch"),
+        (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2488,6 +2497,7 @@ fn toolbar_preserves_quick_commands() {
         (140, "Shape outline"),
         (141, "Shape text color"),
         (142, "Delete shape"),
+        (143, "Custom sort"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2528,7 +2538,12 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    let mut names = std::collections::BTreeMap::new();
+    // The caption handles CSV and the Kit adds Settings and Help.
+    let mut names = std::collections::BTreeMap::from([
+        (201, SharedString::from("CSV decimal comma")),
+        (9200, SharedString::from("Settings")),
+        (9201, SharedString::from("Help")),
+    ]);
     for command in w.get_commands().iter() {
         assert!((0..files).contains(&command.id), "{}", command.en);
         if let Some(other) = names.insert(command.id, command.en.clone()) {
@@ -3251,4 +3266,33 @@ fn drag_fill_months_from_a_single_seed() {
         w.get_series_y() + (w.get_series_y() - w.get_cell_y()) * 1.5
     ));
     assert_eq!(w.get_display_value(), "مارس");
+}
+
+#[test]
+fn custom_sort_keyboard_and_levels() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, v).unwrap();
+    }
+    let w = editor(s);
+    w.on_next_saved_list(|_| "z،a".into());
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(143);
+        assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_kind(8);
+        w.invoke_choose_saved_list();
+        assert_eq!(w.get_sort_detail(), "z،a");
+        w.set_sort_desc(true);
+        act(&w, A::CustomSort, 2);
+        assert_eq!(w.get_sort_count(), 2);
+        assert_eq!(w.get_sort_detail(), "z،a");
+        assert!(w.get_sort_desc());
+        act(&w, A::CustomSort, 4);
+        assert_eq!(w.get_sort_index(), 0);
+        act(&w, A::CustomSort, 3);
+        assert_eq!(w.get_sort_count(), 1);
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
+    }
 }

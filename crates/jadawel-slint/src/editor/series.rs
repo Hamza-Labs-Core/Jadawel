@@ -10,7 +10,12 @@ fn preferences() -> Option<PathBuf> {
 }
 
 fn saved_at(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > LIMIT as u64 {
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(_) => return None,
+    };
+    if size > LIMIT as u64 {
         return None;
     }
     std::fs::read_to_string(path).ok()
@@ -32,9 +37,64 @@ fn save_at(path: &Path, text: &str) -> bool {
         && jadawel_core::write::write_bytes_atomic(text.as_bytes(), path, None, true).is_ok()
 }
 
+fn next_list<'a>(lists: &'a str, current: &str) -> Option<&'a str> {
+    let mut entries = lists
+        .split([';', '؛'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let first = entries.next()?;
+    let current = current.trim();
+    if first != current {
+        for entry in entries.by_ref() {
+            if entry == current {
+                break;
+            }
+        }
+    }
+    Some(entries.next().unwrap_or(first))
+}
+
+fn append_at(path: &Path, detail: &str) -> bool {
+    let detail = detail.trim();
+    if detail.contains([';', '؛']) || detail.split([',', '،']).any(|item| item.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(mut lists) = saved_at(path) else {
+        return false;
+    };
+    if lists.split([';', '؛']).any(|s| s.trim() == detail) {
+        return true;
+    }
+    if !lists.is_empty() {
+        lists.push(';');
+    }
+    lists.push_str(detail);
+    save_at(path, &lists)
+}
+
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
-    win.on_saved_lists(|| saved().into());
-    win.on_save_lists(|text| preferences().is_some_and(|path| save_at(&path, &text)));
+    win.on_next_saved_list(|current| next_list(&saved(), &current).unwrap_or_default().into());
+    win.on_save_sort_list(|detail| preferences().is_some_and(|path| append_at(&path, &detail)));
+    // Do not overwrite lists saved by another window while Fill Series was open.
+    let snapshot = Rc::new(RefCell::new(String::new()));
+    let loaded = snapshot.clone();
+    win.on_saved_lists(move || {
+        let text = saved();
+        loaded.borrow_mut().clone_from(&text);
+        text.into()
+    });
+    win.on_save_lists(move |text| {
+        let Some(path) = preferences() else {
+            return false;
+        };
+        if saved_at(&path).as_deref() != Some(snapshot.borrow().as_str()) || !save_at(&path, &text)
+        {
+            return false;
+        }
+        *snapshot.borrow_mut() = text.to_string();
+        true
+    });
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_drag_series(move |x, y| {
@@ -161,6 +221,21 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_appends_and_cycles_through_fill_lists() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("fill-lists.txt");
+        assert!(save_at(&path, "Red,Blue؛أحد،اثنين"));
+        assert!(append_at(&path, "Low,High"));
+        assert!(append_at(&path, "Low,High"));
+        assert!(!append_at(&path, ";"));
+        let lists = saved_at(&path).unwrap();
+        assert_eq!(lists, "Red,Blue؛أحد،اثنين;Low,High");
+        assert_eq!(next_list(&lists, ""), Some("Red,Blue"));
+        assert_eq!(next_list(&lists, "Red,Blue"), Some("أحد،اثنين"));
+        assert_eq!(next_list(&lists, "Low,High"), Some("Red,Blue"));
+    }
 
     #[test]
     fn lists_can_be_added_edited_and_deleted_across_reads() {
