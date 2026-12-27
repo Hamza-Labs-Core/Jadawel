@@ -602,6 +602,37 @@ fn saved_hidden_data_rows_belong_to_the_active_filter_even_if_they_match() {
 }
 
 #[test]
+fn undoing_a_changed_rule_recalculates_subtotal_with_the_saved_hidden_rows() {
+    let file = filtered(r#"<filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn>"#)
+        .replace(SALES, r#"<row r="7">"#, r#"<row r="7" hidden="1">"#)
+        .after(SALES, r#"<c r="B1"><v>10</v></c>"#, r#"<c r="C1"><f>SUBTOTAL(9,B2:B10)</f><v>470</v></c>"#);
+    let mut s = open(&file.bytes());
+    let subtotal = |s: &EditSession| {
+        s.workbook().sheets[0]
+            .get_cell(0, 2)
+            .unwrap()
+            .value
+            .as_f64()
+    };
+    let rule = conditions(&s, true, &[(T::Greater, "8")]);
+    s.filter_column(0, MergedRange::clamped(0, 0, 9, 1), 0, rule)
+        .unwrap();
+    assert_eq!(subtotal(&s), Some(190.));
+    assert!(s.undo());
+    // The saved file hid only row 7, even though 7 passes the original rule.
+    assert_eq!(
+        s.workbook().sheets[0].filter_hidden_rows,
+        BTreeSet::from([6])
+    );
+    assert_eq!(subtotal(&s), Some(470.));
+    assert!(s.redo());
+    assert_eq!(subtotal(&s), Some(190.));
+    assert!(s.undo());
+    s.clear_filter(0).unwrap();
+    assert_eq!(subtotal(&s), Some(540.));
+}
+
+#[test]
 fn saved_table_conditions_release_matching_rows_and_keep_button_and_sort_metadata() {
     let mut s = orders();
     s.create_table(0, 0, 0, 5, 2, Default::default()).unwrap();

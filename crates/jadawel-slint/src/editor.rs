@@ -2633,7 +2633,7 @@ impl Editor {
                 );
             }
             PrepareFilter => return self.prepare_filter(w, arg),
-            ClearFilter => self.session.clear_filter(sheet)?,
+            ClearFilter => self.session.clear_filter_at(sheet, Some(self.active()))?,
             ReapplyFilter => self.session.reapply_filter(sheet)?,
             CopyMatching => self.copy_matching(w)?,
             ApplyFilter | SortRows => {

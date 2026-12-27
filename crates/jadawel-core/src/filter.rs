@@ -393,6 +393,11 @@ impl AutoFilter {
             _ => false,
         })
     }
+    pub(crate) fn has_conditions(&self) -> bool {
+        self.columns
+            .values()
+            .any(|r| matches!(r, FilterRule::Conditions { .. }))
+    }
     fn has_colors(&self) -> bool {
         let mut rules = self.columns.values();
         rules.any(|rule| matches!(rule, FilterRule::Color(_)))
@@ -901,13 +906,7 @@ pub(crate) fn visibility(
         // and rows hidden by hand during this session are outside this inference.
         // Exact table lists have a separate manual-hide convention (#288).
         // For table conditions, use the same policy as the worksheet.
-        if mode == Visibility::Open
-            && (worksheet
-                || filter
-                    .columns
-                    .values()
-                    .any(|r| matches!(r, FilterRule::Conditions { .. })))
-        {
+        if mode == Visibility::Open && (worksheet || filter.has_conditions()) {
             filtered.extend(
                 sheet
                     .rows
