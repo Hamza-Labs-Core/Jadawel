@@ -451,3 +451,13 @@ The optional basis selects how to count days. Use 0 (default) for US 30/360, 1 f
 - Use `ACCRINT` for periodic interest or `ACCRINTM` for interest at maturity. Par defaults to 1,000. For an irregular first or last coupon use `ODDFPRICE`, `ODDFYIELD`, `ODDLPRICE` or `ODDLYIELD`.
 - For discounted securities use `DISC`, `PRICEDISC`, `YIELDDISC`, `INTRATE` or `RECEIVED`. For interest paid at maturity use `PRICEMAT` or `YIELDMAT`.
 - Convert quotes with `DOLLARDE` and `DOLLARFR`. Use `ISPMT` for equal principal payments, starting with period 0. Use `AMORLINC` or `AMORDEGRC` for straight-line or accelerated depreciation.
+
+## Engineering functions
+
+Type a formula in a cell and press <kbd>Enter</kbd>. Use the Engineering category in the function list to read the arguments and an example.
+
+- `=CONVERT(2,"km","m")` gives 2000. Unit symbols are case-sensitive. Use `cm^2` for square centimetres, `Mibyte` for mebibytes and `F` or `C` for temperatures. Incompatible units give `#N/A`.
+- Convert between binary, octal, decimal and hexadecimal with names such as `HEX2DEC` and `DEC2BIN`. `=DEC2BIN(12,5)` gives the text `01100`. Negative results use ten digits in two’s complement. For example, `=BIN2DEC(1111111111)` gives −1.
+- `BITAND`, `BITOR` and `BITXOR` compare bits in nonnegative integers below 2^48. `=BITLSHIFT(3,2)` gives 12. A negative shift reverses the direction of either `BITLSHIFT` or `BITRSHIFT`.
+- `=IMABS(COMPLEX(3,4))` gives 5. Use the same suffix, `i` or `j`, throughout a calculation. Use `IMSUM` or `IMPRODUCT` for a range, and `IMSIN` or `IMCOSH` for complex trigonometry.
+- `BESSELI`, `BESSELJ`, `BESSELK` and `BESSELY` take a value and an order. `ERF` accepts one or two limits. `ERFC` gives the complementary function. The `.PRECISE` forms take one value. `DELTA` tests equality and `GESTEP` tests whether a value reaches a threshold. Both give 1 for yes and 0 for no.
