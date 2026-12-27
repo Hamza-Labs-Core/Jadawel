@@ -15,7 +15,9 @@ use crate::editor::{editor_error, over};
 use crate::JadawelEditor;
 
 /// The endings of the files Jadawel opens.
-const ENDINGS: [&str; 7] = ["xlsx", "xlsm", "xltx", "xltm", "ods", "csv", "tsv"];
+const ENDINGS: [&str; 9] = [
+    "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv",
+];
 
 /// How long the window waits for a disk before it opens a file, or saves one.
 /// A network folder that is away can take a minute to say so.

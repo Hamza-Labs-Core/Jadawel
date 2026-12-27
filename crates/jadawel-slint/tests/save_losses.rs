@@ -210,17 +210,34 @@ fn only_a_new_loss_is_asked_about_again() {
 }
 
 #[test]
-fn excel_disguised_as_ods_is_never_written_over() {
+fn binary_excel_and_disguised_ods_files_are_never_written_over() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
-    for (extension, rtl) in [("ods", true), ("ODS", false)] {
-        let before = book();
+    for (extension, rtl) in [
+        ("ods", true),
+        ("ODS", false),
+        ("xls", true),
+        ("XLSB", false),
+    ] {
+        let before = match extension {
+            "xls" => include_bytes!("../../jadawel-core/tests/fixtures/data.xls").to_vec(),
+            "XLSB" => include_bytes!("../../jadawel-core/tests/fixtures/data.xlsb").to_vec(),
+            _ => book(),
+        };
         let (ui, path) = open(dir.path(), &format!("{rtl}.{extension}"), &before);
         ui.set_ui_rtl(rtl);
         act(&ui, A::Bold, 0);
         ctrl_s(&ui);
         let text = ui.get_save_warning();
-        assert!(text.contains(".ods") && text.contains("Excel"), "{text}");
+        assert!(
+            text.contains(&format!(".{}", extension.to_ascii_lowercase())),
+            "{text}"
+        );
+        if !extension.eq_ignore_ascii_case("ods") {
+            assert!(text.contains(".xlsx"));
+        } else {
+            assert!(text.contains("Excel"));
+        }
         assert_eq!(text.lines().count(), 1);
         assert!(ui.get_copy_only(), "{extension}: only a copy is offered");
         // Not even a direct call replaces it.
@@ -239,7 +256,9 @@ fn excel_disguised_as_ods_is_never_written_over() {
         assert!(!ui.get_dirty());
         act(&ui, A::Italic, 0);
         saved_silently(&ui);
-        assert!(has(&copy, SALES, RULE));
+        if extension.eq_ignore_ascii_case("ods") {
+            assert!(has(&copy, SALES, RULE));
+        }
         assert_eq!(std::fs::read(&path).unwrap(), before, "{extension}");
     }
 }

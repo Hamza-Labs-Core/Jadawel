@@ -215,7 +215,10 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
                 kinds.insert(kind);
             }
         };
-        also(sheet.has_comments, LossKind::Comments);
+        also(
+            sheet.has_comments && sheet.comments.is_empty(),
+            LossKind::Comments,
+        );
         also(
             // Those that somebody made here are written.
             match sheet.rules {
@@ -226,7 +229,8 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
         );
         // Links can be pasted and removed, so the cells know best.
         also(
-            sheet.cells.values().any(|c| c.hyperlink.is_some()),
+            !matches!(wb.source_format, SourceFormat::Xls | SourceFormat::Xlsb)
+                && sheet.cells.values().any(|c| c.hyperlink.is_some()),
             LossKind::Links,
         );
         also(

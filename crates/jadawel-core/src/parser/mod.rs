@@ -1,3 +1,4 @@
+mod binary;
 pub mod csv;
 pub mod ods;
 pub mod xlsx;
@@ -10,7 +11,7 @@ use crate::model::{SourceFormat, Workbook};
 use crate::security::{SafeZip, SecurityLimits};
 
 /// Parses a spreadsheet from raw bytes with automatic format detection
-/// (`.xlsx`, `.ods`, `.csv`, `.tsv`).
+/// (`.xls`, `.xlsb`, `.xlsx`, `.ods`, `.csv`, `.tsv`).
 #[tracing::instrument(skip(bytes, filename_hint, limits), fields(bytes_len = bytes.len()))]
 pub fn parse_bytes(
     bytes: &[u8],
@@ -49,8 +50,19 @@ pub fn parse_bytes_with_csv_region(
         .unwrap_or("Workbook")
         .to_string();
 
+    if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
+        return binary::read_xls(bytes, &title, limits);
+    }
     if is_zip {
         let mut zip = SafeZip::open(bytes, limits.clone())?;
+        if zip.contains("xl/workbook.bin") {
+            if bytes.len() as u64 > limits.max_input_bytes {
+                return Err(JadawelError::SecurityLimit(
+                    "Binary package exceeds input limit".into(),
+                ));
+            }
+            return binary::read_xlsb(&mut zip, &title, limits);
+        }
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
             let mut wb = xlsx::parse_xlsx_from_zip(&mut zip, &title, limits)?;
@@ -92,6 +104,11 @@ pub fn parse_bytes_with_csv_region(
         );
     }
     match ext_lower.as_deref() {
+        Some("xls" | "xlsb") => {
+            return Err(JadawelError::MalformedArchive(
+                "Invalid binary workbook".into(),
+            ))
+        }
         Some("xlsx" | "xlsm" | "xltx" | "xltm") => {
             return Err(JadawelError::MalformedArchive(
                 "file has .xlsx extension but is not a valid ZIP archive".into(),

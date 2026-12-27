@@ -21,6 +21,13 @@ pub(crate) fn stale(arabic: bool) -> &'static str {
 
 /// Why a file with this extension is never written over.
 pub(crate) fn other_format(extension: &str, arabic: bool) -> String {
+    if matches!(extension, "xls" | "xlsb") {
+        return if arabic {
+            format!("يبقى ملف \u{2066}.{extension}\u{2069} الأصلي كما هو. اختر حفظ نسخة بصيغة \u{2066}.xlsx\u{2069}.")
+        } else {
+            format!("The original .{extension} file stays unchanged. Choose Save a copy to save as .xlsx.")
+        };
+    }
     if arabic {
         format!("لا يتطابق ملف \u{2066}.{extension}\u{2069} مع الحزمة الأصلية. احفظ نسخة منفصلة بصيغة OpenDocument أو Excel.")
     } else {

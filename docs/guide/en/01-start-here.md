@@ -1,6 +1,6 @@
 # Start here
 
-Jadawel (جداول) is a spreadsheet app. It opens `.xlsx`, `.ods`, `.csv` and `.tsv` files, and saves Excel and OpenDocument spreadsheets.
+Jadawel (جداول) is a spreadsheet app. It opens `.xls`, `.xlsb`, `.xlsx`, `.ods`, `.csv` and `.tsv` files, and saves Excel and OpenDocument spreadsheets.
 
 ## Open the app
 
