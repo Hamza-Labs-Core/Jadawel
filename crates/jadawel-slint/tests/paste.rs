@@ -11,15 +11,16 @@ use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, SharedString};
 use std::sync::Arc;
 
+#[path = "support/platform.rs"]
+mod test_platform;
+
 fn editor(session: EditSession) -> (JadawelEditor, Arc<MemoryClipboard>) {
     let clipboard = Arc::new(MemoryClipboard::new());
     (window(session, clipboard.clone()), clipboard)
 }
 
 fn window(session: EditSession, clipboard: Arc<dyn ClipboardProvider>) -> JadawelEditor {
-    // Once per test, which may open two windows.
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
+    test_platform::init_platform(false);
     let w = JadawelEditor::new().unwrap();
     bind_editor_with_clipboard(&w, session, None, clipboard).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -737,12 +738,14 @@ fn paste_special_keyboard_changes_mode_and_cancels_in_arabic() {
     select(&w, (1, 0), (1, 0));
     holding(&w, &[Key::Control, Key::Alt], |w| press(w, "v"));
     assert_eq!(w.get_dialog(), "paste-special");
+    assert_eq!(buttons(&w, "Paste • All").len(), 1);
     press(&w, Key::DownArrow);
     press(&w, Key::Return);
     assert_eq!(cell(&w, 1, 0), "5");
     w.set_ui_rtl(true);
-    w.invoke_run_command(216);
+    w.invoke_run_command(217);
     assert_eq!(w.get_dialog(), "paste-special");
+    assert_eq!(buttons(&w, "لصق • الكل").len(), 1);
     press(&w, Key::Escape);
     assert_eq!(w.get_dialog(), "");
 }

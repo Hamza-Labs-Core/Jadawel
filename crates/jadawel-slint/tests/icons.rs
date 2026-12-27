@@ -3,8 +3,6 @@
 //! and English, and the tooltip shows on hover (after the delay) and at once on
 //! keyboard focus. Pointer events go to the window (never the system cursor),
 //! with the testing backend's mock clock.
-mod backend;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,8 +67,12 @@ where
     state.get_visible().then(|| state.get_text().to_string())
 }
 
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
+
 fn editor() -> JadawelEditor {
-    backend::init();
+    init_platform(false);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     maktab_kit::settings::start_in(None, Default::default());
@@ -141,6 +143,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "محاذاة تلقائية",
                 "ورقة من اليسار إلى اليمين",
                 "ورقة من اليمين إلى اليسار",
+                "تنسيق الخلايا…",
                 "تجميد الأجزاء",
                 "تصغير العرض",
                 "تكبير العرض",
@@ -191,6 +194,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Automatic alignment",
                 "Sheet left to right",
                 "Sheet right to left",
+                "Format Cells…",
                 "Freeze panes",
                 "Zoom out",
                 "Zoom in",
@@ -336,7 +340,7 @@ fn viewer_tip(win: &ViewerWindow) -> Option<String> {
 }
 
 fn viewer() -> (ViewerDriver, ViewerWindow) {
-    backend::init();
+    init_platform(false);
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(Sheet::new("S"));
     let ctrl = ViewerDriver::with_clipboard(wb, Arc::new(MemoryClipboard::new()));

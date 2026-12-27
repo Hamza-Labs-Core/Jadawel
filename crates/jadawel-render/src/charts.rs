@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+#[path = "chart_geometry.rs"]
+mod geometry;
 use jadawel_core::{
     chart::{series_color, Scale},
     chart_look::LegendPlace,
@@ -125,7 +127,7 @@ const LEGEND_ROW: f32 = 22.;
 impl Legend {
     /// Cut it off one side of `rest`.
     fn cut(rest: &mut Rect, chart: &ChartModel, z: f32, rtl: bool) -> Option<Self> {
-        let pie = chart.kind == ChartKind::Pie;
+        let pie = matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut);
         let count = match pie {
             true => chart.series.first()?.cached_values.len(),
             false => chart.series.len(),
@@ -495,52 +497,66 @@ impl Plot<'_, '_> {
         if radius < 5. * z {
             return;
         }
-        let total: f64 = values.iter().map(|n| n.abs()).sum();
+        let rings = if chart.kind == ChartKind::Doughnut {
+            chart.series.len()
+        } else {
+            1
+        };
+        for (ring, source) in chart.series.iter().take(rings).enumerate() {
+            let values = &source.cached_values;
+            let radius = radius * (1. - 0.5 * ring as f32 / rings as f32);
+            let total: f64 = values.iter().map(|n| n.abs()).sum();
+            let pct = percentages(values);
+            let has_parts = chart.look.labels != Some(false);
+            let mut angle = -std::f32::consts::FRAC_PI_2;
+            if total <= 0. {
+                self.dot(cx, cy, radius / z, self.theme.gridline);
+            }
+            for (i, &v) in values.iter().enumerate() {
+                let color = self.color(i, true);
+                if total > 0. && v != 0. {
+                    let sweep = (v.abs() / total) as f32 * std::f32::consts::TAU;
+                    let steps = (sweep * radius * 0.65).ceil().clamp(2., 1024.) as usize;
+                    let mut path = PathBuilder::new();
+                    path.move_to(cx, cy);
+                    for step in 0..=steps {
+                        let a = angle + sweep * (step as f32 / steps as f32);
+                        path.line_to(cx + a.cos() * radius, cy + a.sin() * radius);
+                    }
+                    path.close();
+                    let path = path.finish();
+                    self.path(path.clone(), color, 0.);
+                    self.path(
+                        path,
+                        if self.theme.dark {
+                            Color::rgb(187, 203, 209)
+                        } else {
+                            self.theme.paper
+                        },
+                        if self.theme.dark { 1.0 } else { 1.6 },
+                    );
+                    // The number leads to the legend. Without one, the slice says its part itself.
+                    let (mark, half) = match legend.is_some() {
+                        true if n > 12 => ((i + 1).to_string(), 10.),
+                        false if has_parts => (format!("{}%", pct[i]), 17.),
+                        _ => (String::new(), 0.),
+                    };
+                    if rings == 1 && !mark.is_empty() && sweep * radius > 2.4 * half * z {
+                        let mid = angle + sweep / 2.;
+                        let tx = cx + 0.76 * radius * mid.cos();
+                        let ty = cy + 0.76 * radius * mid.sin();
+                        let pill = Rect::new(tx - half * z, ty - 10. * z, 2. * half * z, 20. * z);
+                        self.path(rounded(pill, 10. * z, true, true), self.theme.paper, 0.);
+                        self.text(pill, &mark, 7., true, HorizontalAlign::Center);
+                    }
+                    angle += sweep;
+                }
+            }
+        }
         let pct = percentages(values);
         let has_parts = chart.look.labels != Some(false);
-        let mut angle = -std::f32::consts::FRAC_PI_2;
-        if total <= 0. {
-            self.dot(cx, cy, radius / z, self.theme.gridline);
-        }
-        for (i, &v) in values.iter().enumerate() {
-            let color = self.color(i, true);
-            if total > 0. && v != 0. {
-                let sweep = (v.abs() / total) as f32 * std::f32::consts::TAU;
-                let steps = (sweep * radius * 0.65).ceil().clamp(2., 1024.) as usize;
-                let mut path = PathBuilder::new();
-                path.move_to(cx, cy);
-                for step in 0..=steps {
-                    let a = angle + sweep * (step as f32 / steps as f32);
-                    path.line_to(cx + a.cos() * radius, cy + a.sin() * radius);
-                }
-                path.close();
-                let path = path.finish();
-                self.path(path.clone(), color, 0.);
-                self.path(
-                    path,
-                    if self.theme.dark {
-                        Color::rgb(187, 203, 209)
-                    } else {
-                        self.theme.paper
-                    },
-                    if self.theme.dark { 1.0 } else { 1.6 },
-                );
-                // The number leads to the legend. Without one, the slice says its part itself.
-                let (mark, half) = match legend.is_some() {
-                    true if n > 12 => ((i + 1).to_string(), 10.),
-                    false if has_parts => (format!("{}%", pct[i]), 17.),
-                    _ => (String::new(), 0.),
-                };
-                if !mark.is_empty() && sweep * radius > 2.4 * half * z {
-                    let mid = angle + sweep / 2.;
-                    let tx = cx + 0.76 * radius * mid.cos();
-                    let ty = cy + 0.76 * radius * mid.sin();
-                    let pill = Rect::new(tx - half * z, ty - 10. * z, 2. * half * z, 20. * z);
-                    self.path(rounded(pill, 10. * z, true, true), self.theme.paper, 0.);
-                    self.text(pill, &mark, 7., true, HorizontalAlign::Center);
-                }
-                angle += sweep;
-            }
+        if chart.kind == ChartKind::Doughnut {
+            self.dot(cx, cy, radius * 0.5 / z, self.theme.paper);
         }
         if let Some(legend) = legend {
             let colors: Vec<_> = (0..n).map(|i| self.color(i, true)).collect();
@@ -951,7 +967,21 @@ impl Renderer {
             true,
             p.start(),
         );
-        let body = body(rect, chart, z);
+        let mut body = body(rect, chart, z);
+        if chart.look.flat {
+            p.text(
+                Rect::new(body.x, body.y, body.w, 17. * z),
+                "3D shown flat · عرض مسطّح لمخطط ثلاثي الأبعاد",
+                8.,
+                true,
+                HorizontalAlign::Center,
+            );
+            body.y += 18. * z;
+            body.h -= 18. * z;
+        }
+        if chart.look.data_table {
+            p.table(&mut body, chart);
+        }
         if body.w < 40. * z || body.h < 40. * z {
             return;
         }
@@ -967,8 +997,17 @@ impl Renderer {
                 true,
                 HorizontalAlign::Center,
             );
-        } else if chart.kind == ChartKind::Pie {
+        } else if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
             p.pie(body, chart);
+        } else if !matches!(
+            chart.kind,
+            ChartKind::Line | ChartKind::Area | ChartKind::Column
+        ) || chart
+            .series
+            .iter()
+            .any(|s| s.trend.is_some() || s.errors.is_some())
+        {
+            p.advanced(body, chart);
         } else {
             p.cartesian(body, chart, fmt, date_1904, signs);
         }

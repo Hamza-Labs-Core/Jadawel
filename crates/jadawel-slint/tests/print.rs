@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF" from the editor. The printers only take notes.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1058,7 +1059,7 @@ fn wait(ui: &JadawelEditor, ready: impl Fn(&PrintState<'_>) -> bool) {
 
 #[test]
 fn page_setup_keyboard_cancel_validation_and_undo() {
-    backend::init();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Notebook),
@@ -1170,7 +1171,7 @@ fn saved_page_setup_drives_pagination_and_logo() {
 
 #[test]
 fn ctrl_p_prints_and_saves() {
-    backend::init();
+    test_platform::init_platform(false);
     files::stand_in_save(|save| {
         assert_eq!(save.name, "Ledger.pdf");
         assert_eq!(save.title, "Save as PDF");
@@ -1269,7 +1270,7 @@ impl Printers for Slow {
 /// "Print" does not start again over a job that is running.
 #[test]
 fn the_sheet_rests_behind_the_print_window() {
-    backend::init();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Slow),
@@ -1408,7 +1409,7 @@ fn the_sheet_rests_behind_the_print_window() {
 /// The help at a formula and the window with the functions make room for the print window.
 #[test]
 fn the_help_makes_room_for_the_print_window() {
-    backend::init();
+    test_platform::init_platform(false);
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
         printers: || Arc::new(Notebook),
@@ -1486,15 +1487,9 @@ fn the_help_makes_room_for_the_print_window() {
 #[test]
 #[ignore = "writes PNG files; set JADAWEL_PRINT_OUT"]
 fn print_window_captures() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
     let folder = PathBuf::from(std::env::var_os("JADAWEL_PRINT_OUT").unwrap());
     std::fs::create_dir_all(&folder).unwrap();
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    test_platform::init_platform(true);
     let desktop = || Desktop {
         printers: || Arc::new(Notebook),
     };

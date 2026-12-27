@@ -1,4 +1,5 @@
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use viewer_host::{ViewerDriver, ViewerWindow};
 
 #[test]
 fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_about() {
-    backend::init();
+    test_platform::init_platform(false);
 
     let clip = Arc::new(MemoryClipboard::new());
     let wb = demo_workbook();
@@ -85,7 +86,7 @@ fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_abo
 
 #[test]
 fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_incremental_find() {
-    backend::init();
+    test_platform::init_platform(false);
 
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     let mut sh = Sheet::new("Nav");

@@ -1,6 +1,4 @@
 //! The format pane and its two dialogs, with the pointer and with the keyboard alone.
-mod backend;
-
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::BorderLineStyle;
 use jadawel_core::write::write_xlsx;
@@ -9,12 +7,16 @@ use jadawel_slint::{bind_editor, CellFormat, EditAction as A, JadawelEditor, Too
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
+
 fn editor(session: EditSession) -> JadawelEditor {
-    backend::init();
-    window(session)
+    window(session, false)
 }
 
-fn window(session: EditSession) -> JadawelEditor {
+fn window(session: EditSession, software: bool) -> JadawelEditor {
+    init_platform(software);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1440., 1000.));
@@ -299,15 +301,6 @@ fn pictures_of_the_pane() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    // The testing backend with the renderer of the app, which can draw.
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
@@ -335,7 +328,7 @@ fn pictures_of_the_pane() {
                     .unwrap();
             }
         }
-        let w = window(session);
+        let w = window(session, true);
         w.window()
             .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
         // The test adapter takes the physical size, and the logical one apart.
@@ -372,4 +365,51 @@ fn pictures_of_the_pane() {
         save("colours");
         press(&w, Key::Escape);
     }
+}
+
+#[test]
+fn format_cells_stages_changes_and_undoes_the_whole_dialog() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "عنوان");
+    let f = w.global::<CellFormat>();
+    command(&w, "Format Cells");
+    assert_eq!(w.get_dialog(), "number-format");
+    f.set_new_order(2);
+    press(&w, Key::Escape);
+    assert_eq!(f.get_order(), 0);
+    ctrl(&w, "1");
+    assert_eq!(f.get_new_order(), -1);
+    f.set_new_order(2);
+    f.set_new_angle("-45".into());
+    f.set_new_indent("٣".into());
+    f.set_new_vertical(0);
+    f.set_toggle_shrink(true);
+    f.set_toggle_bold(true);
+    f.set_new_fill("#123456".into());
+    f.set_border_mode(1);
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!((f.get_order(), f.get_angle(), f.get_indent()), (2, -45, 3));
+    assert!(f.get_shrink() && w.get_bold() && f.get_has_fill());
+    assert!(w.invoke_action(A::Undo, 0));
+    assert_eq!((f.get_order(), f.get_angle(), f.get_indent()), (0, 0, 0));
+    assert!(!f.get_shrink() && !w.get_bold() && !f.get_has_fill());
+    assert!(w.invoke_action(A::Redo, 0));
+    assert_eq!(f.get_angle(), -45);
+}
+
+#[test]
+fn stacking_warns_before_apply_and_escape_keeps_the_original_cell() {
+    if !jadawel_slint::ui_has_debug_info() {
+        return;
+    }
+    let w = editor(EditSession::new_blank(true));
+    input(&w, "السلام");
+    ctrl(&w, "1");
+    click(&w, "Alignment & merge");
+    click(&w, "Stacked");
+    assert!(w.global::<CellFormat>().get_stacked());
+    assert!(ElementHandle::find_by_accessible_label(&w,"Warning: Stacking separates Arabic letters. Rotate up or down 90° to keep Arabic words joined.").next().is_some());
+    press(&w, Key::Escape);
+    assert_eq!(w.global::<CellFormat>().get_angle(), 0);
 }

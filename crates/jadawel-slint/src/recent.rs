@@ -15,8 +15,8 @@ use crate::editor::{editor_error, over};
 use crate::JadawelEditor;
 
 /// The endings of the files Jadawel opens.
-const ENDINGS: [&str; 9] = [
-    "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv",
+const ENDINGS: [&str; 11] = [
+    "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv", "txt", "tab",
 ];
 
 /// How long the window waits for a disk before it opens a file, or saves one.
@@ -56,6 +56,16 @@ fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
         };
         ask_save(&win, export);
         true
+    });
+    win.on_text_kind(|value| {
+        let path = Path::new(value.as_str());
+        if !crate::reopen::is_text(path) {
+            0
+        } else if crate::reopen::is_tab(path) {
+            2
+        } else {
+            1
+        }
     });
     win.on_is_file(|path| Path::new(path.as_str()).is_file());
     let weak = win.as_weak();
@@ -267,7 +277,11 @@ fn save_to(win: &JadawelEditor, path: &Path, export: bool) {
     };
     win.set_replace_seen(seen.into());
     win.set_replace_path(if place.there { &*name } else { "" }.into());
-    win.invoke_save_to((&*name).into(), export);
+    if export && win.get_text_dialogs() && crate::reopen::is_text(path) {
+        win.invoke_text_export((&*name).into(), crate::reopen::is_tab(path));
+    } else {
+        win.invoke_save_to((&*name).into(), export);
+    }
 }
 
 /// What the disk says about a path.
@@ -368,7 +382,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            crate::test_backend::init();
+            crate::test_backend::init_platform(false);
             RESOLVE.set(|path| path.canonicalize());
             let name = format!("jadawel-recent-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(name);

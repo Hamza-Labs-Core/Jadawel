@@ -1,5 +1,6 @@
 //! Results that fill several cells, as the editor shows them.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::Color;
@@ -95,7 +96,7 @@ fn labelled(w: &JadawelEditor, label: &str) -> bool {
 
 #[test]
 fn a_filled_cell_says_where_its_formula_is() {
-    backend::init();
+    test_platform::init_platform(false);
     let w = window(EditSession::new_blank(false));
     write(&w, "=SEQUENCE(3)");
     assert_eq!(
@@ -181,7 +182,7 @@ fn pictures_of_filled_cells() {
 
 #[test]
 fn rtl_spill_follows_the_left_arrow_and_recovers_from_a_blocker() {
-    backend::init();
+    test_platform::init_platform(false);
     let mut s = EditSession::new_blank(true);
     s.set_cell_input(0, 0, 0, "=HSTACK(TAKE({1,2},,1),CHOOSECOLS({3,4},1))")
         .unwrap();

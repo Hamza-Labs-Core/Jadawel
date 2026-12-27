@@ -146,7 +146,17 @@ fn numeric_signs(mut region: Region, output: &str) -> Option<Region> {
 /// The region of a locale such as `ar_EG.UTF-8`.
 #[cfg_attr(windows, allow(dead_code))]
 fn of_locale(name: &str) -> Region {
-    let name = name.split(['.', '@']).next().unwrap_or_default();
+    let (base, keywords) = name.split_once('@').unwrap_or((name, ""));
+    let base = base.split('.').next().unwrap_or_default();
+    let (name, extensions) = base.split_once("-u-").unwrap_or((base, ""));
+    let calendar = keywords
+        .split(';')
+        .find_map(|pair| pair.strip_prefix("calendar="))
+        .or_else(|| {
+            let mut parts = extensions.split('-');
+            parts.find(|&part| part == "ca")?;
+            parts.next()
+        });
     let (language, country) = match name.split_once(['_', '-']) {
         Some((language, rest)) => {
             let country = rest.rsplit(['_', '-']).next().unwrap_or(rest);
@@ -169,12 +179,21 @@ fn of_locale(name: &str) -> Region {
         _ => (DateOrder::DayFirst, '/'),
     };
     let has_own_calendar = matches!(country, "TH" | "IR" | "AF" | "TW" | "ET" | "NP");
+    let dates = DateStyle {
+        order,
+        separator,
+        has_short_years: country != "SA",
+    };
     Region {
-        dates: (!has_own_calendar).then_some(DateStyle {
-            order,
-            separator,
-            has_short_years: country != "SA",
-        }),
+        dates: match calendar {
+            Some("gregorian" | "gregory" | "iso8601") => Some(dates),
+            Some(id) if id == "islamic" || id.starts_with("islamic-") => Some(DateStyle {
+                has_short_years: false,
+                ..dates
+            }),
+            Some(_) => None,
+            None => (!has_own_calendar).then_some(dates),
+        },
         has_decimal_comma: has_decimal_comma(language, country),
         thousands: match (language, country) {
             ("de" | "it", "CH") | ("de", "LI") => Some('’'),
@@ -252,6 +271,50 @@ mod tests {
         ] {
             assert_eq!(order(name), wanted, "{name}");
         }
+    }
+
+    #[test]
+    fn calendar_tags_override_the_region_without_changing_number_signs() {
+        for (calendar, short) in [
+            ("buddhist", None),
+            ("japanese", None),
+            ("islamic-umalqura", Some(false)),
+            ("islamic", Some(false)),
+            ("gregorian", Some(true)),
+        ] {
+            for name in [
+                format!("en_GB.UTF-8@calendar={calendar}"),
+                format!("en-GB-u-ca-{calendar}-nu-latn"),
+            ] {
+                let region = of_locale(&name);
+                assert_eq!(
+                    region.dates.map(|style| style.has_short_years),
+                    short,
+                    "{name}"
+                );
+                assert_eq!(
+                    region.has_decimal_comma,
+                    of_locale("en_GB").has_decimal_comma
+                );
+                let mut session = jadawel_core::EditSession::new_blank(false);
+                session.set_region(region);
+                for (typed, reads) in [
+                    ("31/12/26", short == Some(true)),
+                    ("31/12/2569", short.is_some()),
+                    ("2026-12-31", true),
+                    ("2026/12/31", true),
+                ] {
+                    session.set_cell_input(0, 0, 0, typed).unwrap();
+                    let cell = session.workbook().sheets[0].get_cell(0, 0).unwrap();
+                    assert_eq!(
+                        matches!(cell.value, jadawel_core::CellValue::Number(_)),
+                        reads,
+                        "{name} {typed}"
+                    );
+                }
+            }
+        }
+        assert!(of_locale("th-TH-u-ca-gregory").dates.is_some());
     }
 
     #[test]

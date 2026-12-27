@@ -14,6 +14,21 @@ Each file you open from Jadawel gets a window of its own. A blank workbook you d
 
 Opening a file does not change it. It changes only when you save.
 
+## Import text
+
+Choose **File** > **Open** and select a CSV, TSV, TAB or TXT file. Check the first eight rows in **Import text**. To try other settings later, open the original file again. Direct desktop and command-line opens keep their automatic settings.
+
+Set **Start row** to the first line of the table. For example, enter 4 to skip three lines of bank details. Check the detected separator or choose a comma, semicolon, tab, pipe, space or one custom character. If Arabic looks wrong, try **Windows-1256 Arabic** or **ISO-8859-6 Arabic**. You can also choose UTF-8, UTF-16 in either byte order, Windows-1252 or Latin-1.
+
+Choose the number sample that matches the decimal and thousands signs. Jadawel also reads `١٬٢٣٤٫٥` and `۱۲۳۴٫۵`. Use **Next columns** to reach later fields.
+
+- **General** recognizes numbers and true or false values.
+- **Text** keeps `00123`, long account numbers and the original digits exactly as entered.
+- **Date** reads day first (DMY), month first (MDY) or year first (YMD). Invalid dates stay as text.
+- **Skip** dims the column and leaves it out of the sheet.
+
+Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Choose **Import** or press <kbd>Esc</kbd> to cancel.
+
 ## Open a recent file
 
 The **File** menu lists the last ten files you opened or saved under a new name. Click one to open it. The command field (<kbd>Ctrl+K</kbd>) finds them by name or folder too.
@@ -102,7 +117,7 @@ When you save in Excel format, Jadawel keeps the pivot table, its saved data, sl
 
 ## What a saved file loses
 
-Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use **Alt + Page Down** and **Alt + Page Up**. Arabic notes read from right to left.
+Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use <kbd>Alt+Page Down</kbd> and <kbd>Alt+Page Up</kbd>. Arabic notes read from right to left.
 
 When you save as XLSX, the file keeps authors, times, replies and whether a discussion is resolved. Notes and replies follow their cells when you sort rows or insert or delete rows or columns. Deleting the cell itself removes its discussion.
 
@@ -127,9 +142,11 @@ Export writes a file and leaves the saved state of the workbook as it was.
 3. Choose **Save**. You cannot export over the file that is open in the window. A file that another program changes meanwhile is not replaced, as with **Save as**.
 
 - **Excel** files (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) hold the whole workbook, with the same limits as a save. See [What a saved file loses](02-open-and-save.md#what-a-saved-file-loses).
-- **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. A CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.
+- **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. By default a CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.
 
 In the File menu, turn on **Decimal comma in CSV and TSV** for files such as `1.234,50;12,5%`. CSV then uses semicolons between columns and TSV still uses tabs. Use the grouping sign set on your computer. The check mark applies to files you open or export from this window. Changing it leaves the current sheet alone. Turn it off before opening a comma-separated CSV. Files opened directly from the desktop use the default settings.
+
+When exporting CSV or TSV, choose the separator and encoding after choosing the destination. Use **UTF-8 BOM** for Excel, UTF-8 without a marker, UTF-16LE or Windows-1256. If a character cannot be written in Windows-1256, export again with UTF-8. For custom separators, select the same character when reopening. Text files do not store column types. Choose **Text** again for identifiers, or save as XLSX to keep every type.
 
 ## Print or save as PDF
 

@@ -1,5 +1,6 @@
 //! The find card: its options, replacing one match or all, and the keyboard.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::EditSession;
@@ -27,7 +28,7 @@ fn session(sheets: &[&[&[&str]]]) -> EditSession {
 }
 
 fn editor(session: EditSession) -> JadawelEditor {
-    backend::init();
+    test_platform::init_platform(false);
     window(session)
 }
 
@@ -240,14 +241,7 @@ fn pictures_of_the_card() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    test_platform::init_platform(true);
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),

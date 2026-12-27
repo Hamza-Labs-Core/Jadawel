@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The arrows and the mouse while a cell is typed: they go to the next cell, or pick the
 //! cells of a formula.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::model::MergedRange;
@@ -42,7 +43,7 @@ fn window(session: EditSession, rtl: bool, scale: f32) -> JadawelEditor {
 }
 
 fn editor(session: EditSession, rtl: bool) -> JadawelEditor {
-    backend::init();
+    test_platform::init_platform(false);
     window(session, rtl, 1.)
 }
 
@@ -116,7 +117,7 @@ fn click(w: &JadawelEditor, position: LogicalPosition) {
 
 #[test]
 fn an_arrow_after_typing_goes_to_the_next_cell() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let w = window(numbers(rtl), rtl, 1.);
         let (before, after) = sides(rtl);
@@ -214,7 +215,7 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
 /// It stays open with the caret where something is missing, and says what.
 #[test]
 fn an_unfinished_formula_is_not_stored() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let w = window(numbers(rtl), rtl, 1.);
         let b3 = middle(&w, 2, 1);
@@ -332,7 +333,7 @@ fn an_unfinished_formula_is_not_stored() {
 
 #[test]
 fn closing_the_window_asks_about_an_unfinished_formula() {
-    backend::init();
+    test_platform::init_platform(false);
     for in_formula_bar in [false, true] {
         for refused in [false, true] {
             let w = window(EditSession::new_blank(false), false, 1.);
@@ -371,7 +372,7 @@ fn closing_the_window_asks_about_an_unfinished_formula() {
 
 #[test]
 fn a_refused_command_keeps_the_keyboard_in_the_formula() {
-    backend::init();
+    test_platform::init_platform(false);
     for in_formula_bar in [false, true] {
         let w = window(numbers(false), false, 1.);
         let header = LogicalPosition::new(w.get_grid_x() + 130., w.get_grid_y() + 8.);
@@ -445,7 +446,7 @@ fn a_refused_formula_calls_the_update_off_and_gets_the_keyboard() {
 
 #[test]
 fn the_question_repeats_no_old_message() {
-    backend::init();
+    test_platform::init_platform(false);
     for (other, refused) in [(true, false), (true, true), (false, true)] {
         let w = window(EditSession::new_blank(false), false, 1.);
         if other {
@@ -468,7 +469,7 @@ fn the_question_repeats_no_old_message() {
 
 #[test]
 fn arrows_keep_literal_equals_in_text_cells_and_table_headers() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let mut session = numbers(rtl);
         session
@@ -600,7 +601,7 @@ fn f2_switches_between_the_text_and_the_cells() {
 
 #[test]
 fn a_screen_reader_is_told_the_picked_cells() {
-    backend::init();
+    test_platform::init_platform(false);
     if !jadawel_slint::ui_has_debug_info() {
         assert!(std::env::var_os("CI").is_none());
         return;
@@ -642,7 +643,7 @@ fn a_screen_reader_is_told_the_picked_cells() {
 
 #[test]
 fn arrows_pick_the_cells_of_a_formula() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let w = window(numbers(rtl), rtl, 1.);
         let (before, after) = sides(rtl);
@@ -764,7 +765,7 @@ fn hidden_filtered_and_merged_cells() {
 
 #[test]
 fn the_mouse_picks_cells_too() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let w = window(numbers(rtl), rtl, 1.);
         let [a1, b2, b3, b4] = [(0, 0), (1, 1), (2, 1), (3, 1)].map(|(r, c)| middle(&w, r, c));
@@ -851,7 +852,7 @@ fn other_sheet(w: &JadawelEditor, rtl: bool) {
 
 #[test]
 fn cells_of_another_sheet_are_picked() {
-    backend::init();
+    test_platform::init_platform(false);
     // The second sheet goes the other way.
     for (rtl, second_rtl) in [(false, true), (true, false), (true, true)] {
         let mut session = numbers(rtl);
@@ -905,7 +906,7 @@ fn cells_of_another_sheet_are_picked() {
 
 #[test]
 fn dragging_on_a_third_sheet_replaces_the_previous_pick() {
-    backend::init();
+    test_platform::init_platform(false);
     for rtl in [false, true] {
         let mut session = numbers(rtl);
         session.add_sheet("My Sheet", rtl).unwrap();
@@ -1066,7 +1067,7 @@ fn has_formula(w: &JadawelEditor) {
 
 #[test]
 fn rename_and_delete_are_for_the_sheet_that_is_shown() {
-    backend::init();
+    test_platform::init_platform(false);
     let w = window(numbers(false), false, 1.);
     let first = w.get_sheet_name();
     picks_elsewhere(&w);
@@ -1092,7 +1093,7 @@ fn rename_and_delete_are_for_the_sheet_that_is_shown() {
 
 #[test]
 fn commands_are_for_the_sheet_that_is_shown() {
-    backend::init();
+    test_platform::init_platform(false);
     let second = || {
         let w = window(numbers(false), false, 1.);
         picks_elsewhere(&w);
@@ -1170,7 +1171,7 @@ fn the_keyboard_works_after_a_refused_command() {
 
 #[test]
 fn the_picked_cells_stay_selected_on_their_sheet() {
-    backend::init();
+    test_platform::init_platform(false);
     // After more typing, a command is still for them.
     let w = window(numbers(false), false, 1.);
     picks_elsewhere(&w);
@@ -1212,14 +1213,7 @@ fn an_arrow_does_not_split_a_finished_term() {
 
 #[test]
 fn the_picked_cells_are_marked() {
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    test_platform::init_platform(true);
     let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     for rtl in [false, true] {
         let w = window(numbers(rtl), rtl, 2.);

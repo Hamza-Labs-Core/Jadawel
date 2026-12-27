@@ -25,6 +25,8 @@ pub struct Opening {
     pub dark: bool,
     /// Semicolon CSV and tab-separated TSV with decimal commas.
     pub csv_comma: bool,
+    /// File menu opens text with a preview. Direct callers stay noninteractive.
+    pub import_text: bool,
     /// The language of the window. Without it, that of the shared settings.
     pub rtl: Option<bool>,
 }
@@ -54,7 +56,7 @@ impl Opening {
         let rtl = self
             .rtl
             .unwrap_or_else(|| settings::look().is_some_and(|look| look.rtl));
-        OpenedFile::read_with_csv(path, self.csv_comma, Some(rtl))
+        OpenedFile::read_with_csv(path, self.csv_comma, Some(rtl), self.import_text)
             .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
 
@@ -118,11 +120,27 @@ impl Opening {
 /// what an update closed.
 pub const NEW_WORKBOOK: &str = "edit";
 
+pub(crate) fn is_tab(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv") || ext.eq_ignore_ascii_case("tab"))
+}
+
+pub(crate) fn is_text(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["csv", "tsv", "txt", "tab"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+}
+
 fn start_app(argument: &str, csv_comma: bool) -> bool {
     std::env::current_exe()
         .and_then(|app| {
             std::process::Command::new(app)
                 .arg(argument)
+                .args(is_text(Path::new(argument)).then_some("--import-text"))
                 .args(csv_comma.then_some("--csv-comma"))
                 .spawn()
         })
@@ -150,6 +168,7 @@ pub fn start_window(
         None => opening.window_on(opening.read()?, updates)?,
         Some((path, view)) => window_after_update(path, &view, updates)?,
     };
+    win.set_text_dialogs(true);
     if failed && win.get_message().is_empty() {
         win.set_message(if win.get_ui_rtl() {
             "تعذّرت إعادة فتح بعض المصنفات التي كانت مفتوحة قبل التحديث. افتحها من مجلداتها."
@@ -334,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_view_comes_back_and_a_damaged_one_is_ignored() {
-        crate::test_backend::init();
+        crate::test_backend::init_platform(false);
         let win = window();
         assert!(win.invoke_action(EditAction::SelectSheet, 1));
         assert!(win.invoke_action(EditAction::Zoom, 150));
@@ -411,7 +430,7 @@ mod tests {
         let folder = home.clone();
         // Settings are kept per thread, so each start of the app is a thread of its own.
         let seen = std::thread::spawn(move || {
-            crate::test_backend::init();
+            crate::test_backend::init_platform(false);
             let store = Store::at(&folder);
             if chosen.is_some() {
                 store

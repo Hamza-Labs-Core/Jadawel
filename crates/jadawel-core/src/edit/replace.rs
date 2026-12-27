@@ -381,7 +381,23 @@ impl EditSession {
             let signs = wb.region.signs();
             crate::numfmt::format_value_with(&new.value, code, wb.date_1904, signs).text
         };
-        let fits = |new: &Typed| new.0.formula.is_some() || show(new) == wanted;
+        // A chosen clock wraps at midnight. Accept the replacement only if
+        // the requested hours reproduce the exact numeric value, including
+        // any seconds that the cell's clock might hide.
+        let elapsed = |(new, format): &Typed| {
+            let CellValue::Number(days) = new.value else {
+                return false;
+            };
+            if days < 1. || format.is_some() {
+                return false;
+            }
+            let code = self.wb.format_code_for(new.style_id).unwrap_or_default();
+            !crate::numfmt::is_calendar_date(code)
+                && crate::typing::longer_than_a_day(code, days).is_some()
+                && crate::typing::read_time(&wanted)
+                    .is_some_and(|(seconds, _)| crate::typing::part_of_day(seconds) == days)
+        };
+        let fits = |new: &Typed| new.0.formula.is_some() || show(new) == wanted || elapsed(new);
         let percent = || {
             let cell = self.percent_again(cell, &shown, &wanted)?;
             Some((cell, None))

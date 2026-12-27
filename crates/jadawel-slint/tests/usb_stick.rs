@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! New workbooks, exports and Ctrl+S on a USB stick, through the window.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use jadawel_core::{parse_file, EditSession, SecurityLimits};
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
@@ -40,7 +41,7 @@ fn names(folder: &Path) -> Vec<String> {
 
 #[test]
 fn a_workbook_is_saved_and_exported() {
-    backend::init();
+    test_platform::init_platform(false);
     let folder = folder();
     let ui = JadawelEditor::new().unwrap();
     let mut session = EditSession::new_blank(false);

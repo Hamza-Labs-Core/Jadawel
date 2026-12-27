@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unsaved work is there again after the app or the computer stopped, once, and only until
 //! it is saved or discarded.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::chart_edit::ChartInfo;
@@ -25,7 +26,7 @@ fn wait(ms: u64) {
 
 /// A window that keeps its copies in `folder`.
 fn window(folder: &Path, file: Option<&Path>) -> JadawelEditor {
-    backend::init();
+    test_platform::init_platform(false);
     keep_unsaved_work_in(Some(folder.to_owned()));
     let ui = JadawelEditor::new().unwrap();
     ui.set_ui_rtl(false);

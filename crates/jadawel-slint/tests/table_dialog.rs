@@ -1,5 +1,6 @@
 //! The table dialog: what it finds, what it makes, and the keyboard.
-mod backend;
+#[path = "support/platform.rs"]
+mod test_platform;
 
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::edit::TableSetup;
@@ -40,7 +41,7 @@ fn sales() -> EditSession {
 }
 
 fn editor(session: EditSession) -> JadawelEditor {
-    backend::init();
+    test_platform::init_platform(false);
     window(session)
 }
 

@@ -50,6 +50,7 @@ mod search;
 pub mod security;
 pub mod shapes;
 mod sheet_view;
+pub use sheet_view::{SheetMode, Split, ViewChange};
 mod shown;
 pub mod sparkline;
 mod special;
