@@ -1,5 +1,6 @@
 fn main() {
     guide_build::embed("../../docs/guide");
+    println!("cargo:rerun-if-changed=ui/text-options.slint");
     println!("cargo:rerun-if-changed=ui/editor.slint");
     println!("cargo:rerun-if-changed=ui/editor-caption.slint");
     println!("cargo:rerun-if-changed=ui/viewer.slint");

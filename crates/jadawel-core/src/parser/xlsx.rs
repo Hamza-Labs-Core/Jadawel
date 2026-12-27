@@ -1287,6 +1287,7 @@ fn parse_styles(
 
             // FontStyle::clone and Arc<str>::clone are O(1) refcount bumps (zero amplification).
             CellStyle {
+                format_source: Default::default(),
                 named: None,
                 theme_fill: fill_links.get(fill_id).copied().flatten(),
                 theme_ink: ink_links.get(font_id).copied().flatten(),
