@@ -254,9 +254,19 @@ fn recalculate_workbook_inner(
 ) -> Result<RecalcReport> {
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
     let seed = clock.random_seed().unwrap_or_else(random_seed);
-    let report = spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
-        recalculate_once(wb, limits, now, seed, deadline, spills)
-    })?;
+    let mut rounded = (!wb.calculation.full_precision).then(|| wb.clone());
+    let target = rounded.as_mut().unwrap_or(wb);
+    target.round_inputs();
+    let report = spill::settle(
+        target,
+        limits,
+        &mut deadline,
+        |wb, limits, deadline, spills| recalculate_once(wb, limits, now, seed, deadline, spills),
+    )?;
+    if let Some(rounded) = rounded {
+        *wb = rounded;
+    }
+    wb.needs_calculation = report.timed_out;
     wb.old_results = report.old_results.clone();
     Ok(report)
 }
@@ -460,7 +470,39 @@ fn recalculate_once(
     unknown_coords.extend(spills.stuck());
 
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
-    let (order, circular) = graph.topo_sort(&nodes);
+    let (mut order, pending) = graph.topo_sort(&nodes);
+    let mut circular = HashSet::new();
+    let mut repeats = HashMap::new();
+    let mut path = Vec::new();
+    let settings = wb.calculation;
+    if !pending.is_empty() {
+        for mut group in graph.components(&pending) {
+            let cyclic = group.len() > 1
+                || graph
+                    .deps
+                    .get(&group[0])
+                    .is_some_and(|d| d.contains(&group[0]));
+            if cyclic && !settings.iterate {
+                if path.is_empty() {
+                    path = graph.cycle(&group);
+                }
+                circular.extend(group.into_iter().filter(|&n| pending.contains(&n)));
+                continue;
+            }
+            group.retain(|n| pending.contains(n));
+            if cyclic && !group.is_empty() {
+                repeats.insert(order.len(), group.len());
+                for &(s, r, c) in &group {
+                    if let Some(cell) = wb.sheets[s].get_cell_mut(r, c) {
+                        if !matches!(cell.value, CellValue::Number(_)) {
+                            cell.set_result(CellValue::Number(0.));
+                        }
+                    }
+                }
+            }
+            order.extend(group);
+        }
+    }
 
     for &(s, r, c) in &circular {
         spills.is_circular((s, r, c));
@@ -540,74 +582,102 @@ fn recalculate_once(
         snap
     };
 
-    let mut evaluated = 0usize;
     let mut evaluated_coords: BTreeSet<CellCoord> = BTreeSet::new();
     let mut timed_out_coords: BTreeSet<CellCoord> = BTreeSet::new();
     // Array formulas whose results may still have changed when the time was up.
     let mut unsettled: BTreeSet<CellCoord> = BTreeSet::new();
-    for &coord in &order {
-        if ctx.is_exhausted() {
-            ctx.timed_out = true;
-            timed_out_coords.insert(coord);
-            // Never overwrite an existing cached value with `#LIMIT!`.
-            if let Some(cell) = wb
-                .sheets
-                .get_mut(coord.0)
-                .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
-            {
-                if cell.value.is_empty() {
-                    cell.set_result(CellValue::Error(CellError::Limit));
+    let mut start = 0;
+    while start < order.len() {
+        let size = repeats.get(&start).copied();
+        let end = start + size.unwrap_or(1);
+        let rounds = if size.is_some() {
+            settings.count.max(1)
+        } else {
+            1
+        };
+        for _ in 0..rounds {
+            let mut stable = true;
+            for &coord in &order[start..end] {
+                if ctx.is_exhausted() {
+                    ctx.timed_out = true;
+                    timed_out_coords.insert(coord);
+                    // Never overwrite an existing cached value with `#LIMIT!`.
+                    if let Some(cell) = wb
+                        .sheets
+                        .get_mut(coord.0)
+                        .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
+                    {
+                        if cell.value.is_empty() {
+                            cell.set_result(CellValue::Error(CellError::Limit));
+                        }
+                    }
+                    continue;
+                }
+                let Some(expr) = parsed.get(&coord) else {
+                    continue;
+                };
+                ctx.begin();
+                let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
+                let expr = placed.as_ref().unwrap_or(expr);
+                let val = if spills.holds(coord) {
+                    ctx.eval_spill(wb, coord, expr, spills)
+                } else {
+                    ctx.eval_cell(wb, coord, expr)
+                };
+                if ctx.deadline.clock_error().is_some() {
+                    break;
+                }
+                ctx.note_lack(coord);
+                let val = wb.round_result(coord, val);
+                let used_unsupported = ctx.unsupported;
+                let hit_limit = ctx.limit_hit;
+                if let Some(cell) = wb
+                    .sheets
+                    .get_mut(coord.0)
+                    .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
+                {
+                    let stays = Original::of(cell).stays(ctx.ran_out());
+                    if hit_limit {
+                        // Keep valid cached value when evaluation budget or range limit runs out,
+                        // and record incompleteness even when IFERROR/ISERROR swallowed `#LIMIT!`.
+                        ctx.limit_coords.insert(coord);
+                        unsupported_coords.insert(coord);
+                        if ctx.timed_out {
+                            timed_out_coords.insert(coord);
+                        }
+                        if stays {
+                            continue;
+                        }
+                    } else if used_unsupported && stays {
+                        // The formula needs something this engine cannot compute: whatever the
+                        // authoring application cached is the only trustworthy result.
+                        unsupported_coords.insert(coord);
+                        continue;
+                    } else {
+                        ctx.limit_coords.remove(&coord);
+                        evaluated_coords.insert(coord);
+                    }
+                    ctx.mark_unknown(coord, used_unsupported);
+                    let result = ctx.without_result(val);
+                    if size.is_some() {
+                        stable &= match (&cell.value, &result) {
+                            (CellValue::Number(a), CellValue::Number(b)) => {
+                                (a - b).abs() <= settings.delta
+                            }
+                            (a, b) => a == b,
+                        };
+                    }
+                    cell.set_result(result);
                 }
             }
-            continue;
+            if stable || ctx.timed_out || ctx.deadline.clock_error().is_some() {
+                break;
+            }
         }
-        let Some(expr) = parsed.get(&coord) else {
-            continue;
-        };
-        ctx.begin();
-        let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
-        let expr = placed.as_ref().unwrap_or(expr);
-        let val = if spills.holds(coord) {
-            ctx.eval_spill(wb, coord, expr, spills)
-        } else {
-            ctx.eval_cell(wb, coord, expr)
-        };
+        start = end;
         if ctx.deadline.clock_error().is_some() {
             break;
         }
-        ctx.note_lack(coord);
-        let used_unsupported = ctx.unsupported;
-        let hit_limit = ctx.limit_hit;
-        if let Some(cell) = wb
-            .sheets
-            .get_mut(coord.0)
-            .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
-        {
-            let stays = Original::of(cell).stays(ctx.ran_out());
-            if hit_limit {
-                // Keep valid cached value when evaluation budget or range limit runs out,
-                // and record incompleteness even when IFERROR/ISERROR swallowed `#LIMIT!`.
-                ctx.limit_coords.insert(coord);
-                unsupported_coords.insert(coord);
-                if ctx.timed_out {
-                    timed_out_coords.insert(coord);
-                }
-                if stays {
-                    continue;
-                }
-            } else if used_unsupported && stays {
-                // The formula needs something this engine cannot compute: whatever the
-                // authoring application cached is the only trustworthy result.
-                unsupported_coords.insert(coord);
-                continue;
-            } else {
-                ctx.limit_coords.remove(&coord);
-                evaluated_coords.insert(coord);
-            }
-            ctx.mark_unknown(coord, used_unsupported);
-            cell.set_result(ctx.without_result(val));
-        }
-        evaluated += 1;
     }
 
     if let Some(clock_err) = ctx.deadline.clock_error() {
@@ -615,6 +685,7 @@ fn recalculate_once(
         return Err(clock_err.into());
     }
 
+    let mut evaluated = evaluated_coords.len();
     // Evaluate CSE / dynamic array follower cells and converge array-to-array and
     // array-to-ordinary dependency chains in a bounded topological fixed-point loop.
     if !array_anchors.is_empty() {
@@ -944,6 +1015,7 @@ fn recalculate_once(
         areas: &areas,
     };
     let old_results = ctx.old_results(wb, &pass);
+    wb.circular_path = path;
     let report = RecalcReport {
         evaluated_cells: evaluated,
         circular_cells: circular.len(),

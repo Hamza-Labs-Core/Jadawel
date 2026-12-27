@@ -461,3 +461,13 @@ Type a formula in a cell and press <kbd>Enter</kbd>. Use the Engineering categor
 - `BITAND`, `BITOR` and `BITXOR` compare bits in nonnegative integers below 2^48. `=BITLSHIFT(3,2)` gives 12. A negative shift reverses the direction of either `BITLSHIFT` or `BITRSHIFT`.
 - `=IMABS(COMPLEX(3,4))` gives 5. Use the same suffix, `i` or `j`, throughout a calculation. Use `IMSUM` or `IMPRODUCT` for a range, and `IMSIN` or `IMCOSH` for complex trigonometry.
 - `BESSELI`, `BESSELJ`, `BESSELK` and `BESSELY` take a value and an order. `ERF` accepts one or two limits. `ERFC` gives the complementary function. The `.PRECISE` forms take one value. `DELTA` tests equality and `GESTEP` tests whether a value reaches a threshold. Both give 1 for yes and 0 for no.
+
+## Calculation options
+
+Press <kbd>Ctrl+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. Excel what-if data tables retain their cached results in Jadawel.
+
+In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</kbd> to update this sheet using cached values from other sheets. Press <kbd>F9</kbd> to update the workbook. On a linked picture, use **Calculate workbook** from the command list because F9 reviews its link.
+
+A circular reference such as `A1 -> B1 -> A1` appears in the status bar and is announced. Correct one of the formulas, or enable **Iterative calculation** for an intentional loop. Calculation stops when no change exceeds **Maximum change** (default `0.001`) or after **Maximum iterations** (default `100`). Reaching the limit does not guarantee convergence.
+
+**Precision as displayed** rounds numbers to the displayed decimal places before dependent formulas use them. Save a copy first. Hidden digits can be lost permanently. XLSX keeps all these options. ODS stores iteration and precision settings.

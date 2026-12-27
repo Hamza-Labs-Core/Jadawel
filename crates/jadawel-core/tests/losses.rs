@@ -540,12 +540,12 @@ fn settings_of_the_workbook_are_named() {
         ),
         (
             after(r#"<calcPr calcMode="manual"/>"#),
-            Some(K::CalcSettings),
+            None,
             "manual calculation",
         ),
         (
             after(r#"<calcPr iterate="1"/>"#),
-            Some(K::CalcSettings),
+            None,
             "repeated calculation",
         ),
         (after(&names("", "Total")), None, "name"),

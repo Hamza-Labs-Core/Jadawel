@@ -1410,6 +1410,9 @@ impl Sheet {
 /// Complete in-memory spreadsheet workbook.
 #[derive(Debug, Clone)]
 pub struct Workbook {
+    pub calculation: crate::calculation::Calculation,
+    pub needs_calculation: bool,
+    pub circular_path: Vec<(usize, u32, u32)>,
     pub title: String,
     pub source_format: SourceFormat,
     pub date_1904: bool,
@@ -1523,6 +1526,9 @@ impl Workbook {
             title: title.into(),
             source_format,
             date_1904: false,
+            calculation: Default::default(),
+            needs_calculation: false,
+            circular_path: Vec::new(),
             workbook_protection: None,
             structure_locked: false,
             sheets: Vec::new(),

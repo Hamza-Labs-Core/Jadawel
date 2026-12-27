@@ -1847,7 +1847,9 @@ pub fn demo_workbook() -> Workbook {
 
     wb.sheets.push(ar);
     wb.sheets.push(en);
-    let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
+    if wb.calculation.mode != jadawel_core::calculation::Mode::Manual {
+        let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
+    }
     wb
 }
 

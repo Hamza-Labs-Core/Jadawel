@@ -2815,7 +2815,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
         // Excel works out what Jadawel could not.
         w.charge_nodes(1)?;
-        w.push_str("<calcPr fullCalcOnLoad=\"1\"/>")?;
+        w.push_str(&wb.calculation.xml())?;
         w.push_str("</workbook>")?;
     }
     {
