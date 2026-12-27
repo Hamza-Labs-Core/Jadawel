@@ -449,7 +449,9 @@ impl EditSession {
                 Expr::Name(name) => known(name),
                 Expr::ExternalInert(_) | Expr::StructuredRef(_) => false,
                 Expr::Unary { expr, .. } => check(expr, known),
-                Expr::Binary { left, right, .. } => check(left, known) && check(right, known),
+                Expr::Binary { left, rest } => {
+                    check(left, known) && rest.iter().all(|(_, right)| check(right, known))
+                }
                 Expr::Call { name, args } if name == "LET" => {
                     // Its names mean something in here only.
                     let own = |name: &str| {

@@ -81,8 +81,11 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
             Asked::Inside | Asked::Whole => false,
         },
         Expr::Unary { expr, .. } => settle(wb, at, expr, part, names),
-        Expr::Binary { left, right, .. } => {
-            settle(wb, at, left, part, names) && settle(wb, at, right, part, names)
+        Expr::Binary { left, rest } => {
+            settle(wb, at, left, part, names)
+                && rest
+                    .iter_mut()
+                    .all(|(_, right)| settle(wb, at, right, part, names))
         }
         Expr::Name(name) if names < 8 => {
             let Some((scope, mut def)) = definition(wb, at.0, name) else {
@@ -204,8 +207,11 @@ fn works_in_product(wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) -> 
         Expr::Name(name) if names < 8 => definition(wb, at.0, name)
             .is_none_or(|(scope, def)| works_in_product(wb, (scope, at.1, at.2), &def, names + 1)),
         Expr::Unary { expr, .. } => works_in_product(wb, at, expr, names),
-        Expr::Binary { left, right, .. } => {
-            works_in_product(wb, at, left, names) && works_in_product(wb, at, right, names)
+        Expr::Binary { left, rest } => {
+            works_in_product(wb, at, left, names)
+                && rest
+                    .iter()
+                    .all(|(_, right)| works_in_product(wb, at, right, names))
         }
         Expr::Call { name, args } => {
             let located = matches!(name.as_str(), "ROW" | "COLUMN");

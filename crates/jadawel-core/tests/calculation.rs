@@ -193,3 +193,91 @@ fn manual_xlsx_keeps_cached_values_and_explicit_flags() {
     reopened.recalculate_with_date(None).unwrap();
     assert_eq!(value(&reopened, 0, 1), CellValue::Number(8.));
 }
+
+#[test]
+fn chains_keep_their_order_and_nesting_limits() {
+    use jadawel_core::formula::{evaluate_formula_str, parse_formula, EvalLimits};
+    let s = EditSession::new_blank(false);
+    let limits = EvalLimits {
+        max_depth: 2,
+        ..EvalLimits::default()
+    };
+    let eval = |text: &str| evaluate_formula_str(s.workbook(), 0, 0, 0, text, &limits);
+    assert_eq!(
+        eval(&format!("10{}", "-2+1".repeat(100))),
+        CellValue::Number(-90.)
+    );
+    assert_eq!(
+        eval(&format!("8{}", "/2*2".repeat(100))),
+        CellValue::Number(8.)
+    );
+    assert_eq!(
+        eval(&format!("TRUE{}", "=TRUE".repeat(100))),
+        CellValue::Bool(true)
+    );
+    assert_eq!(eval("2^3^2"), CellValue::Number(64.));
+    for start in ["(", "ABS("] {
+        let deep = format!("{}1{}", start.repeat(65), ")".repeat(65));
+        assert!(parse_formula(&deep, 64).is_err());
+    }
+    assert!(parse_formula(&format!("1{}", "%".repeat(4096)), 64).is_err());
+}
+
+#[test]
+fn long_chains_survive_edit_shift_and_two_file_round_trips() {
+    use jadawel_core::parser::xlsx::shift_formula_refs;
+    for terms in [100, 1500, 4096] {
+        let mut s = EditSession::new_blank(false);
+        s.set_cell_input(0, 0, 0, "1").unwrap();
+        s.set_cell_input(0, 0, 1, "2").unwrap();
+        let formulas = ["+", "*", "&"].map(|op| {
+            let term = if terms == 4096 { "1" } else { "A1" };
+            let formula = format!("{}B1", format!("{term}{op}").repeat(terms - 1));
+            if terms == 4096 {
+                assert_eq!(formula.len(), 8192);
+            }
+            assert_eq!(
+                shift_formula_refs(&formula, 1, 0),
+                formula.replace("A1", "A2").replace("B1", "B2")
+            );
+            formula
+        });
+        for (i, formula) in formulas.iter().enumerate() {
+            s.set_cell_input(0, 0, i as u32 + 2, &format!("={formula}"))
+                .unwrap();
+        }
+        for name in ["book.xlsx", "book.ods"] {
+            let mut current = EditSession::from_workbook(s.workbook().clone());
+            for n in [3, 4] {
+                let bytes = if name.ends_with(".ods") {
+                    write_ods(current.workbook())
+                } else {
+                    write_xlsx(current.workbook())
+                }
+                .unwrap();
+                current =
+                    EditSession::open(&bytes, Some(name), &SecurityLimits::default()).unwrap();
+                for (i, formula) in formulas.iter().enumerate() {
+                    assert_eq!(
+                        current.workbook().sheets[0]
+                            .get_cell(0, i as u32 + 2)
+                            .unwrap()
+                            .formula
+                            .as_deref(),
+                        Some(formula.as_str())
+                    );
+                }
+                current.set_cell_input(0, 0, 1, &n.to_string()).unwrap();
+                assert_eq!(
+                    value(&current, 0, 2),
+                    CellValue::Number((terms - 1 + n) as f64)
+                );
+                assert_eq!(value(&current, 0, 3), CellValue::Number(n as f64));
+                assert_eq!(
+                    value(&current, 0, 4),
+                    CellValue::Text(format!("{}{n}", "1".repeat(terms - 1)).into())
+                );
+            }
+        }
+    }
+}
