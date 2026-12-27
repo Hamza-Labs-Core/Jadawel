@@ -10,6 +10,8 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+pub(crate) mod names;
+pub use names::{Headings, ManagedName};
 mod paint;
 mod paste;
 mod pivot;
@@ -3287,6 +3289,9 @@ impl EditSession {
                 {
                     dup.hidden_names.insert(name.to_lowercase());
                 }
+                if let Some(attrs) = foreign.unwrap_or(wb).name_attributes.get(&name) {
+                    dup.name_attributes.insert(name.clone(), attrs.clone());
+                }
                 dup.local_names.insert(name, expr);
             }
             if let Some(other) = foreign {
@@ -3298,6 +3303,9 @@ impl EditSession {
                     if let Some(expr) = other.defined_names.get(&name) {
                         if other.hidden_names.contains(&name.to_lowercase()) {
                             dup.hidden_names.insert(name.to_lowercase());
+                        }
+                        if let Some(attrs) = other.name_attributes.get(&name) {
+                            dup.name_attributes.insert(name.clone(), attrs.clone());
                         }
                         dup.local_names.insert(name, expr.clone());
                     }
@@ -4922,6 +4930,16 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
     for (_, props) in &wb.properties {
         total = total.saturating_add(props.len());
     }
+    for attrs in
+        std::iter::once(&wb.name_attributes).chain(wb.sheets.iter().map(|s| &s.name_attributes))
+    {
+        for (name, fields) in attrs {
+            total = total.saturating_add(64 + name.len());
+            for (key, value) in fields {
+                total = total.saturating_add(64 + key.len() + value.len());
+            }
+        }
+    }
     for (k, v) in &wb.defined_names {
         total = total
             .saturating_add(48)
@@ -5603,7 +5621,7 @@ fn parse_single_a1(slice: &str) -> Option<(usize, ParsedA1)> {
             || next == '!'
             || next == '['
             || next.is_alphanumeric()
-            || matches!(next, '_' | '.' | '$')
+            || matches!(next, '_' | '.' | '$' | '\\')
         {
             return None;
         }
@@ -5927,7 +5945,7 @@ fn shift_references(formula: &str, shift: ReferenceShift) -> String {
 
         let prev_ok = match formula[..i].chars().next_back() {
             None => true,
-            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$' | '\\')),
         };
         if prev_ok {
             // A quoted sheet qualifier can itself contain text like A1. Leave
@@ -6319,7 +6337,11 @@ fn parse_whole_col_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoi
     let (len2, c2) = parse_col_endpoint(&slice[p..])?;
     let end = p + len2;
     if let Some(next) = slice[end..].chars().next() {
-        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$' | '\\')
+        {
             return None;
         }
     }
@@ -6373,7 +6395,11 @@ fn parse_whole_row_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoi
     let (len2, r2) = parse_row_endpoint(&slice[p..])?;
     let end = p + len2;
     if let Some(next) = slice[end..].chars().next() {
-        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$' | '\\')
+        {
             return None;
         }
     }

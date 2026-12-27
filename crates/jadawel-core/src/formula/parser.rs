@@ -438,9 +438,8 @@ impl Parser {
             ));
         };
         let Some((r1, c1)) = parse_cell_ref(&first) else {
-            // A sheet-qualified local name, including one used by a workbook name.
-            if let Some(owner) = sheet.filter(|s| !s.contains(':') && !first.contains('$')) {
-                return Ok(Expr::Name(format!("{owner}!{first}")));
+            if let Some(on) = sheet.filter(|_| crate::table::validate_table_name(&first).is_ok()) {
+                return Ok(Expr::Name(format!("{on}!{first}")));
             }
             return Err(JadawelError::FormulaParse(format!(
                 "invalid cell reference '{first}'"

@@ -330,19 +330,20 @@ fn named_cells<'a>(
     // An alias changes the scope but never the cell we are jumping from.
     for _ in 0..crate::formula::tables::MAX_NAMES {
         value = value.trim().trim_start_matches('=').trim_start();
-        let next = if let Some((sheet, local)) = qualified(value) {
-            if local.contains(['$', ':']) || parse_cell_ref(local).is_some() {
-                break;
-            }
-            let index = sheet_named(&sheet).ok_or(NoPlace::NotCells)?;
-            wb.sheets[index]
-                .local_names()
-                .get(local)
-                .map(|s| (index, s.as_str()))
-        } else {
-            wb.resolve_name(owner, value)
+        let on = qualified(value);
+        let alias = on.as_ref().map_or(value, |(_, local)| *local);
+        // Only aliases need a case-insensitive name search. In particular, do
+        // not search all names for each cell address in the name box list.
+        if crate::table::validate_table_name(alias).is_err() {
+            break;
+        }
+        let scope = match on {
+            Some((sheet, _)) => sheet_named(&sheet).ok_or(NoPlace::NotCells)?,
+            None => owner,
         };
-        let Some(next) = next else { break };
+        let Some(next) = wb.resolve_name(scope, alias) else {
+            break;
+        };
         (owner, value) = next;
     }
     let mut places = Vec::new();

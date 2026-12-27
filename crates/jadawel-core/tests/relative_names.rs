@@ -91,6 +91,27 @@ fn aliases_nested_expressions_and_sheet_scope_keep_the_callers_coordinates() {
 }
 
 #[test]
+fn managed_aliases_keep_the_callers_position_across_scopes() {
+    let mut s = EditSession::new_blank(false);
+    let other = s.add_sheet("Other Sheet", false).unwrap();
+    s.set_name(Some(other), None, "NextRow", "A2", "").unwrap();
+    s.set_name(None, None, r"\A1", "'Other Sheet'!nextrow", "")
+        .unwrap();
+    s.set_name(None, None, "Below", r"\A1", "").unwrap();
+    s.set_cell_input(other, 5, 3, "42").unwrap();
+    put(&mut s, "D5", "=below");
+    assert_eq!(shown(&s, "D5"), "42");
+    let places = jadawel_core::find_places_at(s.workbook(), 0, (4, 3), "Below").unwrap();
+    assert_eq!(
+        places,
+        [jadawel_core::Place {
+            sheet: other,
+            cells: Some(at("D6"))
+        }]
+    );
+}
+
+#[test]
 fn graph_and_audit_follow_each_shifted_target_and_detect_a_cycle() {
     let mut wb = session(&[("A1", "3"), ("B4", "=A1"), ("C4", "=B4")])
         .workbook()
