@@ -1574,6 +1574,10 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
+            "The shift would push cells past the edge of the sheet." => "ستدفع الإزاحة خلايا خارج حدود الورقة.",
+            "The shift would split a merged cell." => "ستقسم الإزاحة خلية مدمجة. حدّد الخلية المدمجة بالكامل.",
+            "The shift would change part of a table." => "ستغيّر الإزاحة جزءًا من جدول. حدّد صفوفًا أو أعمدة كاملة.",
+            "The shift would split an array formula or spill." => "ستقسم الإزاحة صيغة صفيف أو نطاق انسكاب. حدّد النطاق بالكامل.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
             "Incorrect or unsupported protection password." => "كلمة مرور الحماية غير صحيحة أو غير مدعومة.",
             "Password exceeds 255 characters." => "تتجاوز كلمة المرور 255 حرفًا.",
@@ -2564,6 +2568,8 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | InsertCells
+                | DeleteCells
                 | InsertRow
                 | DeleteRow
                 | InsertCol
@@ -2677,8 +2683,43 @@ impl Editor {
                     return Err(invalid("Nothing to redo"));
                 }
             }
-            Clear => {
-                self.session.clear_areas(sheet, &areas)?;
+            Clear | ClearAll | ClearFormats | ClearComments | ClearHyperlinks => {
+                use jadawel_core::edit::ClearKind;
+                let kind = match action {
+                    ClearAll => ClearKind::All,
+                    ClearFormats => ClearKind::Formats,
+                    ClearComments => ClearKind::Comments,
+                    ClearHyperlinks => ClearKind::Hyperlinks,
+                    _ => ClearKind::Contents,
+                };
+                self.session.clear_selected(sheet, &areas, kind)?;
+            }
+            InsertCells | DeleteCells => {
+                let area = areas[0];
+                let delete = action == DeleteCells;
+                match (arg, delete) {
+                    (2, false) => self.session.insert_rows(
+                        sheet,
+                        area.start_row,
+                        area.end_row - area.start_row + 1,
+                    )?,
+                    (2, true) => self.session.delete_rows(
+                        sheet,
+                        area.start_row,
+                        area.end_row - area.start_row + 1,
+                    )?,
+                    (3, false) => self.session.insert_cols(
+                        sheet,
+                        area.start_col,
+                        area.end_col - area.start_col + 1,
+                    )?,
+                    (3, true) => self.session.delete_cols(
+                        sheet,
+                        area.start_col,
+                        area.end_col - area.start_col + 1,
+                    )?,
+                    _ => self.session.shift_cells(sheet, area, arg == 0, delete)?,
+                };
             }
             Action::Cut => {
                 self.session.ensure_editable()?;
@@ -2895,6 +2936,8 @@ impl Editor {
                 | CopyMatching
                 | SortRows
                 | CustomSort
+                | InsertCells
+                | DeleteCells
                 | InsertRow
                 | DeleteRow
                 | InsertCol
