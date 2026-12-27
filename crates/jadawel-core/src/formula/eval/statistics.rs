@@ -530,7 +530,7 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<f64> {
         let value = self.value(wb, at, arg)?;
         self.unsupported |= unknown(&value);
-        coerce_number(&value)
+        self.coerce_number(wb, &value)
     }
 
     /// The numbers of one range or block. Text, logical values and blank cells do not count.
@@ -655,7 +655,7 @@ impl EvalCtx<'_, '_> {
                 match value {
                     CellValue::Empty => {}
                     CellValue::Text(_) | CellValue::RichText(_) if from_cells => numbers.push(0.),
-                    value => numbers.push(coerce_number(value)?),
+                    value => numbers.push(self.coerce_number(wb, value)?),
                 }
             }
         }

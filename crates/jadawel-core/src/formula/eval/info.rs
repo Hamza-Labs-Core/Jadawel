@@ -103,7 +103,7 @@ impl EvalCtx<'_, '_> {
                 if matches!(value, CellValue::Bool(_)) {
                     return Err(CellError::Value);
                 }
-                let n = coerce_number(&value);
+                let n = self.coerce_number(wb, &value);
                 // A text can be a date or an amount for Excel.
                 self.unsupported |=
                     n.is_err() && value.to_plain_string().chars().any(char::is_numeric);
@@ -310,8 +310,8 @@ impl EvalCtx<'_, '_> {
         };
         let (row, col) = (told(0)?, told(1)?);
         let (kind, is_a1, sheet) = (told(2)?, told(3)?, told(4)?);
-        let number = |value: Option<CellValue>, default: f64| {
-            value.map_or(Ok(default), |value| coerce_number(&value))
+        let mut number = |value: Option<CellValue>, default: f64| {
+            value.map_or(Ok(default), |value| self.coerce_number(wb, &value))
         };
         let (row, col) = (number(row, 0.)?.trunc(), number(col, 0.)?.trunc());
         let kind = number(kind, 1.)?.trunc();

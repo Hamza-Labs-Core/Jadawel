@@ -80,7 +80,8 @@ impl EvalCtx<'_, '_> {
     }
 
     fn number(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<f64> {
-        coerce_number(&self.value(wb, at, arg)?)
+        let value = self.value(wb, at, arg)?;
+        self.coerce_number(wb, &value)
     }
 
     pub(super) fn cell(
