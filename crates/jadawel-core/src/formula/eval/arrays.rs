@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
+mod lambda;
 use super::lookup::Attempt;
 use super::moving::is_moving;
 use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
+pub(super) use lambda::named_lambda;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -356,7 +358,16 @@ pub(super) fn has_blocks(expr: &Expr) -> bool {
         Expr::Call { name, args } => {
             matches!(
                 name.as_str(),
-                BLOCK | "LET" | "XLOOKUP" | "XMATCH" | "SUMPRODUCT"
+                BLOCK
+                    | "@APPLY"
+                    | "REDUCE"
+                    | "PERCENTOF"
+                    | "LAMBDA"
+                    | "ISOMITTED"
+                    | "LET"
+                    | "XLOOKUP"
+                    | "XMATCH"
+                    | "SUMPRODUCT"
             ) || is_spilling(name)
                 || (name == "INDEX" && args.iter().skip(1).any(is_all))
                 || args.iter().any(has_blocks)
@@ -457,7 +468,8 @@ fn block(
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
             "INDEX" if args.iter().skip(1).any(is_all) => true,
-            name if is_spilling(name) => true,
+            "@APPLY" => true,
+            name if is_spilling(name) || named_lambda(wb, at.0, name).is_some() => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
                 // `SUM(A1:A3)` is one value and no work for this, `SUM(A1:A3*2)` is.
                 let plain = is_reference(arg)
@@ -580,13 +592,24 @@ pub(super) fn unknown(value: &CellValue) -> bool {
 pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u64) {
     *work += 1;
     match expr {
-        Expr::Name(n) if same_name(n, name) => *expr = value.clone(),
+        Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => *expr = value.clone(),
         Expr::Unary { expr, .. } => substitute(expr, name, value, work),
         Expr::Binary { left, right, .. } => {
             substitute(left, name, value, work);
             substitute(right, name, value, work);
         }
         Expr::Call { name: call, args } => {
+            if call == "LAMBDA" {
+                if let Some((body, parameters)) = args.split_last_mut() {
+                    let shadows = parameters.iter().any(|p| {
+                        matches!(p, Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)))
+                    });
+                    if !shadows {
+                        substitute(body, name, value, work);
+                    }
+                }
+                return;
+            }
             let is_let = call == "LET";
             let last = args.len().saturating_sub(1);
             let mut again = false;
@@ -848,6 +871,9 @@ impl EvalCtx<'_, '_> {
     }
 
     fn call(&mut self, wb: &Workbook, at: CellCoord, name: &str, args: &[Expr]) -> Grid {
+        if let Some(result) = self.lambda_call(wb, at, name, args) {
+            return result.unwrap_or_else(Grid::error);
+        }
         self.unsupported |= !known_gaps(name, args);
         let result = match name {
             BLOCK => match args {

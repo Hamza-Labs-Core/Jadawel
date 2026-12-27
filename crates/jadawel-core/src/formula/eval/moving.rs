@@ -233,6 +233,8 @@ pub(super) fn guess(
         skips: 0,
         work_carry: 0,
         depth: 0,
+        lambda_depth: 0,
+        lambda_calls: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,

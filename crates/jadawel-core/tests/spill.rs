@@ -636,3 +636,94 @@ fn arabic_letters_with_a_hamza_are_sorted_with_their_letter() {
     ]);
     assert_eq!(column(&s, "C", 1..=3), ["ابتسام", "أمل", "باسم"]);
 }
+
+#[test]
+fn lambda_blocks_and_summaries() {
+    for (input, want) in [
+        ("=LAMBDA(x,x+1)(2)", "3"),
+        ("=LAMBDA(x,[y],ISOMITTED(y))(1)", "TRUE"),
+        ("=MAP(B2:B3,LAMBDA(x,x*2))", "6|18"),
+        ("=REDUCE(0,B2:B4,LAMBDA(a,x,a+x))", "17"),
+        ("=SCAN(0,B2:B4,LAMBDA(a,x,a+x))", "3|12|17"),
+        ("=BYROW(B2:C3,SUM)", "13|29"),
+        ("=BYCOL(B2:C3,AVERAGE)", "6,15"),
+        ("=MAKEARRAY(2,2,LAMBDA(i,j,i*j))", "1,2|2,4"),
+        ("=GROUPBY(A2:A4,B2:B4,SUM,0,0)", "Date,9|Fig,8"),
+        (
+            "=PIVOTBY(A2:A4,A2:A4,B2:B4,COUNT,0,0,,0)",
+            ",Date,Fig|Date,1|Fig,,2",
+        ),
+        ("=PERCENTOF(2,4)", "0.5"),
+        ("=MAP(B2:B3,C2:C3,LAMBDA(a,b,a+b))", "13|29"),
+        ("=BYROW(B2:C3,LAMBDA(row,SUM(row)))", "13|29"),
+        (
+            "=GROUPBY(A2:A4,B2:B4,LAMBDA(g,SUM(g)),0,1)",
+            "Date,9|Fig,8|Total,17",
+        ),
+        ("=LAMBDA(x,MAP(B2:B3,LAMBDA(x,x+1)))(100)", "4|10"),
+    ] {
+        assert_eq!(block(input), want, "{input}");
+    }
+}
+
+#[test]
+fn named_lambdas_are_bounded_and_survive_excel() {
+    let mut wb = session(&[]).workbook().clone();
+    for (name, body) in [
+        ("Factorial", "LAMBDA(n,IF(n<2,1,n*Factorial(n-1)))"),
+        ("Looping", "LAMBDA(x,Looping(x))"),
+        ("ضعف", "LAMBDA(عدد,عدد*2)"),
+    ] {
+        wb.defined_names.insert(name.into(), body.into());
+    }
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "A1", "=Factorial(5)");
+    put(&mut s, "A2", "=Looping(1)");
+    put(&mut s, "A3", "=ضعف(4)");
+    put(&mut s, "B1", "=MAP(A3,LAMBDA(x,x+1))");
+    assert_eq!(region(&s, "A1:A3"), "120|#NUM!|8");
+    let bytes = saved(&s);
+    assert!(part(&bytes, "xl/workbook.xml").contains("_xlfn.LAMBDA(_xlpm.عدد"));
+    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("_xlfn.MAP(A3,_xlfn.LAMBDA(_xlpm.x"));
+    let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let mut again = EditSession::from_workbook(wb);
+    assert_eq!(
+        jadawel_core::formula::shown_formula(&formula(&again, "B1")),
+        "MAP(A3,LAMBDA(x,x+1))"
+    );
+    put(&mut again, "A3", "=ضعف(5)");
+    assert_eq!(shown(&again, "B1"), "11");
+}
+
+#[test]
+fn excel_lambda_prefixes_are_only_in_the_file() {
+    for input in [
+        "MAP(B2:B3,LAMBDA(x,x+1))",
+        "REDUCE(0,B2:B3,LAMBDA(a,x,a+x))",
+        "SCAN(0,B2:B3,LAMBDA(a,x,a+x))",
+        "BYROW(B2:C3,SUM)",
+        "BYCOL(B2:C3,AVERAGE)",
+        "MAKEARRAY(2,2,LAMBDA(i,j,i*j))",
+        "LAMBDA(x,[y],ISOMITTED(y))(1)",
+        "GROUPBY(A2:A4,B2:B4,SUM,0,0)",
+        "PIVOTBY(A2:A4,A2:A4,B2:B4,COUNT,0,0,,0)",
+        "PERCENTOF(2,4)",
+    ] {
+        let mut s = session(FRUIT);
+        put(&mut s, "E1", &format!("={input}"));
+        let bytes = saved(&s);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        let (name, _) = input.split_once('(').unwrap();
+        assert!(xml.contains(&format!("_xlfn.{name}(")), "{input}");
+        if input.contains("ISOMITTED") {
+            assert!(xml.contains("_xlfn.ISOMITTED(_xlpm.y)"));
+        }
+        let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+        let again = EditSession::from_workbook(wb);
+        assert_eq!(
+            jadawel_core::formula::shown_formula(&formula(&again, "E1")),
+            input
+        );
+        assert_eq!(region(&s, "E1:H8"), region(&again, "E1:H8"), "{input}");
+    }
+}
