@@ -488,3 +488,23 @@ fn a_circle_that_is_in_doubt_stays_with_its_own_formula() {
     put(&mut s, "B1", "1");
     assert_eq!((shown(&s, "C1"), shown(&s, "D1")), ("1".into(), "0".into()));
 }
+
+#[test]
+fn an_ambiguous_number_keeps_the_xlsx_result_when_inputs_change() {
+    for expression in [r#"=VALUE(A1)"#, r#"=A1+1"#, r#"=TEXT(A1,"0.0")"#] {
+        let original = file(&[("A1", "1")], expression, CellValue::Number(42.5));
+        let bytes = write_xlsx(original.workbook()).unwrap();
+        let wb = parse_bytes(&bytes, Some("regional.xlsx"), &SecurityLimits::default()).unwrap();
+        let mut s = EditSession::from_workbook(wb);
+        put(
+            &mut s,
+            "A1",
+            if expression.contains("TEXT") {
+                "2"
+            } else {
+                "'1,5"
+            },
+        );
+        assert_eq!(shown(&s, "E1"), "42.5", "{expression}");
+    }
+}

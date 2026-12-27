@@ -118,7 +118,12 @@ impl Accumulator {
     }
 }
 
-pub(super) fn calculate(name: &str, args: &[CellValue]) -> Answer<CellValue> {
+pub(super) fn calculate(
+    ctx: &mut EvalCtx<'_, '_>,
+    wb: &Workbook,
+    name: &str,
+    args: &[CellValue],
+) -> Answer<CellValue> {
     if name == "COMPLEX" {
         let suffix = args.get(2).map(CellValue::to_plain_string);
         let unit = match suffix.as_deref() {
@@ -126,7 +131,11 @@ pub(super) fn calculate(name: &str, args: &[CellValue]) -> Answer<CellValue> {
             Some("j") => 'j',
             _ => return Err(Value),
         };
-        return Z(coerce_number(&args[0])?, coerce_number(&args[1])?).show(Some(unit));
+        return Z(
+            ctx.coerce_number(wb, &args[0])?,
+            ctx.coerce_number(wb, &args[1])?,
+        )
+        .show(Some(unit));
     }
     let mut suffix = None;
     let z @ Z(x, y) = parse(&args[0], &mut suffix)?;
@@ -156,7 +165,7 @@ pub(super) fn calculate(name: &str, args: &[CellValue]) -> Answer<CellValue> {
         }
         "IMEXP" => polar(x.exp(), y),
         "IMPOWER" => {
-            let n = coerce_number(&args[1])?;
+            let n = ctx.coerce_number(wb, &args[1])?;
             if x == 0. && y == 0. && n <= 0. {
                 return Err(Num);
             }
