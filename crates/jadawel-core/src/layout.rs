@@ -1984,6 +1984,17 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
+                        let shown_formula = cell
+                            .formula
+                            .as_deref()
+                            .filter(|_| sheet.show_formulas() && !sheet.hides_formula(wb, cell));
+                        if let Some(formula) = shown_formula {
+                            formatted.text =
+                                format!("={}", wb.shown_formula(formula).trim_start_matches('='));
+                        } else if matches!(cell.value, CellValue::Number(0.)) && !sheet.show_zeros()
+                        {
+                            formatted.text.clear();
+                        }
                         if !is_outside && self.is_old(sheet, r, c) {
                             budget.old_cells.push((anchor_r, anchor_c));
                             text_cmds.push(DisplayCommand::DrawMark {
@@ -2061,7 +2072,9 @@ impl GridLayout {
                             // Compute overflow clip rect into empty neighboring cells when
                             // unwrapped, unrotated, and non-merged. A number stays in its cell.
                             let number = match cell.value {
-                                CellValue::Number(number) => Some(number),
+                                CellValue::Number(number) if shown_formula.is_none() => {
+                                    Some(number)
+                                }
                                 _ => None,
                             };
                             if h_align == HorizontalAlign::CenterContinuous && merge.is_none() {

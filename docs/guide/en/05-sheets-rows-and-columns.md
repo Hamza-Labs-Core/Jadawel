@@ -153,3 +153,13 @@ The button on the toolbar shows **Merge cells** or **Unmerge**, depending on the
 The rows above and the columns before the cell stay visible while you scroll. At `A1`, Jadawel freezes the first row and the first column. Choose **Unfreeze panes** to remove the freeze.
 
 You can also run **Freeze or unfreeze panes** from the command field.
+
+## Change the sheet view
+
+Press <kbd>Ctrl+K</kbd>, type a command name and press <kbd>Enter</kbd>. **Gridlines**, **Row and column headings**, **Zero values** and **Show formulas** affect the current sheet. Hiding zeros leaves the numbers in calculations. Press <kbd>Ctrl+Backtick</kbd> to switch between formulas and their results.
+
+Choose **Split horizontally**, **Split vertically** or **Split into four panes**. Click a pane or run **Next pane** to work in it. Panes in the same column scroll sideways together. Panes in the same row scroll up and down together. Drag a divider or run **Move split left**, **Move split right**, **Move split up** or **Move split down**. On a right-to-left sheet the first column starts at the right. Splitting replaces frozen panes. Choose **Remove split** to go back to one pane.
+
+**Page Break Preview** numbers pages in print order. **Page Layout** marks page edges with a thicker border. Choose **Normal view** to hide page boundaries.
+
+Press <kbd>F11</kbd> for **Full Screen**. Press <kbd>Esc</kbd> or choose **Exit** to leave it. **New Window** opens a second, read-only view of the current sheet. Use the arrow keys or the mouse wheel to scroll there while editing in the original window.

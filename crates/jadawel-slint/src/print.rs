@@ -201,6 +201,25 @@ impl Paper {
         self.notes.lock().map(|n| n.clone()).unwrap_or_default()
     }
 
+    /// Logical sheet rectangles in print order, using the same cuts as the print dialog.
+    pub(crate) fn preview_pages(&self) -> Result<Vec<[f64; 4]>> {
+        let Some(areas) = self.areas(self.what[0], self.sheet, None)? else {
+            return Ok(Vec::new());
+        };
+        let setup = self.config(false).setup;
+        let part = self.part(self.sheet, &areas, &setup);
+        let mut leaves = Vec::new();
+        for (i, area) in areas.iter().enumerate() {
+            if part.shows(area) {
+                part.cut(area, i, 0, &mut leaves)?;
+            }
+        }
+        Ok(leaves
+            .into_iter()
+            .map(|p| [p.cols.0, p.rows.0, p.cols.1 - p.cols.0, p.rows.1 - p.rows.0])
+            .collect())
+    }
+
     /// What the print window offers, starting as the file asks for.
     pub fn config(&self, arabic: bool) -> Config {
         let sheet = &self.book.sheets[self.sheet];

@@ -2346,6 +2346,24 @@ fn toolbar_preserves_quick_commands() {
         (15, "Unmerge"),
         (16, "Clear contents"),
         (17, "Switch sheet direction (RTL ↔ LTR)"),
+        (172, "Gridlines"),
+        (173, "Row and column headings"),
+        (174, "Zero values"),
+        (175, "Show formulas"),
+        (176, "Split horizontally"),
+        (177, "Split vertically"),
+        (178, "Split into four panes"),
+        (179, "Remove split"),
+        (180, "Next pane"),
+        (181, "Move split left"),
+        (182, "Move split right"),
+        (183, "Move split up"),
+        (184, "Move split down"),
+        (185, "Normal view"),
+        (186, "Page Break Preview"),
+        (187, "Page Layout"),
+        (188, "Full Screen"),
+        (189, "New Window"),
         (18, "Freeze or unfreeze panes"),
         (19, "Add sheet"),
         (20, "Rename sheet"),
@@ -3125,4 +3143,31 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
             .dispatch_event(WindowEvent::KeyReleased { text: shift });
         assert!(w.get_calculation_note().is_empty());
     }
+}
+
+#[test]
+fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
+    let w = editor(EditSession::new_blank(true));
+    for id in 172..=175 {
+        w.invoke_run_command(id);
+    }
+    assert_eq!(
+        w.get_view_flags().iter().collect::<Vec<_>>(),
+        vec![false, false, false, true]
+    );
+    assert!(!w.get_view_note().is_empty());
+    w.invoke_run_command(178);
+    assert_eq!(w.get_other_panes().row_count(), 3);
+    let x = w.get_bar_x();
+    w.invoke_run_command(181);
+    assert!(w.get_bar_x() < x);
+    w.invoke_run_command(180);
+    assert!(w.get_pane_left() < w.get_bar_x());
+    w.invoke_run_command(179);
+    assert_eq!(w.get_other_panes().row_count(), 0);
+    w.invoke_run_command(19);
+    assert_eq!(
+        w.get_view_flags().iter().collect::<Vec<_>>(),
+        vec![true, true, true, false]
+    );
 }
