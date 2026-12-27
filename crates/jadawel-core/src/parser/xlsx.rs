@@ -224,6 +224,8 @@ pub fn parse_xlsx_from_zip(
         .read_utf8("xl/workbook.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
+    wb.calculation = crate::calculation::Calculation::read(wb_doc.root_element());
+    wb.needs_calculation = wb.calculation.mode == crate::calculation::Mode::Manual;
     wb.unkept.workbook(wb_doc.root_element());
     // Formula indexes follow manifest order, regardless of part numbers or relationship IDs.
     let mut seen = HashSet::new();

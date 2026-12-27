@@ -1043,6 +1043,25 @@ export component JadawelEditor inherits Window {
     in-out property <string> online-address;
     /// The user agreed to open this address in the browser.
     callback open-online(string);
+    in property <string> calculation-note;
+    in-out property <int> calculation-mode;
+    in-out property <bool> iteration;
+    in-out property <bool> precision-shown;
+    in-out property <string> iteration-count;
+    in-out property <string> iteration-delta;
+    private property <bool> calculation-error;
+    callback calculate(string) -> bool;
+    function calculation-command(id: int) {
+        if root.update-installing || PrintState.open || root.dialog != "" || (id == 162 && root.read-only) { return; }
+        if !root.action(EditAction.commit,0) { return; }
+        if id == 162 {
+            root.calculation-error = false;
+            root.dialog = "calculation";
+            calc-mode.focus();
+        } else {
+            root.leave-command(root.calculate(id == 163 ? "book" : "sheet"));
+        }
+    }
     in property <string> picture-address;
     callback open-picture(string);
     private property <bool> reviewing-picture;
@@ -1335,6 +1354,9 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 162, ar: "خيارات الحساب", en: "Calculation options", keys: "" },
+        { id: 163, ar: "حساب المصنف", en: "Calculate workbook", keys: "F9" },
+        { id: 164, ar: "حساب الورقة", en: "Calculate sheet", keys: "Shift+F9" },
         { id: 161, ar: "تدقيق إملائي", en: "Check spelling", keys: "F7" },
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
@@ -1495,6 +1517,7 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
+        if id >= 162 && id <= 164 { root.calculation-command(id); return; }
         if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
@@ -1818,6 +1841,20 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     if (about-close.has-focus) { about-update.focus(); } else { about-close.focus(); }
                     return accept;
+                }
+                return reject;
+            }
+            if root.dialog == "calculation" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    let back = ev.modifiers.shift || ev.text == Key.Backtab;
+                    if calc-mode.has-focus { if back { calc-cancel.focus(); } else { calc-iteration.focus(); } return accept; }
+                    if calc-iteration.has-focus { if back { calc-mode.focus(); } else { calc-count.focus(); } return accept; }
+                    if calc-count.has-focus { if back { calc-iteration.focus(); } else { calc-delta.focus(); } return accept; }
+                    if calc-delta.has-focus { if back { calc-count.focus(); } else { calc-precision.focus(); } return accept; }
+                    if calc-precision.has-focus { if back { calc-delta.focus(); } else { calc-apply.focus(); } return accept; }
+                    if calc-apply.has-focus { if back { calc-precision.focus(); } else { calc-cancel.focus(); } return accept; }
+                    if calc-cancel.has-focus { if back { calc-apply.focus(); } else { calc-mode.focus(); } return accept; }
                 }
                 return reject;
             }
@@ -2369,7 +2406,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
+                    accessible-label: root.calculation-note + (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2431,8 +2468,11 @@ export component JadawelEditor inherits Window {
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
                         if (ev.text == Key.F8 && ev.modifiers.shift) { root.add-areas(true); return accept; }
-                        if (ev.text == Key.F9 && root.picture-address != "") {
-                            if !ev.repeat { root.review-picture(); }
+                        if (ev.text == Key.F9) {
+                            if !ev.repeat {
+                                if !ev.modifiers.shift && root.picture-address != "" { root.review-picture(); }
+                                else { root.calculation-command(ev.modifiers.shift ? 164 : 163); }
+                            }
                             return accept;
                         }
                         if (ev.text == Key.F2) { root.start-inline(root.draft,false); return accept; }
@@ -2749,7 +2789,8 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: (SheetTools.group-status == "" ? "" : SheetTools.group-status + "   ·   ")
+                    accessible-live-region: root.calculation-note == "" && root.notice == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                    text: root.calculation-note + (SheetTools.group-status == "" ? "" : SheetTools.group-status + "   ·   ")
                         + (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
                         + (root.pick-note == "" ? "" : "\u{2068}" + root.pick-note + "\u{2069}   ·   ")
@@ -2817,6 +2858,50 @@ export component JadawelEditor inherits Window {
             }
         }
 
+        Rectangle {
+            visible: root.dialog == "calculation"; width: 100%; height: 100%; background: Tokens.scrim;
+            TouchArea { scroll-event(ev) => { accept } }
+            Rectangle {
+                width: 460px; height: 362px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Tokens.popover; border-radius: 10px;
+                accessible-role: groupbox; accessible-label: root.ui-rtl ? "خيارات الحساب" : "Calculation options";
+                Label { x: 20px; y: 12px; width: 420px; height: 28px; font-weight: 600; text: root.ui-rtl ? "خيارات الحساب" : "Calculation options"; }
+                calc-mode := DialogButton {
+                    x: 20px; y: 46px; width: 420px; ghost: true;
+                    label: root.calculation-mode == 0 ? (root.ui-rtl ? "تلقائي" : "Automatic")
+                        : root.calculation-mode == 1 ? (root.ui-rtl ? "تلقائي باستثناء جداول البيانات" : "Automatic except data tables")
+                        : (root.ui-rtl ? "يدوي" : "Manual");
+                    clicked => { root.calculation-mode = root.calculation-mode == 2 ? 0 : root.calculation-mode + 1; }
+                }
+                calc-iteration := DialogButton {
+                    x: 20px; y: 86px; width: 420px; ghost: true; active: root.iteration;
+                    label: (root.ui-rtl ? "الحساب التكراري · " : "Iterative calculation · ") + (root.iteration ? (root.ui-rtl ? "مفعّل" : "On") : (root.ui-rtl ? "متوقف" : "Off"));
+                    clicked => { root.iteration = !root.iteration; }
+                }
+                Label { x: root.ui-rtl ? 240px : 20px; y: 126px; width: 200px; height: 26px; text: root.ui-rtl ? "أقصى عدد للتكرارات" : "Maximum iterations"; }
+                Label { x: root.ui-rtl ? 20px : 240px; y: 126px; width: 200px; height: 26px; text: root.ui-rtl ? "أقصى تغيير" : "Maximum change"; }
+                Rectangle { x: root.ui-rtl ? 240px : 20px; y: 154px; width: 200px; height: 32px; background: Tokens.base;
+                    border-width: 1px; border-color: calc-count.has-focus ? Tokens.focus : Tokens.border-control;
+                    calc-count := Field { x: 8px; width: 184px; height: 100%; text <=> root.iteration-count; accessible-label: root.ui-rtl ? "أقصى عدد للتكرارات" : "Maximum iterations"; }
+                }
+                Rectangle { x: root.ui-rtl ? 20px : 240px; y: 154px; width: 200px; height: 32px; background: Tokens.base;
+                    border-width: 1px; border-color: calc-delta.has-focus ? Tokens.focus : Tokens.border-control;
+                    calc-delta := Field { x: 8px; width: 184px; height: 100%; text <=> root.iteration-delta; accessible-label: root.ui-rtl ? "أقصى تغيير" : "Maximum change"; }
+                }
+                calc-precision := DialogButton {
+                    x: 20px; y: 198px; width: 420px; ghost: true; active: root.precision-shown;
+                    label: (root.ui-rtl ? "الدقة كما تظهر · " : "Precision as displayed · ") + (root.precision-shown ? (root.ui-rtl ? "مفعّل" : "On") : (root.ui-rtl ? "متوقف" : "Off"));
+                    clicked => { root.precision-shown = !root.precision-shown; }
+                }
+                Label { x: 20px; y: 238px; width: 420px; height: 58px; wrap: word-wrap; accessible-live-region: polite;
+                    text: root.calculation-error ? (root.ui-rtl ? "أدخل عددًا صحيحًا موجبًا وتغييرًا غير سالب." : "Enter a positive whole count and a nonnegative change.")
+                        : root.precision-shown ? (root.ui-rtl ? "سيؤدي التقريب إلى حذف الأرقام غير المعروضة." : "Rounding permanently removes undisplayed digits.") : ""; }
+                calc-apply := DialogButton { x: root.ui-rtl ? 20px : 320px; y: 306px; width: 120px; label: root.ui-rtl ? "تطبيق" : "Apply";
+                    clicked => { if root.calculate("settings") { root.dismiss(); } else { root.calculation-error = true; } }
+                }
+                calc-cancel := DialogButton { x: root.ui-rtl ? 150px : 190px; y: 306px; width: 120px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
+            }
+        }
         Rectangle {
             visible: root.dialog == "spelling"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => {accept} }
@@ -3069,7 +3154,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

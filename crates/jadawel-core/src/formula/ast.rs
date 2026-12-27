@@ -400,6 +400,85 @@ impl DependencyGraph {
         Ok((graph, steps, false))
     }
 
+    /// Split the unresolved tail of Kahn's ordering into strongly connected
+    /// components. Iterative DFS keeps long chains off the process stack.
+    pub(super) fn components(&self, pending: &HashSet<CellCoord>) -> Vec<Vec<CellCoord>> {
+        let allowed = |n| pending.contains(&n) || is_shared(n);
+        let mut seen = HashSet::new();
+        let mut finish = Vec::new();
+        for &root in pending {
+            let mut stack = vec![(root, false)];
+            while let Some((at, done)) = stack.pop() {
+                if done {
+                    finish.push(at);
+                    continue;
+                }
+                if !seen.insert(at) {
+                    continue;
+                }
+                stack.push((at, true));
+                for &next in self.deps.get(&at).into_iter().flatten() {
+                    if allowed(next) {
+                        stack.push((next, false));
+                    }
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        for root in finish.into_iter().rev() {
+            if !seen.remove(&root) {
+                continue;
+            }
+            let mut stack = vec![root];
+            let mut group = Vec::new();
+            while let Some(at) = stack.pop() {
+                group.push(at);
+                for next in self.dependents.get(&at).into_iter().flatten() {
+                    if seen.remove(next) {
+                        stack.push(*next);
+                    }
+                }
+            }
+            group.sort_unstable();
+            groups.push(group);
+        }
+        groups.reverse();
+        groups
+    }
+
+    /// Follow real edges until a node repeats, omitting synthetic range nodes.
+    pub(super) fn cycle(&self, group: &[CellCoord]) -> Vec<CellCoord> {
+        let members: HashSet<_> = group.iter().copied().collect();
+        let mut path = Vec::new();
+        let mut positions = HashMap::new();
+        let mut at = group[0];
+        loop {
+            if let Some(start) = positions.insert(at, path.len()) {
+                let mut cycle: Vec<_> = path[start..]
+                    .iter()
+                    .copied()
+                    .filter(|&n| !is_shared(n))
+                    .collect();
+                if let Some(&first) = cycle.first() {
+                    cycle.push(first);
+                }
+                return cycle;
+            }
+            path.push(at);
+            let Some(next) = self
+                .deps
+                .get(&at)
+                .into_iter()
+                .flatten()
+                .filter(|n| members.contains(*n))
+                .min()
+            else {
+                return Vec::new();
+            };
+            at = *next;
+        }
+    }
+
     /// Computes topological evaluation order for `nodes`. Returns
     /// `(ordered_cells, circular_cells)`.
     pub fn topo_sort(&self, nodes: &[CellCoord]) -> (Vec<CellCoord>, HashSet<CellCoord>) {

@@ -145,6 +145,8 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 <style:style style:name="date" style:family="table-cell" style:data-style-name="iso"/>
 </office:automatic-styles><office:body><office:spreadsheet>"#
     );
+    let c = wb.calculation;
+    write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
     for sheet in &wb.sheets {
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
