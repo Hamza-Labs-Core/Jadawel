@@ -406,9 +406,30 @@ pub struct Alignment {
     pub indent: u8,
 }
 
+/// How this session chose the number format. Files carry the code alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FormatSource {
+    #[default]
+    Original,
+    TypedClock,
+    ChosenGeneral,
+}
+
+impl FormatSource {
+    /// Only a clock inferred from input can turn into elapsed hours. Other
+    /// inferred formats can share the workbook's existing style records.
+    pub(crate) fn inferred(code: &str) -> Self {
+        match code {
+            "h:mm" | "h:mm:ss" | "h:mm AM/PM" | "h:mm:ss AM/PM" => Self::TypedClock,
+            _ => Self::Original,
+        }
+    }
+}
+
 /// Complete resolved cell style record.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CellStyle {
+    pub format_source: FormatSource,
     pub checkbox: bool,
     pub named: Option<Arc<str>>,
     pub theme_fill: Option<crate::styles::Link>,

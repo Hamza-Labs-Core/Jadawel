@@ -16,6 +16,24 @@ The second row of buttons places the text in the height of the cell: **Align top
 
 **Wrap text**, the last button of that row, shows a long text on several lines. The row grows and shrinks with its text, unless you gave it a height yourself.
 
+## Format Cells
+
+Press <kbd>Ctrl+1</kbd> or choose **Format Cells** in the command palette or inspector. Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls and <kbd>Space</kbd> to select a tab or button. You can change the number format, font, borders and fill together with the alignment. **Apply** saves everything in one undo step. <kbd>Esc</kbd> cancels the changes.
+
+In **Alignment & merge**, choose **Context**, **Left-to-right** or **Right-to-left** for the selected cells. Context uses the text and sheet direction. For an English reference in an Arabic sheet, choose **Left-to-right**. The sheet keeps its direction. With automatic alignment, set **Indent** from 0 to 250 to move the text in from its start edge, the right for Arabic and the left for English.
+
+Enter an angle from −90° to +90°. Positive angles turn counterclockwise and negative angles clockwise. Use +45° or −45° for slanted headings. **Stacked** puts each letter on a separate line. This breaks Arabic joining. The dialog warns you before you apply it. Choose **Up 90°** or **Down 90°** to keep Arabic words connected.
+
+**Shrink to fit** reduces the displayed font size when wrapping is off. To keep the size and use several lines, choose **Wrap text**.
+
+For a selection such as A1:C3, choose how the heading should span the columns.
+
+| Choice | Result |
+|---|---|
+| Merge & center | One merged cell across all three rows and columns |
+| Merge across | Three separate merges, one per row |
+| Across | Center across selection using adjacent empty cells, keeping each cell editable |
+
 ## Number format
 
 1. Choose **Number format** on the toolbar. The list opens in the inspector.

@@ -168,7 +168,11 @@ impl Fitter<'_> {
             font_size_pt: size,
             bold,
             italic: font.italic,
-            rtl: crate::text::is_rtl_text(text),
+            rtl: match self.wb.style(style_id).alignment.reading_order {
+                1 => false,
+                2 => true,
+                _ => crate::text::is_rtl_text(text),
+            },
         }
     }
 
@@ -308,6 +312,9 @@ impl Fitter<'_> {
         let one_line = format::line_height(spec.font_size_pt);
         if text.is_empty() {
             return one_line;
+        }
+        if alignment.text_rotation == 255 {
+            return (one_line * text.chars().count() as f32).ceil();
         }
         if is_rotated(alignment) {
             let metrics = self.measurer.measure(&text, &spec, None);

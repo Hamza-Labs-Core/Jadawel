@@ -1286,6 +1286,14 @@ fn collect_ods_styles(
                 let mut fill = FillStyle::default();
                 let mut borders = Borders::default();
                 let mut alignment = Alignment::default();
+                for props in node.children().filter(|n| n.is_element()) {
+                    alignment.reading_order = match attr_local(props, "writing-mode") {
+                        Some("rl" | "rl-tb") => 2,
+                        Some("lr" | "lr-tb") => 1,
+                        Some("page") => 0,
+                        _ => alignment.reading_order,
+                    };
+                }
                 let num_fmt_code =
                     attr_local(node, "data-style-name").and_then(|ds| data_styles.get(ds).cloned());
 
@@ -1357,6 +1365,10 @@ fn collect_ods_styles(
                         "paragraph-properties" => {
                             if let Some(ta) = attr_local(ch, "text-align") {
                                 alignment.horizontal = match ta {
+                                    "start" if alignment.reading_order == 2 => {
+                                        HorizontalAlign::Right
+                                    }
+                                    "end" if alignment.reading_order == 2 => HorizontalAlign::Left,
                                     "start" | "left" => HorizontalAlign::Left,
                                     "center" => HorizontalAlign::Center,
                                     "end" | "right" => HorizontalAlign::Right,

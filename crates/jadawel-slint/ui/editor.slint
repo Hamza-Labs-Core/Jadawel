@@ -1478,7 +1478,8 @@ export component JadawelEditor inherits Window {
         { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
         { id: 50, ar: "تسطير", en: "Underline", keys: "Ctrl+U" },
         { id: 51, ar: "يتوسطه خط", en: "Strikethrough", keys: "Ctrl+5" },
-        { id: 52, ar: "تنسيق رقم مخصص", en: "Custom number format", keys: "Ctrl+1" },
+        { id: 52, ar: "تنسيق رقم مخصص", en: "Custom number format", keys: "" },
+        { id: 216, ar: "تنسيق الخلايا", en: "Format Cells", keys: "Ctrl+1" },
         { id: 53, ar: "لون التعبئة", en: "Fill color", keys: "" },
         { id: 54, ar: "لون النص", en: "Text color", keys: "" },
         { id: 55, ar: "محاذاة إلى الأعلى", en: "Align top", keys: "" },
@@ -1774,7 +1775,7 @@ export component JadawelEditor inherits Window {
         if (id == 112) { root.run-action(EditAction.clear-print-area,0); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
-        if (id == 52) { root.open-number-format(); return; }
+        if (id == 52 || id == 216) { root.open-number-format(); return; }
         if (id == 53) { root.open-colours("fill"); return; }
         if (id == 54) { root.open-colours("ink"); return; }
         if (id >= 55 && id <= 57) { root.run-format("vertical",id - 55); return; }
@@ -2928,6 +2929,8 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        horizontal-alignment: root.writes-formula ? left : CellFormat.order == 2
+                            || (CellFormat.order == 0 && (root.sheet-rtl || CellFormat.reads-right(self.text))) ? right : left;
                         edited => { root.end-pointing(); }
                         changed has-focus => { if (self.has-focus) { root.in-formula = false; root.in-pane = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
@@ -3534,7 +3537,8 @@ export component JadawelEditor inherits Window {
         number-formats := NumberFormatDialog {
             visible: root.dialog == "number-format"; width: 100%; height: 100%;
             message: root.message;
-            apply(code) => { if (CellFormat.apply("number-format",code)) { root.dismiss(); } }
+            family: root.font-name; bold: root.bold; italic: root.italic;
+            apply(code) => { if (CellFormat.apply("cells",code)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
         sizes := SizeDialog {

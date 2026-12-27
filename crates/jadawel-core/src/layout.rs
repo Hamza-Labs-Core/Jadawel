@@ -2344,7 +2344,11 @@ impl GridLayout {
     ) -> Option<f64> {
         let alignment = &style.alignment;
         let is_number = matches!(cell.value, CellValue::Number(_));
-        if is_number || alignment.wrap_text || alignment.text_rotation != 0 {
+        if is_number
+            || alignment.wrap_text
+            || alignment.shrink_to_fit
+            || alignment.text_rotation != 0
+        {
             return None;
         }
         let order = alignment.reading_order;
@@ -2772,7 +2776,7 @@ fn resolve_h_align(
     }
     match value {
         CellValue::Number(_) => {
-            if sheet_rtl && reading_order != 1 {
+            if reading_order == 2 || (sheet_rtl && reading_order != 1) {
                 HorizontalAlign::Left
             } else {
                 HorizontalAlign::Right

@@ -11,15 +11,12 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
 
-fn init_backend() {
-    thread_local! {
-        static INIT: () = i_slint_backend_testing::init_no_event_loop();
-    }
-    INIT.with(|_| ());
-}
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
 
 fn editor(session: EditSession) -> JadawelEditor {
-    init_backend();
+    init_platform(false);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -373,14 +370,8 @@ fn truncation_fails_closed() {
 /// directions. The optional snapshots also let reviewers inspect CI's output.
 #[test]
 fn desktop_shell_and_pointer_input() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
     use slint::{platform::PointerEventButton, LogicalPosition};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -906,13 +897,7 @@ fn losing_book() -> EditSession {
 
 #[test]
 fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, losing_book(), None).unwrap();
     w.show().unwrap();
@@ -2201,7 +2186,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    init_backend();
+    init_platform(false);
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2455,6 +2440,7 @@ fn toolbar_preserves_quick_commands() {
         (50, "Underline"),
         (51, "Strikethrough"),
         (52, "Custom number format"),
+        (216, "Format Cells"),
         (53, "Fill color"),
         (54, "Text color"),
         (55, "Align top"),
@@ -2575,11 +2561,14 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
+    assert_eq!(names[&216], "Format Cells");
+    assert_eq!(names[&229], "Cell hyperlink");
+    assert_eq!(names[&230], "Cell comment or note");
 }
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    init_backend();
+    init_platform(false);
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2596,7 +2585,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    init_backend();
+    init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2634,7 +2623,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    init_backend();
+    init_platform(false);
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -2928,13 +2917,7 @@ fn insert_chart_from_keyboard_in_both_languages() {
         session.set_cell_input(0, row, 0, label).unwrap();
         session.set_cell_input(0, row, 1, n).unwrap();
     }
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));

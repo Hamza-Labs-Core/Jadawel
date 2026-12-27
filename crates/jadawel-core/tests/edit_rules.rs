@@ -576,7 +576,10 @@ fn values_are_typed_as_in_a_cell() {
         ("50%", "0.5"),
         ("1e3", "1000"),
         ("true", "TRUE"),
-        ("007", "007"),
+        ("007", "7"),
+        ("-007.25", "-7.25"),
+        ("٠٠٧", "7"),
+        ("007%", "0.07"),
         ("2026-12-23", "46379"),
         ("2026/12/23", "46379"),
         ("٢٠٢٦-١٢-٢٣ 12:00", "46379.5"),
@@ -738,6 +741,9 @@ fn a_number_is_never_taken_for_a_text() {
         "Dec 2025",
         "31 ديسمبر 2025",
         "1e999",
+        "9007199254740993",
+        "1234567890123456.7",
+        "١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦",
     ] {
         let test = RuleTest::Compare(Compare::Less, typed.into(), String::new());
         let text = message(s.add_format_rule(0, &areas("A1:A10"), &spec(test)));
@@ -822,6 +828,31 @@ fn a_rule_without_a_priority_gets_one_that_the_format_allows() {
     assert!(!package.text(SALES).contains(&i64::MAX.to_string()));
 }
 
+#[test]
+fn changing_only_the_fill_keeps_the_imported_negative_color() {
+    let mut s = with_rules(
+        r#"<conditionalFormatting sqref="A1:A10"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>"#,
+    );
+    let mut rule = s.format_rules(0).remove(0);
+    let RuleTest::Bar { fades, .. } = &mut rule.spec.test else {
+        panic!()
+    };
+    *fades = false;
+    s.change_format_rule(0, rule.id, &rule.areas, &rule.spec)
+        .unwrap();
+    let (read, package) = again("older-bar-fill", &s);
+    assert!(package
+        .text(SALES)
+        .contains(r#"<x14:negativeFillColor rgb="FF638EC6""#));
+    let RuleTest::Bar {
+        color, negative, ..
+    } = &told(&read)[0].0.test
+    else {
+        panic!()
+    };
+    assert_eq!(color, negative);
+}
+
 /// A bar from before 2010 has no newer half, and other lengths and no border.
 #[test]
 fn an_older_bar_stays_as_long_as_it_was() {
@@ -833,10 +864,20 @@ fn an_older_bar_stays_as_long_as_it_was() {
     let change = |s: &mut EditSession, solid: bool| {
         let rule = s.format_rules(0).remove(0);
         let mut spec = rule.spec;
-        let RuleTest::Bar { color, fades, .. } = &mut spec.test else {
+        let RuleTest::Bar {
+            color,
+            negative,
+            fades,
+            ..
+        } = &mut spec.test
+        else {
             panic!("{spec:?}");
         };
-        *color = Color::rgb(200, 0, 0);
+        assert_eq!(*negative, *color);
+        if !solid {
+            *color = Color::rgb(200, 0, 0);
+            *negative = *color;
+        }
         *fades = !solid;
         s.change_format_rule(0, rule.id, &rule.areas, &spec)
             .unwrap();
@@ -846,7 +887,11 @@ fn an_older_bar_stays_as_long_as_it_was() {
     let (mut read, package) = again("older-bar", &s);
     assert!(!package.text(SALES).contains("x14:dataBar"));
     change(&mut s, true);
-    let (mut solid, _) = again("older-bar-solid", &s);
+    let (mut solid, package) = again("older-bar-solid", &s);
+    assert!(package
+        .text(SALES)
+        .contains(r#"<x14:negativeFillColor rgb="FFC80000""#));
+    assert_eq!(told(&solid), told(&s));
     for s in [&mut read, &mut solid, &mut s] {
         assert_eq!((bar(s, 1).to, bar(s, 10).to), (0.1, 0.9));
         assert!(bar(s, 10).border.is_none());
