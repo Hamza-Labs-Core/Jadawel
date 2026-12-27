@@ -3080,54 +3080,87 @@ pub(crate) fn parse_chart_xml(
         ..Default::default()
     };
 
-    for node in doc.descendants().filter(|n| n.is_element()) {
-        match node.tag_name().name() {
-            "barChart" | "bar3DChart" => {
-                let is_col = node
-                    .children()
-                    .find(|n| n.tag_name().name() == "barDir")
-                    .and_then(|n| n.attribute("val"))
-                    .map(|v| v == "col")
-                    .unwrap_or(true);
-                model.kind = if is_col {
-                    ChartKind::Column
-                } else {
-                    ChartKind::Bar
-                };
-                parse_chart_series(node, &mut model.series);
+    use ChartKind::*;
+    let mut flat = false;
+    let mut primary = None;
+    let mut count = 0;
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().ends_with("Chart"))
+    {
+        let tag = node.tag_name().name();
+        let get = |name: &str| {
+            node.children()
+                .find(|n| n.has_tag_name(name))
+                .and_then(|n| n.attribute("val"))
+        };
+        let group = |plain, stack, percent| match get("grouping") {
+            Some("stacked") => stack,
+            Some("percentStacked") => percent,
+            _ => plain,
+        };
+        let kind = match tag {
+            "barChart" | "bar3DChart" if get("barDir") == Some("bar") => {
+                group(Bar, BarStacked, BarPercent)
             }
-            "lineChart" | "line3DChart" => {
-                model.kind = ChartKind::Line;
-                parse_chart_series(node, &mut model.series);
+            "barChart" | "bar3DChart" => group(Column, ColumnStacked, ColumnPercent),
+            "lineChart" | "line3DChart" => group(Line, LineStacked, LinePercent),
+            "areaChart" | "area3DChart" => group(Area, AreaStacked, AreaPercent),
+            "pieChart" | "pie3DChart" => Pie,
+            "doughnutChart" => Doughnut,
+            "radarChart" => Radar,
+            "surfaceChart" | "surface3DChart" => Surface,
+            "bubbleChart" => Bubble,
+            "scatterChart" => match get("scatterStyle") {
+                Some("smooth" | "smoothMarker") => ScatterSmooth,
+                Some("line" | "lineMarker") => ScatterStraight,
+                _ => Scatter,
+            },
+            "stockChart" if node.children().filter(|n| n.has_tag_name("ser")).count() == 4 => {
+                StockOhlc
             }
-            "pieChart" | "pie3DChart" => {
-                model.kind = ChartKind::Pie;
-                parse_chart_series(node, &mut model.series);
-            }
-            "areaChart" | "area3DChart" => {
-                model.kind = ChartKind::Area;
-                parse_chart_series(node, &mut model.series);
-            }
-            "scatterChart" => {
-                model.kind = ChartKind::Scatter;
-                parse_chart_series(node, &mut model.series);
-            }
-            "doughnutChart" => {
-                model.kind = ChartKind::Doughnut;
-                parse_chart_series(node, &mut model.series);
-            }
-            "radarChart" => {
-                model.kind = ChartKind::Radar;
-                parse_chart_series(node, &mut model.series);
-            }
-            _ => {}
+            "stockChart" => StockHlc,
+            _ => continue,
+        };
+        flat |= tag.contains("3D") || kind == Surface || get("bubble3D") == Some("1");
+        let axis = node
+            .children()
+            .rfind(|n| n.has_tag_name("axId"))
+            .and_then(|n| n.attribute("val"));
+        if count == 0 {
+            primary = axis;
         }
+        count += 1;
+        let start = model.series.len();
+        parse_chart_series(node, &mut model.series);
+        for series in &mut model.series[start..] {
+            series.group = kind;
+            series.secondary = axis != primary;
+        }
+        model.kind = if count == 1 { kind } else { Combo };
+    }
+    if count == 2 && model.series.first().is_some_and(|s| s.group == Column) {
+        model.kind = match model.series.get(1).map(|s| s.group) {
+            Some(StockHlc) => StockVolumeHlc,
+            Some(StockOhlc) => StockVolumeOhlc,
+            _ => model.kind,
+        };
     }
     let names: Vec<_> = {
         let names = model.series.iter().map(|s| s.name.clone());
         names.take(2).collect()
     };
     (model.title, model.look) = crate::chart_look::read(&doc, &names);
+    model.look.flat = flat;
+    model.look.data_table = doc.descendants().any(|n| n.has_tag_name("dTable"));
+    if model.kind.base() == Bar || model.kind.xy() {
+        model.look.from_right = doc
+            .descendants()
+            .find(|n| n.has_tag_name("valAx"))
+            .and_then(|n| n.descendants().find(|c| c.has_tag_name("orientation")))
+            .and_then(|n| n.attribute("val"))
+            .map(|v| v == "maxMin");
+    }
     if model.title.is_none() && model.series.iter().all(|s| s.name_formula.is_none()) {
         model.look.has_no_title = true;
     }
@@ -3147,6 +3180,14 @@ pub(crate) fn parse_chart_xml(
     }
     trace!(part = %part_path, kind = ?model.kind, series = model.series.len(), "parsed chart model");
     Ok(model)
+}
+
+fn chart_numbers(node: Node<'_, '_>) -> Vec<f64> {
+    node.descendants()
+        .filter(|n| n.has_tag_name("v"))
+        .filter_map(|n| n.text()?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
 }
 
 fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
@@ -3179,6 +3220,69 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
                             s.cached_categories.push(t.to_string());
                         }
                     }
+                }
+                "bubbleSize" => {
+                    s.size_formula = ch
+                        .descendants()
+                        .find(|n| n.has_tag_name("f"))
+                        .and_then(|n| n.text())
+                        .map(str::to_owned);
+                    s.sizes = chart_numbers(ch);
+                }
+                "trendline" => {
+                    use crate::model::Trend::*;
+                    let val = |name: &str| {
+                        ch.children()
+                            .find(|n| n.has_tag_name(name))
+                            .and_then(|n| n.attribute("val"))
+                    };
+                    s.trend = match val("trendlineType") {
+                        Some("linear") => Some(Linear),
+                        Some("exp") => Some(Exponential),
+                        Some("log") => Some(Logarithmic),
+                        Some("power") => Some(Power),
+                        Some("poly") => Some(Polynomial(
+                            val("order").and_then(|v| v.parse().ok()).unwrap_or(2),
+                        )),
+                        Some("movingAvg") => Some(MovingAverage(
+                            val("period").and_then(|v| v.parse().ok()).unwrap_or(2),
+                        )),
+                        _ => None,
+                    };
+                    s.equation = matches!(val("dispEq"), Some("true" | "1"));
+                    s.r_squared = matches!(val("dispRSqr"), Some("true" | "1"));
+                }
+                "errBars" => {
+                    use crate::model::Errors::*;
+                    let val = |name: &str| {
+                        ch.children()
+                            .find(|n| n.has_tag_name(name))
+                            .and_then(|n| n.attribute("val"))
+                    };
+                    let data = |name: &str| {
+                        ch.children()
+                            .find(|n| n.has_tag_name(name))
+                            .map(chart_numbers)
+                            .unwrap_or_default()
+                    };
+                    let v = val("val").and_then(|v| v.parse().ok()).unwrap_or(1.);
+                    s.error_x = val("errDir") == Some("x");
+                    s.error_side = match val("errBarType") {
+                        Some("plus") => 1,
+                        Some("minus") => -1,
+                        _ => 0,
+                    };
+                    s.errors = match val("errValType") {
+                        Some("fixedVal") => Some(Fixed(v)),
+                        Some("percentage") => Some(Percentage(v)),
+                        Some("stdDev") => Some(Deviation(v)),
+                        Some("stdErr") => Some(Standard),
+                        Some("cust") => Some(Custom {
+                            plus: data("plus"),
+                            minus: data("minus"),
+                        }),
+                        _ => None,
+                    };
                 }
                 "val" | "yVal" => {
                     s.values_formula = ch

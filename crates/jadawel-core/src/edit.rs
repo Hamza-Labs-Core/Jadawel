@@ -5029,7 +5029,13 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                     .saturating_add(ser.missing.len().saturating_mul(24))
                     .saturating_add(ser.categories_formula.as_ref().map_or(0, String::len))
                     .saturating_add(ser.values_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.size_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.sizes.len().saturating_mul(8))
                     .saturating_add(ser.cached_values.len().saturating_mul(8));
+                if let Some(crate::model::Errors::Custom { plus, minus }) = &ser.errors {
+                    total = total
+                        .saturating_add(plus.len().saturating_add(minus.len()).saturating_mul(8));
+                }
                 for cat in &ser.cached_categories {
                     total = total.saturating_add(24).saturating_add(cat.len());
                 }

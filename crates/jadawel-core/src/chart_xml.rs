@@ -91,6 +91,10 @@ const SERIES: &[&str] = &[
     "errBars",
     "cat",
     "val",
+    "xVal",
+    "yVal",
+    "bubbleSize",
+    "bubble3D",
     "smooth",
     "shape",
     "extLst",
@@ -342,13 +346,27 @@ pub(crate) fn changeable(xml: &str) -> Changeable {
     let read = || {
         let doc = Document::parse(xml).ok()?;
         let plot = plot(&doc)?;
-        let group = group(&doc);
-        let is_known = group.is_some_and(|group| {
-            matches!(
-                group.tag_name().name(),
-                "barChart" | "lineChart" | "areaChart" | "pieChart"
-            ) && all_series(group).next().is_some()
-        });
+        let is_known = groups(plot).next().is_some()
+            && groups(plot).all(|g| {
+                matches!(
+                    g.tag_name().name(),
+                    "barChart"
+                        | "areaChart"
+                        | "lineChart"
+                        | "pieChart"
+                        | "scatterChart"
+                        | "radarChart"
+                        | "bubbleChart"
+                        | "stockChart"
+                        | "doughnutChart"
+                        | "bar3DChart"
+                        | "line3DChart"
+                        | "area3DChart"
+                        | "pie3DChart"
+                        | "surfaceChart"
+                        | "surface3DChart"
+                ) && all_series(g).next().is_some()
+            });
         // The data of a pivot chart comes from its table.
         let is_pivot = child(doc.root_element(), "pivotSource").is_some();
         let count = |name: &str| {
@@ -492,22 +510,23 @@ fn labels_xml(is_pie: bool, format: Option<&str>) -> String {
 /// Show or hide the values at the points, or the percentages of a pie.
 pub(crate) fn set_labels(xml: &mut String, shows: bool, format: Option<&str>) -> Result<()> {
     edit(xml, |doc, edits| {
-        let group = group(doc)?;
-        let is_pie = group.tag_name().name() == "pieChart";
-        if !shows {
-            // Those of a series win over those of the group.
-            for node in all_series(group).chain([group]) {
-                put(node, SERIES, "dLbls", None, edits);
+        for group in groups(plot(doc)?) {
+            let is_pie = group.tag_name().name() == "pieChart";
+            if !shows {
+                // Those of a series win over those of the group.
+                for node in all_series(group).chain([group]) {
+                    put(node, SERIES, "dLbls", None, edits);
+                }
+                continue;
             }
-            return Some(());
-        }
-        let shown = if is_pie { "showPercent" } else { "showVal" };
-        let new = labels_xml(is_pie, format);
-        for series in all_series(group) {
-            let old = child(series, "dLbls").filter(|n| child(*n, "delete").is_none());
-            match old {
-                Some(old) => put(old, LABELS, shown, Some(&value(shown, 1)), edits),
-                None => put(series, SERIES, "dLbls", Some(&new), edits),
+            let shown = if is_pie { "showPercent" } else { "showVal" };
+            let new = labels_xml(is_pie, format);
+            for series in all_series(group) {
+                let old = child(series, "dLbls").filter(|n| child(*n, "delete").is_none());
+                match old {
+                    Some(old) => put(old, LABELS, shown, Some(&value(shown, 1)), edits),
+                    None => put(series, SERIES, "dLbls", Some(&new), edits),
+                }
             }
         }
         Some(())
@@ -609,9 +628,19 @@ pub(crate) fn set_from_right(xml: &mut String, from_right: bool) -> Result<()> {
         true => ("maxMin", "r"),
         false => ("minMax", "l"),
     };
+    let bars = {
+        let doc = Document::parse(xml).map_err(|_| damaged())?;
+        group(&doc)
+            .and_then(|g| child(g, "barDir"))
+            .and_then(|n| n.attribute("val"))
+            == Some("bar")
+    };
+    if bars {
+        set_in_axis(xml, false, "axPos", Some(&value("axPos", side)))?;
+    }
     set_scaling(
         xml,
-        false,
+        bars,
         "orientation",
         Some(&value("orientation", direction)),
     )?;
@@ -694,7 +723,16 @@ pub(crate) fn set_color(xml: &mut String, index: usize, color: Color) -> Result<
     let color = format!(r#"<a:srgbClr val="{}"/>"#, rgb(color));
     let fill = format!("<a:solidFill>{color}</a:solidFill>");
     edit(xml, |doc, edits| {
-        let group = group(doc)?;
+        let mut before = 0;
+        let group = groups(plot(doc)?).find(|g| {
+            let end = before + all_series(*g).count();
+            if g.has_tag_name("pieChart") || index < end {
+                return true;
+            }
+            before = end;
+            false
+        })?;
+        let index = index - before;
         if group.tag_name().name() == "pieChart" {
             let series = all_series(group).next()?;
             let number = |n: Node<'_, '_>| -> Option<usize> {
@@ -775,6 +813,11 @@ fn kind_of(group: Node<'_, '_>) -> Option<ChartKind> {
         "barChart" => ChartKind::Column,
         "lineChart" => ChartKind::Line,
         "areaChart" => ChartKind::Area,
+        "scatterChart" => ChartKind::Scatter,
+        "radarChart" => ChartKind::Radar,
+        "bubbleChart" => ChartKind::Bubble,
+        "doughnutChart" => ChartKind::Doughnut,
+        "stockChart" => ChartKind::StockOhlc,
         "pieChart" => ChartKind::Pie,
         _ => return None,
     })
@@ -837,6 +880,55 @@ fn bars_to_columns(group: Node<'_, '_>, edits: &mut Edits) -> Option<()> {
 }
 
 /// Make it another kind of chart, with the same series in the same colors.
+pub(crate) fn replace_plot(xml: &mut String, new: &str) -> Result<()> {
+    edit(xml, |doc, edits| {
+        let old = plot(doc)?;
+        edits.push((old.range(), fit(old.parent()?, new)));
+        Some(())
+    })
+}
+pub(crate) fn analysis(xml: &mut String, index: usize, tag: &str, new: Option<&str>) -> Result<()> {
+    edit(xml, |doc, edits| {
+        let area = plot(doc)?;
+        if tag == "dTable" {
+            put(
+                area,
+                &[
+                    "layout",
+                    "barChart",
+                    "lineChart",
+                    "pieChart",
+                    "areaChart",
+                    "scatterChart",
+                    "doughnutChart",
+                    "radarChart",
+                    "bubbleChart",
+                    "stockChart",
+                    "bar3DChart",
+                    "line3DChart",
+                    "pie3DChart",
+                    "area3DChart",
+                    "surfaceChart",
+                    "surface3DChart",
+                    "catAx",
+                    "dateAx",
+                    "valAx",
+                    "serAx",
+                    "dTable",
+                    "spPr",
+                    "extLst",
+                ],
+                tag,
+                new,
+                edits,
+            );
+        } else {
+            let ser = groups(area).flat_map(all_series).nth(index)?;
+            put(ser, SERIES, tag, new, edits);
+        }
+        Some(())
+    })
+}
 pub(crate) fn set_kind(
     xml: &mut String,
     kind: ChartKind,
@@ -1012,6 +1104,15 @@ fn changes_of(new: &ChartSeries, what: &Cells, format: &str) -> Vec<(&'static st
     if what.name {
         changes.push(("tx", name_xml(new).unwrap_or_default()));
     }
+    if new.group.xy() {
+        if what.categories {
+            changes.push(("xVal", crate::chart_parts::xy_ref(new, false, format)));
+        }
+        if what.values {
+            changes.push(("yVal", crate::chart_parts::xy_ref(new, true, format)));
+        }
+        return changes;
+    }
     if what.categories {
         let has = new.categories_formula.is_some() || !new.cached_categories.is_empty();
         let cells = has.then(|| reference(new, false, format));
@@ -1051,7 +1152,7 @@ pub(crate) fn set_series(
     format: &str,
 ) -> Result<()> {
     edit(xml, |doc, edits| {
-        let node = all_series(group(doc)?).nth(index)?;
+        let node = groups(plot(doc)?).flat_map(all_series).nth(index)?;
         let changes = changes_of(new, what, format);
         edits.push((node.range(), rebuilt(node, SERIES, &changes)));
         Some(())
