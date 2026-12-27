@@ -858,6 +858,8 @@ pub(crate) enum DrawingChange {
 /// Original DrawingML containers and dependent parts, shared by undo snapshots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct DrawingParts {
+    pub shapes: Arc<[crate::shapes::Shape]>,
+    pub shape_theme: Arc<[Color]>,
     pub rel_id: String,
     pub xml: Arc<str>,
     pub rels: Arc<str>,
@@ -1081,8 +1083,7 @@ impl Sheet {
         self.lost_drawings
     }
 
-    /// Whether the file has shapes, text boxes or diagrams, which are kept but
-    /// not drawn.
+    /// Whether some drawing content could not be displayed in full.
     pub fn has_undrawn(&self) -> bool {
         self.undrawn
     }

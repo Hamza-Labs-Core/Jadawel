@@ -47,6 +47,7 @@ pub mod recovery;
 pub mod rules;
 mod search;
 pub mod security;
+pub mod shapes;
 mod sheet_view;
 mod shown;
 pub mod sparkline;

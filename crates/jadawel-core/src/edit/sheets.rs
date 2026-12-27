@@ -43,6 +43,7 @@ impl EditSession {
             || sheet.rules.is_some()
             || book.date_1904 != self.wb.date_1904
             || !book.external_references.is_empty()
+            || !sheet.shapes().is_empty()
             || sheet.has_undrawn()
         {
             return Err(JadawelError::MalformedContent(

@@ -181,7 +181,7 @@ pub(crate) fn read(doc: &Document<'_>, series: &[Option<String>]) -> (Option<Str
 }
 
 /// The color of a `srgbClr` or `schemeClr`, whose lightness may be changed.
-fn color(node: Node<'_, '_>, theme: &[Color]) -> Option<Color> {
+pub(crate) fn color(node: Node<'_, '_>, theme: &[Color]) -> Option<Color> {
     let value = node.attribute("val")?;
     if node.tag_name().name() == "srgbClr" {
         return Color::from_hex(value);

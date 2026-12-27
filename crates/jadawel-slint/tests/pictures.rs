@@ -485,3 +485,29 @@ fn pictures_of_the_pictures() {
             .unwrap();
     }
 }
+
+#[test]
+fn keyboard_shape_commands_announce_the_box_in_both_languages() {
+    for rtl in [false, true] {
+        let w = shown(EditSession::new_blank(rtl), rtl);
+        w.invoke_run_command(135);
+        assert_eq!(w.get_dialog(), "shape");
+        w.set_parameter("مبيعات 2026".into());
+        key(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        w.invoke_run_command(130);
+        let info = w.get_info();
+        assert!(info.contains("مبيعات 2026"));
+        assert!(info.contains(if rtl { "مربع نص" } else { "Text box" }));
+        assert!(ElementHandle::find_by_accessible_label(&w, &info)
+            .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
+        w.invoke_run_command(137);
+        w.set_parameter("180 90".into());
+        w.invoke_confirm();
+        assert!(w.get_info().contains("180 × 90"));
+        w.invoke_run_command(142);
+        assert!(w.invoke_action(A::Undo, 0));
+        w.invoke_run_command(130);
+        assert!(w.get_info().contains("مبيعات 2026"));
+    }
+}
