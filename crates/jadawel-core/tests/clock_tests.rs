@@ -99,8 +99,14 @@ fn an_edit_that_is_repeated_with_its_seed_has_the_same_random_numbers() {
         session
             .set_cell_input_on(0, 0, 3, "=SUM(A1#)", date)
             .unwrap();
+        session
+            .set_cell_input_on(0, 0, 4, "=RAND()+RAND()", date)
+            .unwrap();
+        session
+            .set_cell_input_on(0, 0, 5, "=RANDBETWEEN(1,1000000)", date)
+            .unwrap();
         let sheet = &session.workbook().sheets[0];
-        let at = [(0, 0), (1, 0), (2, 1), (0, 3)];
+        let at = [(0, 0), (1, 0), (2, 1), (0, 3), (0, 4), (0, 5)];
         at.map(|(row, col)| match sheet.get_cell(row, col).unwrap().value {
             CellValue::Number(number) => number.to_bits(),
             ref other => panic!("{other:?}"),

@@ -11,6 +11,60 @@ use cells::*;
 /// What the examples give, worked out without Jadawel.
 #[rustfmt::skip]
 const RESULTS: &[(&str, &str)] = &[
+    ("ACOS", "0"),
+    ("ACOSH", "0"),
+    ("ACOT", "0.7853981633974483"),
+    ("ACOTH", "0.5493061443340548"),
+    ("AGGREGATE", "630"),
+    ("ARABIC", "1999"),
+    ("ASIN", "0"),
+    ("ASINH", "0"),
+    ("ATAN", "0"),
+    ("ATAN2", "0"),
+    ("ATANH", "0"),
+    ("BASE", "001F"),
+    ("CEILING.MATH", "-6"),
+    ("CEILING.PRECISE", "-4"),
+    ("COMBIN", "10"),
+    ("COMBINA", "15"),
+    ("COS", "1"),
+    ("COSH", "1"),
+    ("COT", "0.6420926159343306"),
+    ("COTH", "1.3130352854993313"),
+    ("CSC", "1.1883951057781212"),
+    ("CSCH", "0.8509181282393216"),
+    ("DECIMAL", "255"),
+    ("DEGREES", "180"),
+    ("EVEN", "-4"),
+    ("FACT", "120"),
+    ("FACTDOUBLE", "105"),
+    ("FLOOR.MATH", "-4"),
+    ("FLOOR.PRECISE", "-6"),
+    ("GCD", "6"),
+    ("ISO.CEILING", "-4"),
+    ("LCM", "36"),
+    ("MDETERM", "-2"),
+    ("MINVERSE", "0.5"),
+    ("MMULT", "11"),
+    ("MROUND", "8"),
+    ("MULTINOMIAL", "1260"),
+    ("MUNIT", "1"),
+    ("ODD", "3"),
+    ("QUOTIENT", "3"),
+    ("RADIANS", "3.141592653589793"),
+    ("ROMAN", "MCMXCIX"),
+    ("SEC", "1"),
+    ("SECH", "1"),
+    ("SERIESSUM", "114"),
+    ("SIN", "0"),
+    ("SINH", "0"),
+    ("SQRTPI", "1.772453850905516"),
+    ("SUMSQ", "25"),
+    ("SUMX2MY2", "20"),
+    ("SUMX2PY2", "30"),
+    ("SUMXMY2", "8"),
+    ("TAN", "0"),
+    ("TANH", "0"),
     ("ENCODEURL", "a%20b"),
     ("FILTERXML", "Mona"),
     ("ACCRINT", "16.6666666666667"),
@@ -472,6 +526,12 @@ fn every_example_has_its_result() {
         let is_wanted = match &value {
             CellValue::Error(CellError::Name) => function.requires_external_source(),
             CellValue::Error(error) => *error == CellError::Na && function.name == "NA",
+            CellValue::Number(v) if matches!(function.name, "RAND" | "RANDARRAY") => {
+                (0. ..1.).contains(v)
+            }
+            CellValue::Number(v) if function.name == "RANDBETWEEN" => {
+                (1. ..=6.).contains(v) && v.fract() == 0.
+            }
             // They change every day.
             CellValue::Number(day) if ["HIJRI.TODAY", "NOW", "TODAY"].contains(&function.name) => {
                 *day > 45_000.

@@ -250,6 +250,7 @@ pub(super) fn guess(
         patterns: Default::default(),
         circular: &none,
         seed: 0,
+        draw: 0,
     };
     for (&at, reader) in &mut moving.held {
         if ctx.is_exhausted() {

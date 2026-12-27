@@ -729,6 +729,36 @@ mod tests {
     }
 
     #[test]
+    fn math_names_survive_both_directions() {
+        for name in [
+            "ACOT",
+            "ACOTH",
+            "AGGREGATE",
+            "ARABIC",
+            "BASE",
+            "CEILING.MATH",
+            "CEILING.PRECISE",
+            "COMBINA",
+            "COT",
+            "COTH",
+            "CSC",
+            "CSCH",
+            "DECIMAL",
+            "FLOOR.MATH",
+            "FLOOR.PRECISE",
+            "MUNIT",
+            "RANDARRAY",
+            "SEC",
+            "SECH",
+        ] {
+            let plain = format!("{name}(1)");
+            let file = format!("_xlfn.{plain}");
+            assert_eq!(to_file(&plain), file);
+            assert_eq!(to_shown(&file), plain);
+        }
+    }
+
+    #[test]
     fn only_what_excel_prefixes_is_prefixed_and_shown_plain_again() {
         assert!(PREFIXED.windows(2).all(|pair| pair[0] < pair[1]));
         for (shown, file) in [

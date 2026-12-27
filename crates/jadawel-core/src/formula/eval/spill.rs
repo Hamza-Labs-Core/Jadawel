@@ -773,6 +773,17 @@ impl Spills {
                     names.truncate(known);
                     return last;
                 }
+                match (name.as_str(), args.as_slice()) {
+                    ("MMULT", [a, b]) => {
+                        return (
+                            self.most(wb, at, a, names, depth).0,
+                            self.most(wb, at, b, names, depth).1,
+                        )
+                    }
+                    ("MINVERSE", [a]) => return self.most(wb, at, a, names, depth),
+                    ("MUNIT", [Expr::Number(n)]) => return (*n as u32, *n as u32),
+                    _ => {}
+                }
                 if is_total(name) {
                     return (1, 1);
                 }
