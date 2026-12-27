@@ -1,4 +1,7 @@
 //! Row heights and column widths, with the pointer on the headers and with the keyboard.
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{parse_bytes, EditSession, SecurityLimits};
 use jadawel_slint::{bind_editor, CellFormat, CellSize, EditAction as A, JadawelEditor};
@@ -8,7 +11,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 const LONG: &str = "a text that is much longer than the column is wide";
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     window(session)
 }
 
@@ -414,14 +417,7 @@ fn pictures_of_the_sizes() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     // The testing backend with the renderer of the app, which can draw.
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    test_platform::init_platform(true);
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),

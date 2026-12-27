@@ -25,6 +25,29 @@ fn numbers(s: &EditSession) -> [String; 8] {
 }
 
 #[test]
+fn transpose_resolves_relative_names_at_the_pasted_formula() {
+    let mut s = excel();
+    // NextValue points one row down and one column right on Data.
+    s.set_cell_input(1, 2, 2, "37").unwrap();
+    let clip = copy(&s, "D5");
+    s.paste_special(
+        0,
+        at("B2"),
+        &clip,
+        jadawel_core::PasteOptions {
+            transpose: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(formula(&s, "B2"), "NextValue");
+    assert_eq!(shown(&s, "B2"), "37");
+    assert!(s.undo());
+    assert!(s.redo());
+    assert_eq!(shown(&s, "B2"), "37");
+}
+
+#[test]
 fn excel_names_survive_recalculation_edits_and_save() {
     // Excel saved this with D5 selected. Its definitions still count from A1.
     let mut s = excel();

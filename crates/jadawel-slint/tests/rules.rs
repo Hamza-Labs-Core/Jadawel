@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Conditional formatting in the editor, on a sheet as people have it.
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use std::io::{Cursor, Read, Write};
 
 use jadawel_core::model::{Color, HorizontalAlign};
@@ -204,7 +207,7 @@ fn go_to_change(w: &JadawelEditor, rtl: bool) {
 /// A screen reader says what the icon says, and that a rule colors a cell.
 #[test]
 fn the_active_cell_says_what_a_rule_shows() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let w = window(sample(false));
     assert!(!w.get_by_rule());
     go_to_change(&w, false);
@@ -273,11 +276,7 @@ fn row(text: &str, cells: &str) -> (String, String) {
 
 /// A sheet with 1 to 5 in A1:A5, which are selected.
 fn numbers() -> JadawelEditor {
-    thread_local! {
-        // A test can have more than one window, but only one platform.
-        static READY: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
-    }
-    READY.with(|ready| *ready.get_or_init(i_slint_backend_testing::init_no_event_loop));
+    test_platform::init_platform(false);
     let mut s = EditSession::new_blank(false);
     for n in 0..5 {
         s.set_cell_input(0, n, 0, &(n + 1).to_string()).unwrap();
@@ -751,14 +750,7 @@ fn pictures_of_rules() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    test_platform::init_platform(true);
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),

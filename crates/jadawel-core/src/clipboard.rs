@@ -33,6 +33,12 @@ const MIDDLE: (u32, u32) = (MAX_EXCEL_ROWS / 2, MAX_EXCEL_COLS / 2);
 /// A block of copied cells, ready for [`crate::EditSession::paste`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
+    pub(crate) snapshot: Option<(Arc<[u8]>, u32, u32)>,
+    pub(crate) source: Option<Arc<str>>,
+    pub(crate) source_rows: Taken,
+    pub(crate) source_cols: Taken,
+    pub(crate) notes: BTreeMap<(u32, u32), Arc<str>>,
+    pub(crate) widths: Vec<f32>,
     pub(crate) rows: u32,
     pub(crate) cols: u32,
     pub(crate) cells: BTreeMap<(u32, u32), ClipCell>,
@@ -104,13 +110,20 @@ impl ClipContent {
 }
 
 /// The rows or columns that are copied. In the copy they are close together.
-struct Taken {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Taken {
     /// The first and the last line of each run, and where it begins in the copy.
     runs: Vec<(u32, u32, u32)>,
     count: u32,
 }
 
 impl Taken {
+    pub(crate) fn original(&self, offset: u32) -> Option<u32> {
+        let i = self.runs.partition_point(|run| run.2 <= offset);
+        let &(start, end, base) = self.runs.get(i.checked_sub(1)?)?;
+        let line = start + (offset - base);
+        (line <= end).then_some(line)
+    }
     fn new(lines: impl Iterator<Item = u32>) -> Self {
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         let mut count = 0;
@@ -184,6 +197,12 @@ impl Clip {
 
     fn empty(formatted: bool, foreign: bool) -> Self {
         Self {
+            snapshot: None,
+            source: None,
+            source_rows: Taken::default(),
+            source_cols: Taken::default(),
+            notes: BTreeMap::new(),
+            widths: Vec::new(),
             rows: 0,
             cols: 0,
             cells: BTreeMap::new(),
@@ -306,6 +325,50 @@ impl Clip {
     fn copy_taken(wb: &Workbook, sheet: &Sheet, rows: Taken, cols: Taken) -> Self {
         let mut clip = Self::empty(true, false);
         (clip.rows, clip.cols) = (rows.count, cols.count);
+        clip.source = Some(sheet.name.as_str().into());
+        clip.source_rows = rows.clone();
+        clip.source_cols = cols.clone();
+        clip.widths = (0..cols.count)
+            .filter_map(|i| cols.original(i))
+            .map(|col| sheet.col_width_px(col))
+            .collect();
+        // XLSX keeps the original discussion separately. Copy just the bodies,
+        // without turning the display author and timestamp into note text.
+        if let Some(kept) = &sheet.kept {
+            let mut notes = BTreeMap::<_, String>::new();
+            for body in &kept.comments.bodies {
+                let Some((r, c)) = crate::keep::Comments::current(wb, sheet, body.at) else {
+                    continue;
+                };
+                let (Some(row), Some(col)) = (rows.place(r), cols.place(c)) else {
+                    continue;
+                };
+                let Some(content) = kept
+                    .comments
+                    .text
+                    .get(&body.at)
+                    .and_then(|s| s.get(body.range.clone()))
+                else {
+                    continue;
+                };
+                let text = notes.entry((row, col)).or_default();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(content);
+            }
+            clip.notes.extend(
+                notes
+                    .into_iter()
+                    .map(|(at, text)| (at, Arc::<str>::from(text))),
+            );
+        }
+        // Locally edited notes take precedence, as in Workbook::cell_comment.
+        clip.notes.extend(
+            sheet.comments.iter().filter_map(|(&(r, c), text)| {
+                Some(((rows.place(r)?, cols.place(c)?), text.clone()))
+            }),
+        );
         // Where the part of a range that is copied is in the copy.
         let place = |range: &MergedRange| {
             let (start_row, end_row) = rows.places(range.start_row, range.end_row)?;

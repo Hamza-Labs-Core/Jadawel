@@ -85,9 +85,9 @@ pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
 pub use paste::{
-    PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
-    PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
-    PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
+    PasteMode, PasteOperation, PasteOptions, PasteReport, ARRAY_IN_TABLE_MESSAGE,
+    PASTE_ARRAY_FILTER_MESSAGE, PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE,
+    PASTE_MERGE_MESSAGE, PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 use sheet_ranges::{Ends, SheetChange};
 
@@ -5918,14 +5918,6 @@ impl ReferenceShift {
             ..a
         })
     }
-
-    fn range(self, a: ParsedA1, b: Option<ParsedA1>) -> Option<String> {
-        let first = self.cell(a)?.format();
-        match b {
-            Some(b) => Some(format!("{first}:{}", self.cell(b)?.format())),
-            None => Some(first),
-        }
-    }
 }
 
 pub(crate) fn shift_formula_relative(formula: &str, rows: i64, cols: i64) -> String {
@@ -5956,6 +5948,22 @@ fn shift_references(formula: &str, shift: ReferenceShift) -> String {
     if shift.rows == 0 && shift.cols == 0 {
         return formula.to_string();
     }
+    remap_formula(formula, shift, |a| shift.cell(a))
+}
+
+// Keep sheet qualifiers and defined names intact when transposing a copied formula.
+fn remap_formula(
+    formula: &str,
+    shift: ReferenceShift,
+    cell: impl Fn(ParsedA1) -> Option<ParsedA1>,
+) -> String {
+    let range = |a, b: Option<ParsedA1>| {
+        let first = cell(a)?.format();
+        match b {
+            Some(b) => Some(format!("{first}:{}", cell(b)?.format())),
+            None => Some(first),
+        }
+    };
     let bytes = formula.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 8);
@@ -5995,7 +6003,7 @@ fn shift_references(formula: &str, shift: ReferenceShift) -> String {
             let prefix = parse_sheet_prefix(&formula[i..]).map_or(0, |(len, _)| len);
             let rest = &formula[i + prefix..];
             let reference = parse_a1_cell_or_range(rest)
-                .map(|(len, (a, b))| (len, shift.range(a, b)))
+                .map(|(len, (a, b))| (len, range(a, b)))
                 .or_else(|| shift_whole_axis(rest, shift));
             if let Some((len, shifted)) = reference {
                 out.push_str(&formula[i..i + prefix]);
@@ -6100,6 +6108,7 @@ impl FillMergePlan {
         let page = &wb.sheets[sheet];
         let rows = (target.start_row..=target.end_row).filter(|&row| !page.filtered_out(row));
         let landing = Landing {
+            skipped: Vec::new(),
             rows: rows.map(|row| (row - target.start_row, row)).collect(),
             cols: (target.start_col..=target.end_col)
                 .map(|col| (col - target.start_col, col))

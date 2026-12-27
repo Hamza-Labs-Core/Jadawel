@@ -172,3 +172,9 @@ Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choos
 What you can do with them is in [Select several areas](03-enter-and-edit.md#select-several-areas).
 
 More keys are in [Keyboard shortcuts](09-keyboard-shortcuts.md).
+
+## Paste Special
+
+Copy cells, select the first destination cell and press <kbd>Ctrl+Alt+V</kbd>. Use the arrow keys to choose what to paste. Press <kbd>Tab</kbd> to choose an operation or toggle **Skip blanks** and **Transpose** with <kbd>Space</kbd>. Press <kbd>Enter</kbd> to paste or <kbd>Esc</kbd> to cancel.
+
+**Divide** divides the destination by the copied number. **Paste link** follows changes in the source workbook’s cells. **Paste as picture** inserts a static snapshot.

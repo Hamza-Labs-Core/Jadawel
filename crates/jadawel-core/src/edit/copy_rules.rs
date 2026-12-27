@@ -38,6 +38,7 @@ struct CopiedRule {
 /// Where a copy lands. Each row and column has a number: 0 for the first one that is
 /// copied, and after the last one it goes on with the first one again.
 pub(super) struct Landing {
+    pub skipped: Vec<MergedRange>,
     pub rows: Vec<(u32, u32)>,
     pub cols: Vec<(u32, u32)>,
     pub height: u32,
@@ -55,6 +56,13 @@ pub(super) struct NewRules {
 }
 
 impl CopiedRules {
+    pub(super) fn transpose(&mut self) {
+        for rule in &mut self.rules {
+            for part in &mut rule.parts {
+                super::paste::transpose_range(part);
+            }
+        }
+    }
     /// `rows` gives the place of the source rows in the copy, if any of them is in it.
     pub fn of(
         wb: &Workbook,
@@ -164,6 +172,17 @@ impl Landing {
                     end_row,
                     end_col,
                 }));
+            }
+        }
+        if !self.skipped.is_empty() {
+            if self.skipped.len() > MAX_AREAS {
+                return None;
+            }
+            for hole in &self.skipped {
+                areas = all_without(&areas, std::slice::from_ref(hole));
+                if areas.len() > MAX_AREAS {
+                    return None;
+                }
             }
         }
         Some(compact(areas))
@@ -567,6 +586,7 @@ impl EditSession {
         });
         let lines = |first, last| (0..).zip(first..=last).collect();
         let landing = Landing {
+            skipped: Vec::new(),
             rows: lines(target.start_row, target.end_row),
             cols: lines(target.start_col, target.end_col),
             height: target.end_row - target.start_row + 1,
@@ -826,6 +846,7 @@ mod tests {
     fn a_copy_lands_as_often_as_it_fits() {
         // Two rows and two columns, on six rows of which one is hidden, and four columns.
         let landing = Landing {
+            skipped: Vec::new(),
             rows: [4, 5, 7, 8, 9, 10]
                 .into_iter()
                 .zip(0..)

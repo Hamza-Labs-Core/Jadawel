@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn an_update_waits_for_a_print_job_and_closes_an_idle_print_window() {
-        i_slint_backend_testing::init_no_event_loop();
+        crate::test_backend::init_platform(false);
         let ui = JadawelEditor::new().unwrap();
         let state = ui.global::<crate::PrintState>();
         let weak = ui.as_weak();
