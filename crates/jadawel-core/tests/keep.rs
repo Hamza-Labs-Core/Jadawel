@@ -2484,6 +2484,30 @@ fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
     assert!(!gone.text(VML).contains("<v:shape"));
 }
 
+#[test]
+fn editing_one_view_flag_keeps_the_original_split_and_other_flags() {
+    let pane = r#"<pane xSplit="1200.50" ySplit="600" topLeftCell="E9" activePane="bottomRight" state="split"/>"#;
+    let package=Package::new().replace(ARABIC,
+        r#"<sheetView rightToLeft="1" workbookViewId="0"/>"#,
+        &format!(r#"<sheetView rightToLeft="1" workbookViewId="0" showZeros="true" showGridLines="1" zoomScale="125" view="pageLayout">{pane}</sheetView>"#));
+    let mut session = open(&package);
+    session
+        .change_view(1, jadawel_core::ViewChange::Headings)
+        .unwrap();
+    let saved = save("split-view", &package, &session);
+    let xml = saved.text(ARABIC);
+    for fragment in [
+        pane,
+        r#"showZeros="true""#,
+        r#"showGridLines="1""#,
+        r#"zoomScale="125""#,
+        r#"view="pageLayout""#,
+        r#"showRowColHeaders="0""#,
+    ] {
+        assert!(xml.contains(fragment), "{xml}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn protect_an_open_book_then_remove_both_passwords() {

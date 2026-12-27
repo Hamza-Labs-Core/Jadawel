@@ -531,7 +531,7 @@ fn what_cannot_be_drawn_is_refused_and_changes_nothing() {
         (C::SeriesValues(0, String::new()), CHART_CELLS_MESSAGE),
         (C::SeriesValues(9, "B2:B4".into()), CHART_GONE_MESSAGE),
         (C::Categories("A1:B4".into()), CHART_LABELS_MESSAGE),
-        (C::Kind(ChartKind::Radar), CHART_FIXED_MESSAGE),
+        (C::Kind(ChartKind::Unknown), CHART_FIXED_MESSAGE),
     ];
     for (what, message) in refused {
         let error = change(&mut session, &what).unwrap_err();
@@ -1088,4 +1088,150 @@ fn checker_writes_chart_alt_text_on_the_drawing_frame() {
         .descendants()
         .any(|n| n.has_tag_name("cNvPr") && n.attribute("descr") == Some(description)));
     assert!(!again.workbook().accessibility_findings().contains(&finding));
+}
+
+#[test]
+fn more_charts_round_trip_through_excel_parts() {
+    use jadawel_core::model::{Errors, Trend};
+    use ChartKind::*;
+    let kinds = [
+        Bar,
+        BarStacked,
+        BarPercent,
+        ColumnStacked,
+        ColumnPercent,
+        LineStacked,
+        LinePercent,
+        AreaStacked,
+        AreaPercent,
+        Scatter,
+        ScatterStraight,
+        ScatterSmooth,
+        Doughnut,
+        Radar,
+        Bubble,
+        StockHlc,
+        StockOhlc,
+        StockVolumeHlc,
+        StockVolumeOhlc,
+        Combo,
+    ];
+    let mut session = EditSession::new_blank(true);
+    for col in 0..=5 {
+        session
+            .set_cell_input(0, 0, col, &format!("Series {col}"))
+            .unwrap();
+        for row in 1..=4 {
+            session
+                .set_cell_input(0, row, col, &(row * row + col).to_string())
+                .unwrap();
+        }
+    }
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let end = match kind {
+            StockHlc => 3,
+            StockOhlc | StockVolumeHlc => 4,
+            StockVolumeOhlc => 5,
+            _ => 2,
+        };
+        session
+            .insert_chart(0, MergedRange::clamped(0, 0, 4, end), kind)
+            .unwrap();
+        assert_eq!(session.chart_info(0, i).unwrap().kind, kind);
+    }
+    let trends = [
+        Trend::Linear,
+        Trend::Exponential,
+        Trend::Logarithmic,
+        Trend::Polynomial(2),
+        Trend::Power,
+        Trend::MovingAverage(2),
+    ];
+    let bars = [
+        Errors::Fixed(1.),
+        Errors::Percentage(5.),
+        Errors::Deviation(1.),
+        Errors::Standard,
+        Errors::Custom {
+            plus: vec![2.; 4],
+            minus: vec![1.; 4],
+        },
+        Errors::Fixed(2.),
+    ];
+    for (i, t) in trends.into_iter().enumerate() {
+        session
+            .change_chart(0, i, &C::Trendline(0, Some(t), i != 5, i != 5))
+            .unwrap();
+        session
+            .change_chart(0, i, &C::ErrorBars(0, Some(bars[i].clone())))
+            .unwrap();
+        session.change_chart(0, i, &C::DataTable(true)).unwrap();
+    }
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("more-charts.xlsx"), &bytes).unwrap();
+    }
+    let mut again = open(&bytes);
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let chart = &again.workbook().sheets[0].charts[i];
+        assert_eq!(chart.kind, kind);
+        if i < trends.len() {
+            assert_eq!(chart.series[0].trend, Some(trends[i]));
+            assert_eq!(chart.series[0].errors.as_ref(), Some(&bars[i]));
+            assert!(chart.look.data_table);
+        }
+        if kind == Bubble {
+            assert_eq!(chart.series[0].sizes, [3., 6., 11., 18.]);
+        }
+        if kind == Combo {
+            assert!(chart.series[1].secondary);
+        }
+        if kind.base() == Bar {
+            assert_eq!(chart.look.from_right, Some(true));
+        }
+    }
+    for edit in [
+        C::Trendline(0, None, false, false),
+        C::ErrorBars(0, None),
+        C::DataTable(false),
+        C::Kind(Combo),
+        C::Kind(Radar),
+        C::Kind(ScatterSmooth),
+    ] {
+        again.change_chart(0, 0, &edit).unwrap();
+    }
+    assert_eq!(info(&again).kind, ScatterSmooth);
+}
+
+#[test]
+fn an_unrecognized_group_keeps_its_xml_and_follows_its_source() {
+    let bytes = with(CHART, |xml| xml.replace("barChart", "futureChart"));
+    let mut session = open(&bytes);
+    assert_eq!(info(&session).kind, ChartKind::Unknown);
+    let saved = write_xlsx(session.workbook()).unwrap();
+    assert_eq!(unpack(&bytes)[CHART], unpack(&saved)[CHART]);
+
+    session.rename_sheet(0, "New sales").unwrap();
+    session.insert_cols(0, 0, 1).unwrap();
+    let saved = write_xlsx(session.workbook()).unwrap();
+    let xml = text(&unpack(&saved), CHART);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let group = doc
+        .descendants()
+        .find(|n| n.has_tag_name("futureChart"))
+        .unwrap();
+    assert!(group
+        .descendants()
+        .any(|n| n.has_tag_name("f") && n.text() == Some("'New sales'!$C$2:$C$4")));
+    assert_eq!(info(&open(&saved)).kind, ChartKind::Unknown);
+}
+
+#[test]
+fn imported_depth_is_explicit_and_the_original_part_survives() {
+    let bytes = with(CHART, |xml| xml.replace("barChart", "bar3DChart"));
+    let book = open(&bytes);
+    assert!(info(&book).look.flat);
+    let output = write_xlsx(book.workbook()).unwrap();
+    assert_eq!(unpack(&bytes)[CHART], unpack(&output)[CHART]);
 }

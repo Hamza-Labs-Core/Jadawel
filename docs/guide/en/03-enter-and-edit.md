@@ -113,7 +113,7 @@ To see a sum without a formula, select the numbers. The status bar shows their s
 
 - A number such as `42`, `3.5`, `1,000` or `5%` becomes a number. Arabic digits work too. If Jadawel cannot read the region of your computer, `1,500` stays text. See [Decimals with a comma](03-enter-and-edit.md#decimals-with-a-comma) for regions that write `1,5`.
 - `31/12/2026` becomes a date, with the day and the month in the order of your computer's region. `2026-12-31` and `31 Dec 2026` are the same everywhere. An impossible date, such as `30/2/2026`, stays text. If your computer uses the Hijri calendar, `31/12/26` stays text too, so write the year with four digits. With another calendar that is not Gregorian, such as the Buddhist one, write the year first or the name of the month, and use the Gregorian year.
-- `8:30`, `20:30` or `8:30 pm` becomes a time. `30:00` is a number of hours: the cell shows them all, also if it showed a time of the day before. For a sum of hours, give the cell the number format `[h]:mm`. Otherwise it starts again at 0:00 after 24 hours.
+- Type `8:30`, `20:30` or `8:30 pm` for a time. If you then type `30:00`, the cell shows all 30 hours. A sum of times such as `=SUM(A1:A3)` also shows all the hours once it reaches 24. If you chose `h:mm` yourself, 30 hours appears as `6:00`. Choose `[h]:mm` to see the total.
 - A cell without a number format gets one that suits what you typed: `1,000` keeps its comma and `5%` its sign. Numbers with a comma show at most two decimals, so `1,234.567` shows `1,234.57`. The cell keeps the whole number.
 - A column grows if a number, a date or a time that you type does not fit in it. Decimals of a number without a format do not count, because they are rounded to the width. A width that you set yourself stays. See [Numbers in a narrow column](05-sheets-rows-and-columns.md#numbers-in-a-narrow-column).
 - In a cell that shows percentages, `10` means 10%. A number below 1 is a part of the whole there, so `0.1` is also 10%.
@@ -506,7 +506,7 @@ Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
 - **Add Watch** tracks the active cell. Add cells on other sheets and reopen **Watch Window** to compare names, values and formulas as you edit. Press <kbd>Delete</kbd> on a watch to remove it.
 - **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl+Backtick</kbd> (the grave accent key) to switch back.
 
-Watches, arrows and the formula display setting last only in this session. Saving does not add them to the workbook.
+Watches and arrows last only in this session. Saving an Excel or ODS workbook keeps the Show Formulas setting for each sheet.
 
 ## Calculation options
 

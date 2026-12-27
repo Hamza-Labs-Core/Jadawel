@@ -771,7 +771,7 @@ pub struct GridLayout {
     rules: Option<Arc<SheetRules>>,
     /// The results that may be out of date, and which sheet this is.
     old_results: Option<(usize, OldResults)>,
-    /// Editor-only display preference. Never part of the sheet or print settings.
+    /// Force formula display for a temporary layout without editing the sheet.
     pub show_formulas: bool,
 }
 
@@ -1843,7 +1843,7 @@ impl GridLayout {
                 });
                 let formula_text = cell_opt
                     .filter(|cell| {
-                        self.show_formulas
+                        (self.show_formulas || (!vp.on_paper && sheet.show_formulas()))
                             && cell.formula.is_some()
                             && !sheet.hides_formula(wb, cell)
                     })
@@ -2020,6 +2020,9 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
+                        if matches!(cell.value, CellValue::Number(0.)) && !sheet.show_zeros() {
+                            formatted.text.clear();
+                        }
                         if !is_outside && self.is_old(sheet, r, c) {
                             budget.old_cells.push((anchor_r, anchor_c));
                             text_cmds.push(DisplayCommand::DrawMark {
@@ -2329,7 +2332,11 @@ impl GridLayout {
     ) -> Option<f64> {
         let alignment = &style.alignment;
         let is_number = matches!(cell.value, CellValue::Number(_));
-        if is_number || alignment.wrap_text || alignment.text_rotation != 0 {
+        if is_number
+            || alignment.wrap_text
+            || alignment.shrink_to_fit
+            || alignment.text_rotation != 0
+        {
             return None;
         }
         let order = alignment.reading_order;
@@ -2757,7 +2764,7 @@ fn resolve_h_align(
     }
     match value {
         CellValue::Number(_) => {
-            if sheet_rtl && reading_order != 1 {
+            if reading_order == 2 || (sheet_rtl && reading_order != 1) {
                 HorizontalAlign::Left
             } else {
                 HorizontalAlign::Right

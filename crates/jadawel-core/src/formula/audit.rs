@@ -71,8 +71,8 @@ pub fn precedents(wb: &Workbook, at: CellCoord) -> Vec<Target> {
                 }
             }
             Expr::Spilled(inner) | Expr::Unary { expr: inner, .. } => pending.push((scope, *inner)),
-            Expr::Binary { left, right, .. } => {
-                pending.push((scope, *right));
+            Expr::Binary { left, rest } => {
+                pending.extend(rest.into_iter().rev().map(|(_, right)| (scope, right)));
                 pending.push((scope, *left));
             }
             Expr::Call { args, .. } => {
@@ -208,23 +208,31 @@ fn label(expr: &Expr, depth: u8) -> String {
             format_cell_ref(*start_row, *start_col),
             format_cell_ref(*end_row, *end_col)
         ),
-        Expr::Binary { op, left, right } => {
+        Expr::Binary { left, rest } => {
             use BinaryOp::*;
-            let sign = match op {
-                Add => "+",
-                Sub => "-",
-                Mul => "*",
-                Div => "/",
-                Pow => "^",
-                Concat => "&",
-                Eq => "=",
-                Neq => "<>",
-                Lt => "<",
-                Lte => "<=",
-                Gt => ">",
-                Gte => ">=",
-            };
-            format!("({} {sign} {})", part(left), part(right))
+            let mut text = format!("({}", part(left));
+            for (op, right) in rest {
+                let sign = match op {
+                    Add => "+",
+                    Sub => "-",
+                    Mul => "*",
+                    Div => "/",
+                    Pow => "^",
+                    Concat => "&",
+                    Eq => "=",
+                    Neq => "<>",
+                    Lt => "<",
+                    Lte => "<=",
+                    Gt => ">",
+                    Gte => ">=",
+                };
+                text.push(' ');
+                text.push_str(sign);
+                text.push(' ');
+                text.push_str(&part(right));
+            }
+            text.push(')');
+            text
         }
         Expr::Unary { op, expr } => match op {
             UnaryOp::Neg => format!("-{}", part(expr)),
