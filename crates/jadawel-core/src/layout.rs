@@ -1788,7 +1788,7 @@ impl GridLayout {
             };
 
             let (before, after) = match &long {
-                Some(long) => self.reaching(long, wb, sheet, r, c_start, c_end),
+                Some(long) => self.reaching(long, wb, sheet, r, c_start..=c_end, measurer),
                 None => (None, None),
             };
             for c in before.into_iter().chain(c_start..=c_end).chain(after) {
@@ -2330,6 +2330,20 @@ impl GridLayout {
         text: &str,
         width: f64,
     ) -> Option<f64> {
+        let (_, end) = self.text_span(col, cell, style, text, width)?;
+        (end > self.col_offset(col + 1)).then_some(end)
+    }
+
+    /// Horizontal reach in logical sheet coordinates, before clipping at other cells.
+    /// Column numbers increase from the right on RTL sheets.
+    fn text_span(
+        &self,
+        col: u32,
+        cell: &crate::model::Cell,
+        style: &crate::model::CellStyle,
+        text: &str,
+        width: f64,
+    ) -> Option<(f64, f64)> {
         let alignment = &style.alignment;
         let is_number = matches!(cell.value, CellValue::Number(_));
         if is_number
@@ -2348,49 +2362,83 @@ impl GridLayout {
             resolve_base_rtl(&cell.value, text, order),
         );
         let (left, right) = goes_on(h_align);
-        if !(if self.right_to_left { left } else { right }) {
-            return None;
-        }
-        let (from, to) = (self.col_offset(col), self.col_offset(col + 1));
-        let start = match h_align {
-            // Half of what does not fit is on the other side.
-            HorizontalAlign::Center | HorizontalAlign::CenterContinuous => {
-                (from + to - width) / 2.0
-            }
-            _ => from + f64::from(f32::from(alignment.indent) * INDENT_PX),
+        let (back, forward) = if self.right_to_left {
+            (right, left)
+        } else {
+            (left, right)
         };
-        Some(start + width + 8.0)
+        let (from, to) = (self.col_offset(col), self.col_offset(col + 1));
+        let indent =
+            f64::from(f32::from(alignment.indent) * INDENT_PX).min((to - from - 12.).max(0.));
+        // Allow for cell padding and glyph overhang on the open sides.
+        Some(match (back, forward) {
+            (true, true) => {
+                let center = (from + to) / 2.;
+                (center - width / 2. - 8., center + width / 2. + 8.)
+            }
+            (false, true) => (from, from + indent + width + 8.),
+            (true, false) => (to - indent - width - 8., to),
+            (false, false) => return None,
+        })
     }
 
-    /// The nearest cells beside these columns, if their text can be long enough to come
-    /// as far as here.
+    /// Each nonempty cell stops the previous text. Thus only the nearest one
+    /// on each side can cross into a page, however many overflow in this row.
+    /// Use the sparse row index, then intersect their spans with the page.
     fn reaching(
         &self,
         long: &LongText,
         wb: &Workbook,
         sheet: &Sheet,
         row: u32,
-        first: u32,
-        last: u32,
+        columns: std::ops::RangeInclusive<u32>,
+        measurer: &dyn TextMeasurer,
     ) -> (Option<u32>, Option<u32>) {
+        let (first, last) = columns.into_inner();
         let shows = |cell: &&crate::model::Cell| !cell.value.is_empty();
         let before = sheet.cells.range((row, 0)..(row, first)).rev();
         let before = before.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
         let after = (row, last.saturating_add(1))..=(row, u32::MAX);
         let after = sheet.cells.range(after);
         let after = after.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
-        let reaches = |col: u32, cell: &crate::model::Cell, gap: f64| {
-            let longest = long.most(wb, cell);
-            longest.is_some_and(|longest| longest > gap) && self.merges.get(row, col).is_none()
+        let page = (
+            self.col_offset(first),
+            self.col_offset(last.saturating_add(1)),
+        );
+        let reaches = |col: u32, cell: &crate::model::Cell| {
+            if self.merges.get(row, col).is_some() || sheet.is_col_hidden(col) {
+                return false;
+            }
+            let Some(longest) = long.most(wb, cell) else {
+                return false;
+            };
+            let gap = (page.0 - self.col_offset(col + 1)).max(self.col_offset(col) - page.1);
+            if longest < gap {
+                return false;
+            }
+            let Some((style, text)) = self.drawn(wb, sheet, row, col) else {
+                return false;
+            };
+            // Mixed fonts are shaped run by run by the renderer. Keep their
+            // conservative bound here so a wider run never loses its tail.
+            let width = match cell.value {
+                CellValue::RichText(_) => longest,
+                _ => {
+                    let font = TextStyleSpec {
+                        font_family: style.font.family.to_string(),
+                        font_size_pt: style.font.size_pt,
+                        bold: style.font.bold,
+                        italic: style.font.italic,
+                        rtl: resolve_base_rtl(&cell.value, &text, style.alignment.reading_order),
+                    };
+                    f64::from(measurer.measure(&text, &font, None).width)
+                }
+            };
+            self.text_span(col, cell, &style, &text, width)
+                .is_some_and(|(start, end)| start < page.1 && end > page.0)
         };
-        let before = before.filter(|&(col, cell)| {
-            let gap = self.cols.offset_of(first) - self.cols.offset_of(col + 1);
-            reaches(col, cell, gap)
-        });
-        let after = after.filter(|&(col, cell)| {
-            let gap = self.cols.offset_of(col) - self.cols.offset_of(last.saturating_add(1));
-            reaches(col, cell, gap)
-        });
+        let before = before.filter(|&(col, cell)| reaches(col, cell));
+        let after = after.filter(|&(col, cell)| reaches(col, cell));
         (before.map(|c| c.0), after.map(|c| c.0))
     }
 
