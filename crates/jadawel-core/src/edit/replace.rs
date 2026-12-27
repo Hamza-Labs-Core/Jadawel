@@ -29,7 +29,7 @@ pub struct ReplaceReport {
 /// A cell with something else typed in it, and the format that it gets for it.
 type Typed = (Cell, Option<String>);
 
-enum Change {
+pub(super) enum Change {
     Cell(Typed),
     /// The text of a table header, which names a column.
     Header(usize, String),
@@ -246,7 +246,7 @@ impl EditSession {
         Ok(report)
     }
 
-    fn apply_replacements(
+    pub(super) fn apply_replacements(
         &mut self,
         plan: Vec<Planned>,
         projection: ArrayBudgetProjection,

@@ -6,6 +6,7 @@ mod advanced_filter;
 mod auto_sum;
 mod axis;
 mod cell_change;
+pub mod cleanup;
 pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;

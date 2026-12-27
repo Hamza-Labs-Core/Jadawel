@@ -5,6 +5,7 @@ mod areas;
 mod auto_sum;
 mod brush;
 mod charts;
+mod cleanup;
 mod cut_numbers;
 mod entry_rules;
 mod filter;
@@ -588,6 +589,7 @@ pub(crate) fn bind_editor_inner(
     spelling::bind(win, &editor);
     table::bind(win, &editor);
     page::bind(win, &editor);
+    cleanup::bind(win);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
@@ -1495,6 +1497,11 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            jadawel_core::edit::cleanup::BAD_RANGE => "حدّد نطاقًا متصلًا بلا خلايا مدمجة أو رؤوس جدول أو صيغ صفيف.",
+            jadawel_core::edit::cleanup::NO_PATTERN => "أدخل مثالًا متسقًا بجانب البيانات واترك خلايا للتعبئة.",
+            cleanup::SEPARATOR => "أدخل فاصلًا واحدًا أو مواضع فصل متزايدة مثل 3، 8.",
+            cleanup::COLUMNS => "اختر عمودًا واحدًا على الأقل.",
+            cleanup::OVERWRITE => "تحتوي خلايا الوجهة على بيانات. اختر استبدال للمتابعة.",
             r if filter::in_arabic(r).is_some() => filter::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
@@ -2348,6 +2355,11 @@ impl Editor {
             action,
             Sparkline
                 | InsertChart
+                | PrepareCleanup
+                | PreviewSplit
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2408,6 +2420,9 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            PrepareCleanup | PreviewSplit | RemoveDuplicates | SplitColumns | FlashFill => {
+                self.cleanup(w, action, arg)?;
             }
             PrepareFilter => return self.prepare_filter(w, arg),
             ClearFilter => self.session.clear_filter(sheet)?,
@@ -2659,6 +2674,9 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | InsertRow
                 | DeleteRow
                 | InsertCol
