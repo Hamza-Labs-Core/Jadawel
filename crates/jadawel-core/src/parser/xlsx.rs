@@ -592,7 +592,10 @@ pub fn parse_xlsx_from_zip(
             .values_mut()
             .filter_map(|cell| cell.formula.as_mut())
         {
-            crate::formula::excel_names::import_financial_calls(formula, &wb.own_functions);
+            crate::formula::excel_names::import_math_and_financial_calls(
+                formula,
+                &wb.own_functions,
+            );
         }
     }
 

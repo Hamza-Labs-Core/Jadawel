@@ -335,9 +335,9 @@ fn for_each_call(formula: &str, mut found: impl FnMut(usize, &str)) {
     }
 }
 
-/// Store the two modern financial calls as typed. Leave other file spellings
+/// Store math and modern financial calls as typed. Leave other file spellings
 /// intact, including Excel calls that would otherwise resolve to workbook macros.
-pub(crate) fn import_financial_calls(formula: &mut Arc<str>, own: &OwnFunctions) {
+pub(crate) fn import_math_and_financial_calls(formula: &mut Arc<str>, own: &OwnFunctions) {
     if !formula.contains('_') {
         return;
     }
@@ -347,7 +347,10 @@ pub(crate) fn import_financial_calls(formula: &mut Arc<str>, own: &OwnFunctions)
         let Some(plain) = without(name, FUNCTION) else {
             return;
         };
-        if (same(plain, "RRI") || same(plain, "PDURATION")) && !own.has(plain) {
+        let math = is_prefixed(plain)
+            && super::functions::function(plain)
+                .is_some_and(|f| f.kind == super::functions::Kind::Math);
+        if (math || same(plain, "RRI") || same(plain, "PDURATION")) && !own.has(plain) {
             out.push_str(&formula[done..at]);
             done = at + FUNCTION.len();
         }
@@ -663,20 +666,20 @@ mod tests {
     }
 
     #[test]
-    fn financial_import_only_changes_unambiguous_calls() {
-        let file = r#"_xlfn.PDURATION(_xlfn.RRI(2,100,121),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#;
+    fn math_and_financial_import_only_changes_unambiguous_calls() {
+        let file = r#"_xlfn.PDURATION(_xlfn.RRI(2,100,_xlfn.CEILING.MATH(120.5)),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#;
         let mut formula: Arc<str> = file.into();
-        import_financial_calls(&mut formula, &OwnFunctions::default());
+        import_math_and_financial_calls(&mut formula, &OwnFunctions::default());
         assert_eq!(
             &*formula,
-            r#"PDURATION(RRI(2,100,121),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#
+            r#"PDURATION(RRI(2,100,CEILING.MATH(120.5)),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#
         );
         assert_eq!(to_file(&formula), file);
 
         let own = OwnFunctions::in_formulas(["RRI(1)"].into_iter());
         let mut formula: Arc<str> = "_xlfn.RRI(2,100,121)+Sheet1!_xlfn.PDURATION(1)".into();
         let before = formula.clone();
-        import_financial_calls(&mut formula, &own);
+        import_math_and_financial_calls(&mut formula, &own);
         assert_eq!(formula, before);
     }
 
@@ -774,6 +777,50 @@ mod tests {
         ] {
             let plain = format!("{name}(A1:A4)");
             assert_eq!(to_file(&plain), plain);
+        }
+    }
+
+    #[test]
+    fn imported_math_preserves_macro_calls_and_literals() {
+        let own = OwnFunctions::in_formulas(["BASE(5,2)"].into_iter());
+        let mut formula: Arc<str> =
+            r#"BASE(5,2)&_xlfn.BASE(5,2)&"_xlfn.SEC(1)"&_xlfn.SEC(1)"#.into();
+        let file = formula.clone();
+        import_math_and_financial_calls(&mut formula, &own);
+        assert_eq!(
+            &*formula,
+            r#"BASE(5,2)&_xlfn.BASE(5,2)&"_xlfn.SEC(1)"&SEC(1)"#
+        );
+        assert_eq!(super::to_file(&formula, &own), &*file);
+    }
+
+    #[test]
+    fn math_names_survive_both_directions() {
+        for name in [
+            "ACOT",
+            "ACOTH",
+            "AGGREGATE",
+            "ARABIC",
+            "BASE",
+            "CEILING.MATH",
+            "CEILING.PRECISE",
+            "COMBINA",
+            "COT",
+            "COTH",
+            "CSC",
+            "CSCH",
+            "DECIMAL",
+            "FLOOR.MATH",
+            "FLOOR.PRECISE",
+            "MUNIT",
+            "RANDARRAY",
+            "SEC",
+            "SECH",
+        ] {
+            let plain = format!("{name}(1)");
+            let file = format!("_xlfn.{plain}");
+            assert_eq!(to_file(&plain), file);
+            assert_eq!(to_shown(&file), plain);
         }
     }
 
