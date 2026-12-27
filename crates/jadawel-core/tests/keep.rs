@@ -2377,14 +2377,52 @@ fn threads_without_legacy_notes_follow_columns() {
     );
 }
 
-#[test]
-fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
-    let package = discussion()
+fn discussion_with_notes() -> Package {
+    discussion()
         .before(ARABIC, "</worksheet>", r#"<legacyDrawing r:id="rId9"/>"#)
         .part(VML, "application/vnd.openxmlformats-officedocument.vmlDrawing", r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025"><v:textbox><div>المبيعات!A1</div></v:textbox><x:ClientData ObjectType="Note"><x:Anchor>1, 5, 0, 4, 3, 6, 3, 7</x:Anchor><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"#)
         .link(ARABIC, "rId9", "vmlDrawing", "../drawings/vmlDrawing1.vml")
         .part(NOTES, "comments", format!(r#"<comments xmlns="{MAIN}"><authors><author>Sam</author></authors><commentList><comment ref="A1" authorId="0"><text><r><t>مرحبا</t></r><r><t> بالعالم</t></r></text></comment><comment ref="B1" authorId="0"><text><t>Compatibility fallback</t></text></comment></commentList></comments>"#))
-        .link(ARABIC, "rId8", "comments", "../comments1.xml");
+        .link(ARABIC, "rId8", "comments", "../comments1.xml")
+}
+
+#[test]
+fn spelling_in_notes_and_replies_survives_save() {
+    use jadawel_core::edit::TextPlace;
+    let package = discussion_with_notes();
+    let mut s = open(&package);
+    let edits: std::collections::BTreeMap<_, _> = s
+        .spelling_text(1)
+        .into_iter()
+        .filter(|(p, t)| {
+            matches!(p, TextPlace::Comment(..)) && (t.starts_with("مرحبا") || t.starts_with("One"))
+        })
+        .map(|(p, t)| (p, std::iter::once(0..t.find(' ').unwrap()).collect()))
+        .collect();
+    assert_eq!(edits.len(), 2);
+    s.correct_spelling(1, edits, "A&B").unwrap();
+    assert!(s.undo());
+    assert!(s
+        .workbook()
+        .cell_comment(1, 0, 1)
+        .unwrap()
+        .contains("One & two"));
+    assert!(s.redo());
+    let saved = save("spelling", &package, &s);
+    let again = open(&saved);
+    assert!(again
+        .workbook()
+        .cell_comment(1, 0, 0)
+        .unwrap()
+        .contains("A&B بالعالم"));
+    let thread = again.workbook().cell_comment(1, 0, 1).unwrap();
+    assert!(thread.contains("A&B & two") && thread.contains("رد"));
+    assert_eq!(saved.text(PEOPLE), package.text(PEOPLE));
+}
+
+#[test]
+fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
+    let package = discussion_with_notes();
     let mut edited = open(&package);
     edited.set_cell_input(1, 0, 1, "123").unwrap();
     let preserved = save("discussions-edited", &package, &edited);
