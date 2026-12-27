@@ -228,6 +228,9 @@ pub fn choices(name: &str, index: usize) -> &'static [Choice] {
     match (name.to_ascii_uppercase().as_str(), index) {
         ("NETWORKDAYS.INTL" | "WORKDAY.INTL", 2) => WEEKENDS,
         ("DATEDIF", 2) => UNITS,
+        ("TOCOL" | "TOROW", 1) => IGNORE,
+        ("TOCOL" | "TOROW", 2) => SCAN,
+        ("TRIMRANGE", 1 | 2) => TRIM_EDGES,
         ("VLOOKUP" | "HLOOKUP", 3) => NEAREST,
         ("MATCH", 2) => MATCHES,
         ("XLOOKUP", 4) | ("XMATCH", 2) => FINDS,
@@ -1217,6 +1220,21 @@ mod tests {
         assert_eq!(names("ABS", 9), "number");
         assert_eq!(names("PI", 9), "");
         assert!(names("SUM", usize::MAX).ends_with("number256"));
+    }
+
+    #[test]
+    fn shaping_choices_follow_the_argument_order() {
+        for name in ["TOCOL", "TOROW"] {
+            assert!(choices(name, 0).is_empty());
+            assert_eq!(choices(name, 1)[3].note(false), "Skip blanks and errors");
+            assert_eq!(choices(name, 2)[1].value, "TRUE");
+        }
+        for index in [1, 2] {
+            assert_eq!(
+                choices("TRIMRANGE", index)[3].note(false),
+                "Trim both edges"
+            );
+        }
     }
 
     #[test]
