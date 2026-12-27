@@ -134,7 +134,7 @@ pub enum FillDirection {
 }
 
 /// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StylePatch {
     pub unlocked: Option<bool>,
     pub hidden_formula: Option<bool>,
@@ -151,6 +151,8 @@ pub struct StylePatch {
     pub vertical_align: Option<VerticalAlign>,
     pub indent: Option<u8>,
     pub wrap_text: Option<bool>,
+    pub text_rotation: Option<i16>,
+    pub shrink_to_fit: Option<bool>,
     pub reading_order: Option<u8>,
     pub num_fmt_id: Option<u32>,
     pub num_fmt_code: Option<Option<Arc<str>>>,
@@ -216,6 +218,16 @@ impl StylePatch {
         }
         if let Some(w) = self.wrap_text {
             style.alignment.wrap_text = w;
+        }
+        if let Some(angle) = self.text_rotation {
+            style.alignment.text_rotation = if angle == 255 {
+                angle
+            } else {
+                angle.clamp(-90, 90)
+            };
+        }
+        if let Some(shrink) = self.shrink_to_fit {
+            style.alignment.shrink_to_fit = shrink;
         }
         if let Some(ro) = self.reading_order {
             style.alignment.reading_order = ro.min(2);
@@ -1328,9 +1340,10 @@ impl EditSession {
             },
         )?;
         let sheet = &self.wb.sheets[sheet_idx];
-        let wraps = sheet
-            .get_cell(row, col)
-            .is_some_and(|cell| self.wb.style(cell.style_id).alignment.wrap_text);
+        let wraps = sheet.get_cell(row, col).is_some_and(|cell| {
+            let a = self.wb.style(cell.style_id).alignment;
+            a.wrap_text || a.text_rotation != 0
+        });
         if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
             self.refit_rows(sheet_idx, row..=row);
         }
@@ -1957,6 +1970,7 @@ impl EditSession {
         let resizes = patch.named.is_some()
             || points.is_some()
             || patch.wrap_text.is_some()
+            || patch.text_rotation.is_some()
             || patch.font_family.is_some()
             || patch.indent.is_some()
             || patch.num_fmt_code.is_some();
@@ -1971,7 +1985,7 @@ impl EditSession {
         }
         self.push_undo_checkpoint();
         self.wb.register_preset(patch);
-        let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut style_cache: BTreeMap<(usize, Option<bool>), usize> = BTreeMap::new();
         let mut larger = false;
         for r in range.start_row..=range.end_row {
             if self.wb.sheets[sheet_idx].filtered_out(r) {
@@ -1979,14 +1993,44 @@ impl EditSession {
             }
             for c in range.start_col..=range.end_col {
                 let old_id = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], r, c);
-                let new_id = if let Some(&cached) = style_cache.get(&old_id) {
+                // Cells with the same style may start at opposite edges.
+                let start = ((patch.indent.is_some_and(|n| n > 0)
+                    || (patch.reading_order.is_some()
+                        && patch.indent.is_none()
+                        && self.wb.style(old_id).alignment.indent > 0))
+                    && patch.horizontal_align.is_none())
+                .then(|| {
+                    let sheet = &self.wb.sheets[sheet_idx];
+                    match patch
+                        .reading_order
+                        .unwrap_or(self.wb.style(old_id).alignment.reading_order)
+                    {
+                        1 => false,
+                        2 => true,
+                        _ => {
+                            sheet.right_to_left
+                                || sheet.get_cell(r, c).is_some_and(|cell| {
+                                    crate::text::is_rtl_text(&cell.value.to_plain_string())
+                                })
+                        }
+                    }
+                });
+                let key = (old_id, start);
+                let new_id = if let Some(&cached) = style_cache.get(&key) {
                     cached
                 } else {
                     let mut next = self.wb.style(old_id).clone();
                     larger |= points.is_some_and(|p| p > next.font.size_pt);
                     patch.apply_to(&mut next);
+                    if let Some(rtl) = start {
+                        next.alignment.horizontal = if rtl {
+                            HorizontalAlign::Right
+                        } else {
+                            HorizontalAlign::Left
+                        };
+                    }
                     let id = self.intern_style(next);
-                    style_cache.insert(old_id, id);
+                    style_cache.insert(key, id);
                     id
                 };
                 self.set_style_id(sheet_idx, r, c, new_id);
@@ -2841,11 +2885,31 @@ impl EditSession {
         r2: u32,
         c2: u32,
     ) -> Result<()> {
+        self.merge_selection(
+            sheet_idx,
+            MergedRange {
+                start_row: r1.min(r2),
+                start_col: c1.min(c2),
+                end_row: r1.max(r2),
+                end_col: c1.max(c2),
+            },
+            false,
+        )
+    }
+
+    /// Merge each row separately after validating the entire selection once.
+    pub fn merge_across(&mut self, sheet_idx: usize, range: MergedRange) -> Result<()> {
+        self.merge_selection(sheet_idx, range, true)
+    }
+
+    fn merge_selection(&mut self, sheet_idx: usize, mr: MergedRange, across: bool) -> Result<()> {
         self.check_permission(sheet_idx, SheetPermission::FormatCells)?;
         self.ensure_editable()?;
-        self.check_coords(sheet_idx, r1, c1)?;
-        self.check_coords(sheet_idx, r2, c2)?;
-        let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        self.check_coords(sheet_idx, mr.start_row, mr.start_col)?;
+        self.check_coords(sheet_idx, mr.end_row, mr.end_col)?;
+        if across && mr.start_col == mr.end_col {
+            return Ok(());
+        }
         let sh = &self.wb.sheets[sheet_idx];
         self.check_pivot(sh, mr)?;
         if (mr.start_row..=mr.end_row).any(|r| sh.filtered_out(r)) {
@@ -2883,7 +2947,16 @@ impl EditSession {
             ));
         }
         self.push_undo_checkpoint();
-        self.wb.sheets[sheet_idx].merged_cells.push(mr);
+        let merges = &mut self.wb.sheets[sheet_idx].merged_cells;
+        if across {
+            merges.extend((mr.start_row..=mr.end_row).map(|r| MergedRange {
+                start_row: r,
+                end_row: r,
+                ..mr
+            }));
+        } else {
+            merges.push(mr);
+        }
         Ok(())
     }
 

@@ -552,3 +552,106 @@ fn fractional_cell_edges_never_leave_a_strip_outside_the_border() {
         }
     }
 }
+
+#[test]
+fn cell_direction_moves_the_indented_start_and_rotations_keep_arabic_joined() {
+    use jadawel_core::layout::DisplayCommand;
+    use jadawel_core::model::HorizontalAlign;
+    let mut wb = one_cell_wb("تقرير ABC", false);
+    let id = wb.sheets[0].get_cell(0, 0).unwrap().style_id;
+    let renderer = Renderer::new();
+    let mut left = 0.;
+    for order in [1, 2] {
+        wb.styles[id].alignment.reading_order = order;
+        wb.styles[id].alignment.indent = 2;
+        wb.styles[id].alignment.text_rotation = if order == 1 { 90 } else { -90 };
+        let sheet = &wb.sheets[0];
+        let dl = GridLayout::for_sheet(sheet).build_display_list(
+            &wb,
+            sheet,
+            &Viewport::default(),
+            renderer.shaper(),
+        );
+        let (rect, rtl, align) = dl
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::DrawText {
+                    text,
+                    rect,
+                    style,
+                    h_align,
+                    ..
+                } if text == "تقرير ABC" => Some((rect, style.rtl, *h_align)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rtl, order == 2);
+        if order == 1 {
+            assert_eq!(align, HorizontalAlign::Left);
+            left = rect.x;
+        } else {
+            assert_eq!(align, HorizontalAlign::Right);
+            assert!(rect.x < left);
+        }
+    }
+}
+
+#[test]
+fn shrinking_and_stacking_do_not_spill_into_the_next_column() {
+    let mut wb = one_cell_wb("LONG LONG LONG LABEL", false);
+    let id = wb.sheets[0].get_cell(0, 0).unwrap().style_id;
+    let layout = GridLayout::for_sheet(&wb.sheets[0]);
+    let start = (42.0 + layout.col_offset(1)) as u32 + 4;
+    for angle in [0, 255] {
+        wb.styles[id].alignment.text_rotation = angle;
+        wb.styles[id].alignment.shrink_to_fit = true;
+        let picture = render(&wb);
+        assert_eq!(ink_in(&picture, start, start + 50, 26, 40), 0);
+    }
+}
+
+#[test]
+fn center_across_spans_only_consecutive_empty_cells() {
+    use jadawel_core::layout::DisplayCommand;
+    use jadawel_core::model::HorizontalAlign;
+    let mut wb = one_cell_wb("Title", false);
+    let id = wb.sheets[0].get_cell(0, 0).unwrap().style_id;
+    wb.styles[id].alignment.horizontal = HorizontalAlign::CenterContinuous;
+    let sheet = &mut wb.sheets[0];
+    sheet.set_cell(
+        0,
+        1,
+        Cell {
+            style_id: id,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        0,
+        2,
+        Cell {
+            style_id: id,
+            value: CellValue::text("Stop"),
+            ..Default::default()
+        },
+    );
+    let sheet = &wb.sheets[0];
+    let renderer = Renderer::new();
+    let dl = GridLayout::for_sheet(sheet).build_display_list(
+        &wb,
+        sheet,
+        &Viewport::default(),
+        renderer.shaper(),
+    );
+    let width = dl
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            DisplayCommand::DrawText { text, rect, .. } if text == "Title" => Some(rect.w),
+            _ => None,
+        })
+        .unwrap();
+    assert!((width - sheet.col_width_px(0) - sheet.col_width_px(1)).abs() < 0.01);
+    assert!(sheet.merged_cells.is_empty());
+}

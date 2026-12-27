@@ -26,7 +26,7 @@
 | <kbd>Ctrl+I</kbd> | مائل |
 | <kbd>Ctrl+U</kbd> | تسطير |
 | <kbd>Ctrl+5</kbd> | يتوسطه خط |
-| <kbd>Ctrl+1</kbd> | تنسيق رقم مخصص |
+| <kbd>Ctrl+1</kbd> | تنسيق الخلايا |
 | <kbd>Ctrl+Shift+7</kbd> | حدود خارجية |
 | <kbd>Ctrl+Shift+-</kbd> | بلا حدود |
 | <kbd>Ctrl+Z</kbd> | تراجع |

@@ -225,53 +225,164 @@ export component ColourDialog inherits Rectangle {
     }
 }
 
+component Choices inherits Rectangle {
+    in property <[string]> items;
+    in property <int> selected;
+    callback choose(int);
+    height: 30px;
+    for item[i] in root.items: DialogButton {
+        width: parent.width / root.items.length - 3px;
+        x: (Tokens.rtl ? root.items.length - 1 - i : i) * (self.width + 3px);
+        label: item; ghost: true; active: root.selected == i;
+        clicked => { root.choose(i); }
+    }
+}
+
 export component NumberFormatDialog inherits Rectangle {
     in property <string> message;
     callback apply(string);
     callback cancel();
+    in property <string> family;
+    in property <bool> bold;
+    in property <bool> italic;
+    private property <int> section;
     private property <FormatSample> sample: CellFormat.sample(code.text, CellFormat.revision);
     /// What it had when it came up. Something else is a change that waits for the button.
     private property <string> was;
-    public function changed-since() -> bool { return code.text != root.was; }
+    public function changed-since() -> bool { return code.text != root.was || CellFormat.dirty; }
     public function confirm() { if (root.sample.valid) { root.apply(code.text); } }
 
     public function open() {
+        root.section = 0;
+        CellFormat.reset-draft();
         code.text = CellFormat.code;
         root.was = code.text;
         code.start();
     }
     public function wrap(backwards: bool) -> bool {
-        if (backwards && code.has-focus) { ok.focus(); return true; }
-        if (!backwards && (ok.has-focus || (cancel.has-focus && !ok.available))) { code.start(); return true; }
+        if (backwards && numbers.has-focus) { ok.focus(); return true; }
+        if (!backwards && (ok.has-focus || (cancel.has-focus && !ok.available))) { numbers.focus(); return true; }
         return false;
     }
 
     background: Tokens.scrim;
     TouchArea { scroll-event(ev) => { accept } }
     Card {
-        title: Tokens.rtl ? "تنسيق رقم مخصص" : "Custom number format";
-        width: 480px; height: 420px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-        Label { x: 18px; y: 44px; width: 444px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "رمز التنسيق" : "Format code"; }
-        code := Entry { x: 18px; y: 66px; width: 444px; name: Tokens.rtl ? "رمز التنسيق" : "Format code"; accepted => { root.confirm(); } }
+        title: Tokens.rtl ? "تنسيق الخلايا" : "Format Cells";
+        width: 540px; height: 464px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        numbers := DialogButton {
+            x: Tokens.rtl ? 376px : 18px; y: 42px; width: 146px; ghost: true;
+            label: Tokens.rtl ? "تنسيق الأرقام" : "Number format"; active: root.section == 0;
+            clicked => { root.section = 0; code.start(); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 228px : 166px; y: 42px; width: 146px; ghost: true;
+            label: Tokens.rtl ? "المحاذاة والدمج" : "Alignment & merge"; active: root.section == 1;
+            clicked => { root.section = 1; }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 18px : 314px; y: 42px; width: 208px; ghost: true;
+            label: Tokens.rtl ? "الخط والحدود والتعبئة" : "Font, borders & fill"; active: root.section == 2;
+            clicked => { root.section = 2; }
+        }
         Rectangle {
-            x: 18px; y: 104px; width: 444px; height: 44px; border-radius: 6px; background: Tokens.surface; clip: true;
-            Label {
-                x: 12px; width: parent.width - 24px; height: 100%; font-size: root.sample.valid ? 16px : 12.5px;
-                horizontal-alignment: center; color: root.sample.valid ? Tokens.ink : Tokens.err-ink;
-                text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "لا يمكن استخدام هذا الرمز." : "This code cannot be used.");
-                accessible-live-region: polite;
+            visible: root.section == 0; x: 30px; y: 36px; width: 480px; height: 350px;
+            Label { x: 18px; y: 44px; width: 444px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "رمز التنسيق" : "Format code"; }
+            code := Entry { x: 18px; y: 66px; width: 444px; name: Tokens.rtl ? "رمز التنسيق" : "Format code"; accepted => { root.confirm(); } }
+            Rectangle {
+                x: 18px; y: 104px; width: 444px; height: 44px; border-radius: 6px; background: Tokens.surface; clip: true;
+                Label {
+                    x: 12px; width: parent.width - 24px; height: 100%; font-size: root.sample.valid ? 16px : 12.5px;
+                    horizontal-alignment: center; color: root.sample.valid ? Tokens.ink : Tokens.err-ink;
+                    text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "لا يمكن استخدام هذا الرمز." : "This code cannot be used.");
+                    accessible-live-region: polite;
+                }
+            }
+            for preset[i] in CellFormat.codes: DialogButton {
+                private property <int> column: mod(i, 2);
+                x: 18px + (Tokens.rtl ? 1 - self.column : self.column) * 224px; y: 160px + floor(i / 2) * 32px; width: 220px; ghost: true;
+                active: code.text == preset;
+                label: CellFormat.sample(preset, CellFormat.revision).text; description: self.label + " · " + preset; tip: preset;
+                clicked => { code.text = preset; }
             }
         }
-        for preset[i] in CellFormat.codes: DialogButton {
-            private property <int> column: mod(i, 2);
-            x: 18px + (Tokens.rtl ? 1 - self.column : self.column) * 224px; y: 160px + floor(i / 2) * 32px; width: 220px; ghost: true;
-            active: code.text == preset;
-            label: CellFormat.sample(preset, CellFormat.revision).text; description: self.label + " · " + preset; tip: preset;
-            clicked => { code.text = preset; }
+        if root.section == 1: Rectangle {
+            x: 18px; y: 80px; width: 504px; height: 310px;
+            Choices {
+                width: 100%; items: Tokens.rtl ? ["تلقائي","يسار","وسط","يمين","عبر التحديد"] : ["General","Left","Center","Right","Across"];
+                selected: CellFormat.new-horizontal < 0 ? CellFormat.horizontal : CellFormat.new-horizontal;
+                choose(i) => { CellFormat.new-horizontal = i; }
+            }
+            Choices {
+                y: 34px; width: 100%; items: Tokens.rtl ? ["أعلى","وسط عمودي","أسفل","ضبط","توزيع"] : ["Top","Middle","Bottom","Justify","Distributed"];
+                selected: CellFormat.new-vertical < 0 ? CellFormat.vertical : CellFormat.new-vertical;
+                choose(i) => { CellFormat.new-vertical = i; }
+            }
+            Choices {
+                y: 68px; width: 100%; items: Tokens.rtl ? ["حسب السياق","من اليسار إلى اليمين","من اليمين إلى اليسار"] : ["Context","Left-to-right","Right-to-left"];
+                selected: CellFormat.new-order < 0 ? CellFormat.order : CellFormat.new-order;
+                choose(i) => { CellFormat.new-order = i; }
+            }
+            Label { y: 104px; width: 88px; height: 30px; text: Tokens.rtl ? "مسافة بادئة" : "Indent"; }
+            Entry { x: 92px; y: 104px; width: 60px; name: Tokens.rtl ? "مسافة بادئة" : "Indent";
+                text: CellFormat.new-indent == "" ? "" + CellFormat.indent : CellFormat.new-indent;
+                edited(v) => { CellFormat.new-indent = v; }
+            }
+            Label { x: 162px; y: 104px; width: 72px; height: 30px; text: Tokens.rtl ? "الزاوية °" : "Angle °"; }
+            angle := Entry { x: 236px; y: 104px; width: 65px; name: Tokens.rtl ? "الزاوية بالدرجات" : "Angle in degrees";
+                text: CellFormat.new-angle == "" ? "" + (CellFormat.angle == 255 ? 0 : CellFormat.angle) : CellFormat.new-angle;
+                edited(v) => { CellFormat.stacked = false; CellFormat.new-angle = v; }
+            }
+            DialogButton { x: 306px; y: 104px; width: 95px; ghost: true; label: Tokens.rtl ? "التفاف" : "Wrap text";
+                active: CellFormat.wrap != CellFormat.toggle-wrap; clicked => { CellFormat.toggle-wrap = !CellFormat.toggle-wrap; } }
+            DialogButton { x: 404px; y: 104px; width: 100px; ghost: true; label: Tokens.rtl ? "تصغير للاحتواء" : "Shrink to fit";
+                active: CellFormat.shrink != CellFormat.toggle-shrink; clicked => { CellFormat.toggle-shrink = !CellFormat.toggle-shrink; } }
+            for degrees[i] in [0,45,-45,90,-90,255]: DialogButton {
+                x: i * 84px; y: 140px; width: 81px; ghost: true;
+                label: Tokens.rtl ? ["0°","+45°","-45°","أعلى 90°","أسفل 90°","مكدّس"][i] : ["0°","+45°","-45°","Up 90°","Down 90°","Stacked"][i];
+                description: Tokens.rtl ? ["أفقي","زاوية عكس عقارب الساعة","زاوية مع عقارب الساعة","تدوير النص لأعلى","تدوير النص لأسفل","مكدّس"][i]
+                    : ["Horizontal","Angle Counterclockwise","Angle Clockwise","Rotate Text Up","Rotate Text Down","Stacked"][i];
+                active: degrees == 255 ? CellFormat.stacked || (CellFormat.angle == 255 && CellFormat.new-angle == "") : !CellFormat.stacked && angle.text == "" + degrees;
+                clicked => { CellFormat.stacked = degrees == 255; angle.text = degrees == 255 ? "0" : "" + degrees; CellFormat.new-angle = degrees == 255 ? "" : angle.text; }
+            }
+            Label {
+                y: 172px; width: 100%; height: 42px; wrap: word-wrap; accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                color: CellFormat.stacked ? Tokens.err-ink : Tokens.ink-body;
+                text: CellFormat.stacked || (CellFormat.angle == 255 && CellFormat.new-angle == "")
+                    ? (Tokens.rtl ? "تحذير: التكديس يفصل الحروف العربية. دوّر النص 90° لأعلى أو لأسفل للحفاظ على اتصالها." : "Warning: Stacking separates Arabic letters. Rotate up or down 90° to keep Arabic words joined.")
+                    : (Tokens.rtl ? "التوسيط عبر التحديد يستخدم الخلايا الفارغة المجاورة دون دمجها." : "Across centers text over adjacent empty cells without merging.");
+            }
+            Choices {
+                y: 218px; width: 100%; items: Tokens.rtl ? ["دون تغيير","دمج الخلايا","دمج وتوسيط"] : ["Keep merges","Merge cells","Merge & center"];
+                selected: CellFormat.merge-mode; choose(i) => { CellFormat.merge-mode = i; }
+            }
+            Choices {
+                y: 252px; width: 100%; items: Tokens.rtl ? ["دمج عبر الصفوف","فك الدمج"] : ["Merge across","Unmerge"];
+                selected: CellFormat.merge-mode - 3; choose(i) => { CellFormat.merge-mode = i + 3; }
+            }
+            Label { y: 286px; width: 100%; height: 20px; text: Tokens.rtl ? "الدمج عبر الصفوف يدمج خلايا كل صف على حدة." : "Merge across makes a separate merge in each row."; }
         }
-        if root.message != "": Label { x: 18px; y: 352px; width: 444px; height: 18px; color: Tokens.err-ink; text: root.message; }
-        cancel := DialogButton { x: Tokens.rtl ? 132px : 238px; y: 376px; width: 110px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
-        ok := DialogButton { x: Tokens.rtl ? 18px : 352px; y: 376px; width: 110px; primary: true; available: root.sample.valid;
+        if root.section == 2: Rectangle {
+            x: 18px; y: 84px; width: 504px; height: 300px;
+            Label { width: 100%; height: 24px; text: Tokens.rtl ? "الخط والحجم" : "Font and size"; }
+            Entry { y: 28px; width: 340px; name: Tokens.rtl ? "الخط" : "Font"; words: true;
+                text: CellFormat.new-font == "" ? root.family : CellFormat.new-font; edited(v) => { CellFormat.new-font = v; } }
+            Entry { x: 348px; y: 28px; width: 156px; name: Tokens.rtl ? "الحجم" : "Size";
+                text: CellFormat.new-size == "" ? CellFormat.size : CellFormat.new-size; edited(v) => { CellFormat.new-size = v; } }
+            DialogButton { y: 68px; width: 248px; ghost: true; active: root.bold != CellFormat.toggle-bold; label: Tokens.rtl ? "غامق" : "Bold";
+                clicked => { CellFormat.toggle-bold = !CellFormat.toggle-bold; } }
+            DialogButton { x: 256px; y: 68px; width: 248px; ghost: true; active: root.italic != CellFormat.toggle-italic; label: Tokens.rtl ? "مائل" : "Italic";
+                clicked => { CellFormat.toggle-italic = !CellFormat.toggle-italic; } }
+            Label { y: 112px; width: 100%; height: 24px; text: Tokens.rtl ? "لون الخط والتعبئة (#RRGGBB أو - للمسح)" : "Font color and fill (#RRGGBB or - to clear)"; }
+            Entry { y: 140px; width: 248px; hint: true; name: Tokens.rtl ? "لون الخط" : "Font color"; text <=> CellFormat.new-ink; }
+            Entry { x: 256px; y: 140px; width: 248px; hint: true; name: Tokens.rtl ? "التعبئة" : "Fill"; text <=> CellFormat.new-fill; }
+            Label { y: 190px; width: 100%; height: 24px; text: Tokens.rtl ? "الحدود" : "Borders"; }
+            Choices { y: 220px; width: 100%; items: Tokens.rtl ? ["دون تغيير","الكل","خارجية","بلا"] : ["Keep borders","All","Outside","None"];
+                selected: CellFormat.border-mode; choose(i) => { CellFormat.border-mode = i; } }
+        }
+        if root.message != "": Label { x: 18px; y: 392px; width: 444px; height: 18px; color: Tokens.err-ink; text: root.message; }
+        cancel := DialogButton { x: Tokens.rtl ? 132px : 238px; y: 420px; width: 110px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+        ok := DialogButton { x: Tokens.rtl ? 18px : 352px; y: 420px; width: 110px; primary: true; available: root.sample.valid;
             label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.confirm(); } }
     }
 }

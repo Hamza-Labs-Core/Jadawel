@@ -1336,9 +1336,26 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     VerticalAlign::Distributed => "distributed",
                     VerticalAlign::Justify => "justify",
                 };
-                w.push_str(&format!(
-                    "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
-                ))?;
+                w.push_str("<alignment")?;
+                if st.alignment != Default::default() {
+                    w.push_str(&format!(" horizontal=\"{h_str}\" vertical=\"{v_str}\""))?;
+                }
+                if st.alignment.text_rotation != 0 {
+                    let raw_rot = if st.alignment.text_rotation < 0 {
+                        90 + st.alignment.text_rotation.saturating_neg().min(90)
+                    } else if st.alignment.text_rotation == 255 {
+                        255
+                    } else {
+                        st.alignment.text_rotation.min(90)
+                    };
+                    w.push_str(&format!(" textRotation=\"{raw_rot}\""))?;
+                }
+                if st.alignment.wrap_text {
+                    w.push_str(" wrapText=\"1\"")?;
+                }
+                if st.alignment.indent > 0 {
+                    w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
+                }
                 for (name, enabled) in [
                     ("shrinkToFit", st.alignment.shrink_to_fit),
                     ("justifyLastLine", st.alignment.justify_last_line),
@@ -1354,24 +1371,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         st.alignment.relative_indent
                     ))?;
                 }
-                if st.alignment.wrap_text {
-                    w.push_str(" wrapText=\"1\"")?;
-                }
-                if st.alignment.text_rotation != 0 {
-                    let raw_rot = if st.alignment.text_rotation < 0 {
-                        90 + (-st.alignment.text_rotation).min(90)
-                    } else if st.alignment.text_rotation == 255 {
-                        255
-                    } else {
-                        st.alignment.text_rotation.min(90)
-                    };
-                    w.push_str(&format!(" textRotation=\"{raw_rot}\""))?;
-                }
                 if st.alignment.reading_order > 0 {
                     w.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order))?;
-                }
-                if st.alignment.indent > 0 {
-                    w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
                 }
                 w.charge_nodes(2)?;
                 w.push_str("/>")?;

@@ -36,10 +36,12 @@ const LINES: [BorderLineStyle; 7] = [
     BorderLineStyle::Dashed,
     BorderLineStyle::Double,
 ];
-const VERTICAL: [VerticalAlign; 3] = [
+const VERTICAL: [VerticalAlign; 5] = [
     VerticalAlign::Top,
     VerticalAlign::Center,
     VerticalAlign::Bottom,
+    VerticalAlign::Justify,
+    VerticalAlign::Distributed,
 ];
 
 /// Announce the imported effects that the format buttons cannot describe.
@@ -132,7 +134,11 @@ fn style_note(style: &CellStyle, ar: bool) -> String {
             "Justified vertically",
             "ضبط رأسي",
         ),
-        (a.text_rotation == 255, "Vertical text", "نص رأسي"),
+        (
+            a.text_rotation == 255,
+            "Stacked text separates Arabic letters. Rotate 90° to keep them joined.",
+            "التكديس يفصل الحروف العربية. دوّر النص 90° للحفاظ على اتصالها.",
+        ),
         (
             a.reading_order == 2,
             "Right to left",
@@ -294,6 +300,16 @@ impl Editor {
         format.set_size(style.font.size_pt.to_string().into());
         let vertical = VERTICAL.iter().position(|v| *v == style.alignment.vertical);
         format.set_vertical(vertical.map_or(-1, |i| i as i32));
+        format.set_order(style.alignment.reading_order.into());
+        format.set_angle(style.alignment.text_rotation.into());
+        format.set_shrink(style.alignment.shrink_to_fit);
+        format.set_horizontal(
+            if style.alignment.horizontal == HorizontalAlign::CenterContinuous {
+                4
+            } else {
+                w.get_alignment()
+            },
+        );
         format.set_indent(style.alignment.indent.into());
         format.set_wrap(style.alignment.wrap_text);
         format.set_has_fill(style.fill.background.is_some() || style.fill.has_other_fill);
@@ -335,6 +351,125 @@ impl Editor {
         format.set_revision(format.get_revision().wrapping_add(1));
     }
 
+    fn apply_dialog(&mut self, w: &Window, code: &str) -> Result<()> {
+        let f = w.global::<CellFormat>();
+        let style = self.style();
+        let mut patch = StylePatch::default();
+        let bad = || {
+            invalid(if w.get_ui_rtl() {
+                "أدخل زاوية بين -90 و90 ومسافة بادئة بين 0 و250."
+            } else {
+                "Enter an angle from -90 to 90 and an indent from 0 to 250."
+            })
+        };
+        if code != self.format_code() {
+            if !number_format_is_valid(code) {
+                return Err(invalid(NUMBER_FORMAT_MESSAGE));
+            }
+            patch.num_fmt_id = Some(0);
+            patch.num_fmt_code = Some((code != "General").then(|| Arc::from(code)));
+        }
+        if !f.get_new_indent().is_empty() {
+            let n = number(&f.get_new_indent())
+                .filter(|n| n.fract() == 0. && (0.0..=f32::from(MAX_INDENT)).contains(n))
+                .ok_or_else(bad)?;
+            patch.indent = Some(n as u8);
+        }
+        if !f.get_new_angle().is_empty() {
+            let n = number(&f.get_new_angle())
+                .filter(|n| n.fract() == 0. && (-90.0..=90.).contains(n))
+                .ok_or_else(bad)?;
+            patch.text_rotation = Some(n as i16);
+        }
+        if f.get_stacked() {
+            patch.text_rotation = Some(255);
+        }
+        patch.horizontal_align = if f.get_new_horizontal() == 4 {
+            Some(HorizontalAlign::CenterContinuous)
+        } else {
+            ALIGN.get(f.get_new_horizontal() as usize).copied()
+        };
+        patch.vertical_align = VERTICAL.get(f.get_new_vertical() as usize).copied();
+        patch.reading_order = (0..=2)
+            .contains(&f.get_new_order())
+            .then_some(f.get_new_order() as u8);
+        patch.wrap_text = f.get_toggle_wrap().then_some(!style.alignment.wrap_text);
+        patch.shrink_to_fit = f
+            .get_toggle_shrink()
+            .then_some(!style.alignment.shrink_to_fit);
+        patch.bold = f.get_toggle_bold().then_some(!style.font.bold);
+        patch.italic = f.get_toggle_italic().then_some(!style.font.italic);
+        let name = f.get_new_font();
+        if !name.is_empty() {
+            let name = name.trim();
+            if !(1..=31).contains(&name.encode_utf16().count())
+                || name.chars().any(char::is_control)
+            {
+                return Err(invalid(FONT_MESSAGE));
+            }
+            patch.font_family = Some(Arc::from(name));
+        }
+        if !f.get_new_size().is_empty() {
+            patch.font_size_pt = Some(
+                number(&f.get_new_size())
+                    .and_then(font_size)
+                    .ok_or_else(|| invalid(SIZE_MESSAGE))?,
+            );
+        }
+        for (color, target) in [
+            (f.get_new_fill(), &mut patch.fill_color),
+            (f.get_new_ink(), &mut patch.text_color),
+        ] {
+            if !color.is_empty() {
+                *target = Some(if color == "-" {
+                    None
+                } else {
+                    Some(parse_colour(&color).ok_or_else(|| invalid(COLOUR_MESSAGE))?)
+                });
+            }
+        }
+        let edge = BorderEdge {
+            style: LINES
+                .get(f.get_line() as usize)
+                .copied()
+                .unwrap_or(BorderLineStyle::Thin),
+            color: parse_colour(&hex(f.get_line_colour())),
+        };
+        let border = match f.get_border_mode() {
+            1 => Some(BorderPatch::all(edge)),
+            2 => Some(BorderPatch::outside(edge)),
+            3 => Some(BorderPatch::none()),
+            _ => None,
+        };
+        let mode = f.get_merge_mode();
+        if mode == 2 {
+            patch.horizontal_align = Some(HorizontalAlign::Center);
+        }
+        let sheet = self.sheet;
+        let areas = self.picked_areas();
+        self.session.as_one_step(|session| {
+            for area in areas {
+                let (r1, c1, r2, c2) = corners(area);
+                match mode {
+                    1 | 2 => session.merge_cells(sheet, r1, c1, r2, c2)?,
+                    3 => session.merge_across(sheet, area)?,
+                    4 => session.unmerge_cells(sheet, r1, c1, r2, c2)?,
+                    _ => {}
+                }
+                if patch != StylePatch::default() {
+                    session.set_range_style(sheet, r1, c1, r2, c2, &patch)?;
+                }
+                if let Some(borders) = &border {
+                    session.set_range_borders(sheet, area, borders)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.lay_out();
+        self.reveal();
+        Ok(())
+    }
+
     fn format_cells(&mut self, w: &Window, kind: &str, value: &str) -> Result<()> {
         let index = || value.parse::<i32>().unwrap_or(-1);
         match kind {
@@ -362,6 +497,9 @@ impl Editor {
         let colour = || parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE));
         let format = w.global::<CellFormat>();
         let (sheet, areas) = (self.sheet, self.picked_areas());
+        if kind == "cells" {
+            return self.apply_dialog(w, value);
+        }
         let mut patch = StylePatch::default();
         match kind {
             "named" => patch = self.session.style_patch(value)?,
@@ -432,15 +570,6 @@ impl Editor {
             "indent" => {
                 let indent = index().clamp(0, MAX_INDENT.into()) as u8;
                 patch.indent = Some(indent);
-                // Only text that is aligned to a side can be indented.
-                let side = self.style().alignment.horizontal;
-                if indent > 0 && !matches!(side, HorizontalAlign::Left | HorizontalAlign::Right) {
-                    patch.horizontal_align = Some(if self.current().right_to_left {
-                        HorizontalAlign::Right
-                    } else {
-                        HorizontalAlign::Left
-                    });
-                }
             }
             "fill" => patch.fill_color = Some(Some(colour()?)),
             "ink" => patch.text_color = Some(Some(colour()?)),

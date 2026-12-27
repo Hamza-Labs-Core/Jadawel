@@ -93,6 +93,19 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
     }
+    let direction = match wb.style(cell.style_id).alignment.reading_order {
+        1 => "Left",
+        2 => "Right",
+        _ => "",
+    };
+    let date = match &cell.value {
+        CellValue::Number(n) => iso_date(wb, cell, *n),
+        _ => None,
+    };
+    let prefix = if date.is_some() { "date" } else { "cell" };
+    if date.is_some() || !direction.is_empty() {
+        write!(out, r#" table:style-name="{prefix}{direction}""#).unwrap();
+    }
     match &cell.value {
         CellValue::Empty => out.push_str("/>"),
         CellValue::Bool(b) => write!(
@@ -101,8 +114,12 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
         )
         .unwrap(),
         CellValue::Number(n) => {
-            if let Some(date) = iso_date(wb, cell, *n) {
-                write!(out, " table:style-name=\"date\" office:value-type=\"date\" office:date-value=\"{date}\"/>").unwrap();
+            if let Some(date) = date {
+                write!(
+                    out,
+                    " office:value-type=\"date\" office:date-value=\"{date}\"/>"
+                )
+                .unwrap();
             } else {
                 write!(
                     out,
@@ -143,8 +160,14 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 <style:style style:name="ltr" style:family="table"><style:table-properties style:writing-mode="lr-tb"/></style:style>
 <number:date-style style:name="iso"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style>
 <style:style style:name="date" style:family="table-cell" style:data-style-name="iso"/>
-</office:automatic-styles><office:body><office:spreadsheet>"#
+"#
     );
+    for (suffix, mode) in [("Left", "lr-tb"), ("Right", "rl-tb")] {
+        for (prefix, extra) in [("cell", ""), ("date", r#" style:data-style-name="iso""#)] {
+            write!(out,r#"<style:style style:name="{prefix}{suffix}" style:family="table-cell"{extra}><style:paragraph-properties style:writing-mode="{mode}"/></style:style>"#).unwrap();
+        }
+    }
+    out.push_str("</office:automatic-styles><office:body><office:spreadsheet>");
     let c = wb.calculation;
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
