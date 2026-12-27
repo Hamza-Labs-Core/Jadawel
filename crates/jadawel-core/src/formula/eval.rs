@@ -669,6 +669,15 @@ fn recalculate_once(
                         };
                     }
                     cell.set_result(result);
+                    let id = cell.style_id;
+                    if let Some(format) =
+                        crate::typing::sum_format(wb, coord, expr, ctx.limits.max_range_elements)
+                    {
+                        let style = crate::edit::with_format(wb, id, format);
+                        if let Some(cell) = wb.sheets[coord.0].get_cell_mut(coord.1, coord.2) {
+                            cell.style_id = style;
+                        }
+                    }
                 }
             }
             if stable || ctx.timed_out || ctx.deadline.clock_error().is_some() {

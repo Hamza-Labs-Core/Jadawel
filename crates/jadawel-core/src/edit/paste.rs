@@ -888,6 +888,7 @@ fn format_style(
             let mut next = old.clone();
             next.quote_prefix &= !content;
             if let Some(code) = code {
+                next.format_source = crate::model::FormatSource::inferred(code);
                 next.num_fmt_id = 0;
                 next.num_fmt_code = Some(code.into());
             }

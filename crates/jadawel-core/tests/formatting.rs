@@ -363,6 +363,11 @@ fn a_workbook_gets_no_more_formats_than_excel_can_keep() {
         ..StylePatch::default()
     };
     s.set_range_style(0, 0, 0, 0, 0, &first).unwrap();
+    assert_eq!(s.workbook().styles.len(), 64_000);
+    assert_eq!(
+        s.workbook().sheets[0].get_cell(0, 0).unwrap().style_id,
+        1000
+    );
 }
 
 #[test]

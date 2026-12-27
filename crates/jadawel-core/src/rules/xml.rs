@@ -674,14 +674,14 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>, dates: bool) -> Option<RuleTes
     let mut fades = true;
     let mut ends = node;
     let mut is_older = true;
-    let mut negative = Color::rgb(255, 0, 0);
+    let mut negative = main;
     let mut axis = Axis::Without;
     if let Some(half) = entry.linked {
         ends = child(half, "dataBar")?;
         fades = ends.attribute("gradient").is_none_or(|v| is_on(Some(v)));
         let has = |name: &str, usual: &[Option<&str>]| usual.contains(&ends.attribute(name));
         let is_or_none = |name: &str, usual: Color| color(ends, name).is_none_or(|c| c == usual);
-        negative = color(ends, "negativeFillColor").unwrap_or(negative);
+        negative = color(ends, "negativeFillColor").unwrap_or(Color::rgb(255, 0, 0));
         axis = match ends.attribute("axisPosition") {
             None | Some("automatic") => Axis::Automatic,
             Some("none") => Axis::Without,
