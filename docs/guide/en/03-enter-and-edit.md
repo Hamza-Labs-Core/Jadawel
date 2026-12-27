@@ -404,3 +404,11 @@ A new rule does not change the values that are there already. Choose **Circle th
 - A cell can hold up to 32,767 characters.
 - You cannot change one cell of an array formula. Select the whole array.
 - When a change cannot be made, Jadawel shows a line at the bottom of the grid and changes nothing.
+
+## Checkboxes and linked controls
+
+Select blank cells or cells containing TRUE or FALSE. In the command field choose **Insert checkboxes**. Blank cells start unchecked. Click a box or move to it with the arrow keys and press <kbd>Space</kbd>. Formulas can use the resulting TRUE or FALSE directly. Choose **Remove checkboxes** to keep the values. Undo and redo work for both commands.
+
+On a sheet from Excel, move to the cell where a linked control begins. The screen reader announces its type and state. Click a drop-down or press <kbd>Alt+Down</kbd> to open its searchable list. Choose with the arrow keys and press <kbd>Enter</kbd>. Press <kbd>Space</kbd> to cycle through a drop-down list, select an option, toggle a box or increase a spin button. Use <kbd>Shift+Space</kbd> to go back or decrease the number. The linked cell receives the item number (starting at 1), a number or a Boolean value. Dependent formulas recalculate.
+
+Save as .xlsx or keep .xlsm if the file contains macros. Jadawel never runs scripts or assigned macros. Controls need direct links inside the workbook. Moving cells can cause Excel drawing controls to be omitted on save. Check the save warning.
