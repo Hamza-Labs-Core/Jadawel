@@ -127,8 +127,8 @@ pub fn parse_ods_from_zip(
         limits,
     )?;
 
-    let freeze_map = if let Some(settings_xml) = zip.read_utf8("settings.xml")? {
-        parse_ods_freeze_panes(&settings_xml, limits).unwrap_or_default()
+    let view_map = if let Some(settings_xml) = zip.read_utf8("settings.xml")? {
+        parse_ods_views(&settings_xml, limits).unwrap_or_default()
     } else {
         HashMap::new()
     };
@@ -167,8 +167,8 @@ pub fn parse_ods_from_zip(
                 sheet.right_to_left = ts.rtl;
             }
         }
-        if let Some(&fp) = freeze_map.get(&name) {
-            sheet.freeze_panes = fp;
+        if let Some(view) = view_map.get(&name) {
+            view.apply(&mut sheet);
         }
 
         let mut col_cursor: u32 = 0;
@@ -1356,56 +1356,87 @@ fn parse_ods_length_px(val: &str) -> Option<f32> {
     None
 }
 
-fn parse_ods_freeze_panes(
-    xml: &str,
-    limits: &SecurityLimits,
-) -> Result<HashMap<String, FreezePanes>> {
+#[derive(Default)]
+struct OdsView(HashMap<String, String>);
+impl OdsView {
+    fn apply(&self, sheet: &mut Sheet) {
+        let get = |key: &str| self.0.get(key).map_or("", String::as_str);
+        let number = |key: &str| get(key).parse::<u32>().unwrap_or_default();
+        let h = number("HorizontalSplitMode");
+        let v = number("VerticalSplitMode");
+        let x = number("HorizontalSplitPosition");
+        let y = number("VerticalSplitPosition");
+        if h == 2 || v == 2 {
+            sheet.freeze_panes = FreezePanes {
+                frozen_cols: if h == 2 { x.min(MAX_EXCEL_COLS - 1) } else { 0 },
+                frozen_rows: if v == 2 { y.min(MAX_EXCEL_ROWS - 1) } else { 0 },
+            };
+        } else if h == 1 || v == 1 {
+            let active = number("ActiveSplitRange");
+            sheet.change_view(crate::ViewChange::Split(crate::Split {
+                x: if h == 1 { x as f32 } else { 0. },
+                y: if v == 1 { y as f32 } else { 0. },
+                leading: (
+                    number("PositionBottom").min(MAX_EXCEL_ROWS - 1),
+                    number("PositionRight").min(MAX_EXCEL_COLS - 1),
+                ),
+                trailing: active % 2 == 1,
+                bottom: active < 2,
+            }));
+        }
+        sheet.show_gridlines = !matches!(get("ShowGrid"), "false" | "0");
+        for (key, attr) in [
+            ("HasColumnRowHeaders", "showRowColHeaders"),
+            ("ShowZeroValues", "showZeros"),
+            ("ShowFormulas", "showFormulas"),
+        ] {
+            if let Some(value) = self.0.get(key) {
+                sheet.excel_view.view.insert(
+                    attr,
+                    if matches!(value.as_str(), "true" | "1") {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                );
+            }
+        }
+        match get("JadawelPageView") {
+            "pageLayout" => {
+                sheet.change_view(crate::ViewChange::Mode(crate::SheetMode::PageLayout))
+            }
+            "pageBreakPreview" => {
+                sheet.change_view(crate::ViewChange::Mode(crate::SheetMode::PageBreakPreview))
+            }
+            _ if get("ShowPageBreakPreview") == "true" => {
+                sheet.change_view(crate::ViewChange::Mode(crate::SheetMode::PageBreakPreview))
+            }
+            _ => {}
+        }
+    }
+}
+fn parse_ods_views(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String, OdsView>> {
     let doc = parse_xml_safe("settings.xml", xml, limits)?;
     let mut map = HashMap::new();
     for entry in doc
         .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "config-item-map-entry")
+        .filter(|n| n.tag_name().name() == "config-item-map-entry")
     {
-        let Some(sheet_name) = attr_local(entry, "name") else {
+        let Some(name) = attr_local(entry, "name") else {
             continue;
         };
-        let mut h_mode = 0u32;
-        let mut v_mode = 0u32;
-        let mut h_pos = 0u32;
-        let mut v_pos = 0u32;
+        let mut view = OdsView::default();
         for item in entry
             .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "config-item")
+            .filter(|n| n.tag_name().name() == "config-item")
         {
-            let k = attr_local(item, "name").unwrap_or("");
-            let v = item.text().unwrap_or("").trim().parse::<u32>().unwrap_or(0);
-            match k {
-                "HorizontalSplitMode" => h_mode = v,
-                "VerticalSplitMode" => v_mode = v,
-                "HorizontalSplitPosition" => h_pos = v,
-                "VerticalSplitPosition" => v_pos = v,
-                _ => {}
+            if let Some(key) = attr_local(item, "name") {
+                view.0
+                    .insert(key.to_owned(), item.text().unwrap_or("").trim().to_owned());
             }
         }
-        let frozen_cols = if h_mode == 2 {
-            h_pos.min(MAX_EXCEL_COLS - 1)
-        } else {
-            0
-        };
-        let frozen_rows = if v_mode == 2 {
-            v_pos.min(MAX_EXCEL_ROWS - 1)
-        } else {
-            0
-        };
-        if frozen_rows > 0 || frozen_cols > 0 {
-            map.insert(
-                sheet_name.to_string(),
-                FreezePanes {
-                    frozen_rows,
-                    frozen_cols,
-                },
-            );
-        }
+        map.insert(name.to_owned(), view);
     }
     Ok(map)
 }

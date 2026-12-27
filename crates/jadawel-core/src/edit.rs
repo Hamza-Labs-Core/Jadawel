@@ -3386,6 +3386,19 @@ impl EditSession {
         Ok(())
     }
 
+    pub fn change_view(&mut self, sheet_idx: usize, change: crate::ViewChange) -> Result<()> {
+        self.ensure_editable()?;
+        let (row, col) = if let crate::ViewChange::Split(s) = change {
+            s.leading
+        } else {
+            (0, 0)
+        };
+        self.check_coords(sheet_idx, row, col)?;
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].change_view(change);
+        Ok(())
+    }
+
     /// Configure frozen header rows and columns on `sheet_idx`.
     pub fn set_freeze_panes(
         &mut self,

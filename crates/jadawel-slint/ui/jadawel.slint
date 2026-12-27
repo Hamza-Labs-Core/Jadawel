@@ -2,9 +2,9 @@
 // viewer (`viewer.slint`), which a host imports into its own `.slint` files.
 import { Field, DialogButton, Label } from "widgets.slint";
 import { SheetTabItem, JadawelTheme } from "viewer.slint";
+import { JadawelEditor, OtherPane, PageEdge, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer } from "editor.slint";
 import { PageForm } from "page-dialog.slint";
 export { PageForm }
-import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer } from "editor.slint";
 import { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit } from "@maktab-kit/kit.slint";
 import { CellFormat, TypedColour, FormatSample } from "cell-format.slint";
 import { CellSize } from "cell-size.slint";
@@ -21,7 +21,7 @@ import { Accessibility } from "accessibility.slint";
 import { Audit, AuditRow } from "audit.slint";
 import { OldResults, OldRow } from "old-results-pane.slint";
 import { FormulaHelp, HelpLine, HelpPart, HelpCells } from "formula-help.slint";
-export { Audit, AuditRow, Accessibility, SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer, CellFormat, TypedColour, FormatSample, CellSize, FindBar, Places, SheetTools, TableForm, TableTile, OldResults, OldRow, FormulaHelp, HelpLine, HelpPart, HelpCells, RuleForm, RuleRow, RuleField, RulePoint, RuleToggle, EntryForm, EntryRow, EntryPick, EntryCheck, EntryMark, ChartBox, ChartForm, ChartRow, FilterForm, FilterRow }
+export { Audit, AuditRow, Accessibility, SheetTabItem, JadawelTheme, JadawelEditor, OtherPane, PageEdge, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer, CellFormat, TypedColour, FormatSample, CellSize, FindBar, Places, SheetTools, TableForm, TableTile, OldResults, OldRow, FormulaHelp, HelpLine, HelpPart, HelpCells, RuleForm, RuleRow, RuleField, RulePoint, RuleToggle, EntryForm, EntryRow, EntryPick, EntryCheck, EntryMark, ChartBox, ChartForm, ChartRow, FilterForm, FilterRow }
 // The Settings and help windows of the Kit, and what fills them.
 export { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -62,5 +62,36 @@ export component Unlock inherits Window {
             label: root.ar ? "إلغاء" : "Cancel"; clicked => { secret.text = ""; root.answer(""); } }
         DialogButton { x: root.ar ? 20px : 320px; y: 118px; width: 100px; primary: true;
             label: root.ar ? "فتح" : "Open"; clicked => { root.submit(); } }
+    }
+}
+
+// An independent reading position over the open editor's live workbook.
+export component WorkbookWindow inherits Window {
+    in property <image> frame;
+    in property <string> description;
+    in property <string> cell-note;
+    in property <bool> mirrored;
+    callback pan(float,float);
+    title: root.description;
+    preferred-width: 900px; preferred-height: 620px;
+    changed width => { root.pan(0,0); }
+    changed height => { root.pan(0,0); }
+    Image { source: root.frame; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+    forward-focus: navigation;
+    navigation := FocusScope {
+        accessible-role: groupbox;
+        accessible-label: root.description + " " + root.cell-note;
+        accessible-live-region: polite;
+        key-pressed(ev) => {
+            if ev.text == Key.LeftArrow || ev.text == Key.RightArrow {
+                root.pan((ev.text == Key.LeftArrow ? -80 : 80) * (root.mirrored ? -1 : 1),0); return accept;
+            }
+            if ev.text == Key.UpArrow || ev.text == Key.DownArrow { root.pan(0, ev.text == Key.UpArrow ? -24 : 24); return accept; }
+            if ev.text == Key.PageUp || ev.text == Key.PageDown { root.pan(0, (ev.text == Key.PageUp ? -1 : 1) * root.height / 1px); return accept; }
+            reject
+        }
+    }
+    TouchArea {
+        scroll-event(ev) => { root.pan((root.mirrored ? 1 : -1) * ev.delta-x / 1px,-ev.delta-y / 1px); accept }
     }
 }
