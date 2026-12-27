@@ -237,3 +237,35 @@ fn a_file_that_cannot_be_read_leaves_a_frame() {
     let [seen] = drawn(&half, None, [(103, 63)]);
     assert_ne!(seen, [paper.r, paper.g, paper.b]);
 }
+
+#[test]
+fn a_sheet_arrow_has_a_shaft_and_a_point() {
+    use jadawel_core::{
+        model::Color,
+        shapes::{Kind, Shape},
+        EditSession,
+    };
+    let mut session = EditSession::new_blank(false);
+    let mut arrow = Shape::new(Kind::Arrow);
+    arrow.fill = Some(Color::rgb(200, 30, 40));
+    session.put_shape(0, &arrow, [100., 60., 80., 40.]).unwrap();
+    let book = session.workbook();
+    let sheet = &book.sheets[0];
+    let renderer = Renderer::new();
+    let view = Viewport {
+        width: 300.,
+        height: 200.,
+        show_headers: false,
+        selection: None,
+        ..Default::default()
+    };
+    let list =
+        GridLayout::for_sheet(sheet).build_display_list(book, sheet, &view, renderer.shaper());
+    let pixels = renderer.render(&list, &RenderTheme::light(), 1.);
+    let red = |x, y| {
+        let p = pixels.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue()] == RED
+    };
+    assert!(red(110, 80) && red(170, 80));
+    assert!(!red(110, 64) && !red(175, 65));
+}

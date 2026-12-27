@@ -55,6 +55,90 @@ pub(crate) enum Target<'a> {
 }
 
 impl Target<'_> {
+    pub(crate) fn shape(&mut self, command: &Command, scale: f32) {
+        use jadawel_core::shapes::Kind;
+        use tiny_skia::PathBuilder;
+        let Command::DrawShape {
+            rect,
+            kind,
+            fill,
+            stroke,
+            width,
+            flip,
+            ends,
+        } = *command
+        else {
+            return;
+        };
+        let point = |x: f32, y: f32| {
+            (
+                rect.x + rect.w * if flip.0 { 1. - x } else { x },
+                rect.y + rect.h * if flip.1 { 1. - y } else { y },
+            )
+        };
+        if kind == Kind::Line {
+            let Some(ink) = stroke else { return };
+            let (a, b) = (point(0., 0.), point(1., 1.));
+            self.line(a, b, width, ink, scale);
+            for (show, tip, base) in [(ends.0, a, b), (ends.1, b, a)] {
+                if !show {
+                    continue;
+                }
+                let (dx, dy) = (base.0 - tip.0, base.1 - tip.1);
+                let length = dx.hypot(dy).max(1.);
+                let factor = (width * 5.).max(8.).min(length) / length;
+                let (x, y) = (dx * factor, dy * factor);
+                let mut path = PathBuilder::new();
+                path.move_to(tip.0, tip.1);
+                path.line_to(tip.0 + x - y * 0.45, tip.1 + y + x * 0.45);
+                path.line_to(tip.0 + x + y * 0.45, tip.1 + y - x * 0.45);
+                path.close();
+                if let Some(path) = path.finish() {
+                    self.fill_path(&path, ink, scale)
+                }
+            }
+            return;
+        }
+        let path = if kind == Kind::Ellipse {
+            tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h)
+                .and_then(PathBuilder::from_oval)
+        } else {
+            let points: &[(f32, f32)] = match kind {
+                Kind::Arrow => &[
+                    (0., 0.25),
+                    (0.6, 0.25),
+                    (0.6, 0.),
+                    (1., 0.5),
+                    (0.6, 1.),
+                    (0.6, 0.75),
+                    (0., 0.75),
+                ],
+                Kind::Triangle => &[(0.5, 0.), (1., 1.), (0., 1.)],
+                Kind::Diamond => &[(0.5, 0.), (1., 0.5), (0.5, 1.), (0., 0.5)],
+                _ => &[(0., 0.), (1., 0.), (1., 1.), (0., 1.)],
+            };
+            let mut builder = PathBuilder::new();
+            for (i, &(x, y)) in points.iter().enumerate() {
+                let (x, y) = point(x, y);
+                if i == 0 {
+                    builder.move_to(x, y)
+                } else {
+                    builder.line_to(x, y)
+                }
+            }
+            builder.close();
+            builder.finish()
+        };
+        if let Some(path) = path {
+            if let Some(c) = fill {
+                self.fill_path(&path, c, scale)
+            }
+            if let Some(c) = stroke {
+                self.stroke_path(&path, c, width, scale)
+            }
+        }
+    }
+
     pub fn fill_rect(&mut self, rect: Rect, color: Color, scale: f32) {
         match self {
             Self::Pixels(pixmap, mask) => fill_rect(pixmap, rect, color, scale, *mask),
@@ -312,6 +396,7 @@ impl Renderer {
                 Command::CellFill { rect, fill } => {
                     fills::draw(&mut Target::Page(page), *rect, full, fill, 1.)
                 }
+                Command::DrawShape { .. } => Target::Page(page).shape(command, 1.),
                 Command::SparkSegment {
                     from,
                     to,

@@ -438,3 +438,87 @@ fn checker_describes_the_right_picture_and_keeps_the_description() {
     assert_eq!(pictures[1].description.as_deref(), Some(text));
     assert!(!again.accessibility_findings().contains(&finding));
 }
+
+#[test]
+fn arabic_shape_edits_are_one_history_step_each_and_survive_excel_xml() {
+    use jadawel_core::{
+        model::Color,
+        shapes::{Kind, Shape},
+    };
+    let mut session = open(&Package::new());
+    let mut note = Shape::new(Kind::TextBox);
+    note.text = "المبيعات < 20 & 30".into();
+    let id = session.put_shape(0, &note, [10., 20., 140., 40.]).unwrap();
+    assert!(session.undo());
+    assert!(session.workbook().sheets[0].shapes().is_empty());
+    assert!(session.redo());
+    note = session.workbook().sheets[0].shapes()[0].clone();
+    assert!(note.rtl);
+    note.fill = Some(Color::rgb(240, 240, 220));
+    note.stroke = Some(Color::rgb(0, 100, 255));
+    note.text.push('!');
+    let place = [100., 60., 220., 64.];
+    session.put_shape(0, &note, place).unwrap();
+    assert!(session.undo());
+    assert_eq!(session.workbook().sheets[0].shapes()[0].fill, None);
+    assert!(session.redo());
+    let (package, wb) = saved(&session);
+    let xml = package.text(DRAWING);
+    assert!(xml.contains(r#"rtl="1" algn="r""#));
+    assert!(xml.contains("&lt; 20 &amp; 30!"));
+    let sheet = &wb.sheets[0];
+    let actual = &sheet.shapes()[0];
+    assert_eq!(
+        (&actual.text, actual.fill, actual.stroke),
+        (&note.text, note.fill, note.stroke)
+    );
+    let layout = GridLayout::for_sheet(sheet);
+    assert_eq!(layout.place_of(&actual.anchor), place);
+    let view = Viewport {
+        width: 800.,
+        height: 500.,
+        show_headers: false,
+        ..Default::default()
+    };
+    let list = layout.build_display_list(&wb, sheet, &view, &MetricTextMeasurer);
+    assert!(list.commands.iter().any(|cmd|matches!(cmd,DisplayCommand::DrawText{style,text,h_align:HorizontalAlign::Right,rect,..} if style.rtl && text==&note.text && *rect==Rect::new(100.,60.,220.,64.))));
+    session.delete_shape(0, id).unwrap();
+    assert!(saved(&session).1.sheets[0].shapes().is_empty());
+    assert!(session.undo());
+    assert_eq!(session.workbook().sheets[0].shapes()[0].id, id);
+    assert!(session.redo());
+    assert!(session.workbook().sheets[0].shapes().is_empty());
+}
+
+#[test]
+fn group_and_smartart_preview_survive_an_unrelated_edit() {
+    use jadawel_core::shapes::{Kind, Shape};
+    let group = two_cells(
+        r#"<xdr:grpSp><xdr:grpSpPr><a:xfrm><a:chOff x="10" y="20"/><a:chExt cx="200" cy="100"/></a:xfrm></xdr:grpSpPr><xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="7" name="Arrow"/></xdr:nvCxnSpPr><xdr:spPr><a:xfrm flipV="1"><a:off x="60" y="20"/><a:ext cx="100" cy="50"/></a:xfrm><a:ln><a:tailEnd type="triangle"/></a:ln></xdr:spPr></xdr:cxnSp></xdr:grpSp><xdr:clientData/>"#,
+    );
+    let preview = format!(
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"><mc:Choice Requires="dgm"><xdr:graphicFrame><a:graphic><a:graphicData><dgm:relIds r:dm="rId3"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        two_cells(&pic([""; 4]))
+    );
+    let anchors = format!("{group}{preview}");
+    let package = with_drawing(SALES, &anchors)
+        .part("xl/diagrams/data1.xml","application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#)
+        .link(DRAWING,"rId3","diagramData","../diagrams/data1.xml");
+    let mut session = open(&package);
+    let wb = session.workbook();
+    let line = &wb.sheets[0].shapes()[0];
+    assert_eq!(line.kind, Kind::Line);
+    assert_eq!(line.fraction, [0.25, 0., 0.5, 0.5]);
+    assert_eq!((line.flip, line.ends), ((false, true), (false, true)));
+    assert!(!line.editable);
+    let pictures = drawn(wb, 0);
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].1.bytes.as_ref(), PNG);
+    session
+        .put_shape(0, &Shape::new(Kind::Arrow), [10., 20., 150., 50.])
+        .unwrap();
+    let (package, wb) = saved(&session);
+    assert!(package.text(DRAWING).contains(&anchors));
+    assert_eq!(wb.sheets[0].shapes().len(), 3);
+    assert_eq!(drawn(&wb, 0).len(), 1);
+}

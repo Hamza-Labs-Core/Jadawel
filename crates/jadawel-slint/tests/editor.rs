@@ -2385,7 +2385,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
-        (139, "Check accessibility"),
+        (158, "Check accessibility"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2399,6 +2399,19 @@ fn toolbar_preserves_quick_commands() {
         (152, "Go to special: conditional formats"),
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
+        (130, "Next shape"),
+        (131, "Insert rectangle"),
+        (132, "Insert ellipse"),
+        (133, "Insert arrow"),
+        (134, "Insert line"),
+        (135, "Insert text box"),
+        (136, "Move shape to active cell"),
+        (137, "Resize shape"),
+        (138, "Edit shape text"),
+        (139, "Shape fill"),
+        (140, "Shape outline"),
+        (141, "Shape text color"),
+        (142, "Delete shape"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2932,7 +2945,7 @@ fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
     session.add_sheet("المبيعات", false).unwrap();
     let w = editor(session);
     w.set_ui_rtl(false);
-    w.invoke_run_command(139);
+    w.invoke_run_command(158);
     let pane = w.global::<Accessibility>();
     assert!(pane.get_open());
     assert_eq!(pane.get_count(), 2);
@@ -2941,7 +2954,7 @@ fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
     assert!(pane.get_summary().contains("المبيعات"));
     assert_eq!(w.get_sheet_name(), "المبيعات");
     w.set_ui_rtl(true);
-    w.invoke_run_command(139);
+    w.invoke_run_command(158);
     assert!(pane.get_summary().contains("اسم الورقة"));
     assert!(pane.invoke_visit(1, false, "".into()));
     assert!(pane.invoke_visit(0, true, "".into()));
