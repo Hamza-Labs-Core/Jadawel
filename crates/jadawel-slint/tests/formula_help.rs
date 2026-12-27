@@ -160,8 +160,9 @@ fn enter_and_tab_store_what_is_finished() {
     }
     // Enter stores the text as it is, as long as nothing was chosen.
     go(&w, 5, 3);
-    write(&w, "=Price");
-    assert_eq!(offers(&w), ["Prices"]);
+    write(&w, "=Pric");
+    // The workbook name ranks ahead of matching financial functions.
+    assert_eq!(&offers(&w)[..2], ["Prices", "PRICE"]);
     key(&w, Key::Tab);
     assert_eq!(w.get_draft(), "=Prices");
     key(&w, Key::Return);
@@ -597,6 +598,20 @@ fn small_numbers_keep_their_digits_in_the_status_bar() {
     assert!(w.invoke_navigate(3, 0, true));
     assert_eq!(w.get_selection_smallest(), "1");
     assert_eq!(w.get_selection_largest(), "4");
+}
+
+#[test]
+fn bond_completion_announces_settlement_in_both_languages() {
+    for (rtl, label) in [(false, "settlement"), (true, "التسوية")] {
+        let w = window(numbers(rtl), rtl);
+        go(&w, 5, 3);
+        write(&w, "=tbillp");
+        assert_eq!(offers(&w)[0], "TBILLPRICE");
+        key(&w, Key::Tab);
+        assert_eq!(w.get_draft(), "=TBILLPRICE(");
+        assert!(arguments(&w).contains(label));
+        assert!(says(&w, &format!("TBILLPRICE: {label}")));
+    }
 }
 
 #[test]

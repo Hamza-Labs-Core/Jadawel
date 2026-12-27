@@ -5,6 +5,7 @@
 /// What a function is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
+    Financial,
     Math,
     Logic,
     Lookup,
@@ -17,7 +18,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Math,
         Kind::Logic,
         Kind::Lookup,
@@ -27,10 +28,12 @@ impl Kind {
         Kind::Statistics,
         Kind::Lists,
         Kind::About,
+        Kind::Financial,
     ];
 
     pub fn label(self, arabic: bool) -> &'static str {
         let (en, ar) = match self {
+            Kind::Financial => ("Financial", "المالية"),
             Kind::Math => ("Math", "الرياضيات"),
             Kind::Logic => ("Logic", "المنطق"),
             Kind::Lookup => ("Lookup", "البحث"),
@@ -239,7 +242,11 @@ pub fn choices(name: &str, index: usize) -> &'static [Choice] {
         ("YEARFRAC", 2) => YEARS,
         ("ADDRESS", 2) => FIXED_PARTS,
         ("UNIQUE", 1) | ("SORT", 3) => LINES,
-        _ => &[],
+        (other, i) => match function(other).and_then(|f| f.args.split(',').nth(i)) {
+            Some("[basis]") => YEARS,
+            Some("frequency") => FREQUENCIES,
+            _ => &[],
+        },
     }
 }
 
@@ -400,6 +407,11 @@ const SKIPS: &[Choice] = &[
 const METHODS: &[Choice] = &[
     c("FALSE", "The American way", "الطريقة الأمريكية"),
     c("TRUE", "The European way", "الطريقة الأوروبية"),
+];
+const FREQUENCIES: &[Choice] = &[
+    c("1", "Annual", "سنوي"),
+    c("2", "Semiannual", "نصف سنوي"),
+    c("4", "Quarterly", "ربع سنوي"),
 ];
 const YEARS: &[Choice] = &[
     c(
@@ -615,6 +627,30 @@ fn in_arabic(word: &str) -> &str {
         "xs" => "قيم_س",
         "year" => "السنة",
         "ys" => "قيم_ص",
+        "issue" => "الإصدار",
+        "first_interest" => "الفائدة_الأولى",
+        "settlement" => "التسوية",
+        "par" => "القيمة_الاسمية",
+        "frequency" => "التكرار",
+        "calc_method" => "طريقة_الحساب",
+        "purchased" => "الشراء",
+        "first_period" => "نهاية_الفترة_الأولى",
+        "salvage" => "القيمة_المتبقية",
+        "period" => "الفترة",
+        "cost" => "التكلفة",
+        "maturity" => "الاستحقاق",
+        "price" => "السعر",
+        "redemption" => "قيمة_الاسترداد",
+        "fractional" => "السعر_الكسري",
+        "fraction" => "المقام",
+        "coupon" => "القسيمة",
+        "yld" => "العائد",
+        "investment" => "الاستثمار",
+        "periods" => "عدد_الفترات",
+        "pv" => "القيمة_الحالية",
+        "first_coupon" => "القسيمة_الأولى",
+        "last_interest" => "الفائدة_الأخيرة",
+        "discount" => "الخصم",
         word => word,
     }
 }
@@ -637,7 +673,7 @@ const fn f(
     }
 }
 
-use Kind::{About, Date, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
+use Kind::{About, Date, Financial, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
 
 const SAVED_EN: &str =
     "Keeps the saved result. Refreshing it requires Excel or an internet connection.";
@@ -646,7 +682,11 @@ const SAVED_AR: &str = "يحتفظ بالنتيجة المحفوظة. يتطلب
 #[rustfmt::skip]
 const FUNCTIONS: &[Function] = &[
     f("ABS", Math, "number", "ABS(-5)", "The number without its sign.", "الرقم دون إشارته."),
+    f("ACCRINT", Financial, "issue,first_interest,settlement,rate,[par],frequency,[basis],[calc_method]", "ACCRINT(39508,39691,39569,0.1,1000,2)", "Accrued interest on a security with periodic payments.", "الفائدة المستحقة على ورقة مالية دورية الدفع."),
+    f("ACCRINTM", Financial, "issue,settlement,rate,[par],[basis]", "ACCRINTM(45292,45658,0.05)", "Interest accrued on a security paying at maturity.", "الفائدة المتراكمة على ورقة تدفع الفائدة عند الاستحقاق."),
     f("ADDRESS", Lookup, "row,col,[abs_num],[a1_style],[sheet]", "ADDRESS(2,3)", "The address of a cell as a text.", "عنوان خلية على شكل نص."),
+    f("AMORDEGRC", Financial, "cost,purchased,first_period,salvage,period,rate,[basis]", "AMORDEGRC(2400,39679,39813,300,1,0.15,1)", "Accelerated depreciation for an accounting period.", "الإهلاك المعجل لفترة محاسبية."),
+    f("AMORLINC", Financial, "cost,purchased,first_period,salvage,period,rate,[basis]", "AMORLINC(2400,39679,39813,300,1,0.15,1)", "Straight-line depreciation for an accounting period.", "الإهلاك الخطي لفترة محاسبية."),
     f("AND", Logic, "logical1,[logical2],...", "AND(B2>100,B3>100)", "TRUE if every condition is true.", "‏TRUE إذا تحققت كل الشروط."),
     f("AREAS", Lookup, "ref", "AREAS(B2:B6)", "How many areas a reference has.", "عدد المناطق في المرجع."),
     f("ARRAYTOTEXT", Text, "array,[format]", "ARRAYTOTEXT(A2:A6)", "All values of a range in one text.", "كل قيم النطاق في نص واحد."),
@@ -695,6 +735,12 @@ const FUNCTIONS: &[Function] = &[
     f("COUNTBLANK", Statistics, "range", "COUNTBLANK(A2:D6)", "How many cells are empty.", "عدد الخلايا الفارغة."),
     f("COUNTIF", Statistics, "range,criteria", "COUNTIF(C2:C6,\"Cairo\")", "How many cells meet a condition.", "عدد الخلايا التي تحقق شرطًا."),
     f("COUNTIFS", Statistics, "criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "COUNTIFS(C2:C6,\"Cairo\",B2:B6,\">100\")", "How many rows meet several conditions.", "عدد الصفوف التي تحقق عدة شروط."),
+    f("COUPDAYBS", Financial, "settlement,maturity,frequency,[basis]", "COUPDAYBS(45292,45658,1)", "Days from the previous coupon to settlement.", "الأيام من القسيمة السابقة إلى التسوية."),
+    f("COUPDAYS", Financial, "settlement,maturity,frequency,[basis]", "COUPDAYS(45292,45658,1)", "Days in the coupon period containing settlement.", "عدد أيام فترة القسيمة التي تقع فيها التسوية."),
+    f("COUPDAYSNC", Financial, "settlement,maturity,frequency,[basis]", "COUPDAYSNC(45292,45658,1)", "Days from settlement to the next coupon.", "الأيام من التسوية إلى القسيمة التالية."),
+    f("COUPNCD", Financial, "settlement,maturity,frequency,[basis]", "COUPNCD(45292,45658,1)", "Date of the next coupon after settlement.", "تاريخ القسيمة التالية للتسوية."),
+    f("COUPNUM", Financial, "settlement,maturity,frequency,[basis]", "COUPNUM(45292,45658,2)", "Coupons remaining until maturity.", "عدد القسائم المتبقية حتى الاستحقاق."),
+    f("COUPPCD", Financial, "settlement,maturity,frequency,[basis]", "COUPPCD(45292,45658,1)", "Coupon date on or before settlement.", "تاريخ القسيمة في يوم التسوية أو قبله."),
     f("COVAR", Statistics, "ys,xs", "COVAR(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
     f("COVARIANCE.P", Statistics, "ys,xs", "COVARIANCE.P(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
     f("COVARIANCE.S", Statistics, "ys,xs", "COVARIANCE.S(B2:B6,D2:D6)", "The covariance of two samples.", "التغاير بين عينتين."),
@@ -718,13 +764,17 @@ const FUNCTIONS: &[Function] = &[
     f("DCOUNTA", Statistics, "database,field,criteria", "DCOUNTA(A1:D6,2,C1:C2)", "Counts nonempty matching cells.", "يعد الخلايا المطابقة غير الفارغة."),
     f("DEVSQ", Statistics, "number1,[number2],...", "DEVSQ(B2:B6)", "The sum of the squared distances from the average.", "مجموع مربعات الفروق عن المتوسط."),
     f("DGET", Statistics, "database,field,criteria", "DGET(A1:D6,2,A1:A2)", "Returns the field of a single matching record.", "يعيد قيمة الحقل من سجل مطابق واحد."),
+    f("DISC", Financial, "settlement,maturity,price,redemption,[basis]", "DISC(45292,45658,95,100)", "Annual discount rate for a security.", "معدل الخصم السنوي للورقة المالية."),
     f("DMAX", Statistics, "database,field,criteria", "DMAX(A1:D6,2,C1:C2)", "Largest matching number.", "أكبر رقم مطابق."),
     f("DMIN", Statistics, "database,field,criteria", "DMIN(A1:D6,2,C1:C2)", "Smallest matching number.", "أصغر رقم مطابق."),
     f("DOLLAR", Text, "number,[decimals]", "DOLLAR(1234.567,1)", "Rounds a number and writes it as a dollar amount.", "يقرّب الرقم ويكتبه كمبلغ بالدولار."),
+    f("DOLLARDE", Financial, "fractional,fraction", "DOLLARDE(1.02,16)", "Converts a fractional quote to decimal.", "تحوّل السعر الكسري إلى عشري."),
+    f("DOLLARFR", Financial, "decimal,fraction", "DOLLARFR(1.125,16)", "Converts a decimal quote to fractional form.", "تحوّل السعر العشري إلى كسري."),
     f("DPRODUCT", Statistics, "database,field,criteria", "DPRODUCT(A1:D6,2,C1:C2)", "Product of matching numbers.", "حاصل ضرب الأرقام المطابقة."),
     f("DSTDEV", Statistics, "database,field,criteria", "DSTDEV(A1:D6,2,C1:C2)", "Sample standard deviation of matching numbers.", "الانحراف المعياري لعينة الأرقام المطابقة."),
     f("DSTDEVP", Statistics, "database,field,criteria", "DSTDEVP(A1:D6,2,C1:C2)", "Population standard deviation of matching numbers.", "الانحراف المعياري لمجتمع الأرقام المطابقة."),
     f("DSUM", Statistics, "database,field,criteria", "DSUM(A1:D6,2,C1:C2)", "Sum of matching numbers.", "مجموع الأرقام المطابقة."),
+    f("DURATION", Financial, "settlement,maturity,coupon,yld,frequency,[basis]", "DURATION(45292,45658,0.05,0.05,1)", "Macaulay duration in years.", "مدة ماكولي بالسنوات."),
     f("DVAR", Statistics, "database,field,criteria", "DVAR(A1:D6,2,C1:C2)", "Sample variance of matching numbers.", "تباين عينة الأرقام المطابقة."),
     f("DVARP", Statistics, "database,field,criteria", "DVARP(A1:D6,2,C1:C2)", "Population variance of matching numbers.", "تباين مجتمع الأرقام المطابقة."),
     f("EDATE", Date, "start_date,months", "EDATE(D2,3)", "The same day some months later or earlier.", "اليوم نفسه بعد عدد من الأشهر أو قبله."),
@@ -794,6 +844,7 @@ const FUNCTIONS: &[Function] = &[
     f("INDIRECT", Lookup, "ref_text,[a1_style]", "INDIRECT(\"B2\")", "The cell whose address is written in a text.", "الخلية التي عنوانها مكتوب في نص."),
     f("INT", Math, "number", "INT(7.8)", "Rounds down to a whole number.", "يقرّب إلى أسفل حتى عدد صحيح."),
     f("INTERCEPT", Statistics, "known_ys,known_xs", "INTERCEPT({3,5,7},{1,2,3})", "Where a straight line through the values crosses the axis.", "نقطة تقاطع الخط المستقيم مع المحور."),
+    f("INTRATE", Financial, "settlement,maturity,investment,redemption,[basis]", "INTRATE(45292,45658,100,105)", "Annual interest rate on a fully invested security.", "معدل الفائدة السنوي على مبلغ مستثمر بالكامل."),
     f("ISBLANK", About, "value", "ISBLANK(A2)", "TRUE for an empty cell.", "‏TRUE إذا كانت الخلية فارغة."),
     f("ISERR", About, "value", "ISERR(1/0)", "TRUE for an error other than #N/A.", "‏TRUE لأي خطأ غير ‎#N/A."),
     f("ISERROR", About, "value", "ISERROR(1/0)", "TRUE for an error.", "‏TRUE إذا كانت القيمة خطأ."),
@@ -806,6 +857,7 @@ const FUNCTIONS: &[Function] = &[
     f("ISODD", About, "number", "ISODD(4)", "TRUE for an odd number.", "‏TRUE إذا كان الرقم فرديًا."),
     f("ISOMITTED", Lists, "value", "ISOMITTED(1)", "Tests whether an argument was omitted.", "تتحقق من ترك وسيطة فارغة."),
     f("ISOWEEKNUM", Date, "date", "ISOWEEKNUM(D2)", "The ISO week of the year.", "رقم الأسبوع من السنة حسب ISO."),
+    f("ISPMT", Financial, "rate,period,periods,pv", "ISPMT(0.05,1,5,1000)", "Interest for a zero-based period with equal principal payments.", "فائدة فترة تبدأ من الصفر مع أقساط متساوية من أصل القرض."),
     f("ISREF", About, "value", "ISREF(B2)", "TRUE for a reference to cells.", "‏TRUE إذا كانت القيمة مرجعًا لخلايا."),
     f("ISTEXT", About, "value", "ISTEXT(A2)", "TRUE for a text.", "‏TRUE إذا كانت القيمة نصًا."),
     f("KURT", Statistics, "number1,[number2],...", "KURT(1,2,3,4)", "Sample excess kurtosis.", "التفرطح الزائد للعينة."),
@@ -833,6 +885,7 @@ const FUNCTIONS: &[Function] = &[
     f("MAX", Statistics, "number1,[number2],...", "MAX(B2:B6)", "The largest number.", "أكبر رقم."),
     f("MAXA", Statistics, "value1,[value2],...", "MAXA(B2:B6)", "The largest value, where a text counts as 0 and TRUE as 1.", "أكبر قيمة، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
     f("MAXIFS", Statistics, "max_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "MAXIFS(B2:B6,C2:C6,\"Cairo\")", "The largest number of the cells that meet conditions.", "أكبر رقم في الخلايا التي تحقق شروطًا."),
+    f("MDURATION", Financial, "settlement,maturity,coupon,yld,frequency,[basis]", "MDURATION(45292,45658,0.05,0.05,1)", "Modified duration in years.", "المدة المعدلة بالسنوات."),
     f("MEDIAN", Statistics, "number1,[number2],...", "MEDIAN(B2:B6)", "The number in the middle.", "الرقم الأوسط."),
     f("MID", Text, "text,start,length", "MID(A2,2,2)", "Characters from the middle of a text.", "أحرف من وسط النص."),
     f("MIDB", Text, "text,start,length", "MIDB(A2,2,2)", "Like MID, counted in bytes.", "مثل MID، والعد بالبايت."),
@@ -862,6 +915,10 @@ const FUNCTIONS: &[Function] = &[
     f("NOT", Logic, "logical", "NOT(B2>100)", "TRUE becomes FALSE, and FALSE becomes TRUE.", "تصبح TRUE‏ FALSE، وتصبح FALSE‏ TRUE."),
     f("NOW", Date, "", "NOW()", "The date and time now.", "التاريخ والوقت الآن."),
     f("NUMBERVALUE", Text, "text,[decimal],[group]", "NUMBERVALUE(\"1.234,5\",\",\",\".\")", "Makes a number of a text, with the signs that you say.", "يحول نصًا إلى رقم، بالفواصل التي تحددها."),
+    f("ODDFPRICE", Financial, "settlement,maturity,issue,first_coupon,rate,yld,redemption,frequency,[basis]", "ODDFPRICE(45292,45658,44927,45474,0,0,100,2)", "Price per 100 with an irregular first coupon.", "السعر لكل مئة عند اختلاف مدة القسيمة الأولى."),
+    f("ODDFYIELD", Financial, "settlement,maturity,issue,first_coupon,rate,price,redemption,frequency,[basis]", "ODDFYIELD(45292,45658,44927,45474,0,100,100,2)", "Annual yield with an irregular first coupon.", "العائد السنوي عند اختلاف مدة القسيمة الأولى."),
+    f("ODDLPRICE", Financial, "settlement,maturity,last_interest,rate,yld,redemption,frequency,[basis]", "ODDLPRICE(45292,45658,44927,0.05,0,100,2)", "Price per 100 with an irregular last coupon.", "السعر لكل مئة عند اختلاف مدة القسيمة الأخيرة."),
+    f("ODDLYIELD", Financial, "settlement,maturity,last_interest,rate,price,redemption,frequency,[basis]", "ODDLYIELD(45292,45658,44927,0.05,105,100,2)", "Annual yield with an irregular last coupon.", "العائد السنوي عند اختلاف مدة القسيمة الأخيرة."),
     f("OFFSET", Lookup, "ref,rows,cols,[height],[width]", "OFFSET(A2,1,1)", "The cells some rows and columns away.", "الخلايا التي تبعد عددًا من الصفوف والأعمدة."),
     f("OR", Logic, "logical1,[logical2],...", "OR(B2>100,B3>100)", "TRUE if one condition is true.", "‏TRUE إذا تحقق شرط واحد على الأقل."),
     f("PEARSON", Statistics, "ys,xs", "PEARSON(B2:B6,D2:D6)", "How closely two lists move together, from -1 to 1.", "مدى ارتباط قائمتين، من ‎-1 إلى 1."),
@@ -881,6 +938,9 @@ const FUNCTIONS: &[Function] = &[
     f("POISSON", Statistics, "x,mean,cumulative", "POISSON(1,1,FALSE)", "Poisson distribution.", "توزيع بواسون."),
     f("POISSON.DIST", Statistics, "x,mean,cumulative", "POISSON.DIST(1,1,FALSE)", "Poisson distribution.", "توزيع بواسون."),
     f("POWER", Math, "number,power", "POWER(2,10)", "A number raised to a power.", "رقم مرفوع إلى أس."),
+    f("PRICE", Financial, "settlement,maturity,rate,yld,redemption,frequency,[basis]", "PRICE(45292,45658,0.05,0.05,100,2)", "Price per 100 face value of a coupon bond.", "سعر السند الدوري لكل مئة من القيمة الاسمية."),
+    f("PRICEDISC", Financial, "settlement,maturity,discount,redemption,[basis]", "PRICEDISC(45292,45658,0.05,100)", "Price per 100 of a discounted security.", "سعر الورقة المخصومة لكل مئة من القيمة الاسمية."),
+    f("PRICEMAT", Financial, "settlement,maturity,issue,rate,yld,[basis]", "PRICEMAT(45292,45658,44927,0.05,0)", "Price per 100 when interest is paid at maturity.", "السعر لكل مئة عند دفع الفائدة في تاريخ الاستحقاق."),
     f("PROB", Statistics, "array,probabilities,[lower],[upper]", "PROB({1,2},{0.4,0.6},2)", "Probability of values in an interval.", "احتمال القيم ضمن فترة."),
     f("PRODUCT", Math, "number1,[number2],...", "PRODUCT(2,3,4)", "Multiplies the numbers.", "يضرب الأرقام."),
     f("PROPER", Text, "text", "PROPER(\"new cairo\")", "Starts each word with a capital letter.", "يبدأ كل كلمة بحرف كبير."),
@@ -890,6 +950,7 @@ const FUNCTIONS: &[Function] = &[
     f("RANK", Statistics, "number,ref,[order]", "RANK(B2,B2:B6)", "The place of a number in a list. Equal numbers share the best place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها أفضل ترتيب."),
     f("RANK.AVG", Statistics, "number,ref,[order]", "RANK.AVG(B3,B2:B6)", "The place of a number in a list. Equal numbers get the average place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها متوسط الترتيب."),
     f("RANK.EQ", Statistics, "number,ref,[order]", "RANK.EQ(B2,B2:B6)", "The place of a number in a list. Equal numbers share the best place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها أفضل ترتيب."),
+    f("RECEIVED", Financial, "settlement,maturity,investment,discount,[basis]", "RECEIVED(45292,45658,95,0.05)", "Amount received at maturity.", "المبلغ المقبوض عند الاستحقاق."),
     f("REDUCE", Lists, "[initial],array,function", "REDUCE(0,{2,3},LAMBDA(a,x,a+x))", "Combines values into one result.", "تجمع القيم في نتيجة واحدة."),
     f("REGEXEXTRACT", Text, "text,pattern,[return_mode],[case]", "REGEXEXTRACT(\"Order 125\",\"[0-9]+\")", "The part of a text that fits a pattern.", "جزء النص الذي يطابق نمطًا."),
     f("REGEXREPLACE", Text, "text,pattern,replacement,[instance],[case]", "REGEXREPLACE(\"Order 125\",\"[0-9]+\",\"200\")", "Replaces what fits a pattern.", "يستبدل ما يطابق نمطًا."),
@@ -944,6 +1005,9 @@ const FUNCTIONS: &[Function] = &[
     f("T.INV", Statistics, "probability,df", "T.INV(0.75,1)", "Student t quantile.", "معكوس توزيع ستيودنت."),
     f("T.INV.2T", Statistics, "probability,df", "T.INV.2T(0.5,1)", "Two-tailed critical t value.", "القيمة الحرجة لتوزيع ستيودنت بطرفين."),
     f("T.TEST", Statistics, "array_a,array_b,tails,test_type", "T.TEST({1,2,3},{1,2,3},2,2)", "Student t-test probability for two samples.", "احتمال اختبار ستيودنت لعينتين."),
+    f("TBILLEQ", Financial, "settlement,maturity,discount", "TBILLEQ(45000,45090,0.04)", "Bond-equivalent yield of a Treasury bill.", "عائد إذن الخزانة المكافئ لعائد السند."),
+    f("TBILLPRICE", Financial, "settlement,maturity,discount", "TBILLPRICE(45000,45090,0.04)", "Treasury bill price per 100.", "سعر إذن الخزانة لكل مئة."),
+    f("TBILLYIELD", Financial, "settlement,maturity,price", "TBILLYIELD(45000,45090,99)", "Annual yield of a Treasury bill.", "العائد السنوي لإذن الخزانة."),
     f("TDIST", Statistics, "x,df,tails", "TDIST(1,1,2)", "One or two tails of Student t.", "احتمال طرف أو طرفين لتوزيع ستيودنت."),
     f("TEXT", Text, "value,format", "TEXT(1234.5,\"#,##0.00\")", "A number or date as a text with a format.", "رقم أو تاريخ على شكل نص بتنسيق."),
     f("TEXTAFTER", Text, "text,delimiter,[instance],[match_mode],[match_end],[if_not_found]", "TEXTAFTER(\"Mona - Cairo\",\" - \")", "What stands after a separator.", "ما يأتي بعد فاصل."),
@@ -988,6 +1052,9 @@ const FUNCTIONS: &[Function] = &[
     f("XOR", Logic, "logical1,[logical2],...", "XOR(B2>100,B3>100)", "TRUE if an odd number of conditions is true.", "‏TRUE إذا كان عدد الشروط المتحققة فرديًا."),
     f("YEAR", Date, "date", "YEAR(D2)", "The year of a date.", "السنة من التاريخ."),
     f("YEARFRAC", Date, "start_date,end_date,[basis]", "YEARFRAC(D2,D6)", "The part of a year between two dates.", "الجزء من السنة بين تاريخين."),
+    f("YIELD", Financial, "settlement,maturity,rate,price,redemption,frequency,[basis]", "YIELD(45292,45658,0.05,100,100,2)", "Annual yield of a coupon bond.", "العائد السنوي لسند دوري الفائدة."),
+    f("YIELDDISC", Financial, "settlement,maturity,price,redemption,[basis]", "YIELDDISC(45292,45658,100,105)", "Annual yield of a discounted security.", "العائد السنوي للورقة المخصومة."),
+    f("YIELDMAT", Financial, "settlement,maturity,issue,rate,price,[basis]", "YIELDMAT(45292,45658,44927,0.05,105)", "Annual yield when interest is paid at maturity.", "العائد السنوي عند دفع الفائدة في تاريخ الاستحقاق."),
     f("Z.TEST", Statistics, "array,x,[sd]", "Z.TEST({1,2,3},2)", "One-tailed z-test probability.", "احتمال اختبار القيمة المعيارية أحادي الطرف."),
     f("ZTEST", Statistics, "array,x,[sd]", "ZTEST({1,2,3},2)", "One-tailed z-test probability.", "احتمال اختبار القيمة المعيارية أحادي الطرف."),
 ];
