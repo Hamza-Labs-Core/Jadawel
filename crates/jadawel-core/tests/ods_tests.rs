@@ -174,3 +174,46 @@ fn save_edited_ods_keeps_package_values_openformula_and_direction() {
         assert_eq!(a.formula, b.formula);
     }
 }
+
+#[test]
+fn ods_names_use_their_own_base_cell_across_ods_and_xlsx() {
+    let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
+    <office:body><office:spreadsheet>
+    <table:table table:name="Report">
+      <table:table-row><table:table-cell/></table:table-row>
+      <table:table-row><table:table-cell/><table:table-cell table:formula="of:=SUM(Pair)+LocalValue+AboveLeft" office:value-type="float" office:value="99"/></table:table-row>
+      <table:named-expressions>
+        <table:named-expression table:name="LocalValue" table:base-cell-address="$Report.$C$4" table:expression="of:=[$'My Data'.$B5]+[$'My Data'.D$1]"/>
+      </table:named-expressions>
+    </table:table>
+    <table:table table:name="My Data">
+      <table:table-row><table:table-cell office:value-type="float" office:value="1"/><table:table-cell/><table:table-cell office:value-type="float" office:value="2"/></table:table-row>
+      <table:table-row><table:table-cell/></table:table-row>
+      <table:table-row><table:table-cell/><table:table-cell office:value-type="float" office:value="4"/><table:table-cell office:value-type="float" office:value="8"/><table:table-cell office:value-type="float" office:value="16"/></table:table-row>
+    </table:table>
+    <table:named-expressions>
+      <table:named-range table:name="Pair" table:base-cell-address="$Report.$C$4" table:cell-range-address="$'My Data'.D5:$'My Data'.E5"/>
+      <table:named-expression table:name="AboveLeft" table:base-cell-address="$'My Data'.$B$2" table:expression="of:=[.A1]"/>
+    </table:named-expressions>
+    </office:spreadsheet></office:body></office:document-content>"#;
+    let original = build_ods(content, None);
+    let book = parse_bytes(&original, None, &SecurityLimits::default()).unwrap();
+    let ods = jadawel_core::write_ods(&book).unwrap();
+    let xlsx = jadawel_core::write_xlsx(&book).unwrap();
+    for file in [original, ods, xlsx] {
+        let mut wb = parse_bytes(&file, None, &SecurityLimits::default()).unwrap();
+        assert_eq!(wb.defined_names["Pair"], "'My Data'!B2:C2");
+        assert_eq!(wb.defined_names["AboveLeft"], "'My Data'!XFD1048576");
+        assert_eq!(
+            wb.sheets[0].local_names()["LocalValue"],
+            "'My Data'!$B2+'My Data'!B$1"
+        );
+        assert!(!wb.defined_names.contains_key("LocalValue"));
+        recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        // From B2 these are C3:D3, B3, C1 and A1 on My Data.
+        assert_eq!(
+            wb.sheets[0].get_cell(1, 1).unwrap().value,
+            CellValue::Number(31.)
+        );
+    }
+}

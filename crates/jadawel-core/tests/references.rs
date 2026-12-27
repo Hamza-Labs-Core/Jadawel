@@ -287,3 +287,41 @@ fn names_and_charts_of_such_a_sheet_are_saved_in_quotes() {
     assert!(book.contains(">'Q1'!$A$1<"), "{book}");
     assert!(saved.parts.contains_key(SALES));
 }
+
+#[test]
+fn only_references_in_the_shifted_band_follow_cells() {
+    use jadawel_core::model::MergedRange;
+    check(
+        |s| {
+            s.shift_cells(0, MergedRange::clamped(4, 1, 4, 1), true, false)
+                .unwrap();
+        },
+        &[
+            ("B5+$B$6+A5", "B6+$B$7+A5"),
+            ("SUM(A5:C5,B4:B7)", "SUM(A5:C5,B4:B8)"),
+            ("Data!B5+Data!C5", "Data!B6+Data!C5"),
+            ("SUM(B:B)", "SUM(B:B)"),
+        ],
+    );
+    check(
+        |s| {
+            s.shift_cells(0, MergedRange::clamped(4, 1, 5, 1), true, true)
+                .unwrap();
+        },
+        &[
+            ("B5+B7", "#REF!+B5"),
+            ("SUM(B4:B8,A5:C5)", "SUM(B4:B6,A5:C5)"),
+            ("SUM(B5:B6)", "SUM(#REF!)"),
+        ],
+    );
+    check(
+        |s| {
+            s.shift_cells(0, MergedRange::clamped(4, 1, 4, 2), false, true)
+                .unwrap();
+        },
+        &[
+            ("Data!D5+Data!D4", "Data!B5+Data!D4"),
+            ("C5+D5", "#REF!+B5"),
+        ],
+    );
+}

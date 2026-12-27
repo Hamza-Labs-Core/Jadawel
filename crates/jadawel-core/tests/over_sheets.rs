@@ -169,37 +169,49 @@ fn saved_cell(formula: &str, value: f64) -> Cell {
 
 /// `Jan!B2` in a name is as seen from A1. In another cell the name means another cell.
 #[test]
-fn a_name_without_dollar_signs_keeps_the_result_of_the_file() {
+fn names_are_calculated_at_each_caller_even_with_a_cached_result() {
     for (name, formula, wanted) in [
         ("Jan:Apr!$B$2", "SUM(Quarter)", "15"),
-        ("Jan:Apr!B2", "SUM(Quarter)", "99"),
-        ("Jan:Apr!B$2", "SUM(Quarter)", "99"),
+        ("Jan:Apr!B2", "SUM(Quarter)", "8"),
+        ("Jan:Apr!B$2", "SUM(Quarter)", "8"),
         ("SUM(Jan:Apr!$B$2)", "Quarter*2", "30"),
-        ("SUM(Jan:Apr!B2)", "Quarter*2", "99"),
+        ("SUM(Jan:Apr!B2)", "Quarter*2", "16"),
         // For one sheet as well.
         ("Apr!$B$2", "Quarter", "8"),
-        ("Apr!B2", "Quarter", "99"),
-        ("Apr!B2", "SUM(Quarter,1)", "99"),
-        ("Apr!B2:C2", "SUM(Quarter)", "99"),
-        ("Apr!B2:C2", "SUMIF(Quarter,\">5\")", "99"),
-        ("Apr!B2:C2", "VLOOKUP(8,Quarter,2,FALSE)", "99"),
-        ("Apr!B2:C2", "ROWS(Quarter)", "99"),
-        ("Apr!B2", "IFERROR(Quarter,0)", "99"),
-        ("Apr!B2", "Other+1", "99"),
-        ("Apr!B2", "SUM(Other)", "99"),
-        ("Apr!B2", "ROWS(Other)", "99"),
+        ("Apr!B2", "Quarter", "8"),
+        ("Apr!B2", "SUM(Quarter,1)", "9"),
+        ("Apr!B2:C2", "SUM(Quarter)", "18"),
+        ("Apr!B2:C2", "SUMIF(Quarter,\">5\")", "18"),
+        ("Apr!B2:C2", "VLOOKUP(8,Quarter,2,FALSE)", "10"),
+        ("Apr!B2:C2", "ROWS(Quarter)", "1"),
+        ("Apr!B2", "IFERROR(Quarter,0)", "8"),
+        ("Apr!B2", "Other+1", "9"),
+        ("Apr!B2", "SUM(Other)", "8"),
+        ("Apr!B2", "ROWS(Other)", "1"),
         ("Apr!B2", "LET(Quarter,2,Quarter+1)", "3"),
     ] {
         let mut wb = book().workbook().clone();
         wb.defined_names.insert("Quarter".into(), name.into());
         wb.defined_names.insert("Other".into(), "Quarter".into());
+        // E6 and E7 are B2 as seen from D5 and D6. Only April has numbers there.
+        for row in [1, 5, 6] {
+            for (col, value) in [(4, 8.), (5, 10.)] {
+                wb.sheets[4].set_cell(
+                    row,
+                    col,
+                    Cell {
+                        value: CellValue::Number(value),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
         wb.sheets[0].set_cell(4, 3, saved_cell(formula, 99.));
         let mut s = EditSession::from_workbook(wb);
         put(&mut s, "H1", "7");
         assert_eq!(shown(&s, "D5"), wanted, "{name}: {formula}");
         put(&mut s, "D6", &format!("={formula}"));
-        let typed = if wanted == "99" { "#UNKNOWN!" } else { wanted };
-        assert_eq!(shown(&s, "D6"), typed, "typed, {name}: {formula}");
+        assert_eq!(shown(&s, "D6"), wanted, "typed, {name}: {formula}");
     }
 }
 
