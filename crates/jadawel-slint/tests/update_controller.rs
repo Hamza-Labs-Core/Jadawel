@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! End-to-end integration tests driving the REAL production update controller
-//! through the SINGLE production editor binding path
-//! (`bind_editor_with_update_backend`) on a real Slint event loop with an
-//! injectable `UpdateBackend`.
+//! Exercise the real Kit check runner and Jadawel's editor bindings on a Slint
+//! event loop. Scripted downloads and installers cover timing and failure cases
+//! while retaining the Kit's peer protocol.
 //!
 //! Exercises:
 //! 1. Delayed handoff freezing ALL workbook/cell/formula-bar/IME/clipboard/
@@ -35,8 +34,8 @@ use jadawel_core::model::{ChartKind, MergedRange};
 use jadawel_core::{write_xlsx, EditSession, SecurityLimits};
 use jadawel_slint::reopen::{start_window, Opening};
 use jadawel_slint::update::{
-    install_dir_blocked_error, is_path_inside_dir, parse_release_public_key, UpdateBackend,
-    UpdateInjection, RELEASE_PUB_HEX,
+    install_dir_blocked_error, is_path_inside_dir, parse_release_public_key, UpdateInjection,
+    RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
     bind_editor_with_update_backend, ChartForm, EditAction, JadawelEditor, KitText, PrintState,
@@ -279,7 +278,10 @@ impl MockBackend {
     }
 }
 
-impl UpdateBackend for MockBackend {
+#[path = "support/installer.rs"]
+mod installer;
+
+impl installer::UpdateBackend for MockBackend {
     fn check_and_stage(
         &self,
         _config: &UpdateConfig,
@@ -383,7 +385,7 @@ fn editor_on(
         source,
         config,
         false,
-        backend,
+        installer::driver(backend),
         Arc::new(move |win: &JadawelEditor| {
             exits_cb.fetch_add(1, Ordering::SeqCst);
             let _ = win.hide();
@@ -432,6 +434,9 @@ fn delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close() {
     // 3. Trigger Update now -> enters delayed handoff and freezes ALL edits.
     ui.invoke_install_update();
     backend.wait_for_handoff_entered();
+    pump_until("install progress", || {
+        ui.get_update_phase() == UpdatePhase::Closing
+    });
     assert!(ui.get_dialog().is_empty());
     assert_eq!(ui.get_update_phase(), UpdatePhase::Closing);
     assert!(ui.get_update_busy());
@@ -852,7 +857,7 @@ fn asked_about(
     let updates = UpdateInjection {
         config: config.clone(),
         installed,
-        backend: backend.clone(),
+        backend: installer::driver(backend.clone()),
         on_exit: Arc::new(move |win: &JadawelEditor| {
             exits_cb.fetch_add(1, Ordering::SeqCst);
             let _ = win.hide();
@@ -1096,7 +1101,7 @@ fn cooperative_cancellation_queued_completion_race_and_close_shutdown() {
     wait_until("worker completed and queued result", || {
         backend.check_finished.load(Ordering::Acquire)
     });
-    // Give the worker thread a moment to enqueue `upgrade_in_event_loop` without pumping!
+    // Give the worker thread a moment to queue its result without pumping!
     std::thread::sleep(Duration::from_millis(25));
     // Dismiss BEFORE pumping the already-queued completion.
     ui.invoke_dismiss_update();
@@ -1265,10 +1270,46 @@ fn unix_in_place_replacement_supersedes_process_and_hides_dead_retry() {
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
 }
 
+fn kit_check_reports_an_invalid_feed_in_both_languages() {
+    let ui = JadawelEditor::new().unwrap();
+    ui.set_ui_rtl(false);
+    let mut config = default_test_config();
+    // Rejected locally before any network request.
+    config.feed_url = "invalid feed".into();
+    let handle = bind_editor_with_update_backend(
+        &ui,
+        EditSession::new_blank(false),
+        None,
+        config,
+        false,
+        Box::new(|config, installed, host| {
+            jadawel_slint::update::kit_driver(config, installed, host).unwrap()
+        }),
+        Arc::new(|_| panic!("an invalid feed cannot start an installation")),
+    )
+    .unwrap();
+    ui.invoke_check_updates();
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Checking);
+    assert!(ui.get_update_busy());
+    pump_until("Kit rejects the invalid feed", || {
+        ui.get_update_phase() == UpdatePhase::Failed
+    });
+    let english = ui.get_update_message();
+    assert!(!english.is_empty() && !ui.get_update_busy());
+    ui.set_ui_rtl(true);
+    ui.invoke_ui_rtl_changed(true);
+    assert_ne!(ui.get_update_message(), english);
+    ui.invoke_check_updates();
+    ui.invoke_dismiss_update();
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Idle);
+    handle.shutdown();
+}
+
 #[test]
 fn production_update_controller_hardening_guarantees() {
     i_slint_backend_testing::init_integration_test_with_system_time();
 
+    kit_check_reports_an_invalid_feed_in_both_languages();
     delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close();
     handoff_failure_unfreezes_editing_and_restores_window_close();
     default_save_path_and_install_dir_save_and_handoff_guards();
