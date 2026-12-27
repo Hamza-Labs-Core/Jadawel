@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Label } from "widgets.slint";
+import { JadawelIcons } from "icons.slint";
+
+export struct AuditRow { cell: string, value: string, detail: string }
+
+export global Audit {
+    in-out property <bool> open;
+    in-out property <int> mode;
+    in property <bool> showing;
+    in property <string> note;
+    in property <[AuditRow]> rows;
+    in property <int> count;
+    in property <int> start;
+    out property <string> place: Audit.count > 0 ? (Audit.start + 1) + " / " + Audit.count : "";
+    callback run(int,int);
+}
+
+export component AuditPane inherits VerticalLayout {
+    callback leave();
+    callback reveal(length,length);
+    private property <int> selected;
+    private property <int> turns;
+    private property <bool> has-row: root.selected >= 0 && root.selected < Audit.rows.length;
+    private property <bool> is-rtl: Tokens.rtl;
+    changed is-rtl => { if (Audit.open) { Audit.run(3,0); } }
+    private property <string> heading: Audit.mode == 220 ? (Tokens.rtl ? "تتبع السوابق" : "Trace Precedents") :
+        Audit.mode == 221 ? (Tokens.rtl ? "تتبع التوابع" : "Trace Dependents") :
+        Audit.mode == 222 ? (Tokens.rtl ? "إزالة الأسهم" : "Remove Arrows") :
+        Audit.mode == 223 ? (Tokens.rtl ? "تقييم الصيغة" : "Evaluate Formula") :
+        Audit.mode == 224 ? (Tokens.rtl ? "تدقيق الأخطاء" : "Error Checking") :
+        Audit.mode == 225 ? (Tokens.rtl ? "المراجع الدائرية" : "Circular References") :
+        (Tokens.rtl ? "نافذة المراقبة" : "Watch Window");
+    private property <string> hint: Audit.mode == 226 ? (Tokens.rtl ? "إضافة مراقبة من الأوامر. للحذف اضغط Delete." : "Use Add Watch in commands. Delete removes a watch.")
+        : Audit.count == 0 ? (Tokens.rtl ? "لا توجد نتائج." : "No results.")
+        : Audit.mode == 223 ? (Tokens.rtl ? "اضغط Enter للخطوة التالية." : "Press Enter for the next step.")
+        : (Tokens.rtl ? "اضغط Enter للانتقال إلى الخلية." : "Press Enter to go to the cell.");
+    public function enter() { root.selected = 0; cells.focus(); }
+    function select(row: int) {
+        root.selected = clamp(row,0,max(0,Audit.rows.length - 1));
+        root.turns += 1;
+    }
+    function turn(by: int) { Audit.run(2,by); root.select(0); }
+    function activate(i: int) {
+        if (Audit.mode == 223) { root.turn(1); }
+        else { Audit.run(0,i); }
+    }
+    function remove() { Audit.run(1,root.selected); root.select(root.selected); }
+    VerticalLayout {
+        padding: 14px; spacing: 6px;
+        Rectangle {
+            height: max(28px,title.preferred-height + 6px);
+            title := Label {
+                x: Tokens.rtl ? 32px : 0px; width: 184px; height: 100%; font-weight: 600; wrap: word-wrap;
+                text: root.heading;
+            }
+            IconButton {
+                x: Tokens.rtl ? 0px : parent.width - 28px; icon: AppIcons.close;
+                text: Tokens.rtl ? "إغلاق القائمة" : "Close list";
+                clicked => { root.leave(); }
+            }
+        }
+        Text { width: 216px; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? right : left; text: root.hint; }
+        if Audit.mode == 226: IconButton {
+            icon: JadawelIcons.delete-row; enabled: root.has-row;
+            text: Tokens.rtl ? "إزالة المراقبة" : "Remove watch";
+            clicked => { root.remove(); }
+        }
+    }
+    if Audit.place != "": Rectangle {
+        height: 40px;
+        Label {
+            x: Tokens.rtl ? 78px : 14px; y: 4px; width: 152px; height: 28px; color: Tokens.ink-body; text: Audit.place;
+        }
+        IconButton {
+            x: Tokens.rtl ? 46px : 170px; y: 4px; icon: JadawelIcons.page-back; enabled: Audit.start > 0;
+            text: Tokens.rtl ? "الخطوة أو الصفحة السابقة" : "Previous step or page";
+            clicked => { root.turn(-1); }
+        }
+        IconButton {
+            x: Tokens.rtl ? 14px : 202px; y: 4px; icon: JadawelIcons.page-on; enabled: Audit.start + Audit.rows.length < Audit.count;
+            text: Tokens.rtl ? "الخطوة أو الصفحة التالية" : "Next step or page";
+            clicked => { root.turn(1); }
+        }
+    }
+    cells := FocusScope {
+        height: cards.preferred-height;
+        focus-on-click: false;
+        accessible-role: list; accessible-item-count: Audit.rows.length;
+        accessible-label: root.heading + " " + Audit.place + " " + root.hint
+            + (root.has-row ? " · " + Audit.rows[root.selected].cell + " · " + Audit.rows[root.selected].value + " · " + Audit.rows[root.selected].detail : "");
+        key-pressed(ev) => {
+            if (ev.text == Key.UpArrow) {
+                if (root.selected == 0 && Audit.start > 0) { root.turn(-1); root.select(Audit.rows.length - 1); }
+                else { root.select(root.selected - 1); }
+                return accept;
+            }
+            if (ev.text == Key.DownArrow) {
+                if (root.selected == Audit.rows.length - 1 && Audit.start + Audit.rows.length < Audit.count) { root.turn(1); }
+                else { root.select(root.selected + 1); }
+                return accept;
+            }
+            if (ev.text == Key.PageUp) { root.turn(-1); return accept; }
+            if (ev.text == Key.PageDown) { root.turn(1); return accept; }
+            if (ev.text == Key.Home) { root.turn(-1000000); return accept; }
+            if (ev.text == Key.End) { root.turn(1000000); root.select(Audit.rows.length - 1); return accept; }
+            if (ev.text == Key.Return) { if (root.has-row) { root.activate(root.selected); } return accept; }
+            if (ev.text == Key.Delete && Audit.mode == 226 && root.has-row) { root.remove(); return accept; }
+            if (ev.text == Key.Escape) { root.leave(); return accept; }
+            reject
+        }
+        cards := VerticalLayout {
+            x: 14px; y: 0px; width: 216px; spacing: 4px; padding-bottom: 4px;
+            for row[i] in Audit.rows: Rectangle {
+                property <int> called: root.selected == i ? root.turns : 0;
+                changed called => {
+                    if (self.called > 0) { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+                }
+                width: 216px; height: reason.preferred-height + 16px; border-radius: 7px;
+                background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+                border-width: root.selected == i ? 2px : 1px;
+                border-color: root.selected != i ? Tokens.border-card : cells.has-focus ? Tokens.focus : Tokens.accent-ink;
+                accessible-role: list-item; accessible-label: reason.text; accessible-item-selected: root.selected == i;
+                accessible-action-default => { root.select(i); root.activate(i); }
+                reason := Text {
+                    x: 8px; y: 8px; width: 200px; height: self.preferred-height; wrap: word-wrap; font-size: 13px; color: Tokens.ink-body;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    text: row.cell + "  " + row.value + (row.detail == "" ? "" : "\n" + row.detail);
+                }
+                area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); root.activate(i); } }
+            }
+        }
+    }
+}

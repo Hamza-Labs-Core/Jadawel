@@ -8,6 +8,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | --- | --- |
 | <kbd>F1</kbd> | Open this guide |
 | <kbd>Ctrl+,</kbd> | Open Settings |
+| <kbd>Ctrl+`</kbd> | Toggle Show Formulas on this sheet |
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>Ctrl+N</kbd> | New workbook |
 | <kbd>Ctrl+O</kbd> | Open files |

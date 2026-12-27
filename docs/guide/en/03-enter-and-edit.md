@@ -461,3 +461,15 @@ Type a formula in a cell and press <kbd>Enter</kbd>. Use the Engineering categor
 - `BITAND`, `BITOR` and `BITXOR` compare bits in nonnegative integers below 2^48. `=BITLSHIFT(3,2)` gives 12. A negative shift reverses the direction of either `BITLSHIFT` or `BITRSHIFT`.
 - `=IMABS(COMPLEX(3,4))` gives 5. Use the same suffix, `i` or `j`, throughout a calculation. Use `IMSUM` or `IMPRODUCT` for a range, and `IMSIN` or `IMCOSH` for complex trigonometry.
 - `BESSELI`, `BESSELJ`, `BESSELK` and `BESSELY` take a value and an order. `ERF` accepts one or two limits. `ERFC` gives the complementary function. The `.PRECISE` forms take one value. `DELTA` tests equality and `GESTEP` tests whether a value reaches a threshold. Both give 1 for yes and 0 for no.
+
+## Audit a formula
+
+Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
+
+- **Trace Precedents** outlines the cells and ranges used by the formula. The arrows point towards the formula. **Trace Dependents** points to formulas that use the selection's active cell. A dashed arrow means another sheet. Choose a row with the arrow keys and press <kbd>Enter</kbd> to jump to its address. **Remove Arrows** clears the drawing.
+- **Evaluate Formula** shows one calculation at a time. For `=B1+2*3`, read B1, then the product, then the sum. Use <kbd>Enter</kbd> to advance and <kbd>Page Up</kbd> to go back.
+- **Error Checking** explains formula errors across sheets. **Circular References** lists formulas that lead back to themselves. Select a row and press <kbd>Enter</kbd> to inspect it.
+- **Add Watch** tracks the active cell. Add cells on other sheets and reopen **Watch Window** to compare names, values and formulas as you edit. Press <kbd>Delete</kbd> on a watch to remove it.
+- **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl</kbd> and the grave accent key to switch back.
+
+Watches, arrows and the formula display setting last only in this session. Saving does not add them to the workbook.
