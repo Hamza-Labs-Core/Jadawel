@@ -2382,6 +2382,7 @@ fn toolbar_preserves_quick_commands() {
         (35, "Insert chart"),
         (200, "Open a file"),
         (40, "Find in sheet"),
+        (206, "Page setup…"),
         (110, "Print or save as PDF…"),
         (111, "Set print area"),
         (112, "Clear print area"),

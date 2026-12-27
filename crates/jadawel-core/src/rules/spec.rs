@@ -255,6 +255,20 @@ pub struct RuleInfo {
     pub is_pivot: bool,
 }
 
+impl RuleInfo {
+    /// Whether any part of this rule applies to the selected cells.
+    pub fn intersects(&self, selection: &[MergedRange]) -> bool {
+        self.areas.iter().any(|a| {
+            selection.iter().any(|b| {
+                a.start_row <= b.end_row
+                    && b.start_row <= a.end_row
+                    && a.start_col <= b.end_col
+                    && b.start_col <= a.end_col
+            })
+        })
+    }
+}
+
 /// The formats that Excel offers first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadyLook {

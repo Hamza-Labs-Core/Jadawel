@@ -579,14 +579,15 @@ impl PageParts {
                 r#"<{name} count="{count}" manualBreakCount="{manual}">"#
             ));
             for b in breaks {
-                out.push_str(&format!(
-                    r#"<brk id="{}" min="{}" max="{}" man="{}" pt="{}"/>"#,
-                    b.id,
-                    b.min,
-                    b.max,
-                    u8::from(b.manual),
-                    u8::from(b.pivot)
-                ));
+                out.push_str(&format!(r#"<brk id="{}""#, b.id));
+                if b.min != 0 {
+                    out.push_str(&format!(r#" min="{}""#, b.min));
+                }
+                out.push_str(&format!(r#" max="{}" man="{}""#, b.max, u8::from(b.manual)));
+                if b.pivot {
+                    out.push_str(r#" pt="1""#);
+                }
+                out.push_str("/>");
             }
             out.push_str(&format!("</{name}>"));
         }
@@ -978,6 +979,26 @@ mod tests {
             manual: true,
             pivot: false,
         }
+    }
+
+    #[test]
+    fn breaks_omit_defaults_and_keep_partial_pivot_limits() {
+        let parts = PageParts {
+            rows: vec![manual(5, MAX_EXCEL_COLS - 1)],
+            cols: vec![
+                manual(3, MAX_EXCEL_ROWS - 1),
+                PageBreak {
+                    min: 2,
+                    pivot: true,
+                    ..manual(6, 10)
+                },
+            ],
+            ..Default::default()
+        };
+        let xml = parts.last();
+        assert!(xml.contains(r#"<brk id="5" max="16383" man="1"/>"#));
+        assert!(xml.contains(r#"<brk id="3" max="1048575" man="1"/>"#));
+        assert!(xml.contains(r#"<brk id="6" min="2" max="10" man="1" pt="1"/>"#));
     }
 
     #[test]
