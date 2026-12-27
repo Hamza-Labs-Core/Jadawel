@@ -151,6 +151,21 @@ impl EditSession {
         self.put_rule(sheet, draft, areas, first_cell(areas), spec, 1)
     }
 
+    /// Give a copy first priority, preserving the source formula anchor and format.
+    pub fn duplicate_format_rule(&mut self, sheet: usize, id: usize) -> Result<()> {
+        let rule = self.rule_by_id(sheet, id)?;
+        if rule.is_pivot {
+            return Err(refuse(PIVOT_MESSAGE));
+        }
+        self.check_rule(&rule.spec)?;
+        if rule.areas.is_empty() {
+            return Err(refuse(AREAS_MESSAGE));
+        }
+        let from = rule.anchor.unwrap_or_else(|| first_cell(&rule.areas));
+        let draft = Draft(crate::keep::alone(&self.wb, sheet));
+        self.put_rule(sheet, draft, &rule.areas, from, &rule.spec, 1)
+    }
+
     /// Change what a rule says, or its cells. The formulas in `spec` are still written for
     /// the first cell that the rule had, and follow to the new one.
     pub fn change_format_rule(
@@ -235,13 +250,39 @@ impl EditSession {
 
     /// Look at a rule before or after its neighbor. Returns whether it has one there.
     pub fn move_format_rule(&mut self, sheet: usize, id: usize, is_up: bool) -> Result<bool> {
-        self.rule_by_id(sheet, id)?;
-        let mut draft = Draft(crate::keep::alone(&self.wb, sheet));
-        let moved = draft.shift(id, is_up)?;
-        if moved {
-            self.keep_rules(sheet, draft);
+        self.move_format_rule_in(sheet, id, is_up, None)
+    }
+
+    /// Swap priorities with the next visible rule. Hidden rules keep their slots.
+    pub fn move_format_rule_in(
+        &mut self,
+        sheet: usize,
+        id: usize,
+        is_up: bool,
+        selection: Option<&[MergedRange]>,
+    ) -> Result<bool> {
+        self.ensure_editable()?;
+        self.check_coords(sheet, 0, 0)?;
+        let mut rules = self.format_rules(sheet);
+        if let Some(areas) = selection {
+            rules.retain(|rule| rule.intersects(areas));
         }
-        Ok(moved)
+        let at = rules
+            .iter()
+            .position(|rule| rule.id == id)
+            .ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
+        let neighbor = if is_up {
+            at.checked_sub(1)
+        } else {
+            Some(at + 1)
+        };
+        let Some(other) = neighbor.and_then(|i| rules.get(i)) else {
+            return Ok(false);
+        };
+        let mut draft = Draft(crate::keep::alone(&self.wb, sheet));
+        draft.swap_priorities(id, other.id)?;
+        self.keep_rules(sheet, draft);
+        Ok(true)
     }
 
     /// Take these cells out of all rules, except for those of pivot tables. Returns whether

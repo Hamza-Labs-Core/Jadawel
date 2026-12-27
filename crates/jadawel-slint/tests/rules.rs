@@ -177,7 +177,7 @@ fn window(session: EditSession) -> JadawelEditor {
     let w = JadawelEditor::new().unwrap();
     let clipboard = std::sync::Arc::new(MemoryClipboard::new());
     bind_editor_with_clipboard(&w, session, None, clipboard).unwrap();
-    w.window().set_size(LogicalSize::new(1440., 900.));
+    w.window().set_size(LogicalSize::new(1440., 1000.));
     w.show().unwrap();
     w.set_ui_rtl(false);
     w.invoke_focus_grid();
@@ -488,7 +488,11 @@ fn the_pane_works_with_the_keyboard_alone() {
     // Past the buttons to the list.
     let label = "Rules · Greater than \u{2068}=A2\u{2069} · A1:A5";
     assert!(has(&w, label));
-    for _ in 0..6 {
+    // The selection checkbox is the first control after New rule.
+    press(&w, Key::Tab);
+    press(&w, " ");
+    assert!(form.get_selection_only());
+    for _ in 0..8 {
         press(&w, Key::Tab);
         press(&w, Key::Delete);
         if listed(&w).is_empty() {
@@ -795,4 +799,44 @@ fn pictures_of_rules() {
         assert!(w.invoke_action(A::FillDown, 0));
         save("rules-filled");
     }
+}
+
+#[test]
+fn selection_tracks_navigation_and_duplicate_keeps_the_look() {
+    let w = numbers();
+    w.invoke_open_rules();
+    let form = w.global::<RuleForm>();
+    assert!(run(&w, "new", 1, ""));
+    assert!(run(&w, "field", 0, "عاجل"));
+    click(&w, "Underline in the rule");
+    click(&w, "Strikethrough in the rule");
+    assert!(run(&w, "number", 6, ""));
+    assert!(run(&w, "apply", 0, ""));
+    assert!(run(&w, "new", 4, ""));
+    assert!(run(&w, "cells", 0, "B5"));
+    assert!(run(&w, "apply", 0, ""));
+    click(&w, "Selection only");
+    assert_eq!(listed(&w).len(), 1);
+    assert!(listed(&w)[0].0.contains("عاجل"));
+    click(&w, "Duplicate rule");
+    assert_eq!(listed(&w).len(), 2);
+    assert_eq!(listed(&w)[0], listed(&w)[1]);
+    click(&w, "Edit rule");
+    assert!(form.get_underline() && form.get_strike());
+    assert!(form.get_number_name().contains("0.00%"));
+    assert!(run(&w, "number", 0, ""));
+    assert!(form.get_number_name().contains("Cell format"));
+    assert!(run(&w, "cancel", 0, ""));
+    assert!(w.invoke_action(A::Undo, 0));
+    assert_eq!(listed(&w).len(), 1);
+    assert!(w.invoke_action(A::Redo, 0));
+    assert_eq!(listed(&w).len(), 2);
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(listed(&w), [row("Duplicate values", "B5")]);
+    w.set_ui_rtl(true);
+    assert!(run(&w, "show", 0, ""));
+    assert!(has(&w, "قواعد التحديد فقط"));
+    assert!(has(&w, "نسخ القاعدة"));
+    click(&w, "قواعد التحديد فقط");
+    assert_eq!(listed(&w).len(), 3);
 }

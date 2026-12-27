@@ -12,6 +12,16 @@ use jadawel_core::{read_rule_areas, rule_areas_text, SourceFormat};
 
 /// More rules than this are counted, but not listed.
 const LISTED: usize = 200;
+
+// Excel built-ins. An empty choice inherits the underlying cell's number format.
+const NUMBER_FORMATS: [(u32, &str); 6] = [
+    (1, "0"),
+    (2, "0.00"),
+    (3, "#,##0"),
+    (4, "#,##0.00"),
+    (9, "0%"),
+    (10, "0.00%"),
+];
 /// The size of the pictures, in logical pixels.
 const ROW_PICTURE: (f32, f32) = (56., 22.);
 const CHOICE_PICTURE: (f32, f32) = (97., 22.);
@@ -589,6 +599,7 @@ type Pictures = Vec<(RuleSpec, Image)>;
 #[derive(Default)]
 pub(super) struct Pane {
     form: Option<Form>,
+    selection: Option<Vec<MergedRange>>,
     /// What the list shows: the revision, the sheet, the language and the page.
     listed: Option<(u64, usize, bool, bool, i32)>,
     /// The pictures of the list, and the page and direction that they are for.
@@ -660,10 +671,15 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             w.global::<RuleForm>().set_message("".into());
             return true;
         }
-        if kind == "show" || kind == "cancel" {
+        if matches!(kind.as_str(), "show" | "cancel" | "scope") {
             // Nothing in the workbook changes, and somebody may be typing in a cell.
             match kind.as_str() {
                 "show" => e.rules.listed = None,
+                "scope" => {
+                    let pane = w.global::<RuleForm>();
+                    pane.set_selection_only(!pane.get_selection_only());
+                    e.rules.listed = None;
+                }
                 _ => e.rules.form = None,
             }
             w.global::<RuleForm>().set_message("".into());
@@ -803,8 +819,14 @@ impl Editor {
                 });
             }
             "up" | "down" => {
-                self.session.move_format_rule(sheet, id, kind == "up")?;
+                let selected = w
+                    .global::<RuleForm>()
+                    .get_selection_only()
+                    .then(|| self.selected_areas());
+                self.session
+                    .move_format_rule_in(sheet, id, kind == "up", selected.as_deref())?;
             }
+            "duplicate" => self.session.duplicate_format_rule(sheet, id)?,
             "delete" => self.session.remove_format_rule(sheet, id)?,
             "clear-cells" => {
                 let areas = self.selected_areas();
@@ -898,6 +920,13 @@ impl Editor {
             // Off is what the cell has itself, not the opposite.
             "bold" => format.bold = (format.bold != Some(true)).then_some(true),
             "italic" => format.italic = (format.italic != Some(true)).then_some(true),
+            "underline" => format.underline = (format.underline != Some(true)).then_some(true),
+            "strike" => format.strikethrough = (format.strikethrough != Some(true)).then_some(true),
+            "number" => {
+                let choice = index.checked_sub(1).and_then(|i| NUMBER_FORMATS.get(i));
+                format.num_fmt_id = choice.map(|&(id, _)| id);
+                format.num_fmt_code = choice.map(|&(_, code)| code.into());
+            }
             "border" => {
                 let line = BorderEdge {
                     style: BorderLineStyle::Thin,
@@ -971,8 +1000,18 @@ impl Editor {
         }
         pane.set_editing(self.rules.form.is_some());
         let key = (now.0, now.1, ar, w.get_page_dark(), w.get_page_shade());
-        if self.rules.listed != Some(key) {
-            let rules = self.session.format_rules(self.sheet);
+        let selection = pane.get_selection_only().then(|| {
+            self.viewport
+                .selection
+                .map(|_| self.selected_areas())
+                .unwrap_or_default()
+        });
+        if self.rules.listed != Some(key) || self.rules.selection != selection {
+            let mut rules = self.session.format_rules(self.sheet);
+            if let Some(areas) = &selection {
+                rules.retain(|rule| rule.intersects(areas));
+            }
+            self.rules.selection = selection;
             let last = rules.len().saturating_sub(1);
             // Most of what is done in the cells leaves the rules alone.
             let page = (self.current().right_to_left, key.3, key.4);
@@ -1170,6 +1209,21 @@ impl Editor {
         pane.set_has_format(test.has_format());
         pane.set_bold(format.bold == Some(true));
         pane.set_italic(format.italic == Some(true));
+        pane.set_underline(format.underline == Some(true));
+        pane.set_strike(format.strikethrough == Some(true));
+        let inherit = if ar {
+            "تنسيق الخلية"
+        } else {
+            "Cell format"
+        };
+        let number = format
+            .number_format(self.session.workbook())
+            .unwrap_or(inherit);
+        pane.set_number_name(apart(number).into());
+        let names = std::iter::once(inherit).chain(NUMBER_FORMATS.map(|(_, code)| code));
+        if let Some(new) = fill(&pane.get_numbers(), names.map(SharedString::from).collect()) {
+            pane.set_numbers(new);
+        }
         pane.set_border(!format.borders.is_empty());
         pane.set_fill(swatch_index(format.fill_color));
         pane.set_ink(swatch_index(format.text_color));
@@ -1272,6 +1326,10 @@ impl Editor {
         for col in 0..count {
             let value = match numbers.get(col as usize) {
                 Some(number) => CellValue::Number(*number),
+                None if size == PREVIEW && spec.format.number_format(&wb).is_some() => {
+                    CellValue::Number(1234.56)
+                }
+                None if size == PREVIEW && w.get_ui_rtl() => CellValue::text("مثال 123"),
                 None if size.0 > 100. => CellValue::text("AaBb 123"),
                 None => CellValue::text("Ab"),
             };

@@ -853,3 +853,92 @@ fn an_older_bar_stays_as_long_as_it_was() {
     }
     assert!(bar(&mut read, 10).fades && !bar(&mut solid, 10).fades);
 }
+
+#[test]
+fn selection_exchanges_only_visible_priorities_in_one_step() {
+    let mut s = book();
+    add(&mut s, "B3:B9", greater("1"));
+    add(&mut s, "D1:D9", greater("2"));
+    add(&mut s, "A1:A2, F3", greater("3"));
+    let selection = areas("B9:C10, F3:G4");
+    let before = told(&s);
+    let rules = s.format_rules(0);
+    assert!(rules[0].intersects(&selection));
+    assert!(!rules[1].intersects(&selection));
+    assert!(rules[2].intersects(&selection));
+    assert!(!s
+        .move_format_rule_in(0, rules[0].id, true, Some(&selection))
+        .unwrap());
+    assert!(s
+        .move_format_rule_in(0, rules[0].id, false, Some(&selection))
+        .unwrap());
+    let mut expected = before.clone();
+    expected.swap(0, 2);
+    assert_eq!(told(&s), expected);
+    assert!(s.undo());
+    assert_eq!(told(&s), before);
+    assert!(s.redo());
+    let (read, _) = again("selection-priority", &s);
+    assert_eq!(told(&read), expected);
+}
+
+#[test]
+fn duplicate_keeps_the_formula_stop_and_differential_format() {
+    let mut s = book();
+    let mut original = spec(RuleTest::Formula("=$B2=20".into()));
+    original.stop = true;
+    original.format.underline = Some(true);
+    original.format.strikethrough = Some(true);
+    original.format.num_fmt_id = Some(10);
+    original.format.num_fmt_code = Some("0.00%".into());
+    s.add_format_rule(0, &areas("A2:A8"), &original).unwrap();
+    let id = s.format_rules(0)[0].id;
+    s.duplicate_format_rule(0, id).unwrap();
+    assert_eq!(told(&s)[0], told(&s)[1]);
+    assert!(s.undo());
+    assert_eq!(told(&s).len(), 1);
+    assert!(s.redo());
+    let copy = s.format_rules(0)[0].clone();
+    s.change_format_rule(0, copy.id, &areas("C4:C10"), &copy.spec)
+        .unwrap();
+    let (read, package) = again("duplicate-formula", &s);
+    assert_eq!(told(&read), told(&s));
+    let xml = package.text(SALES);
+    for fragment in [
+        r#"priority="1""#,
+        r#"priority="2""#,
+        "<formula>$B4=20</formula>",
+        "<formula>$B2=20</formula>",
+    ] {
+        assert!(xml.contains(fragment), "{xml}");
+    }
+    assert_eq!(xml.matches(r#"dxfId="0""#).count(), 2);
+    let style = package.text("xl/styles.xml");
+    for fragment in ["<u/>", "<strike/>", r#"formatCode="0.00%""#] {
+        assert!(style.contains(fragment), "{style}");
+    }
+    let rules = read.format_rules(0);
+    assert!(rules.iter().all(|rule| rule.spec.stop
+        && rule.spec.format.underline == Some(true)
+        && rule.spec.format.strikethrough == Some(true)
+        && rule.spec.format.num_fmt_id == Some(10)));
+}
+
+#[test]
+fn arabic_text_survives_duplication_and_row_insertion() {
+    let mut s = book();
+    s.set_cell_input(0, 1, 0, "طلب عاجل").unwrap();
+    add(
+        &mut s,
+        "A2:A4",
+        RuleTest::Text(TextTest::Contains, "عاجل".into()),
+    );
+    let id = s.format_rules(0)[0].id;
+    s.duplicate_format_rule(0, id).unwrap();
+    s.insert_rows(0, 0, 1).unwrap();
+    let (mut read, _) = again("duplicate-arabic", &s);
+    assert_eq!(filled(&mut read, 0), [3]);
+    assert_eq!(told(&read).len(), 2);
+    assert!(told(&read).iter().all(|(rule, cells)| cells == "A3:A5"
+        && rule.test == RuleTest::Text(TextTest::Contains, "عاجل".into())));
+}
