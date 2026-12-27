@@ -261,6 +261,7 @@ impl StylePatch {
 
 #[derive(Debug, Clone)]
 enum UndoState {
+    AppendPivot(Option<Box<Sheet>>),
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
     Cells(Box<cell_change::CellChange>),
@@ -754,6 +755,13 @@ impl EditSession {
         };
         self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
         match &mut entry.state {
+            UndoState::AppendPivot(sheet) => {
+                if let Some(out) = sheet.take() {
+                    self.wb.sheets.push(*out);
+                } else {
+                    *sheet = self.wb.sheets.pop().map(Box::new);
+                }
+            }
             UndoState::Full(wb) => {
                 entry.approx_bytes = approx_workbook_bytes(&self.wb);
                 std::mem::swap(&mut self.wb, wb);
@@ -820,7 +828,7 @@ impl EditSession {
         let workbooks = steps.filter_map(|entry| match &entry.state {
             UndoState::Full(wb) => Some(wb.as_ref()),
             UndoState::Cells(change) => Some(&change.shell),
-            UndoState::Rows(_) => None,
+            UndoState::Rows(_) | UndoState::AppendPivot(_) => None,
         });
         self.retained_parts(workbooks)
     }
