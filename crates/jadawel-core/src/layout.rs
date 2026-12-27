@@ -231,6 +231,7 @@ const POINTED: Color = Color::rgb(38, 134, 235);
 
 /// A transient override for one chart, indexed in sheet drawing order.
 pub enum ChartPreview {
+    Picture(usize, [f64; 4]),
     Place(usize, [f64; 4]),
     Content(usize, Box<ChartModel>, Vec<Option<Color>>),
 }
@@ -2555,8 +2556,18 @@ impl GridLayout {
             self.scrolled(self.place_of(a), (scroll_x, scroll_y), vp)
         };
 
-        for img in sheet.images.iter().filter(|img| !img.is_hidden) {
-            let rect = anchor_to_rect(&img.anchor);
+        for (ordinal, img) in sheet
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, img)| !img.is_hidden)
+        {
+            let rect = match preview {
+                Some(ChartPreview::Picture(at, place)) if *at == ordinal => {
+                    self.scrolled(*place, (scroll_x, scroll_y), vp)
+                }
+                _ => anchor_to_rect(&img.anchor),
+            };
             // Its rows or columns are hidden.
             if rect.w < 0.1 || rect.h < 0.1 {
                 continue;
