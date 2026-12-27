@@ -1743,7 +1743,26 @@ fn parse_worksheet(
     let mut sheet = Sheet::new(name);
     let links = rels.values().map(|r| r.rel_type.as_str());
     sheet.unkept.sheet(root, links, lost_content);
-    sheet.kept = Some(Arc::new(crate::keep::Kept::new(part_path, root)));
+    let mut kept = crate::keep::Kept::new(part_path, root);
+    // Pivot tables are linked directly by the sheet, without a worksheet element.
+    let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let paths: BTreeSet<_> = rels
+        .values()
+        .filter(|rel| !rel.external && rel.rel_type.ends_with("/pivotTable"))
+        .filter_map(|rel| resolve_ooxml_target(base_dir, &rel.target).ok())
+        .collect();
+    for path in paths {
+        let Some(xml) = zip.read_utf8(&path)? else {
+            continue;
+        };
+        let doc = parse_xml_safe(&path, &xml, limits)?;
+        if let Some(location) = crate::keep::child(doc.root_element(), "location") {
+            if let Some(area) = location.attribute("ref").and_then(parse_range_ref) {
+                kept.pivots.push(crate::keep::pivot_area(location, area));
+            }
+        }
+    }
+    sheet.kept = Some(Arc::new(kept));
     let mut special = crate::keep::Special::new();
     sheet.has_comments = rels.values().any(|r| comments::kind(r).is_some());
     sheet.has_conditional_formats = root
@@ -2192,7 +2211,6 @@ fn parse_worksheet(
     }
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
-    let base_dir = part_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     for rid in drawing_rids {
         if let Some(rel) = rels.get(&rid) {
             if rel.external {
