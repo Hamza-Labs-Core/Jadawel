@@ -2979,6 +2979,7 @@ dependencies = [
  "jadawel-render",
  "maktab-kit",
  "msoffice-crypto",
+ "nosos-spell",
  "objc2-foundation 0.3.2",
  "slint",
  "slint-build",
@@ -3551,6 +3552,16 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "nosos-spell"
+version = "0.1.68"
+source = "git+https://github.com/Hamza-Labs-Core/Nosos?rev=a34d68945ded43c6e03fdbc0e01145d34db5d3bf#a34d68945ded43c6e03fdbc0e01145d34db5d3bf"
+dependencies = [
+ "flate2",
+ "icu_normalizer",
+ "unicode-segmentation",
 ]
 
 [[package]]
