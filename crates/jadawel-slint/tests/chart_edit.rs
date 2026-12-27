@@ -837,7 +837,7 @@ fn modern_chart_commands_announce_and_edit_in_either_language() {
         let _ = element(&w, if ar { "السابق" } else { "Prev" });
         key(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
-        w.invoke_run_command(240);
+        w.invoke_run_command(300);
         w.invoke_run_command(NEXT);
         let name = w.global::<ChartBox>().get_name();
         assert!(

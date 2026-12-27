@@ -2419,6 +2419,13 @@ fn toolbar_preserves_quick_commands() {
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
+        (300, "Insert Waterfall"),
+        (301, "Insert Histogram"),
+        (302, "Insert Pareto"),
+        (303, "Insert Box and whisker"),
+        (304, "Insert Treemap"),
+        (305, "Insert Sunburst"),
+        (306, "Insert Funnel"),
         (200, "Open a file"),
         (40, "Find in sheet"),
         (206, "Page setup…"),
@@ -2538,6 +2545,7 @@ fn toolbar_preserves_quick_commands() {
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
                 match command.id {
+                    18 => assert_eq!(command.ar.as_str(), "تجميد الأجزاء أو إلغاء تجميدها"),
                     165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
                     166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
                     _ => {}

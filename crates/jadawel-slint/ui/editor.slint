@@ -1480,13 +1480,13 @@ export component JadawelEditor inherits Window {
         { id: 121, ar: "إعادة تطبيق التصفية", en: "Reapply filter", keys: "" },
         { id: 122, ar: "نسخ الصفوف المطابقة", en: "Copy matching rows", keys: "" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
-        { id: 240, ar: "إدراج مخطط شلال", en: "Insert Waterfall", keys: "" },
-        { id: 241, ar: "إدراج مخطط مدرج تكراري", en: "Insert Histogram", keys: "" },
-        { id: 242, ar: "إدراج مخطط باريتو", en: "Insert Pareto", keys: "" },
-        { id: 243, ar: "إدراج مخطط صندوق وطرفان", en: "Insert Box and whisker", keys: "" },
-        { id: 244, ar: "إدراج مخطط خريطة شجرية", en: "Insert Treemap", keys: "" },
-        { id: 245, ar: "إدراج مخطط أشعة الشمس", en: "Insert Sunburst", keys: "" },
-        { id: 246, ar: "إدراج مخطط قمع", en: "Insert Funnel", keys: "" },
+        { id: 300, ar: "إدراج مخطط شلال", en: "Insert Waterfall", keys: "" },
+        { id: 301, ar: "إدراج مخطط مدرج تكراري", en: "Insert Histogram", keys: "" },
+        { id: 302, ar: "إدراج مخطط باريتو", en: "Insert Pareto", keys: "" },
+        { id: 303, ar: "إدراج مخطط صندوق وطرفان", en: "Insert Box and whisker", keys: "" },
+        { id: 304, ar: "إدراج مخطط خريطة شجرية", en: "Insert Treemap", keys: "" },
+        { id: 305, ar: "إدراج مخطط أشعة الشمس", en: "Insert Sunburst", keys: "" },
+        { id: 306, ar: "إدراج مخطط قمع", en: "Insert Funnel", keys: "" },
         { id: 119, ar: "المخطط التالي", en: "Next chart", keys: "" },
         { id: 120, ar: "تغيير المخطط", en: "Change chart", keys: "" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
@@ -1714,10 +1714,10 @@ export component JadawelEditor inherits Window {
             return;
         }
         if id == 35 { root.show-chart(false); return; }
-        if id >= 240 && id <= 246 {
+        if id >= 300 && id <= 306 {
             if !root.update-installing && !root.read-only && root.dialog == "" && root.action(EditAction.commit,0) {
-                root.more-chart = 20 + id - 240;
-                root.apply-data(EditAction.insert-chart,24 + id - 240);
+                root.more-chart = 20 + (id - 300);
+                root.apply-data(EditAction.insert-chart,root.more-chart + 4);
             }
             return;
         }
