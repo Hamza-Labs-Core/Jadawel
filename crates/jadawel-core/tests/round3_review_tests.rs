@@ -380,12 +380,16 @@ fn item05_csv_integers_beyond_f64_precision_stay_text() {
 fn item06_recalc_keeps_cached_results_of_unsupported_functions() {
     let mut sheet = Sheet::new("S");
     sheet.set_cell(0, 0, num(5.0));
-    // B1 = FACT(A1), cached 120 by the authoring application.
-    sheet.set_cell(0, 1, formula("FACT(A1)", CellValue::Number(120.0)));
+    // B1 = CUBEVALUE("Sales",A1), cached 120 by the authoring application.
+    sheet.set_cell(
+        0,
+        1,
+        formula("CUBEVALUE(\"Sales\",A1)", CellValue::Number(120.0)),
+    );
     // C1 = B1+1 has no cached value: it must be computed from B1's cached 120.
     sheet.set_cell(0, 2, formula("B1+1", CellValue::Empty));
-    // D1 = FACT(A1) without any cached value: nothing to keep.
-    sheet.set_cell(0, 3, formula("FACT(A1)", CellValue::Empty));
+    // D1 = CUBEVALUE("Sales",A1) without any cached value: nothing to keep.
+    sheet.set_cell(0, 3, formula("CUBEVALUE(\"Sales\",A1)", CellValue::Empty));
     // E1 uses a name that does not exist, cached 7.
     sheet.set_cell(0, 4, formula("NoSuchName*2", CellValue::Number(7.0)));
     let mut wb = workbook_with(sheet);
@@ -395,7 +399,7 @@ fn item06_recalc_keeps_cached_results_of_unsupported_functions() {
     assert_eq!(
         value(1),
         CellValue::Number(120.0),
-        "cached FACT result survives"
+        "cached CUBEVALUE result survives"
     );
     assert_eq!(
         value(2),

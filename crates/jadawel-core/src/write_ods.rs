@@ -5,9 +5,11 @@ use std::io::{Cursor, Write as _};
 
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::model::{Cell, CellValue, Workbook};
+use crate::chart_edit::worksheet_pictures::media;
+use crate::model::{Cell, CellValue, ImagePlaceholder, Workbook};
 use crate::security::{SafeZip, SecurityLimits};
 use crate::{JadawelError, Result};
+use std::collections::{BTreeMap, HashMap};
 
 const MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
 const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -149,16 +151,117 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     }
 }
 
-fn content(
-    wb: &Workbook,
-    pictures: &std::collections::BTreeMap<(usize, usize), String>,
-) -> Result<String> {
+const SVG: &str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
+
+fn dimensions(image: &ImagePlaceholder) -> [(&'static str, String); 4] {
+    let a = &image.anchor;
+    let (x, y) = a.from_offset;
+    [
+        ("x", x),
+        ("y", y),
+        ("width", a.width_px.unwrap_or(160.)),
+        ("height", a.height_px.unwrap_or(96.)),
+    ]
+    .map(|(key, n)| (key, format!("{:.8}in", n / 96.)))
+}
+
+/// Change only the geometry or accessible text, keeping fallbacks, styles and metadata.
+pub(crate) fn edit_frame(xml: &str, image: &ImagePlaceholder, place: bool) -> Result<String> {
+    let doc = crate::security::parse_xml_safe("draw:frame", xml, &SecurityLimits::default())?;
+    let frame = doc.root_element();
+    let mut edits = crate::keep::Edits::new(xml);
+    if place {
+        let mut prefix = "jdsvg".to_owned();
+        while frame.lookup_namespace_uri(Some(&prefix)).is_some() {
+            prefix.push('_');
+        }
+        let mut add = String::new();
+        for (name, value) in dimensions(image) {
+            if let Some(attr) = frame.attributes().find(|a| a.name() == name) {
+                edits.replace(attr.range_value(), value);
+            } else {
+                write!(add, r#" {prefix}:{name}="{value}""#).unwrap();
+            }
+        }
+        if !add.is_empty() {
+            let at = 1 + crate::keep::tag_name(&xml[1..]).len();
+            edits.replace(at..at, format!(r#" xmlns:{prefix}="{SVG}"{add}"#));
+        }
+        for attr in frame.attributes().filter(|a| {
+            matches!(
+                a.name(),
+                "transform" | "end-cell-address" | "end-x" | "end-y"
+            )
+        }) {
+            edits.replace(attr.range(), "");
+        }
+    } else {
+        for node in frame.children().filter(|n| n.has_tag_name("desc")) {
+            edits.remove(node);
+        }
+        if let Some(desc) = &image.description {
+            edits.append(
+                frame,
+                &format!(r#"<svg:desc xmlns:svg="{SVG}">{}</svg:desc>"#, escape(desc)),
+            );
+        }
+    }
+    let out = edits.finish();
+    crate::security::parse_xml_safe("draw:frame", &out, &SecurityLimits::default())?;
+    Ok(out)
+}
+
+type MediaPaths = HashMap<*const u8, String>;
+type CellFrames = BTreeMap<(u32, u32), String>;
+
+fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, CellFrames)> {
+    let mut cells = CellFrames::new();
+    let mut absolute = String::new();
+    let mut bytes = 0u64;
+    let layout = crate::layout::GridLayout::for_sheet(sheet);
+    for image in &sheet.images {
+        let anchor = &image.anchor;
+        let out = if anchor.is_absolute {
+            &mut absolute
+        } else {
+            cells.entry((anchor.from_row, anchor.from_col)).or_default()
+        };
+        let start = out.len();
+        if let Some(path) = image
+            .picture
+            .as_ref()
+            .and_then(|p| paths.get(&p.bytes.as_ptr()))
+        {
+            let mut image = image.clone();
+            let [_, _, w, h] = layout.place_of(anchor);
+            image.anchor.width_px = Some(w as f32);
+            image.anchor.height_px = Some(h as f32);
+            write!(out, r#"<draw:frame draw:name="{}""#, escape(&image.name)).unwrap();
+            for (name, value) in dimensions(&image) {
+                write!(out, r#" svg:{name}="{value}""#).unwrap();
+            }
+            write!(out,r#"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>"#).unwrap();
+            if let Some(desc) = &image.description {
+                write!(out, "<svg:desc>{}</svg:desc>", escape(desc)).unwrap();
+            }
+            out.push_str("</draw:frame>");
+        } else if let Some(raw) = &image.ods_frame {
+            out.push_str(raw);
+        }
+        bytes += (out.len() - start) as u64;
+        if bytes > SecurityLimits::default().max_entry_uncompressed_bytes {
+            return Err(JadawelError::SecurityLimit("ODS pictures too large".into()));
+        }
+    }
+    Ok((absolute, cells))
+}
+
+fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
 xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
 xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
-xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
-xmlns:xlink="http://www.w3.org/1999/xlink"
+xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
 xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
@@ -221,32 +324,21 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
     for (index, sheet) in wb.sheets.iter().enumerate() {
-        let mut extras = std::collections::BTreeMap::<(u32, u32), String>::new();
-        for (&at, text) in &sheet.comments {
-            extras.insert(
-                at,
-                format!(
-                    "<office:annotation><text:p>{}</text:p></office:annotation>",
-                    escape(text)
-                ),
-            );
-        }
-        for (i, image) in sheet.images.iter().enumerate() {
-            let Some(path) = pictures.get(&(index, i)) else {
-                continue;
-            };
-            let a = &image.anchor;
-            let (w, h) = (
-                a.width_px.unwrap_or(112.) / 96.,
-                a.height_px.unwrap_or(26.) / 96.,
-            );
-            write!(extras.entry((a.from_row,a.from_col)).or_default(),r#"<draw:frame draw:name="{}" svg:width="{w}in" svg:height="{h}in"><draw:image xlink:href="{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,escape(&image.name),escape(path)).unwrap();
-        }
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
+        let (absolute, mut pictures) = frames(sheet, paths)?;
+        // An annotation and a drawing can share an otherwise empty cell.
+        for (&at, text) in &sheet.comments {
+            write!(
+                pictures.entry(at).or_default(),
+                "<office:annotation><text:p>{}</text:p></office:annotation>",
+                escape(text)
+            )
+            .unwrap();
+        }
         let width = sheet
             .cells
             .keys()
-            .chain(extras.keys())
+            .chain(pictures.keys())
             .map(|&(_, c)| c + 1)
             .max()
             .unwrap_or(1);
@@ -256,6 +348,9 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             escape(&sheet.name)
         )
         .unwrap();
+        if !absolute.is_empty() {
+            write!(out, "<table:shapes>{absolute}</table:shapes>").unwrap();
+        }
         let mut start = 0;
         for (&col, spec) in sheet.columns.iter() {
             if spec.width_px.is_none() {
@@ -286,17 +381,17 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         }
         let mut next_row = 0;
         let mut next_col = 0;
-        let empty = Cell::default();
-        let mut extra = extras.iter().peekable();
+        // Merge the two sparse streams. A picture can be the only thing on the sheet.
         let mut cells = sheet.cells.iter().peekable();
-        while let Some(&(row, col)) = cells
-            .peek()
-            .map(|p| p.0)
-            .into_iter()
-            .chain(extra.peek().map(|p| p.0))
-            .min()
-        {
-            let cell = if cells.peek().is_some_and(|p| *p.0 == (row, col)) {
+        let mut frames = pictures.into_iter().peekable();
+        let empty = Cell::default();
+        loop {
+            let cell_at = cells.peek().map(|(pos, _)| **pos);
+            let frame_at = frames.peek().map(|(pos, _)| *pos);
+            let Some(pos @ (row, col)) = cell_at.into_iter().chain(frame_at).min() else {
+                break;
+            };
+            let cell = if cell_at == Some(pos) {
                 cells.next().unwrap().1
             } else {
                 &empty
@@ -321,14 +416,15 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 .unwrap();
             }
             cell_xml(&mut out, wb, cell);
-            if extra.peek().is_some_and(|p| *p.0 == (row, col)) {
+            if frame_at == Some(pos) {
+                let picture = frames.next().unwrap().1;
                 if out.ends_with("/>") {
                     out.truncate(out.len() - 2);
                     out.push('>');
                 } else {
                     out.truncate(out.len() - "</table:table-cell>".len());
                 }
-                out.push_str(extra.next().unwrap().1);
+                out.push_str(&picture);
                 out.push_str("</table:table-cell>");
             }
             next_col = col + 1;
@@ -401,33 +497,32 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
             zip.raw_copy_file(entry).map_err(failed)?;
         }
     }
-    let mut pictures = std::collections::BTreeMap::new();
-    for (index, sheet) in wb.sheets.iter().enumerate() {
-        for (i, image) in sheet.images.iter().enumerate() {
-            let Some(pic) = &image.picture else { continue };
-            let (ext, mime) = if pic.bytes.starts_with(b"<svg ") {
-                ("svg", "image/svg+xml")
-            } else if pic.bytes.starts_with(b"\x89PNG") {
-                ("png", "image/png")
-            } else {
-                continue;
-            };
-            let mut path = format!("Pictures/Jadawel-{index}-{i}.{ext}");
-            if let Some(existing) = image
-                .target_part
-                .as_ref()
-                .filter(|p| p.starts_with("Pictures/") && extra.contains_key(*p))
-            {
-                path = existing.clone();
-            } else {
-                while extra.contains_key(&path) {
-                    path.insert(9, '_');
-                }
-                crate::write::write_drawing_part(&mut zip, &path, &pic.bytes)?;
-                extra.insert(path.clone(), mime.into());
-            }
-            pictures.insert((index, i), path);
+    // The original package was copied above, including every alternate file of its
+    // frames. Only new pictures and pictures from an Excel workbook need new names.
+    let mut paths = MediaPaths::new();
+    let mut next = 0usize;
+    for image in wb
+        .sheets
+        .iter()
+        .flat_map(|s| &s.images)
+        .filter(|i| i.ods_frame.is_none() || !wb.has_ods_package())
+    {
+        let (Some(picture), Some((ext, kind))) = (&image.picture, media(image)) else {
+            continue;
+        };
+        if paths.contains_key(&picture.bytes.as_ptr()) {
+            continue;
         }
+        let path = loop {
+            next += 1;
+            let path = format!("Pictures/jadawel-{next}.{ext}");
+            if !extra.contains_key(&path) {
+                break path;
+            }
+        };
+        crate::write::write_drawing_part(&mut zip, &path, &picture.bytes)?;
+        paths.insert(picture.bytes.as_ptr(), path.clone());
+        extra.insert(path, kind.into());
     }
     extra.insert("settings.xml".into(), "text/xml".into());
     let settings = view_settings(wb, settings.as_deref())?;
@@ -453,7 +548,7 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
         .unwrap();
         if !present {
             let xml = if kind == "content" {
-                content(wb, &pictures)?
+                content(wb, &paths)?
             } else {
                 format!(
                     r#"<office:document-{kind} xmlns:office="{OFFICE}" office:version="1.3"><office:{kind}/></office:document-{kind}>"#

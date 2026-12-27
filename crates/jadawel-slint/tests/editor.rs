@@ -608,7 +608,7 @@ fn cached_workbook() -> Workbook {
         1,
         Cell {
             value: CellValue::Number(120.),
-            formula: Some("FACT(A1)".into()),
+            formula: Some("CUBEVALUE(\"Sales\",A1)".into()),
             ..Default::default()
         },
     );
@@ -1037,8 +1037,8 @@ fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
 
 #[test]
 fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
-    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, FACT(5), 0) cached as 0.
-    // Changing A2 from 0 to 1 activates the unsupported FACT() branch in pass 2.
+    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, CUBEVALUE("Sales",5), 0) cached as 0.
+    // Changing A2 from 0 to 1 activates the unsupported CUBEVALUE branch in pass 2.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1071,7 +1071,7 @@ fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
         2,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("IF(B2,FACT(5),0)".into()),
+            formula: Some("IF(B2,CUBEVALUE(\"Sales\",5),0)".into()),
             ..Default::default()
         },
     );
@@ -1772,9 +1772,9 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
 }
 
 fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
-    // Uncached ordinary formula C1 = IF(B2,IFERROR(FACT(5),-1),0) and uncached array
-    // formula C1:C2 = IF(B2,IFERROR(FACT(5),-1),0) must both report unsupported_formulas
-    // when Pass 2 activates FACT(5) after replacing provisional 0 with -1.
+    // Uncached ordinary formula C1 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) and uncached array
+    // formula C1:C2 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) must both report unsupported_formulas
+    // when Pass 2 activates CUBEVALUE("Sales",5) after replacing provisional 0 with -1.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1807,7 +1807,7 @@ fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
         2,
         Cell {
             value: CellValue::Empty,
-            formula: Some("IF(B2,IFERROR(FACT(5),-1),0)".into()),
+            formula: Some("IF(B2,IFERROR(CUBEVALUE(\"Sales\",5),-1),0)".into()),
             array_range: is_array.then(|| MergedRange::clamped(0, 2, 1, 2)),
             ..Default::default()
         },
@@ -2036,7 +2036,37 @@ fn every_title_bar_control_answers_a_click() {
         );
         w.set_message("".into());
 
-        // The next row asks for a file, as does Ctrl+O.
+        // A gallery opens separately. It can also switch the template language.
+        let chosen = Rc::new(std::cell::Cell::new(None));
+        let selection = chosen.clone();
+        w.on_new_template(move |index, arabic| {
+            selection.set(Some((index, arabic)));
+            true
+        });
+        click_label(&w, t("ملف", "File"));
+        click_file_row(&w, t("جديد من قالب", "New from Template"));
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("الميزانية الشهرية", "Monthly Budget")));
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((1, rtl)));
+        assert_eq!(w.get_dialog(), "");
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        ctrl(&w, "n");
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("فاتورة", "Invoice")));
+        press(&w, Key::UpArrow);
+        press(&w, Key::Return);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((0, !rtl)));
+        assert_eq!(w.get_dialog(), "");
+
+        // Open asks for a file, as does Ctrl+O.
         let asked = Rc::new(std::cell::Cell::new(0));
         let count = asked.clone();
         w.on_open_files(move || count.set(count.get() + 1));
@@ -2305,7 +2335,7 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(155);
-        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert_eq!(w.get_parameter(), "rows=1 values=2:sum");
         assert!(!w.invoke_pivot("1 2".into()));
         assert!(!w.get_message().is_empty());
         w.invoke_dismiss();
@@ -2338,6 +2368,9 @@ fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
         (49, "New workbook"),
+        (229, "New from Template"),
+        (230, "Insert Picture"),
+        (231, "Edit Picture Alt Text"),
         (0, "Save"),
         (101, "Save as"),
         (205, "Save with password"),
@@ -3303,5 +3336,51 @@ fn custom_sort_keyboard_and_levels() {
         assert_eq!(w.get_sort_count(), 1);
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn pivot_keyboard_uses_logical_field_order_and_announces_the_zones() {
+    for rtl in [false, true] {
+        let mut e = EditSession::new_blank(rtl);
+        for (c, name) in ["Region", "Sales", "Product"].into_iter().enumerate() {
+            e.set_cell_input(0, 0, c as u32, name).unwrap();
+        }
+        let w = editor(e);
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(1, 2, true));
+        w.invoke_run_command(155);
+        let labels = if rtl {
+            ["الصفوف", "الأعمدة", "القيم", "عوامل التصفية"]
+        } else {
+            ["Rows", "Columns", "Values", "Filters"]
+        };
+        let positions = labels.map(|label| {
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .find(|e| e.size().width > 0.)
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .absolute_position()
+                .x
+        });
+        assert_eq!(positions[0] > positions[3], rtl);
+        let input = if rtl {
+            "حقل الصفوف والقيمة والخيارات"
+        } else {
+            "Row field, measure and options"
+        };
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, input)
+                .next()
+                .is_some()
+        );
+        press(&w, Key::UpArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=1,3 values=2:sum");
+        press(&w, Key::DownArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=3,1 values=2:sum");
+        ctrl(&w, "2");
+        assert_eq!(w.get_parameter(), "rows=3 columns=1 values=2:sum");
+        press(&w, Key::Escape);
     }
 }

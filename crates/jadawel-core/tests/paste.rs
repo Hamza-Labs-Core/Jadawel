@@ -1011,7 +1011,7 @@ fn special_notes_and_snapshots_leave_cells_alone() {
     let mut s = EditSession::from_workbook(wb);
     let clip = copy(&s, "A1");
     s.paste(0, at("B2"), &clip, PasteMode::Notes).unwrap();
-    s.paste(0, at("C3"), &clip, PasteMode::Picture).unwrap();
+    s.paste(0, at("B2"), &clip, PasteMode::Picture).unwrap();
     assert_eq!(shown(&s, "B2"), "keep");
     assert_eq!(s.workbook().cell_comment(0, 1, 1).as_deref(), Some("note"));
     let ods = jadawel_core::write_ods(s.workbook()).unwrap();
@@ -1028,6 +1028,8 @@ fn special_notes_and_snapshots_leave_cells_alone() {
             "{format} note missing at B2"
         );
         assert_eq!(wb.sheets[0].images.len(), 1, "{format}");
+        let anchor = &wb.sheets[0].images[0].anchor;
+        assert_eq!((anchor.from_row, anchor.from_col), (1, 1), "{format}");
         assert!(wb.sheets[0].images[0].picture.is_some(), "{format}");
 
         // Recopy the reopened note, excluding XLSX display metadata.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::chart_parts::{empty_drawing, escape, open_root, reserved};
+use crate::chart_parts::{escape, reserved};
 use crate::model::{DrawingAnchor, ImagePlaceholder};
 use crate::picture::Picture;
 use std::fmt::Write;
@@ -77,8 +77,8 @@ impl EditSession {
         if clip.rows > 1024 || clip.cols > 256 || clip.rows * clip.cols > 16384 {
             return too_large();
         }
-        let (bytes, width, height, ext, mime) = if let Some((png, w, h)) = &clip.snapshot {
-            (png.clone(), *w, *h, "png", "image/png")
+        let (bytes, width, height, ext) = if let Some((png, w, h)) = &clip.snapshot {
+            (png.clone(), *w, *h, "png")
         } else {
             let (width, height) = (clip.cols * 112, clip.rows * 26);
             let mut svg = format!(
@@ -120,73 +120,40 @@ impl EditSession {
                 }
             }
             svg.push_str("</svg>");
-            (
-                Arc::<[u8]>::from(svg.into_bytes()),
-                width,
-                height,
-                "svg",
-                "image/svg+xml",
-            )
+            (Arc::<[u8]>::from(svg.into_bytes()), width, height, "svg")
         };
-        let mut parts = sheet.drawing_parts.as_deref().cloned().unwrap_or_default();
-        let (xml, rels) = empty_drawing();
-        if parts.xml.is_empty() {
-            parts.xml = xml.into();
-            parts.rel_id = "rIdDrawing".into();
+        // Use the same anchor order and media allocation as Insert Picture.
+        let mut image = ImagePlaceholder {
+            name: format!("Snapshot {}", sheet.images.len() + 1),
+            target_part: Some(format!("snapshot.{ext}")),
+            picture: Some(Picture::new(bytes)),
+            anchor: DrawingAnchor {
+                from_row: target.start_row,
+                from_col: target.start_col,
+                to_row: target.end_row,
+                to_col: target.end_col,
+                width_px: Some(width as f32),
+                height_px: Some(height as f32),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (at, parts) = crate::chart_edit::worksheet_pictures::append(
+            &self.wb,
+            sheet,
+            &mut reserved(&self.wb),
+            std::iter::once(&mut image),
+        )?;
+        if at > sheet.images.len() {
+            return refuse("Cannot add a picture to this drawing.");
         }
-        if parts.rels.is_empty() {
-            parts.rels = rels.into();
-        }
-        let invalid =
-            || JadawelError::MalformedContent("Cannot add a picture to this drawing.".into());
-        let (head, tail, _) = open_root(&parts.xml).ok_or_else(invalid)?;
-        let (rh, rt, prefix) = open_root(&parts.rels).ok_or_else(invalid)?;
-        let used = reserved(&self.wb);
-        let ids: HashSet<u32> = roxmltree::Document::parse(&parts.xml)
-            .map_err(|_| invalid())?
-            .descendants()
-            .filter_map(|node| node.attribute("id")?.parse().ok())
-            .collect();
-        let rel_ids: HashSet<String> = roxmltree::Document::parse(&parts.rels)
-            .map_err(|_| invalid())?
-            .descendants()
-            .filter_map(|node| node.attribute("Id").map(str::to_ascii_lowercase))
-            .collect();
-        let id = (1..u32::MAX)
-            .find(|n| {
-                !ids.contains(n)
-                    && !rel_ids.contains(&format!("ridpaste{n}"))
-                    && !used.contains(&format!("xl/media/paste{n}.{ext}"))
-            })
-            .ok_or_else(invalid)?;
-        let path = format!("xl/media/paste{id}.{ext}");
-        let (row, col) = (target.start_row, target.start_col);
-        let (cx, cy) = (width * 9525, height * 9525);
-        parts.xml=format!(r#"{head}<xdr:oneCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="{cx}" cy="{cy}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{id}" name="Snapshot {id}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdPaste{id}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>{tail}"#).into();
-        parts.rels=format!(r#"{rh}<{prefix}Relationship Id="rIdPaste{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/paste{id}.{ext}"/>{rt}"#).into();
-        parts.files.insert(path.clone(), bytes.clone());
-        parts.types.insert(format!("/{path}"), mime.into());
         self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
             if wb.drawing_change == DrawingChange::None {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
             let sheet = &mut wb.sheets[index];
             sheet.drawing_parts = Some(Arc::new(parts));
-            sheet.images.push(ImagePlaceholder {
-                name: format!("Snapshot {id}"),
-                target_part: Some(path),
-                picture: Some(Picture::new(bytes)),
-                anchor: DrawingAnchor {
-                    from_row: row,
-                    from_col: col,
-                    to_row: target.end_row,
-                    to_col: target.end_col,
-                    width_px: Some(width as f32),
-                    height_px: Some(height as f32),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+            sheet.images.insert(at, image);
         })?;
         Ok(())
     }
