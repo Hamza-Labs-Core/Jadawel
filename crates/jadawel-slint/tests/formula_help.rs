@@ -628,3 +628,35 @@ fn normal_distribution_announces_the_active_argument_in_both_languages() {
         assert!(!w.get_inline_edit());
     }
 }
+
+#[test]
+fn range_functions_offer_keyboard_and_spoken_help() {
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl);
+        go(&w, 5, 3);
+        for name in [
+            "TAKE",
+            "DROP",
+            "EXPAND",
+            "CHOOSECOLS",
+            "CHOOSEROWS",
+            "HSTACK",
+            "VSTACK",
+            "TOCOL",
+            "TOROW",
+            "WRAPCOLS",
+            "WRAPROWS",
+            "TRANSPOSE",
+            "TRIMRANGE",
+        ] {
+            write(&w, &format!("={}", &name[..name.len() - 1]));
+            assert_eq!(offers(&w)[0], name);
+            key(&w, Key::Tab);
+            assert_eq!(w.get_draft(), format!("={name}("));
+            let arg = w.global::<FormulaHelp>().get_argument();
+            assert!(!arg.is_empty());
+            assert!(says(&w, &format!("{name}: {arg}")));
+            key(&w, Key::Escape);
+        }
+    }
+}

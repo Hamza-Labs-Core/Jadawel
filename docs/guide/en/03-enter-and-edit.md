@@ -163,6 +163,20 @@ How the result behaves:
 
 Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same way.
 
+## Reshape a range
+
+Suppose A2:C20 contains names, quantities and prices. Enter these formulas outside the source range. Type the first letters of a function and press <kbd>Tab</kbd> to accept a suggestion. The screen reader announces the current argument.
+
+- `=TAKE(A2:C20,-3)` keeps the last three rows. `=DROP(A2:C20,1)` skips the first. Leave the row count empty to work only on columns, as in `=TAKE(A2:C20,,1)`.
+- `=CHOOSECOLS(A2:C20,-1,1)` shows prices followed by names. `=CHOOSEROWS(A2:C20,1,-1)` shows the first and last rows.
+- `=HSTACK(A2:A20,C2:C20)` places the lists side by side. `=VSTACK(A2:C10,A11:C20)` places the second list below the first. Shorter ranges are padded with `#N/A`.
+- `=EXPAND(A2:C20,20,4,0)` fills the new cells with zero. Omitting the last argument gives `#N/A`. A smaller target gives `#VALUE!`.
+- `=TOCOL(A2:C20,3,TRUE)` reads down each column into one list. `=TOROW(A2:C20)` reads across each row into one row. The second argument keeps everything (`0`), skips blanks (`1`), skips errors (`2`) or skips both (`3`).
+- `=WRAPROWS(A2:A20,4,"")` puts four names per row. `=WRAPCOLS(A2:A20,4)` puts four per column. Unused cells show `#N/A` unless you supply a replacement.
+- `=TRANSPOSE(A2:C20)` swaps rows and columns. `=TRIMRANGE(A1:D21)` removes empty outer rows and columns. For rows and then columns, use `0` for neither edge, `1` for the start, `2` for the end or `3` for both (the default).
+
+On a right-to-left sheet, column A is first on the right. Press <kbd>←</kbd> to move from A to B. The frame follows the entire result. If you see `#SPILL!`, clear the blocking cells. Older versions of Excel may lack some of these functions.
+
 ## Write your own function
 
 Type `=LAMBDA(x,x*2)(4)` and press <kbd>Enter</kbd>. The result is 8. In Excel’s Name Manager, save `=LAMBDA(عدد,عدد*2)` as `ضعف`. When you open that workbook here, use `=ضعف(B2)`. A function can call itself. Give it a stopping condition. Deep or repeated calls can return `#NUM!`.

@@ -228,6 +228,9 @@ pub fn choices(name: &str, index: usize) -> &'static [Choice] {
     match (name.to_ascii_uppercase().as_str(), index) {
         ("NETWORKDAYS.INTL" | "WORKDAY.INTL", 2) => WEEKENDS,
         ("DATEDIF", 2) => UNITS,
+        ("TOCOL" | "TOROW", 1) => IGNORE,
+        ("TOCOL" | "TOROW", 2) => SCAN,
+        ("TRIMRANGE", 1 | 2) => TRIM_EDGES,
         ("VLOOKUP" | "HLOOKUP", 3) => NEAREST,
         ("MATCH", 2) => MATCHES,
         ("XLOOKUP", 4) | ("XMATCH", 2) => FINDS,
@@ -445,6 +448,22 @@ const FIXED_PARTS: &[Choice] = &[
     c("3", "$A1", "$A1"),
     c("4", "A1", "A1"),
 ];
+const IGNORE: &[Choice] = &[
+    c("0", "Keep all", "الاحتفاظ بالكل"),
+    c("1", "Skip blanks", "تخطي الفراغات"),
+    c("2", "Skip errors", "تخطي الأخطاء"),
+    c("3", "Skip blanks and errors", "تخطي الفراغات والأخطاء"),
+];
+const SCAN: &[Choice] = &[
+    c("FALSE", "Read by row", "القراءة حسب الصف"),
+    c("TRUE", "Read by column", "القراءة حسب العمود"),
+];
+const TRIM_EDGES: &[Choice] = &[
+    c("0", "Keep both edges", "الاحتفاظ بالطرفين"),
+    c("1", "Trim the start", "قص البداية"),
+    c("2", "Trim the end", "قص النهاية"),
+    c("3", "Trim both edges", "قص الطرفين"),
+];
 const LINES: &[Choice] = &[
     c("FALSE", "Compare rows", "قارن الصفوف"),
     c("TRUE", "Compare columns", "قارن الأعمدة"),
@@ -531,6 +550,15 @@ fn in_arabic(word: &str) -> &str {
         "function" => "الدالة",
         "a1_style" => "نمط_a1",
         "abs_num" => "نوع_المرجع",
+        "columns" => "الأعمدة",
+        "col_num" => "رقم_العمود",
+        "row_num" => "رقم_الصف",
+        "ignore" => "تجاهل",
+        "scan_by_column" => "القراءة_حسب_العمود",
+        "vector" => "صف_أو_عمود",
+        "wrap_count" => "عدد_القيم",
+        "trim_rows" => "قص_الصفوف",
+        "trim_cols" => "قص_الأعمدة",
         "array" => "النطاق",
         "average_range" => "نطاق_المتوسط",
         "base" => "الأساس",
@@ -749,6 +777,8 @@ const FUNCTIONS: &[Function] = &[
     f("CHISQ.TEST", Statistics, "actual,expected", "CHISQ.TEST({1,2},{1,2})", "Chi-square test of observed and expected counts.", "اختبار كاي تربيع للتكرارات المشاهدة والمتوقعة."),
     f("CHITEST", Statistics, "actual,expected", "CHITEST({1,2},{1,2})", "Chi-square test of observed and expected counts.", "اختبار كاي تربيع للتكرارات المشاهدة والمتوقعة."),
     f("CHOOSE", Lookup, "index,value1,[value2],...", "CHOOSE(2,A2,A3,A4)", "Picks one of the values by its number.", "يختار إحدى القيم برقمها."),
+    f("CHOOSECOLS", Lists, "array,col_num1,[col_num2],...", "CHOOSECOLS(A2:C6,-1,1)", "Returns columns in the given order. Negative numbers count from the end.", "تعرض الأعمدة بالترتيب المحدد. يبدأ العد من النهاية للأرقام السالبة."),
+    f("CHOOSEROWS", Lists, "array,row_num1,[row_num2],...", "CHOOSEROWS(A2:C6,1,-1)", "Returns rows in the given order. Negative numbers count from the end.", "تعرض الصفوف بالترتيب المحدد. يبدأ العد من النهاية للأرقام السالبة."),
     f("CLEAN", Text, "text", "CLEAN(A2)", "Removes characters that can't be printed.", "يحذف الأحرف التي لا تُطبع."),
     f("CODE", Text, "text", "CODE(\"A\")", "The number of the first character.", "رقم الحرف الأول."),
     f("COLUMN", Lookup, "[ref]", "COLUMN(C2)", "The number of the column.", "رقم العمود."),
@@ -806,6 +836,7 @@ const FUNCTIONS: &[Function] = &[
     f("DOLLARDE", Financial, "fractional,fraction", "DOLLARDE(1.02,16)", "Converts a fractional quote to decimal.", "تحوّل السعر الكسري إلى عشري."),
     f("DOLLARFR", Financial, "decimal,fraction", "DOLLARFR(1.125,16)", "Converts a decimal quote to fractional form.", "تحوّل السعر العشري إلى كسري."),
     f("DPRODUCT", Statistics, "database,field,criteria", "DPRODUCT(A1:D6,2,C1:C2)", "Product of matching numbers.", "حاصل ضرب الأرقام المطابقة."),
+    f("DROP", Lists, "array,rows,[columns]", "DROP(A1:C6,1)", "Removes rows or columns from the start, or from the end for negative counts.", "تحذف صفوفًا أو أعمدة من البداية، أو من النهاية إذا كان العدد سالبًا."),
     f("DSTDEV", Statistics, "database,field,criteria", "DSTDEV(A1:D6,2,C1:C2)", "Sample standard deviation of matching numbers.", "الانحراف المعياري لعينة الأرقام المطابقة."),
     f("DSTDEVP", Statistics, "database,field,criteria", "DSTDEVP(A1:D6,2,C1:C2)", "Population standard deviation of matching numbers.", "الانحراف المعياري لمجتمع الأرقام المطابقة."),
     f("DSUM", Statistics, "database,field,criteria", "DSUM(A1:D6,2,C1:C2)", "Sum of matching numbers.", "مجموع الأرقام المطابقة."),
@@ -822,6 +853,7 @@ const FUNCTIONS: &[Function] = &[
     f("ERROR.TYPE", About, "error", "ERROR.TYPE(NA())", "The number of an error.", "رقم نوع الخطأ."),
     f("EXACT", Text, "text1,text2", "EXACT(\"Cairo\",C3)", "TRUE if two texts are the same, with upper and lower case.", "‏TRUE إذا تطابق نصان، مع مراعاة حالة الأحرف."),
     f("EXP", Math, "number", "EXP(1)", "The number e raised to a power.", "العدد e مرفوعًا إلى أس."),
+    f("EXPAND", Lists, "array,rows,[columns],[pad_with]", "EXPAND(A2:B6,6,3,0)", "Extends a range and fills the new cells with the chosen value or #N/A.", "توسّع النطاق وتملأ الخلايا الجديدة بالقيمة المحددة أو بالخطأ #N/A."),
     f("EXPON.DIST", Statistics, "x,rate,cumulative", "EXPON.DIST(1,1,TRUE)", "Exponential distribution.", "التوزيع الأسي."),
     f("EXPONDIST", Statistics, "x,rate,cumulative", "EXPONDIST(1,1,TRUE)", "Exponential distribution.", "التوزيع الأسي."),
     f("F.DIST", Statistics, "x,df_a,df_b,cumulative", "F.DIST(1,2,2,TRUE)", "F distribution.", "توزيع فيشر."),
@@ -875,6 +907,7 @@ const FUNCTIONS: &[Function] = &[
     f("HIJRI.YEAR", Hijri, "date", "HIJRI.YEAR(D2)", "The Hijri year of a date. Only in Jadawel.", "السنة الهجرية لتاريخ. في جداول فقط."),
     f("HLOOKUP", Lookup, "lookup_value,table,row,[match_mode]", "HLOOKUP(\"City\",A1:D6,2,FALSE)", "Finds a value in the first row, and gives the cell some rows below.", "يبحث عن قيمة في الصف الأول، ويعطي الخلية التي تحتها بعدد من الصفوف."),
     f("HOUR", Date, "time", "HOUR(0.75)", "The hour of a time, from 0 to 23.", "الساعة من الوقت، من 0 إلى 23."),
+    f("HSTACK", Lists, "array1,[array2],...", "HSTACK(A2:A6,C2:C6)", "Places ranges side by side and fills gaps with #N/A.", "تضع النطاقات جنبًا إلى جنب وتملأ الفجوات بالخطأ #N/A."),
     f("HYPERLINK", Lookup, "link,[shown_text]", "HYPERLINK(\"https://example.com\",\"Example\")", "A text that opens a link.", "نص يفتح رابطًا."),
     f("HYPGEOM.DIST", Statistics, "successes,sample,pop_success,population,cumulative", "HYPGEOM.DIST(1,2,2,4,FALSE)", "Hypergeometric distribution.", "التوزيع فوق الهندسي."),
     f("HYPGEOMDIST", Statistics, "successes,sample,pop_success,population", "HYPGEOMDIST(1,2,2,4)", "Probability when sampling without replacement.", "احتمال السحب دون إرجاع."),
@@ -1076,6 +1109,7 @@ const FUNCTIONS: &[Function] = &[
     f("T.INV", Statistics, "probability,df", "T.INV(0.75,1)", "Student t quantile.", "معكوس توزيع ستيودنت."),
     f("T.INV.2T", Statistics, "probability,df", "T.INV.2T(0.5,1)", "Two-tailed critical t value.", "القيمة الحرجة لتوزيع ستيودنت بطرفين."),
     f("T.TEST", Statistics, "array_a,array_b,tails,test_type", "T.TEST({1,2,3},{1,2,3},2,2)", "Student t-test probability for two samples.", "احتمال اختبار ستيودنت لعينتين."),
+    f("TAKE", Lists, "array,rows,[columns]", "TAKE(A2:C6,-2)", "Keeps rows or columns from the start, or from the end for negative counts.", "تحتفظ بصفوف أو أعمدة من البداية، أو من النهاية إذا كان العدد سالبًا."),
     f("TBILLEQ", Financial, "settlement,maturity,discount", "TBILLEQ(45000,45090,0.04)", "Bond-equivalent yield of a Treasury bill.", "عائد إذن الخزانة المكافئ لعائد السند."),
     f("TBILLPRICE", Financial, "settlement,maturity,discount", "TBILLPRICE(45000,45090,0.04)", "Treasury bill price per 100.", "سعر إذن الخزانة لكل مئة."),
     f("TBILLYIELD", Financial, "settlement,maturity,price", "TBILLYIELD(45000,45090,99)", "Annual yield of a Treasury bill.", "العائد السنوي لإذن الخزانة."),
@@ -1088,12 +1122,15 @@ const FUNCTIONS: &[Function] = &[
     f("TIME", Date, "hour,minute,second", "TIME(14,30,0)", "A time from its hour, minute and second.", "وقت من الساعة والدقيقة والثانية."),
     f("TIMEVALUE", Date, "time_text", "TIMEVALUE(\"14:30\")", "Makes a time of a text.", "يحول نصًا إلى وقت."),
     f("TINV", Statistics, "probability,df", "TINV(0.5,1)", "Two-tailed critical t value.", "القيمة الحرجة لتوزيع ستيودنت بطرفين."),
+    f("TOCOL", Lists, "array,[ignore],[scan_by_column]", "TOCOL(A2:B6,1,TRUE)", "Lists values in one column, optionally skipping blanks or errors.", "تسرد القيم في عمود واحد مع إمكانية تخطي الفراغات أو الأخطاء."),
     f("TODAY", Date, "", "TODAY()", "The date of today.", "تاريخ اليوم."),
+    f("TOROW", Lists, "array,[ignore],[scan_by_column]", "TOROW(A2:B3,3)", "Lists values in one row, optionally skipping blanks or errors.", "تسرد القيم في صف واحد مع إمكانية تخطي الفراغات أو الأخطاء."),
     f("TRANSLATE", About, "text,[source_language],[target_language]", "TRANSLATE(\"Hello\",\"en\",\"ar\")", SAVED_EN, SAVED_AR),
     f("TRANSPOSE", Lists, "array", "TRANSPOSE(A2:B6)", "Turns rows into columns.", "يحول الصفوف إلى أعمدة."),
     f("TREND", Statistics, "known_ys,[known_xs],[new_xs],[const]", "TREND({3;5;7},{1;2;3},{4;5})", "Several values on a straight line through the known ones.", "عدة قيم على خط مستقيم عبر القيم المعروفة."),
     f("TRIM", Text, "text", "TRIM(\"  Mona   Ali \")", "Removes spaces that are not needed.", "يحذف المسافات الزائدة."),
     f("TRIMMEAN", Statistics, "array,part", "TRIMMEAN(B2:B6,0.4)", "The average without the smallest and largest numbers.", "المتوسط دون أصغر الأرقام وأكبرها."),
+    f("TRIMRANGE", Lists, "range,[trim_rows],[trim_cols]", "TRIMRANGE(A2:C8)", "Removes empty rows and columns at the edges of a range.", "تزيل الصفوف والأعمدة الفارغة من أطراف النطاق."),
     f("TRUE", Logic, "", "TRUE()", "The value TRUE.", "القيمة TRUE."),
     f("TRUNC", Math, "number,[digits]", "TRUNC(7.89,1)", "Cuts off decimals without rounding.", "يقطع المنازل العشرية دون تقريب."),
     f("TTEST", Statistics, "array_a,array_b,tails,test_type", "TTEST({1,2,3},{1,2,3},2,2)", "Student t-test probability for two samples.", "احتمال اختبار ستيودنت لعينتين."),
@@ -1111,6 +1148,7 @@ const FUNCTIONS: &[Function] = &[
     f("VARP", Statistics, "number1,[number2],...", "VARP(B2:B6)", "The variance of all values.", "التباين لكل القيم."),
     f("VARPA", Statistics, "value1,[value2],...", "VARPA(B2:B6)", "Like VAR.P, where a text counts as 0 and TRUE as 1.", "مثل VAR.P، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
     f("VLOOKUP", Lookup, "lookup_value,table,col,[match_mode]", "VLOOKUP(\"Sara\",A2:C6,3,FALSE)", "Finds a value in the first column, and gives another cell of its row.", "يبحث عن قيمة في العمود الأول، ويعطي خلية أخرى من صفها."),
+    f("VSTACK", Lists, "array1,[array2],...", "VSTACK(A2:B3,A5:B6)", "Places ranges one below another and fills gaps with #N/A.", "تضع النطاقات بعضها تحت بعض وتملأ الفجوات بالخطأ #N/A."),
     f("WEBSERVICE", About, "url", "WEBSERVICE(\"https://example.org/\")", SAVED_EN, SAVED_AR),
     f("WEEKDAY", Date, "date,[return_type]", "WEEKDAY(D2)", "The day of the week as a number.", "يوم الأسبوع على شكل رقم."),
     f("WEEKNUM", Date, "date,[return_type]", "WEEKNUM(D2)", "The week of the year.", "رقم الأسبوع من السنة."),
@@ -1118,6 +1156,8 @@ const FUNCTIONS: &[Function] = &[
     f("WEIBULL.DIST", Statistics, "x,alpha,beta,cumulative", "WEIBULL.DIST(1,2,1,TRUE)", "Weibull distribution.", "توزيع وايبل."),
     f("WORKDAY", Date, "start_date,days,[holidays]", "WORKDAY(D2,10)", "The date after some working days, with Saturday and Sunday off.", "التاريخ بعد عدد من أيام العمل، والعطلة السبت والأحد."),
     f("WORKDAY.INTL", Date, "start_date,days,[weekend],[holidays]", "WORKDAY.INTL(D2,10,7)", "The date after some working days, with your own weekend.", "التاريخ بعد عدد من أيام العمل، مع عطلة الأسبوع التي تختارها."),
+    f("WRAPCOLS", Lists, "vector,wrap_count,[pad_with]", "WRAPCOLS(A2:A6,3,0)", "Starts a new column after the given number of values.", "تبدأ عمودًا جديدًا بعد العدد المحدد من القيم."),
+    f("WRAPROWS", Lists, "vector,wrap_count,[pad_with]", "WRAPROWS(A2:A6,3,0)", "Starts a new row after the given number of values.", "تبدأ صفًا جديدًا بعد العدد المحدد من القيم."),
     f("XLOOKUP", Lookup, "lookup_value,lookup_array,result_array,[if_not_found],[match_mode],[search_mode]", "XLOOKUP(\"Sara\",A2:A6,C2:C6)", "Finds a value in one range, and gives the cell beside it in another.", "يبحث عن قيمة في نطاق، ويعطي الخلية المقابلة من نطاق آخر."),
     f("XMATCH", Lookup, "lookup_value,lookup_array,[match_mode],[search_mode]", "XMATCH(\"Sara\",A2:A6)", "Where a value stands in a list.", "موضع القيمة في القائمة."),
     f("XOR", Logic, "logical1,[logical2],...", "XOR(B2>100,B3>100)", "TRUE if an odd number of conditions is true.", "‏TRUE إذا كان عدد الشروط المتحققة فرديًا."),
@@ -1180,6 +1220,21 @@ mod tests {
         assert_eq!(names("ABS", 9), "number");
         assert_eq!(names("PI", 9), "");
         assert!(names("SUM", usize::MAX).ends_with("number256"));
+    }
+
+    #[test]
+    fn shaping_choices_follow_the_argument_order() {
+        for name in ["TOCOL", "TOROW"] {
+            assert!(choices(name, 0).is_empty());
+            assert_eq!(choices(name, 1)[3].note(false), "Skip blanks and errors");
+            assert_eq!(choices(name, 2)[1].value, "TRUE");
+        }
+        for index in [1, 2] {
+            assert_eq!(
+                choices("TRIMRANGE", index)[3].note(false),
+                "Trim both edges"
+            );
+        }
     }
 
     #[test]
