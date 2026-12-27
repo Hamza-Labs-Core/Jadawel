@@ -227,9 +227,11 @@ impl NososShaper {
         rotation_deg: i16,
         scale: f32,
     ) {
+        let on_paper = matches!(target, Target::Page(_));
         self.draw_cell_text(
             |f| f.color.unwrap_or(color),
             target,
+            on_paper,
             rect,
             cell_clip,
             pane_clip,
@@ -253,6 +255,7 @@ impl NososShaper {
         &self,
         run_ink: impl Fn(&jadawel_core::model::FontStyle) -> Color,
         target: &mut Target<'_>,
+        on_paper: bool,
         rect: Rect,
         cell_clip: Rect,
         pane_clip: Rect,
@@ -293,13 +296,18 @@ impl NososShaper {
         let inner_w = (rect.w * scale - 2.0 * pad_x).max(1.0);
         let est_line_h = (font_px * 1.32).max(1.0);
 
-        // Truncate huge cells to the visible width & Excel's 32,767-char cap BEFORE shaping.
+        // Limit the number of lines by the visible height.
         let max_lines = if wrap {
             ((eff_clip.h / est_line_h).ceil() as usize + 3).clamp(1, 256)
         } else {
             ((eff_clip.h / est_line_h).ceil() as usize + 2).clamp(1, 64)
         };
-        let char_budget = if wrap {
+        // Every tile of a printed row must shape the same line before clipping.
+        // Taking only a tile-sized prefix loses a distant tail and moves the
+        // midpoint of centered text. Keep the viewport budget for editing.
+        let char_budget = if on_paper {
+            MAX_CELL_TEXT_CHARS
+        } else if wrap {
             let chars_per_line = (inner_w / (font_px * 0.25)).ceil() as usize + 32;
             (max_lines.saturating_mul(chars_per_line)).clamp(256, MAX_CELL_TEXT_CHARS)
         } else {
@@ -309,12 +317,6 @@ impl NososShaper {
                 eff_clip.w
             };
             ((clip_w / (font_px * 0.25)).ceil() as usize + 64).clamp(128, 4_096)
-        };
-
-        // A line that starts on another page has its end here.
-        let char_budget = match target {
-            Target::Pixels(..) => char_budget,
-            Target::Page(_) => MAX_CELL_TEXT_CHARS,
         };
 
         // Build source string + nosos-text spans + per-span visuals (supporting rich-text runs).

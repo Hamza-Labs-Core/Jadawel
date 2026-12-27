@@ -35,9 +35,6 @@ const DOTS: f64 = 300.;
 const SMALLEST: f64 = 0.1;
 /// More pages than this come from a forgotten cell far away.
 const PAGES: usize = 20_000;
-/// The most texts that are measured before the window opens. The pages are laid
-/// out with all of them, on a thread of their own.
-const MEASURED_AT_ONCE: usize = 64;
 
 /// What the desktop does for the print window. Tests bring their own, so that
 /// nothing reaches a real printer.
@@ -74,6 +71,8 @@ pub struct Paper {
     source: Option<PathBuf>,
     selection: Vec<MergedRange>,
     what: Vec<What>,
+    /// The scale shown when the dialog opened, before any override.
+    initial_scale: OnceLock<Scale>,
     /// The formatting rules of every sheet, once they are needed.
     rules: Vec<OnceLock<Option<Arc<SheetRules>>>>,
     /// The cells with something in them of every sheet, once they are needed.
@@ -178,6 +177,7 @@ impl Paper {
             source: None,
             selection,
             what,
+            initial_scale: OnceLock::new(),
         }
     }
 
@@ -203,7 +203,7 @@ impl Paper {
 
     /// Logical sheet rectangles in print order, using the same cuts as the print dialog.
     pub(crate) fn preview_pages(&self) -> Result<Vec<[f64; 4]>> {
-        let Some(areas) = self.areas(self.what[0], self.sheet, None)? else {
+        let Some(areas) = self.areas(self.what[0], self.sheet, Some(&Cancel::default()))? else {
             return Ok(Vec::new());
         };
         let setup = self.config(false).setup;
@@ -244,6 +244,16 @@ impl Paper {
                 choices: self.what.iter().map(words).collect(),
             });
         }
+        if self.what.contains(&What::Workbook) {
+            // Also allow applying the initially selected scale to every sheet.
+            config.extras.push(switch(
+                "uniform-scale",
+                (
+                    "Use this scale for all sheets",
+                    "استخدم هذا التحجيم لكل الأوراق",
+                ),
+            ));
+        }
         config.extras.extend([
             switch("repeat", ("Repeat headings", "تكرار العناوين")),
             switch("gridlines", ("Gridlines", "خطوط الشبكة")),
@@ -261,22 +271,32 @@ impl Paper {
         options.insert("names", file.headings.into());
         let areas = self.areas(self.what[0], self.sheet, None);
         let areas = areas.ok().flatten();
-        let part = |setup: &Setup| {
-            let areas = areas.as_ref()?;
-            Some(self.part(self.sheet, areas, setup))
-        };
-        let known = part(&config.setup).is_some_and(|p| p.known_titles);
+        let known = areas
+            .as_deref()
+            .is_some_and(|a| self.part(self.sheet, a, &config.setup).known_titles);
         config.setup.options.insert("repeat", known.into());
-        config.setup.scale = match (file.fit, file.scale) {
+        config.setup.scale = *self
+            .initial_scale
+            .get_or_init(|| self.sheet_scale(self.sheet, areas.as_deref(), &config.setup));
+        config
+    }
+
+    fn sheet_scale(&self, index: usize, areas: Option<&[MergedRange]>, setup: &Setup) -> Scale {
+        let file = self.book.sheets[index].page_setup();
+        let mut trial = setup.clone();
+        let mut part = |scale| {
+            trial.scale = scale;
+            Some(self.part(index, areas?, &trial))
+        };
+        match (file.fit, file.scale) {
             (Some((0, 0)), _) => Scale::Actual,
             (Some((1, 0)), _) => Scale::Width,
             (Some((1, 1)), _) => Scale::Fit,
             (Some(most), _) => {
                 // Not smaller than it takes for so many pages.
                 let fits = |scale: Scale| {
-                    config.setup.scale = scale;
-                    part(&config.setup).is_none_or(|part| {
-                        let (across, down) = part.most_pages(areas.iter().flatten());
+                    part(scale).is_none_or(|part| {
+                        let (across, down) = part.most_pages(areas.into_iter().flatten());
                         let within = |n: usize, most: u32| most == 0 || n <= most as usize;
                         within(across, most.0) && within(down, most.1)
                     })
@@ -289,37 +309,29 @@ impl Paper {
             (None, None) if !file.col_breaks.is_empty() => Scale::Actual,
             (None, None) => {
                 // All columns side by side, unless nobody could read them.
-                config.setup.scale = Scale::Width;
-                match part(&config.setup) {
+                match part(Scale::Width) {
                     Some(part) if part.scale < 0.45 => Scale::Actual,
                     _ => Scale::Width,
                 }
             }
-        };
-        config
+        }
     }
 
     fn part(&self, index: usize, areas: &[MergedRange], setup: &Setup) -> Part<'_> {
         Part::new(&self.book.sheets[index], self.frozen[index], areas, setup)
     }
 
-    /// The cells with something in them. Without `cancel` it has to be quick,
-    /// and a long text can stand out more than this says.
+    /// Before opening the dialog use a quick bound. Only cache measured extents.
     fn used(&self, index: usize, cancel: Option<&Cancel>) -> Result<Option<MergedRange>> {
         if let Some(known) = self.used[index].get() {
             return Ok(*known);
         }
         let renderer = Renderer::new();
-        let (most, quick) = match cancel {
-            Some(_) => (usize::MAX, Cancel::default()),
-            None => (MEASURED_AT_ONCE, Cancel::default()),
-        };
         let sheet = &self.book.sheets[index];
-        let cancel = cancel.unwrap_or(&quick);
         let mut grid = GridLayout::for_editor(sheet);
         grid.set_rules(self.rules(index));
-        let found = used(&self.book, sheet, &grid, renderer.shaper(), most, cancel)?;
-        if most == usize::MAX {
+        let found = used(&self.book, sheet, &grid, renderer.shaper(), cancel)?;
+        if cancel.is_some() {
             let _ = self.used[index].set(found);
         }
         Ok(found)
@@ -371,6 +383,15 @@ impl Source for Paper {
                 .collect(),
             _ => vec![self.sheet],
         };
+        // The dialog sends the current scale, including its initial value.
+        // A changed choice overrides the file. The switch also lets someone
+        // deliberately apply that initial value to all sheets.
+        let use_file_scale = (what == self.what[0]
+            || (what == What::Workbook && setup.option("uniform-scale") == 0))
+            && self
+                .initial_scale
+                .get()
+                .is_some_and(|&scale| scale == setup.scale);
         let (mut parts, mut leaves) = (Vec::new(), Vec::new());
         let mut notes = Notes::default();
         for index in sheets {
@@ -378,7 +399,12 @@ impl Source for Paper {
             let Some(areas) = self.areas(what, index, Some(cancel))? else {
                 continue;
             };
-            let mut part = self.part(index, &areas, setup);
+            let mut local = setup.clone();
+            if use_file_scale {
+                // Refit using measured text extents and the selected paper.
+                local.scale = self.sheet_scale(index, Some(&areas), setup);
+            }
+            let mut part = self.part(index, &areas, &local);
             part.find_links();
             part.grid.set_rules(self.rules(index));
             part.grid.set_old_results(index, self.book.old_results());
@@ -462,15 +488,17 @@ fn theme() -> RenderTheme {
 }
 
 /// From the first cell to the last one that shows something, and to the end of
-/// a text that goes on over empty cells. At most so many texts are measured.
+/// a text that goes on over empty cells. Only the dialog estimate skips shaping.
 fn used(
     book: &Workbook,
     sheet: &Sheet,
     grid: &GridLayout,
     measurer: &dyn TextMeasurer,
-    most: usize,
-    cancel: &Cancel,
+    cancel: Option<&Cancel>,
 ) -> Result<Option<MergedRange>> {
+    let estimate = cancel.is_none();
+    let quick = Cancel::default();
+    let cancel = cancel.unwrap_or(&quick);
     let mut end: Option<(u32, u32)> = None;
     let mut include = |row: u32, col: u32| {
         let (r, c) = end.unwrap_or_default();
@@ -529,12 +557,16 @@ fn used(
         }
         let text = book.format_cell_styled(&cell.value, cell.style_id).text;
         if let Some(end) = grid.text_end(col, cell, style, &text, longest) {
-            ends.push((end, row, col));
+            if estimate {
+                wide = wide.max(end);
+            } else {
+                ends.push((end, row, col));
+            }
         }
     }
     // The longest first, so that few are left to measure.
     ends.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    for &(end, row, col) in ends.iter().take(most) {
+    for (end, row, col) in ends {
         cancel.check()?;
         if end <= wide {
             break;

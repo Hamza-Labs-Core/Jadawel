@@ -5,6 +5,7 @@ use roxmltree::Node;
 use tracing::{debug, warn};
 
 use crate::error::{JadawelError, Result};
+use crate::filter::{Condition, FilterCompare, FilterRule};
 use crate::hijri;
 use crate::model::{
     parse_cell_ref, Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellError, CellStyle,
@@ -230,6 +231,7 @@ pub fn parse_ods_from_zip(
         HashMap::new()
     };
 
+    let mut filter_runs = Vec::new();
     let mut total_cells: usize = 0;
     let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
@@ -268,6 +270,7 @@ pub fn parse_ods_from_zip(
             view.apply(&mut sheet);
         }
 
+        let mut filtered = Vec::new();
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
@@ -332,6 +335,7 @@ pub fn parse_ods_from_zip(
                     parse_ods_row(
                         child,
                         &mut row_cursor,
+                        &mut filtered,
                         &mut sheet,
                         &style_map,
                         &row_styles,
@@ -353,6 +357,7 @@ pub fn parse_ods_from_zip(
                         parse_ods_row(
                             row_node,
                             &mut row_cursor,
+                            &mut filtered,
                             &mut sheet,
                             &style_map,
                             &row_styles,
@@ -386,6 +391,7 @@ pub fn parse_ods_from_zip(
             merged = sheet.merged_cells.len(),
             "parsed ODS worksheet"
         );
+        filter_runs.push(filtered);
         wb.sheets.push(sheet);
     }
 
@@ -410,7 +416,72 @@ pub fn parse_ods_from_zip(
         limits,
     )?;
 
+    for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
+        own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
+    }
     Ok(wb)
+}
+
+// ODF distinguishes visibility="filter" from a manual "collapse". Only
+// the filtered records inside an active database range can be released.
+// Repeated blank rows are normally held in a compact hidden range. Move
+// the owned portion into the same reversible row records as XLSX.
+fn own_filtered_rows(
+    sheet: &mut Sheet,
+    runs: Vec<(u32, u32)>,
+    bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let mut active: Vec<_> = sheet
+        .tables
+        .iter()
+        .filter_map(|t| t.autofilter.as_ref())
+        .filter(|f| f.raw_inner_xml.is_some())
+        .map(|f| (f.range.start_row + 1, f.range.end_row))
+        .collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    sheet.table_filter_active = true;
+    active.sort_unstable();
+    let mut ranges = active.into_iter().peekable();
+    let mut last = 0;
+    for (from, to) in runs {
+        let mut row = from;
+        while row <= to {
+            while let Some((_, end)) = ranges.next_if(|&(start, _)| start <= row) {
+                last = last.max(end);
+            }
+            if row == 0 || row > last {
+                let Some(&(start, _)) = ranges.peek() else {
+                    break;
+                };
+                row = start;
+                continue;
+            }
+            let end = to.min(last);
+            account_bytes(bytes, (end - row + 1) as usize * 96, limits)?;
+            for r in row..=end {
+                sheet.filter_hidden_rows.insert(r);
+                sheet.rows.entry(r).or_default().hidden = true;
+            }
+            row = end + 1;
+        }
+    }
+    let mut compact = Vec::new();
+    for (mut first, end) in std::mem::take(&mut sheet.hidden_row_ranges) {
+        for &row in sheet.filter_hidden_rows.range(first..=end) {
+            if first < row {
+                compact.push((first, row - 1));
+            }
+            first = row + 1;
+        }
+        if first <= end {
+            compact.push((first, end));
+        }
+    }
+    sheet.hidden_row_ranges = compact;
+    Ok(())
 }
 
 /// OpenDocument stores each name as seen from its own base cell. Keep the
@@ -529,6 +600,69 @@ fn read_pictures(zip: &mut SafeZip, wb: &mut Workbook, limits: &SecurityLimits) 
     }
 }
 
+/// Convert representable ODF comparisons to the shared table filter model.
+/// A group with unsupported semantics must not be partially applied.
+fn ods_conditions(db: Node<'_, '_>, range: MergedRange) -> Option<String> {
+    use std::collections::BTreeMap;
+    use FilterCompare as C;
+    let filter = db.children().find(|n| n.tag_name().name() == "filter")?;
+    let first = filter.first_element_child()?;
+    let (group, all) = match first.tag_name().name() {
+        "filter-and" | "filter-or" if first.next_sibling_element().is_none() => {
+            (first, first.tag_name().name() == "filter-and")
+        }
+        "filter-condition" => (filter, true),
+        _ => return None,
+    };
+    let mut columns = BTreeMap::<u32, Vec<Condition>>::new();
+    for node in group.children().filter(|n| n.is_element()) {
+        if node.tag_name().name() != "filter-condition"
+            || matches!(attr_local(node, "case-sensitive"), Some("true" | "1"))
+        {
+            return None;
+        }
+        let field: u32 = attr_local(node, "field-number")?.parse().ok()?;
+        if field > range.end_col - range.start_col {
+            return None;
+        }
+        let op = attr_local(node, "operator")?;
+        let compare = match op {
+            "=" | "empty" => C::Equal,
+            "!=" | "not-empty" => C::NotEqual,
+            ">" => C::Greater,
+            ">=" => C::GreaterOrEqual,
+            "<" => C::Less,
+            "<=" => C::LessOrEqual,
+            _ => return None,
+        };
+        let value = match op {
+            "empty" | "not-empty" => String::new(),
+            "=" | "!=" => attr_local(node, "value")?
+                .replace('~', "~~")
+                .replace('*', "~*")
+                .replace('?', "~?"),
+            _ => attr_local(node, "value")?.to_owned(),
+        };
+        let list = columns.entry(field).or_default();
+        let condition = Condition { compare, value };
+        if list.len() == 2 || !condition.is_short() {
+            return None;
+        }
+        list.push(condition);
+    }
+    if columns.is_empty() || (!all && columns.len() > 1) {
+        return None;
+    }
+    let mut xml = String::new();
+    for (id, list) in columns {
+        xml.push_str(&FilterRule::Conditions { list, all }.column_xml(id)?);
+        if xml.len() > crate::table::MAX_TABLE_AUTOFILTER_XML_BYTES {
+            return None;
+        }
+    }
+    Some(xml)
+}
+
 /// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
 /// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
 fn parse_ods_database_ranges(
@@ -584,6 +718,14 @@ fn parse_ods_database_ranges(
             .unwrap_or(true);
         let has_filter = attr_local(db_node, "display-filter-buttons")
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let criteria = if header_row && range.start_row < range.end_row {
+            ods_conditions(db_node, range)
+        } else {
+            None
+        };
+        if let Some(xml) = &criteria {
+            account_bytes(total_bytes, xml.len(), limits)?;
+        }
         let raw_name = attr_local(db_node, "name").unwrap_or("").trim();
         let name = if let Ok(valid) = validate_table_name(raw_name) {
             if !wb.table_name_in_use(&valid, None) {
@@ -626,7 +768,10 @@ fn parse_ods_database_ranges(
             last_column: false,
             style_id: None,
             columns,
-            autofilter: has_filter.then(|| TableAutoFilter::simple(range)),
+            autofilter: (has_filter || criteria.is_some()).then_some(TableAutoFilter {
+                raw_inner_xml: criteria,
+                ..TableAutoFilter::simple(range)
+            }),
             sort_state_xml: None,
             header_row_dxf_id: None,
             data_dxf_id: None,
@@ -726,6 +871,7 @@ fn styled_cell_budget(limits: &SecurityLimits) -> usize {
 fn parse_ods_row(
     row_node: Node<'_, '_>,
     row_cursor: &mut u32,
+    filtered: &mut Vec<(u32, u32)>,
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
@@ -743,6 +889,12 @@ fn parse_ods_row(
         .unwrap_or(1);
     if repeat_rows == 0 {
         return Ok(());
+    }
+    if attr_local(row_node, "visibility") == Some("filter") && *row_cursor <= limits.max_row_index {
+        let end = row_cursor
+            .saturating_add(repeat_rows - 1)
+            .min(limits.max_row_index);
+        filtered.push((*row_cursor, end));
     }
     let hidden = matches!(
         attr_local(row_node, "visibility"),

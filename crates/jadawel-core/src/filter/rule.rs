@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What the filter of one column looks for, besides a list of values.
+use crate::arabic_order::ArabicOrder;
 use crate::formula::eval::{Pattern, MAX_CRITERIA_CHARS};
 use crate::model::{CellValue, Workbook};
 use crate::{JadawelError, Result};
@@ -126,7 +127,7 @@ impl Condition {
     }
 
     /// Whether Excel takes a condition of this length.
-    pub(super) fn is_short(&self) -> bool {
+    pub(crate) fn is_short(&self) -> bool {
         self.value.chars().nth(MAX_CRITERIA_CHARS).is_none()
     }
 
@@ -185,13 +186,58 @@ impl Condition {
     }
 }
 
+// Observed with Range.AutoFilter on Excel 16.0.20625 (en-US). The four
+// precomposed alefs tie, and tatweel does not change the order. Keep this
+// specific to relational filters. Equality and wildcards have their own rules.
+fn filter_letters(text: &str) -> Cow<'_, str> {
+    if !text.contains(['آ', 'أ', 'إ', 'ـ']) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|&c| c != 'ـ')
+            .map(|c| match c {
+                'آ' | 'أ' | 'إ' => 'ا',
+                _ => c,
+            })
+            .collect(),
+    )
+}
+
+fn compare_text(mut a: &str, mut b: &str) -> Ordering {
+    thread_local! {
+        static ORDER: Option<ArabicOrder> = ArabicOrder::for_filter();
+    }
+    // Excel compares harakat where they occur: م < مَ < مُ < ما, and
+    // مُحَمَّد < محمد. ICU normally defers these marks until after all letters.
+    fn split(text: &str) -> (&str, Option<char>, &str) {
+        let mut parts = text.splitn(2, |c| matches!(c, '\u{64b}'..='\u{652}'));
+        let letters = parts.next().unwrap_or_default();
+        let mark = text[letters.len()..].chars().next();
+        (letters, mark, parts.next().unwrap_or_default())
+    }
+    ORDER.with(|order| loop {
+        let (left, lm, rest_a) = split(a);
+        let (right, rm, rest_b) = split(b);
+        let by_letters = match order {
+            Some(order) => order.compare(left, right),
+            None => left.to_lowercase().cmp(&right.to_lowercase()),
+        };
+        let result = by_letters.then_with(|| lm.cmp(&rm));
+        if !result.is_eq() || lm.is_none() {
+            break result;
+        }
+        (a, b) = (rest_a, rest_b);
+    })
+}
+
 /// A condition that was read once for many cells.
 #[derive(Debug, Clone)]
 pub(crate) struct ReadyCondition {
     compare: FilterCompare,
     /// Without the spaces around it.
     wanted: String,
-    lower: String,
+    ordered: String,
     number: Option<f64>,
     /// `None` for one that is too long.
     pattern: Option<Pattern>,
@@ -221,7 +267,7 @@ impl ReadyCondition {
         Self {
             compare: condition.compare,
             wanted: wanted.to_owned(),
-            lower: wanted.to_lowercase(),
+            ordered: filter_letters(wanted).into_owned(),
             number: number(wanted),
             pattern: Pattern::new(&condition.value),
         }
@@ -257,7 +303,7 @@ impl ReadyCondition {
             _ => {
                 *work = work.saturating_add(text.len() as u64);
                 let has_order = is_text && !is_blank && self.number.is_none();
-                let order = has_order.then(|| text.to_lowercase().cmp(&self.lower));
+                let order = has_order.then(|| compare_text(&filter_letters(&text), &self.ordered));
                 self.is_right(false, order)
             }
         })

@@ -204,7 +204,15 @@ impl EditSession {
         self.change_filter(index, filter, parts.filter)
     }
 
+    /// Clear the worksheet filter. A lone table condition (including an
+    /// ODS database comparison) can also own the saved hidden rows.
     pub fn clear_filter(&mut self, index: usize) -> Result<()> {
+        self.clear_filter_at(index, None)
+    }
+
+    /// With no worksheet filter, a cell identifies the table to clear.
+    /// A repeated worksheet Clear must leave independent table lists alone.
+    pub fn clear_filter_at(&mut self, index: usize, cell: Option<(u32, u32)>) -> Result<()> {
         self.check_permission(index, crate::edit::SheetPermission::AutoFilter)?;
         tracing::debug!(target: "jadawel_core::filter", "clear filter");
         self.ensure_editable()?;
@@ -213,6 +221,31 @@ impl EditSession {
             self.change_rows(index, 0, vec![], false, |sheet| {
                 sheet.filter_parts.filter = None;
                 sheet.auto_filter = None;
+            })?;
+        } else if self.wb.sheets[index].table_filter_active {
+            let sheet = &self.wb.sheets[index];
+            let mut active = sheet.tables.iter().enumerate().filter_map(|(i, table)| {
+                if cell.is_some_and(|(r, c)| !table.range.contains(r, c)) {
+                    return None;
+                }
+                let rule = table.autofilter.as_ref()?.criteria()?;
+                (!rule.columns.is_empty()).then_some((i, rule.has_conditions()))
+            });
+            let Some((i, has_conditions)) = active.next() else {
+                return Ok(());
+            };
+            // Only custom conditions take ownership of all saved hidden
+            // table rows on open. Without a selection, require a single owner.
+            if cell.is_none() && (!has_conditions || active.next().is_some()) {
+                return Ok(());
+            }
+            let pass = self.filter_pass(Pass::ON_REQUEST);
+            self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+                let table = &mut wb.sheets[index].tables[i];
+                let cleared = table.autofilter.as_mut().and_then(|f| f.clear_criteria());
+                table.dirty |= cleared.is_some();
+                // Another table may still exclude some of the same rows.
+                refresh_visibility(wb, index, pass);
             })?;
         }
         Ok(())
@@ -436,7 +469,7 @@ impl EditSession {
 /// Formula text is retained because a relative shift can produce an irreversible #REF!.
 #[derive(Debug, Clone)]
 pub(super) struct RowChange {
-    index: usize,
+    pub(super) index: usize,
     first: u32,
     order: Vec<u32>,
     bounds: Option<(MergedRange, bool)>,
