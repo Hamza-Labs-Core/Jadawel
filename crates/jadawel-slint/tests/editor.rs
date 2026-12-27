@@ -2036,7 +2036,37 @@ fn every_title_bar_control_answers_a_click() {
         );
         w.set_message("".into());
 
-        // The next row asks for a file, as does Ctrl+O.
+        // A gallery opens separately. It can also switch the template language.
+        let chosen = Rc::new(std::cell::Cell::new(None));
+        let selection = chosen.clone();
+        w.on_new_template(move |index, arabic| {
+            selection.set(Some((index, arabic)));
+            true
+        });
+        click_label(&w, t("ملف", "File"));
+        click_file_row(&w, t("جديد من قالب", "New from Template"));
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("الميزانية الشهرية", "Monthly Budget")));
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((1, rtl)));
+        assert_eq!(w.get_dialog(), "");
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        ctrl(&w, "n");
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        assert_eq!(w.get_dialog(), "templates");
+        assert!(has_label(&w, t("فاتورة", "Invoice")));
+        press(&w, Key::UpArrow);
+        press(&w, Key::Return);
+        press(&w, Key::Return);
+        assert_eq!(chosen.get(), Some((0, !rtl)));
+        assert_eq!(w.get_dialog(), "");
+
+        // Open asks for a file, as does Ctrl+O.
         let asked = Rc::new(std::cell::Cell::new(0));
         let count = asked.clone();
         w.on_open_files(move || count.set(count.get() + 1));
@@ -2338,6 +2368,9 @@ fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
         (49, "New workbook"),
+        (229, "New from Template"),
+        (230, "Insert Picture"),
+        (231, "Edit Picture Alt Text"),
         (0, "Save"),
         (101, "Save as"),
         (205, "Save with password"),
@@ -2416,9 +2449,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
-        (230, "Remove Duplicates"),
-        (231, "Text to Columns"),
-        (232, "Flash Fill"),
+        (310, "Remove Duplicates"),
+        (311, "Text to Columns"),
+        (312, "Flash Fill"),
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
@@ -2572,9 +2605,12 @@ fn every_command_has_an_id_of_its_own() {
         (216, "Format Cells"),
         (220, "Trace Precedents"),
         (228, "Show Formulas"),
-        (230, "Remove Duplicates"),
-        (231, "Text to Columns"),
-        (232, "Flash Fill"),
+        (229, "New from Template"),
+        (230, "Insert Picture"),
+        (231, "Edit Picture Alt Text"),
+        (310, "Remove Duplicates"),
+        (311, "Text to Columns"),
+        (312, "Flash Fill"),
     ] {
         assert_eq!(names[&id].as_str(), label);
     }
@@ -3365,7 +3401,7 @@ fn cleanup_keyboard_and_result_announcements() {
         let w = editor(s);
         w.set_ui_rtl(arabic);
         assert!(w.invoke_navigate(3, 0, true));
-        w.invoke_run_command(230);
+        w.invoke_run_command(310);
         assert_eq!(w.get_dialog(), "dedup");
         // Render the lazy dialog before sending keys to its first focus stop.
         w.window().take_snapshot().unwrap();
@@ -3383,7 +3419,7 @@ fn cleanup_keyboard_and_result_announcements() {
                 .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
         }
         act(&w, A::Undo, 0);
-        w.invoke_run_command(231);
+        w.invoke_run_command(311);
         assert_eq!(w.get_dialog(), "split");
         w.window().take_snapshot().unwrap();
         press(&w, Key::Escape);
@@ -3418,7 +3454,7 @@ fn split_preview_changes_with_separator_and_waits_for_overwrite() {
     s.set_cell_input(0, 0, 1, "keep").unwrap();
     let w = editor(s);
     w.set_ui_rtl(false);
-    w.invoke_run_command(231);
+    w.invoke_run_command(311);
     let form = w.global::<CleanupForm>();
     assert_eq!(form.get_columns().row_count(), 1);
     form.set_separator("؛".into());

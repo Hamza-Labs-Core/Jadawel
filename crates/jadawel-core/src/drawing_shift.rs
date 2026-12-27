@@ -296,12 +296,15 @@ pub(crate) fn shift(sheet: &mut Sheet, before: Option<Axis>, shift: Shift) {
         .into_iter()
         .filter_map(|mut c| shift_model(&mut c.anchor, shift).then_some(c));
     let added: Vec<_> = added.collect();
-    match sheet.drawing_parts.clone() {
-        Some(raw) => shift_preserved(sheet, &raw, before, shift),
-        None => sheet
-            .images
-            .retain_mut(|image| shift_model(&mut image.anchor, shift)),
+    let drawing = sheet.drawing_parts.clone();
+    if let Some(raw) = &drawing {
+        shift_preserved(sheet, raw, before, shift);
     }
+    sheet.images.retain_mut(|image| {
+        (drawing.is_some() && image.ods_frame.is_none())
+            || image.anchor.is_absolute
+            || shift_model(&mut image.anchor, shift)
+    });
     sheet.charts.extend(added);
 }
 

@@ -11,6 +11,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+Backtick</kbd> (grave accent key) | Toggle Show Formulas on this sheet |
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>Ctrl+N</kbd> | New workbook |
+| <kbd>Ctrl+Shift+N</kbd> | New from Template |
 | <kbd>Ctrl+O</kbd> | Open files |
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
@@ -79,6 +80,19 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | Any character | Start typing in the cell |
 | <kbd>Esc</kbd> | Cancel what you typed, or cancel a cut |
 | <kbd>Ctrl</kbd> + mouse wheel | Zoom in or out |
+
+## When a picture over the cells is selected
+
+Use <kbd>Ctrl+K</kbd> and choose **Next picture**.
+
+| Key | Action |
+| --- | --- |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the picture |
+| <kbd>Shift</kbd> with an arrow | Resize the picture |
+| <kbd>Ctrl</kbd> with either action | Adjust by one pixel |
+| <kbd>F2</kbd> | Edit picture alt text |
+| <kbd>Delete</kbd> | Delete the picture |
+| <kbd>Esc</kbd> | Return to the cells |
 
 ## When a chart is selected
 

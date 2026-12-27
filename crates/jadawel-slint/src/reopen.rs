@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jadawel_core::edit::EditSession;
+use jadawel_core::templates::Template;
 use jadawel_core::{SecurityLimits, Workbook};
 use maktab_kit::settings;
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
@@ -20,6 +21,7 @@ use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
 #[derive(Clone, Default)]
 pub struct Opening {
     pub file: Option<PathBuf>,
+    pub template: Option<Template>,
     /// Counts every sheet of the file; the window lists the visible ones.
     pub sheet: Option<usize>,
     pub dark: bool,
@@ -75,7 +77,13 @@ impl Opening {
         let dark = self.dark || look.is_some_and(|look| look.dark);
         let (session, source, document) = match opened {
             Some(file) => (file.session, Some(file.path), file.document),
-            None => (EditSession::new_blank(rtl), None, Default::default()),
+            None => {
+                let session = match self.template {
+                    Some(template) => template.start(rtl).map_err(|e| e.to_string())?,
+                    None => EditSession::new_blank(rtl),
+                };
+                (session, None, Default::default())
+            }
         };
         let sheets = &session.workbook().sheets;
         let sheet = self
@@ -108,6 +116,24 @@ impl Opening {
             )
         });
         win.on_new_workbook(|| start_app(NEW_WORKBOOK, false));
+        win.on_new_template(|index, rtl| {
+            if Template::ALL.get(index as usize).is_none() {
+                return false;
+            }
+            std::env::current_exe()
+                .and_then(|app| {
+                    std::process::Command::new(app)
+                        .args([
+                            NEW_WORKBOOK,
+                            "--template",
+                            &index.to_string(),
+                            if rtl { "--rtl" } else { "--ltr" },
+                        ])
+                        .spawn()
+                })
+                .map_err(|error| tracing::warn!(%error, "could not open the template"))
+                .is_ok()
+        });
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
         }

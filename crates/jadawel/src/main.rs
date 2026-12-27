@@ -229,6 +229,17 @@ impl Start {
                 "--rtl" => start.opening.rtl = Some(true),
                 "--ltr" => start.opening.rtl = Some(false),
                 "--help" | "-h" => return Ok(None),
+                "--template" if strict => {
+                    let index = args
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .ok_or(EDIT_USAGE)?;
+                    start.opening.template = Some(
+                        *jadawel_core::templates::Template::ALL
+                            .get(index)
+                            .ok_or(EDIT_USAGE)?,
+                    );
+                }
                 "--sheet" => {
                     if let Some(index) = value.next().and_then(|v| v.parse().ok()) {
                         start.opening.sheet = Some(index);
@@ -248,6 +259,9 @@ impl Start {
                 }
                 name => start.opening.file = Some(name.into()),
             }
+        }
+        if start.opening.file.is_some() && start.opening.template.is_some() {
+            return Err(EDIT_USAGE.into());
         }
         Ok(Some(start))
     }
@@ -556,6 +570,18 @@ mod tests {
             assert_eq!((new.get_ui_rtl(), new.get_dark_theme()), (rtl, dark));
             assert_eq!(new.get_sheet_rtl(), rtl);
             assert!(new.get_workbook_path().is_empty() && !new.get_dirty());
+        }
+    }
+
+    #[test]
+    fn template_starts_on_its_own_without_a_file_or_undo_history() {
+        for (switch, label, rtl) in [("--rtl", "فاتورة", true), ("--ltr", "Invoice", false)] {
+            let win = start(&["edit", "--template", "1", switch]).unwrap();
+            assert_eq!(win.get_sheet_rtl(), rtl);
+            assert_eq!(win.get_draft(), label);
+            assert!(!win.get_can_undo() && !win.get_on_disk());
+            assert!(win.get_workbook_path().is_empty());
+            closes_without_a_question(&win);
         }
     }
 
