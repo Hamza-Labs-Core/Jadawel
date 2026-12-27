@@ -398,6 +398,8 @@ pub enum DisplayCommand {
 pub struct DisplayList {
     pub viewport_width: f32,
     pub viewport_height: f32,
+    /// A tile of a printed sheet, including when rasterized for a preview.
+    pub on_paper: bool,
     pub zoom: f32,
     pub right_to_left: bool,
     pub header_col_width: f32,
@@ -1534,6 +1536,7 @@ impl GridLayout {
         DisplayList {
             viewport_width: vp.width,
             viewport_height: vp.height,
+            on_paper: vp.on_paper,
             zoom,
             right_to_left: self.right_to_left,
             header_col_width: hdr_w,
