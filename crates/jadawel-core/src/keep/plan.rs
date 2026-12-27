@@ -585,6 +585,7 @@ impl<'a> Plan<'a> {
     /// something else among them.
     fn notes(
         &mut self,
+        comments: &super::Comments,
         track: Track<'_>,
         links: &[Link],
         drawing: Option<&str>,
@@ -600,7 +601,7 @@ impl<'a> Plan<'a> {
             let xml = self.archive.text(&part)?;
             let new = match is_drawing {
                 true => adjust::notes(track, &xml)?,
-                false => adjust::comments(track, &xml)?,
+                false => adjust::comments(track, &comments.corrected(&link.id, xml)?)?,
             };
             edited.insert(part, new);
         }
@@ -676,7 +677,7 @@ impl<'a> Plan<'a> {
             let classic = links.iter().any(|l| kind_of(l) == "comments")
                 && !links.iter().any(|l| kind_of(l) == "threadedcomment");
             if let Some(track) = track.filter(|_| classic && !undrawn) {
-                if let Some(parts) = self.notes(track, &links, drawing) {
+                if let Some(parts) = self.notes(&kept.comments, track, &links, drawing) {
                     let mut notes = HashMap::new();
                     for link in &links {
                         if kind_of(link) != "comments" && Some(link.id.as_str()) != drawing {
@@ -693,9 +694,9 @@ impl<'a> Plan<'a> {
                 }
             }
             undrawn |= drawing.is_some() && own.notes.is_empty();
-        } else if sheet.moved {
+        } else if sheet.moved || kept.comments.bodies.iter().any(|b| b.changed) {
             let notes = track.filter(|_| !undrawn);
-            match notes.and_then(|track| self.notes(track, &links, drawing)) {
+            match notes.and_then(|track| self.notes(&kept.comments, track, &links, drawing)) {
                 Some(edited) => self.edited.extend(edited),
                 None => undrawn = true,
             }
