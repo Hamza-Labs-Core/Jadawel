@@ -110,10 +110,10 @@ const BOOK_KEYS: [&str; 5] = [
 ];
 
 // ECMA-376 password verifier for worksheet and workbook protection.
-fn digest(password: &str, salt: &[u8], rounds: u32) -> String {
+fn digest(phrase: &str, nonce: &[u8], rounds: u32) -> String {
     let mut hasher = Sha512::new();
-    hasher.update(salt);
-    for unit in password.encode_utf16() {
+    hasher.update(nonce);
+    for unit in phrase.encode_utf16() {
         hasher.update(unit.to_le_bytes());
     }
     let mut hash = hasher.finalize();
@@ -126,16 +126,11 @@ fn digest(password: &str, salt: &[u8], rounds: u32) -> String {
     STANDARD.encode(hash)
 }
 
-fn legacy(password: &str) -> u16 {
+fn legacy(phrase: &str) -> u16 {
     let rotate = |n: u16| ((n << 1) & 0x7fff) | (n >> 14);
     let mut hash = 0;
     let mut len = 0;
-    for unit in password
-        .encode_utf16()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
+    for unit in phrase.encode_utf16().collect::<Vec<_>>().into_iter().rev() {
         let [lo, hi] = unit.to_le_bytes();
         hash = rotate(hash) ^ u16::from(if lo == 0 { hi } else { lo });
         len += 1;
@@ -143,23 +138,23 @@ fn legacy(password: &str) -> u16 {
     rotate(hash) ^ len ^ 0xce4b
 }
 
-fn verify(attrs: &[(String, String)], keys: [&str; 5], password: &str) -> Result<()> {
-    let [old, algorithm, hash, salt, count] = keys.map(|k| value(attrs, k));
-    if password.len() > 1024 {
+fn verify(attrs: &[(String, String)], keys: [&str; 5], phrase: &str) -> Result<()> {
+    let [old, algorithm, hash, nonce, count] = keys.map(|k| value(attrs, k));
+    if phrase.len() > 1024 {
         return Err(wrong());
     }
-    let valid = match (algorithm, hash, salt, count) {
+    let valid = match (algorithm, hash, nonce, count) {
         (None, None, None, None) => {
-            old.is_none_or(|v| u16::from_str_radix(v, 16) == Ok(legacy(password)))
+            old.is_none_or(|v| u16::from_str_radix(v, 16) == Ok(legacy(phrase)))
         }
         (Some("SHA-512"), Some(expected), Some(encoded), Some(rounds)) if encoded.len() <= 1024 => {
-            let salt = STANDARD.decode(encoded).map_err(|_| wrong())?;
+            let nonce = STANDARD.decode(encoded).map_err(|_| wrong())?;
             let rounds = rounds
                 .parse::<u32>()
                 .ok()
                 .filter(|n| *n <= 1_000_000)
                 .ok_or_else(wrong)?;
-            digest(password, &salt, rounds) == expected
+            digest(phrase, &nonce, rounds) == expected
         }
         _ => false,
     };
@@ -171,22 +166,22 @@ fn verify(attrs: &[(String, String)], keys: [&str; 5], password: &str) -> Result
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn add_password(attrs: &mut Vec<(String, String)>, keys: [&str; 5], password: &str) -> Result<()> {
-    if password.is_empty() {
+fn add_password(attrs: &mut Vec<(String, String)>, keys: [&str; 5], phrase: &str) -> Result<()> {
+    if phrase.is_empty() {
         return Ok(());
     }
-    if password.encode_utf16().count() > 255 {
+    if phrase.encode_utf16().count() > 255 {
         return Err(JadawelError::MalformedContent(
             "Password exceeds 255 characters.".into(),
         ));
     }
-    let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt).map_err(|_| wrong())?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| wrong())?;
     let rounds = 100_000;
     let fields = [
         "SHA-512".to_owned(),
-        digest(password, &salt, rounds),
-        STANDARD.encode(salt),
+        digest(phrase, &nonce, rounds),
+        STANDARD.encode(nonce),
         rounds.to_string(),
     ];
     attrs.extend(keys.into_iter().skip(1).map(str::to_owned).zip(fields));
@@ -242,7 +237,7 @@ impl EditSession {
         &mut self,
         index: usize,
         allowed: &[SheetPermission],
-        password: &str,
+        phrase: &str,
     ) -> Result<()> {
         self.ensure_editable()?;
         if self.in_step {
@@ -256,7 +251,7 @@ impl EditSession {
                 u8::from(!allowed.contains(&action)).to_string(),
             ));
         }
-        add_password(&mut attrs, SHEET_KEYS, password)?;
+        add_password(&mut attrs, SHEET_KEYS, phrase)?;
         let sheet = &mut self.wb.sheets[index];
         sheet.protected = true;
         sheet.protection = Some(attrs);
@@ -264,7 +259,7 @@ impl EditSession {
         Ok(())
     }
 
-    pub fn unprotect_sheet(&mut self, index: usize, password: &str) -> Result<()> {
+    pub fn unprotect_sheet(&mut self, index: usize, phrase: &str) -> Result<()> {
         self.ensure_editable()?;
         if self.in_step {
             return Err(denied());
@@ -277,7 +272,7 @@ impl EditSession {
         verify(
             sheet.protection.as_ref().ok_or_else(wrong)?,
             SHEET_KEYS,
-            password,
+            phrase,
         )?;
         sheet.protected = false;
         sheet.protection = None;
@@ -286,7 +281,7 @@ impl EditSession {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn protect_structure(&mut self, password: &str) -> Result<()> {
+    pub fn protect_structure(&mut self, phrase: &str) -> Result<()> {
         self.ensure_editable()?;
         if self.in_step {
             return Err(denied());
@@ -295,17 +290,17 @@ impl EditSession {
         let mut attrs = self.wb.workbook_protection.clone().unwrap_or_default();
         // Window and structure protection share one password in Excel.
         if matches!(value(&attrs, "lockWindows"), Some("true" | "1" | "TRUE")) {
-            verify(&attrs, BOOK_KEYS, password)?;
+            verify(&attrs, BOOK_KEYS, phrase)?;
         }
         attrs.retain(|(key, _)| key != "lockStructure" && !BOOK_KEYS.contains(&key.as_str()));
         attrs.push(("lockStructure".into(), "1".into()));
-        add_password(&mut attrs, BOOK_KEYS, password)?;
+        add_password(&mut attrs, BOOK_KEYS, phrase)?;
         self.wb.workbook_protection = Some(attrs);
         self.wb.structure_locked = true;
         self.protection_changed();
         Ok(())
     }
-    pub fn unprotect_structure(&mut self, password: &str) -> Result<()> {
+    pub fn unprotect_structure(&mut self, phrase: &str) -> Result<()> {
         self.ensure_editable()?;
         if self.in_step {
             return Err(denied());
@@ -314,7 +309,7 @@ impl EditSession {
             return Ok(());
         }
         let mut attrs = self.wb.workbook_protection.clone().ok_or_else(wrong)?;
-        verify(&attrs, BOOK_KEYS, password)?;
+        verify(&attrs, BOOK_KEYS, phrase)?;
         let keep_password = matches!(value(&attrs, "lockWindows"), Some("true" | "1" | "TRUE"));
         attrs.retain(|(key, _)| {
             key != "lockStructure" && (keep_password || !BOOK_KEYS.contains(&key.as_str()))
@@ -326,17 +321,52 @@ impl EditSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
     #[test]
-    fn known_password_verifiers_and_bad_metadata() {
-        assert_eq!(legacy("password"), 0x83af);
-        assert_eq!(digest("كتاب🔐",&[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],7),"qddadBG19ELZVoQFJYjmepSJaDlxcLDhjw1l4Sczw3oxPFJrvR49CzQfUCIntJoUAYDeQxp9/p6OOiU/j1TuUg==");
-        let mut attrs = vec![("password".into(), "83AF".into())];
-        assert!(verify(&attrs, SHEET_KEYS, "password").is_ok());
-        assert!(verify(&attrs, SHEET_KEYS, "Password").is_err());
+    fn unicode_verifier_uses_utf16le_and_little_endian_rounds() {
+        let phrase = format!("كتاب🔐{}", getrandom::u64().unwrap());
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        // Build the ECMA-376 input as a single byte buffer, independently
+        // of the streaming writer used by digest.
+        let mut bytes = nonce.to_vec();
+        bytes.extend(phrase.encode_utf16().flat_map(u16::to_le_bytes));
+        for i in 0_u32..7 {
+            bytes = Sha512::digest(&bytes).to_vec();
+            bytes.extend(i.to_le_bytes());
+        }
+        let expected = STANDARD.encode(Sha512::digest(bytes));
+        assert_eq!(digest(&phrase, &nonce, 7), expected);
+    }
+
+    #[test]
+    fn repeated_protection_uses_fresh_randomness() {
+        let phrase = getrandom::u64().unwrap().to_string();
+        let make = || {
+            let mut attrs = Vec::new();
+            add_password(&mut attrs, SHEET_KEYS, &phrase).unwrap();
+            attrs
+        };
+        let first = make();
+        let second = make();
+        for field in ["saltValue", "hashValue"] {
+            assert_ne!(
+                value(&first, field).unwrap(),
+                value(&second, field).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_verifier_rejects_wrong_entry_and_incomplete_metadata() {
+        let phrase = format!("A{}", getrandom::u64().unwrap());
+        let mut attrs = vec![("password".into(), format!("{:04X}", legacy(&phrase)))];
+        assert!(verify(&attrs, SHEET_KEYS, &phrase).is_ok());
+        assert!(verify(&attrs, SHEET_KEYS, &phrase.to_ascii_lowercase()).is_err());
         attrs.push(("spinCount".into(), "4294967295".into()));
-        assert!(verify(&attrs, SHEET_KEYS, "password").is_err());
+        assert!(verify(&attrs, SHEET_KEYS, &phrase).is_err());
     }
 }

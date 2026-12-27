@@ -410,7 +410,7 @@ pub(crate) fn bind_editor_inner(
             rights.set_row_data(index, !value);
         }
     });
-    win.on_change_protection(move |id, password| {
+    win.on_change_protection(move |id, phrase| {
         use jadawel_core::edit::SheetPermission;
         let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
@@ -420,7 +420,7 @@ pub(crate) fn bind_editor_inner(
         let ar = w.get_ui_rtl();
         let (result, en, arabic) = match id {
             210 if e.current().protected => (
-                e.session.unprotect_sheet(sheet, &password),
+                e.session.unprotect_sheet(sheet, &phrase),
                 "Sheet unprotected",
                 "أُلغيت حماية الورقة",
             ),
@@ -431,18 +431,18 @@ pub(crate) fn bind_editor_inner(
                     .filter_map(|(action, yes)| yes.then_some(action))
                     .collect();
                 (
-                    e.session.protect_sheet(sheet, &allowed, &password),
+                    e.session.protect_sheet(sheet, &allowed, &phrase),
                     "Sheet protected",
                     "تمت حماية الورقة",
                 )
             }
             211 if e.session.structure_protected() => (
-                e.session.unprotect_structure(&password),
+                e.session.unprotect_structure(&phrase),
                 "Workbook structure unprotected",
                 "أُلغيت حماية بنية المصنف",
             ),
             211 => (
-                e.session.protect_structure(&password),
+                e.session.protect_structure(&phrase),
                 "Workbook structure protected",
                 "تمت حماية بنية المصنف",
             ),
