@@ -178,6 +178,7 @@ impl EditSession {
                 {
                     continue;
                 }
+                self.check_pivot(sheet, MergedRange::clamped(row, col, row, col))?;
                 let is_result = cell.formula.is_none() && arrays.at(row, col).is_some();
                 let style = self.wb.style(cell.style_id);
                 let change = if is_result

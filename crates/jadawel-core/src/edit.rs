@@ -96,6 +96,9 @@ pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to b
 pub const TABLE_OVERLAP_MESSAGE: &str = "Table range cannot overlap an existing table.";
 /// Shown when a table range would contain merged cells.
 pub const TABLE_MERGE_MESSAGE: &str = "Tables cannot contain merged cells.";
+/// Shown when an edit would overwrite pivot results.
+pub const PIVOT_MESSAGE: &str =
+    "These cells belong to a pivot table. Edit the source data and refresh the table in Excel.";
 /// Shown when attempting to merge cells inside a table.
 pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
 /// Prefix shown when a structural edit would collide with a preserved unreadable or overlapping table.
@@ -926,7 +929,20 @@ impl EditSession {
         Ok(())
     }
 
+    fn check_pivot(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        if self
+            .wb
+            .pivot_ranges(sheet)
+            .any(|pivot| ranges_intersect(pivot, area))
+        {
+            tracing::debug!("refused pivot table edit");
+            return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
     fn check_unlocked(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        self.check_pivot(sheet, area)?;
         if !sheet.protected {
             return Ok(());
         }
@@ -2601,6 +2617,7 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
         let sh = &self.wb.sheets[sheet_idx];
+        self.check_pivot(sh, mr)?;
         if (mr.start_row..=mr.end_row).any(|r| sh.filtered_out(r)) {
             return Err(JadawelError::MalformedContent(
                 "Select a visible row.".into(),
@@ -3204,6 +3221,7 @@ impl EditSession {
             .end_col
             .saturating_sub(range.start_col)
             .saturating_add(1) as usize;
+        self.check_pivot(&self.wb.sheets[sheet_idx], range)?;
         if width > MAX_TABLE_COLUMNS {
             return Err(JadawelError::SecurityLimit(format!(
                 "table column count {width} exceeds limit {MAX_TABLE_COLUMNS}"
