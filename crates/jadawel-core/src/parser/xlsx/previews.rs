@@ -197,7 +197,8 @@ fn add_control(
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(default)
     };
-    let kind = match field("ObjectType") {
+    // VML ClientData uses ObjectType, while formControlPr uses objectType.
+    let kind = match data.attribute("ObjectType").or_else(|| field("ObjectType")) {
         Some("Checkbox") => Kind::Check,
         Some("Radio") => {
             let index = groups.entry(link.to_owned()).or_insert(0);

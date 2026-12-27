@@ -89,6 +89,14 @@ fn vml_controls_write_the_link_and_recalculate() {
         .before(SALES, "</worksheet>", r#"<legacyDrawing r:id="vml"/>"#)
         .bytes();
     let mut edit = open(&bytes);
+    let wb = edit.workbook();
+    for row in 0..5 {
+        assert!(
+            wb.sheets[0].control(wb, row, 2, false).is_some(),
+            "expected a linked VML control at C{}",
+            row + 1
+        );
+    }
     edit.set_cell_input(0, 0, 3, "=A1*2").unwrap();
     for (row, expected) in [(0, 2.), (1, 1.), (2, 2.), (3, 5.)] {
         edit.activate_control(0, row, 2, false).unwrap();
