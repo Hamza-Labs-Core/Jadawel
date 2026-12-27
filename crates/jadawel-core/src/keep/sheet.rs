@@ -149,6 +149,8 @@ impl Changes<'_, '_> {
         let Some(view) = view else {
             if old.right_to_left != sheet.right_to_left
                 || old.show_gridlines != sheet.show_gridlines
+                || old.excel_view.view != sheet.excel_view.view
+                || old.excel_view.pane != sheet.excel_view.pane
                 || old.freeze_panes != sheet.freeze_panes
             {
                 self.set("sheetViews", child(new, "sheetViews").map_or("", raw));
@@ -162,6 +164,12 @@ impl Changes<'_, '_> {
         if old.show_gridlines != sheet.show_gridlines {
             self.edits
                 .attribute(view, "showGridLines", on(sheet.show_gridlines));
+        }
+        for key in ["showRowColHeaders", "showFormulas", "showZeros", "view"] {
+            let value = sheet.excel_view.view.get(key);
+            if old.excel_view.view.get(key) != value {
+                self.edits.attribute(view, key, value.map(String::as_str));
+            }
         }
         if copy {
             // Two selected sheets are a group, and typing in one changes both.

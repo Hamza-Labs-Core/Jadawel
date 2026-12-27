@@ -796,3 +796,26 @@ fn chart_samples() {
         save("pie");
     }
 }
+
+#[test]
+fn chart_analysis_and_more_types_in_both_languages() {
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        w.invoke_run_command(CHANGE);
+        let form = w.global::<ChartForm>();
+        let run = |key: &str, i| form.invoke_run(key.into(), i, "".into());
+        assert!(run("kind", 4));
+        assert!(run("trend", 1));
+        assert!(run("equation", 0));
+        assert!(run("r-squared", 0));
+        assert!(run("errors", 2));
+        assert!(run("data-table", 0));
+        assert_eq!(form.get_trend(), 1);
+        assert!(form.get_equation() && form.get_r_squared() && form.get_data_table());
+        assert_eq!(form.get_errors(), 2);
+        assert!(run("kind", 23));
+        assert_eq!(form.get_kind(), 23);
+        assert!(run("kind", 17));
+        assert_eq!(form.get_kind(), 17);
+    }
+}

@@ -132,15 +132,15 @@ A rule formats cells by their values. This is called conditional formatting. Whe
 
 A value can also be a formula, such as `=$B$1`. Write the formula of a rule as if it were in the first cell. For the cells A2:D20, `=$D2<TODAY()` formats every row with a date in column D before today.
 
-In the form, write a number like `1234.5` or `1,234.5`, and a date like `2026-12-31`, with the year first. Arabic digits work too. Jadawel does not guess what `31/12/2026` or `1,5` means, and asks you to write it another way. For a text that looks like a number, start with an apostrophe: `'31/12/2026`.
+In the form, write a number like `1234.5` or `1,234.5`, and a date like `2026-12-31`, with the year first. Arabic digits work too. Jadawel does not guess what `31/12/2026` or `1,5` means, and asks you to write it another way. For a text that looks like a number, start with an apostrophe: `'31/12/2026`. In a comparison, `007` means 7. Type `'007` to compare text. Use at most 15 significant digits for a number.
 
 A rule covers all the cells you selected, also those that a filter hides.
 
 ### Compare numbers at a glance
 
-Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use Tab to move between controls and the arrow keys in the gallery.
+Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use <kbd>Tab</kbd> to move between controls and the arrow keys in the gallery.
 
-- **Data bars** show gains and losses. Choose a bar color and a negative color. Turn **Gradient** off for solid bars. Press **Axis** to cycle through automatic placement, the middle of the cell and no axis. With a middle axis, −5 and 5 have equal lengths on opposite sides.
+- **Data bars** show gains and losses. Choose a bar color and a negative color. Turn **Gradient** off for solid bars. Press **Axis** to cycle through automatic placement, the middle of the cell and no axis. With a middle axis, −5 and 5 have equal lengths on opposite sides. A single-color bar from Excel 2007 keeps its color below zero when you turn off the gradient.
 - **Color scale** lets you change the two end colors and the optional middle color. Use the lowest or highest value, a number, a percentage of the range, a percentile or a formula such as `=$B$1`. The 50th percentile is the median.
 - **Icons** include arrows, lights, ratings, flags, stars, triangles and boxes. Set each cutoff and choose whether a value exactly at the cutoff gets the higher icon.
 
@@ -176,7 +176,7 @@ With the keyboard: <kbd>Tab</kbd> moves through the pane. In the list, use the a
 
 1. Select a header row, a column of labels, and one or more columns of numbers. For example, a column of months and a column of sales, with a heading above each.
 2. Press <kbd>Alt+F1</kbd>, choose **Insert chart** on the toolbar, or run **Insert chart** from the command field.
-3. Choose **Column**, **Line**, **Pie** or **Area**.
+3. Choose **Column**, **Line**, **Pie** or **Area**. For more types, use **Next** and **Prev**, then activate the middle insert button with <kbd>Enter</kbd>. Use <kbd>Tab</kbd> to move between buttons.
 4. Choose **Cancel** to close without a chart.
 
 A pie chart takes one column of numbers, and none of them may be negative.
@@ -222,8 +222,18 @@ The name of a series is a text or a cell. For a cell, start with an equal sign: 
 
 ### Good to know
 
-- Jadawel changes only the settings that you change. Others that the file has, such as trend lines or rounded corners, stay in it, even if Jadawel does not draw them. When you change the type of a chart, the colors and the values at the points stay, and so do the width and dashes of lines in line and area charts. Settings that the new type does not have go away, and so do shadows and other effects of the series. In a line or area chart, the colors of single points go away, too.
-- In a chart of another type, such as a doughnut or points, you can change the title and the legend, but not the data or the type. The same is true of a chart with two types in one, and of a pivot chart.
+- A pivot chart gets its data from its table. Change the table to change the chart.
+- A bilingual label marks a 3D chart drawn flat on the sheet and in print. Saving without changing its type keeps the original 3D definition. Switching types can replace formatting specific to the old plot.
+
+### More chart types and analysis
+
+Use **Type** to switch charts. Bars grow leftward on a right-to-left sheet. Choose stacked bars, columns, lines or areas to compare contributions, or 100% stacked to compare shares. A doughnut shows shares in rings. Radar compares categories around a circle.
+
+For scatter, put numeric X first and Y next. Choose markers, straight lines or smooth lines. For bubbles, add a third column for size. For a combination, select two or more value columns. The last becomes a line with its own second axis.
+
+For stock, start with dates, then high, low and close in order. For OHLC, insert open before high. For either volume variant, put volume immediately after dates.
+
+Select a series and choose **Trend line**. Try linear, exponential, logarithmic, polynomial, power or moving average. For fitted curves you can show the equation and R². Under **Error bars**, choose fixed, percentage, standard deviation, standard error or custom. Enter custom plus and minus amounts in point order, for example `2 3 / 1 2`. Choose **None** to remove a line or bars. Toggle **Chart data table** to show values below the plot.
 - A chart that two sheets of a file share can be moved, but not changed. Copy it, and change the copy.
 
 ## Pictures
@@ -249,7 +259,7 @@ An animated GIF shows its first picture. An SVG drawing with text shows the pict
 
 ## Sparklines
 
-Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and tab to the sparkline range.
+Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and press <kbd>Tab</kbd> to reach the sparkline range.
 
 - Enter `A1:C1` for one row or `A1:A6` for one column. Enter `A1:C6` to place six sparklines in D1 through D6. Choose Shared axis to compare rows on the same scale.
 - Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.

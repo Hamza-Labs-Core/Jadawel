@@ -41,6 +41,13 @@ export global ChartForm {
     in property <bool> has-data;
     in property <bool> has-axes;
     in property <bool> is-pie;
+    in property <bool> analysis;
+    in property <int> trend;
+    in property <bool> equation;
+    in property <bool> r-squared;
+    in property <int> errors;
+    in property <string> error-values;
+    in property <bool> data-table;
     in property <[string]> kinds;
     in property <int> kind;
     in property <string> kind-name;
@@ -304,6 +311,44 @@ export component ChartPane inherits VerticalLayout {
             text: ChartForm.is-pie ? (Tokens.rtl ? "إظهار النسب المئوية" : "Show percentages") : (Tokens.rtl ? "إظهار القيم على المخطط" : "Show values on the chart");
             checked: ChartForm.labels; available: root.can-data;
             toggled => { ChartForm.run("labels", 0, ""); }
+        }
+    }
+    if ChartForm.has-data: VerticalLayout {
+        padding: 14px; spacing: 6px;
+        Check {
+            text: Tokens.rtl ? "جدول بيانات المخطط" : "Chart data table";
+            checked: ChartForm.data-table; available: root.can-data;
+            toggled => { ChartForm.run("data-table", 0, ""); }
+        }
+        if ChartForm.analysis: VerticalLayout {
+            spacing: 6px;
+            Caption { height: 16px; text: Tokens.rtl ? "خط اتجاه السلسلة" : "Series trend line"; }
+            Choice {
+                title: Tokens.rtl ? "خط الاتجاه" : "Trend line";
+                options: Tokens.rtl ? ["بلا", "خطي", "أسي", "لوغاريتمي", "متعدد الحدود ٢", "قوة", "متوسط متحرك ٢"] : ["None", "Linear", "Exponential", "Logarithmic", "Polynomial (2)", "Power", "Moving average (2)"];
+                current: ChartForm.trend; keys: root.keys; available: root.can-data;
+                pick(i) => { ChartForm.run("trend", i, ""); }
+            }
+            if ChartForm.trend > 0 && ChartForm.trend < 6: Check {
+                text: Tokens.rtl ? "عرض المعادلة" : "Show equation"; checked: ChartForm.equation; available: root.can-data;
+                toggled => { ChartForm.run("equation", 0, ""); }
+            }
+            if ChartForm.trend > 0 && ChartForm.trend < 6: Check {
+                text: Tokens.rtl ? "عرض معامل التحديد R²" : "Show R²"; checked: ChartForm.r-squared; available: root.can-data;
+                toggled => { ChartForm.run("r-squared", 0, ""); }
+            }
+            Caption { height: 16px; text: Tokens.rtl ? "أشرطة الخطأ" : "Error bars"; }
+            Choice {
+                title: Tokens.rtl ? "أشرطة الخطأ" : "Error bars";
+                options: Tokens.rtl ? ["بلا", "قيمة ثابتة", "نسبة مئوية", "انحراف معياري", "خطأ معياري", "مخصص"] : ["None", "Fixed", "Percentage", "Standard deviation", "Standard error", "Custom"];
+                current: ChartForm.errors; keys: root.keys; available: root.can-data;
+                pick(i) => { ChartForm.run("errors", i, ""); }
+            }
+            if ChartForm.errors > 0 && ChartForm.errors != 4: TextLine {
+                name: ChartForm.errors == 5 ? (Tokens.rtl ? "قيم الزيادة / النقصان" : "Plus values / minus values") : (Tokens.rtl ? "مقدار الخطأ" : "Error amount");
+                field: "error-values"; index: ChartForm.row; value: ChartForm.error-values; cells: true; available: root.can-data;
+                entered => { root.entered(); }
+            }
         }
     }
     if ChartForm.has-data: Line { }

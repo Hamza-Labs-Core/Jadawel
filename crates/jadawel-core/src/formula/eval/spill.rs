@@ -751,10 +751,11 @@ impl Spills {
                 }
             }
             Expr::Unary { expr, .. } => self.most(wb, at, expr, names, depth),
-            Expr::Binary { left, right, .. } => both(
-                self.most(wb, at, left, names, depth),
-                self.most(wb, at, right, names, depth),
-            ),
+            Expr::Binary { left, rest } => rest
+                .iter()
+                .fold(self.most(wb, at, left, names, depth), |size, (_, right)| {
+                    both(size, self.most(wb, at, right, names, depth))
+                }),
             Expr::Call { name, args } => {
                 if name == "LET" {
                     let known = names.len();
