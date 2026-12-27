@@ -157,7 +157,7 @@ impl EvalCtx<'_, '_> {
                 Some(arg) => match self.value(wb, at, arg)? {
                     CellValue::Bool(true) => 0.,
                     CellValue::Bool(false) => 4.,
-                    value => coerce_number(&value)?.trunc(),
+                    value => self.coerce_number(wb, &value)?.trunc(),
                 },
             };
             if !(0. ..4000.).contains(&x) || !(0. ..=4.).contains(&form) {
@@ -177,8 +177,9 @@ impl EvalCtx<'_, '_> {
             }
             "SERIESSUM" => {
                 let mut sum = 0.;
-                for (i, v) in self.grid(wb, at, &args[3]).cells.iter().enumerate() {
-                    sum += coerce_number(v)? * x.powf(y + i as f64 * z);
+                let cells = self.grid(wb, at, &args[3]).cells;
+                for (i, v) in cells.iter().enumerate() {
+                    sum += self.coerce_number(wb, v)? * x.powf(y + i as f64 * z);
                 }
                 sum
             }
