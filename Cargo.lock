@@ -2929,6 +2929,7 @@ dependencies = [
  "icu_locale_core",
  "icu_normalizer",
  "icu_provider",
+ "libm",
  "regex",
  "roxmltree",
  "thiserror 2.0.21",

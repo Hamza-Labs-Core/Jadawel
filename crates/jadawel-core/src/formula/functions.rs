@@ -14,10 +14,11 @@ pub enum Kind {
     Statistics,
     Lists,
     About,
+    Engineering,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Math,
         Kind::Logic,
         Kind::Lookup,
@@ -27,6 +28,7 @@ impl Kind {
         Kind::Statistics,
         Kind::Lists,
         Kind::About,
+        Kind::Engineering,
     ];
 
     pub fn label(self, arabic: bool) -> &'static str {
@@ -39,6 +41,7 @@ impl Kind {
             Kind::Hijri => ("Hijri dates", "التاريخ الهجري"),
             Kind::Statistics => ("Statistics", "الإحصاء"),
             Kind::Lists => ("Lists", "القوائم"),
+            Kind::Engineering => ("Engineering", "الهندسة"),
             Kind::About => ("Information", "المعلومات"),
         };
         if arabic {
@@ -429,6 +432,18 @@ const LINES: &[Choice] = &[
 /// The name of an argument in Arabic.
 fn in_arabic(word: &str) -> &str {
     match word {
+        "from_unit" => "الوحدة_الأصلية",
+        "to_unit" => "الوحدة_المطلوبة",
+        "places" => "عدد_الخانات",
+        "shift_count" => "مقدار_الإزاحة",
+        "real_part" => "الجزء_الحقيقي",
+        "imaginary_part" => "الجزء_التخيلي",
+        "suffix" => "اللاحقة",
+        "inumber" => "العدد_المركب",
+        "bessel_order" => "الرتبة",
+        "threshold" => "الحد",
+        "lower_limit" => "الحد_الأدنى",
+        "upper_limit" => "الحد_الأعلى",
         "whole" => "الكل",
         "filter" => "التصفية",
         "total" => "الإجمالي",
@@ -568,7 +583,7 @@ const fn f(
     }
 }
 
-use Kind::{About, Date, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
+use Kind::{About, Date, Engineering, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
 
 #[rustfmt::skip]
 const FUNCTIONS: &[Function] = &[
@@ -584,6 +599,18 @@ const FUNCTIONS: &[Function] = &[
     f("AVERAGEIF", Statistics, "range,criteria,[average_range]", "AVERAGEIF(C2:C6,\"Cairo\",B2:B6)", "The average of the cells that meet a condition.", "متوسط الخلايا التي تحقق شرطًا."),
     f("AVERAGEIFS", Statistics, "average_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "AVERAGEIFS(B2:B6,C2:C6,\"Cairo\",B2:B6,\">100\")", "The average of the cells that meet several conditions.", "متوسط الخلايا التي تحقق عدة شروط."),
     f("BAHTTEXT", Text, "number", "BAHTTEXT(42)", "Writes a number in Thai baht and satang.", "يكتب المبلغ بالكلمات التايلاندية بالبات والساتانغ."),
+    f("BESSELI", Engineering, "number,bessel_order", "BESSELI(1,2)", "Bessel function of the modified first kind at the given order.", "دالة بيسل من النوع الأول المعدّلة بالرتبة المحددة."),
+    f("BESSELJ", Engineering, "number,bessel_order", "BESSELJ(1,2)", "Bessel function of the first kind at the given order.", "دالة بيسل من النوع الأول بالرتبة المحددة."),
+    f("BESSELK", Engineering, "number,bessel_order", "BESSELK(1,2)", "Bessel function of the modified second kind at the given order.", "دالة بيسل من النوع الثاني المعدّلة بالرتبة المحددة."),
+    f("BESSELY", Engineering, "number,bessel_order", "BESSELY(1,2)", "Bessel function of the second kind at the given order.", "دالة بيسل من النوع الثاني بالرتبة المحددة."),
+    f("BIN2DEC", Engineering, "number", "BIN2DEC(101)", "Converts a binary number to decimal.", "يحوّل من النظام الثنائي إلى النظام العشري."),
+    f("BIN2HEX", Engineering, "number,[places]", "BIN2HEX(101)", "Converts a binary number to hexadecimal.", "يحوّل من النظام الثنائي إلى النظام السداسي عشر."),
+    f("BIN2OCT", Engineering, "number,[places]", "BIN2OCT(101)", "Converts a binary number to octal.", "يحوّل من النظام الثنائي إلى النظام الثماني."),
+    f("BITAND", Engineering, "number1,number2", "BITAND(6,3)", "Keeps bits set in both numbers.", "يحتفظ بالبتات المفعّلة في العددين معًا."),
+    f("BITLSHIFT", Engineering, "number,shift_count", "BITLSHIFT(8,2)", "Shifts bits left for a positive count.", "يزيح البتات إلى اليسار إذا كان العدد موجبًا."),
+    f("BITOR", Engineering, "number1,number2", "BITOR(6,3)", "Keeps bits set in either or both numbers.", "يحتفظ بالبتات المفعّلة في أحد العددين أو كليهما."),
+    f("BITRSHIFT", Engineering, "number,shift_count", "BITRSHIFT(8,2)", "Shifts bits right for a positive count.", "يزيح البتات إلى اليمين إذا كان العدد موجبًا."),
+    f("BITXOR", Engineering, "number1,number2", "BITXOR(6,3)", "Keeps bits set in exactly one number.", "يحتفظ بالبتات المفعّلة في عدد واحد فقط."),
     f("BYCOL", Lists, "array,function", "BYCOL({2;3},SUM)", "Calculates one result per column.", "تحسب نتيجة لكل عمود."),
     f("BYROW", Lists, "array,function", "BYROW({2,3},SUM)", "Calculates one result per row.", "تحسب نتيجة لكل صف."),
     f("CEILING", Math, "number,multiple", "CEILING(7,5)", "Rounds up to a multiple.", "يقرّب إلى أعلى حتى مضاعف."),
@@ -594,8 +621,10 @@ const FUNCTIONS: &[Function] = &[
     f("CODE", Text, "text", "CODE(\"A\")", "The number of the first character.", "رقم الحرف الأول."),
     f("COLUMN", Lookup, "[ref]", "COLUMN(C2)", "The number of the column.", "رقم العمود."),
     f("COLUMNS", Lookup, "array", "COLUMNS(A2:C6)", "How many columns a range has.", "عدد أعمدة النطاق."),
+    f("COMPLEX", Engineering, "real_part,imaginary_part,[suffix]", "COMPLEX(3,4,\"j\")", "Builds a complex number with i or j.", "يكتب عددًا مركبًا باللاحقة i أو j."),
     f("CONCAT", Text, "text1,[text2],...", "CONCAT(A2,\" - \",C2)", "Joins texts and ranges.", "يصل النصوص والنطاقات."),
     f("CONCATENATE", Text, "text1,[text2],...", "CONCATENATE(A2,\" \",C2)", "Joins texts.", "يصل النصوص."),
+    f("CONVERT", Engineering, "number,from_unit,to_unit", "CONVERT(2,\"km\",\"m\")", "Converts a measurement between units with case-sensitive symbols.", "يحوّل القياس بين وحدتين مع مراعاة حالة الأحرف."),
     f("CORREL", Statistics, "ys,xs", "CORREL(B2:B6,D2:D6)", "How closely two lists move together, from -1 to 1.", "مدى ارتباط قائمتين، من ‎-1 إلى 1."),
     f("COUNT", Statistics, "value1,[value2],...", "COUNT(B2:B6)", "How many cells have a number.", "عدد الخلايا التي فيها أرقام."),
     f("COUNTA", Statistics, "value1,[value2],...", "COUNTA(A2:A6)", "How many cells are not empty.", "عدد الخلايا غير الفارغة."),
@@ -612,10 +641,18 @@ const FUNCTIONS: &[Function] = &[
     f("DAYS", Date, "end_date,start_date", "DAYS(D6,D2)", "The days between two dates.", "عدد الأيام بين تاريخين."),
     f("DAYS360", Date, "start_date,end_date,[method]", "DAYS360(D2,D6)", "The days between two dates, with 30 days in every month.", "الأيام بين تاريخين، وكل شهر 30 يومًا."),
     f("DBCS", Text, "text", "DBCS(\"ABC\")", "Makes half-width letters and kana full-width.", "يحوّل الأحرف والكانا من نصف العرض إلى العرض الكامل."),
+    f("DEC2BIN", Engineering, "number,[places]", "DEC2BIN(12,5)", "Converts a decimal number to binary.", "يحوّل من النظام العشري إلى النظام الثنائي."),
+    f("DEC2HEX", Engineering, "number,[places]", "DEC2HEX(12)", "Converts a decimal number to hexadecimal.", "يحوّل من النظام العشري إلى النظام السداسي عشر."),
+    f("DEC2OCT", Engineering, "number,[places]", "DEC2OCT(12)", "Converts a decimal number to octal.", "يحوّل من النظام العشري إلى النظام الثماني."),
+    f("DELTA", Engineering, "number1,[number2]", "DELTA(5,5)", "Returns 1 for equal numbers and 0 otherwise.", "يعطي 1 إذا تساوى العددان وإلا يعطي 0."),
     f("DEVSQ", Statistics, "number1,[number2],...", "DEVSQ(B2:B6)", "The sum of the squared distances from the average.", "مجموع مربعات الفروق عن المتوسط."),
     f("DOLLAR", Text, "number,[decimals]", "DOLLAR(1234.567,1)", "Rounds a number and writes it as a dollar amount.", "يقرّب الرقم ويكتبه كمبلغ بالدولار."),
     f("EDATE", Date, "start_date,months", "EDATE(D2,3)", "The same day some months later or earlier.", "اليوم نفسه بعد عدد من الأشهر أو قبله."),
     f("EOMONTH", Date, "start_date,months", "EOMONTH(D2,0)", "The last day of a month.", "آخر يوم في الشهر."),
+    f("ERF", Engineering, "lower_limit,[upper_limit]", "ERF(0,1)", "Integrates the error function kernel between limits or from zero.", "يحسب تكامل دالة الخطأ بين حدين أو من الصفر."),
+    f("ERF.PRECISE", Engineering, "number", "ERF.PRECISE(1)", "Returns the error function from zero.", "يحسب دالة الخطأ من الصفر."),
+    f("ERFC", Engineering, "number", "ERFC(1)", "Returns the complementary error function.", "يحسب دالة الخطأ المتممة."),
+    f("ERFC.PRECISE", Engineering, "number", "ERFC.PRECISE(1)", "Returns the complementary error function.", "يحسب دالة الخطأ المتممة."),
     f("ERROR.TYPE", About, "error", "ERROR.TYPE(NA())", "The number of an error.", "رقم نوع الخطأ."),
     f("EXACT", Text, "text1,text2", "EXACT(\"Cairo\",C3)", "TRUE if two texts are the same, with upper and lower case.", "‏TRUE إذا تطابق نصان، مع مراعاة حالة الأحرف."),
     f("EXP", Math, "number", "EXP(1)", "The number e raised to a power.", "العدد e مرفوعًا إلى أس."),
@@ -630,8 +667,12 @@ const FUNCTIONS: &[Function] = &[
     f("FORMULATEXT", Lookup, "ref", "FORMULATEXT(F1)", "The formula of a cell as a text.", "صيغة خلية على شكل نص."),
     f("FREQUENCY", Statistics, "array,bins", "FREQUENCY(B2:B6,{100,150})", "How many numbers fall between the limits.", "عدد الأرقام بين الحدود."),
     f("GEOMEAN", Statistics, "number1,[number2],...", "GEOMEAN(B2:B6)", "The geometric mean, for growth rates.", "المتوسط الهندسي، لمعدلات النمو."),
+    f("GESTEP", Engineering, "number,[threshold]", "GESTEP(4,5)", "Returns 1 at or above the threshold and 0 below it.", "يعطي 1 إذا بلغ العدد الحد أو تجاوزه وإلا يعطي 0."),
     f("GROUPBY", Lists, "rows,array,function,[headers],[total],[order],[filter]", "GROUPBY({1;1},{2;3},SUM,0,0)", "Summarizes values by group.", "تلخص القيم حسب المجموعة."),
     f("HARMEAN", Statistics, "number1,[number2],...", "HARMEAN(B2:B6)", "The harmonic mean, for speeds and rates.", "المتوسط التوافقي، للسرعات والمعدلات."),
+    f("HEX2BIN", Engineering, "number,[places]", "HEX2BIN(\"F\",5)", "Converts a hexadecimal number to binary.", "يحوّل من النظام السداسي عشر إلى النظام الثنائي."),
+    f("HEX2DEC", Engineering, "number", "HEX2DEC(\"F\")", "Converts a hexadecimal number to decimal.", "يحوّل من النظام السداسي عشر إلى النظام العشري."),
+    f("HEX2OCT", Engineering, "number,[places]", "HEX2OCT(\"F\")", "Converts a hexadecimal number to octal.", "يحوّل من النظام السداسي عشر إلى النظام الثماني."),
     f("HIJRI.DATE", Hijri, "year,month,day", "HIJRI.DATE(1447,9,1)", "The date of a Hijri year, month and day. Only in Jadawel.", "التاريخ من السنة والشهر واليوم بالهجري. في جداول فقط."),
     f("HIJRI.DAY", Hijri, "date", "HIJRI.DAY(D2)", "The Hijri day of a date. Only in Jadawel.", "اليوم الهجري لتاريخ. في جداول فقط."),
     f("HIJRI.DAYS.IN.MONTH", Hijri, "year,month", "HIJRI.DAYS.IN.MONTH(1447,9)", "How many days a Hijri month has, 29 or 30. Only in Jadawel.", "عدد أيام الشهر الهجري، 29 أو 30. في جداول فقط."),
@@ -647,6 +688,31 @@ const FUNCTIONS: &[Function] = &[
     f("IFERROR", Logic, "value,value_if_error", "IFERROR(1/0,0)", "Another value in place of an error.", "قيمة أخرى بدل الخطأ."),
     f("IFNA", Logic, "value,value_if_na", "IFNA(NA(),\"None\")", "Another value in place of #N/A.", "قيمة أخرى بدل ‎#N/A."),
     f("IFS", Logic, "test1,value_if_true1,[test2],[value_if_true2],...2", "IFS(B2>150,\"High\",B2>100,\"Medium\")", "The value of the first condition that is true.", "قيمة أول شرط يتحقق."),
+    f("IMABS", Engineering, "inumber", "IMABS(\"3+4i\")", "Returns the magnitude of a complex number.", "يحسب المقياس للعدد المركب."),
+    f("IMAGINARY", Engineering, "inumber", "IMAGINARY(\"3+4j\")", "Returns the imaginary coefficient of a complex number.", "يحسب معامل الجزء التخيلي للعدد المركب."),
+    f("IMARGUMENT", Engineering, "inumber", "IMARGUMENT(\"i\")", "Returns the angle in radians of a complex number.", "يحسب الزاوية بالراديان للعدد المركب."),
+    f("IMCONJUGATE", Engineering, "inumber", "IMCONJUGATE(\"3-4j\")", "Returns the complex conjugate of a complex number.", "يحسب المرافق للعدد المركب."),
+    f("IMCOS", Engineering, "inumber", "IMCOS(\"0\")", "Returns the cosine of a complex number.", "يحسب جيب التمام للعدد المركب."),
+    f("IMCOSH", Engineering, "inumber", "IMCOSH(\"0\")", "Returns the hyperbolic cosine of a complex number.", "يحسب جيب التمام الزائدي للعدد المركب."),
+    f("IMCOT", Engineering, "inumber", "IMCOT(\"1\")", "Returns the cotangent of a complex number.", "يحسب ظل التمام للعدد المركب."),
+    f("IMCSC", Engineering, "inumber", "IMCSC(\"1\")", "Returns the cosecant of a complex number.", "يحسب قاطع التمام للعدد المركب."),
+    f("IMCSCH", Engineering, "inumber", "IMCSCH(\"1\")", "Returns the hyperbolic cosecant of a complex number.", "يحسب قاطع التمام الزائدي للعدد المركب."),
+    f("IMDIV", Engineering, "inumber1,inumber2", "IMDIV(\"4+2i\",2)", "Divides complex numbers.", "يقسم عددًا مركبًا على آخر."),
+    f("IMEXP", Engineering, "inumber", "IMEXP(\"0\")", "Returns the exponential of a complex number.", "يحسب القيمة الأسية للعدد المركب."),
+    f("IMLN", Engineering, "inumber", "IMLN(\"1\")", "Returns the natural logarithm of a complex number.", "يحسب اللوغاريتم الطبيعي للعدد المركب."),
+    f("IMLOG10", Engineering, "inumber", "IMLOG10(\"10\")", "Returns the base-10 logarithm of a complex number.", "يحسب اللوغاريتم العشري للعدد المركب."),
+    f("IMLOG2", Engineering, "inumber", "IMLOG2(\"2\")", "Returns the base-2 logarithm of a complex number.", "يحسب اللوغاريتم الثنائي للعدد المركب."),
+    f("IMPOWER", Engineering, "inumber,power", "IMPOWER(\"2\",3)", "Raises a complex number to a real power.", "يرفع عددًا مركبًا إلى أس حقيقي."),
+    f("IMPRODUCT", Engineering, "inumber1,[inumber2],...", "IMPRODUCT(\"4+2i\",2)", "Multiplies complex numbers.", "يضرب الأعداد المركبة."),
+    f("IMREAL", Engineering, "inumber", "IMREAL(\"3+4i\")", "Returns the real part of a complex number.", "يحسب الجزء الحقيقي للعدد المركب."),
+    f("IMSEC", Engineering, "inumber", "IMSEC(\"0\")", "Returns the secant of a complex number.", "يحسب القاطع للعدد المركب."),
+    f("IMSECH", Engineering, "inumber", "IMSECH(\"0\")", "Returns the hyperbolic secant of a complex number.", "يحسب القاطع الزائدي للعدد المركب."),
+    f("IMSIN", Engineering, "inumber", "IMSIN(\"0\")", "Returns the sine of a complex number.", "يحسب الجيب للعدد المركب."),
+    f("IMSINH", Engineering, "inumber", "IMSINH(\"0\")", "Returns the hyperbolic sine of a complex number.", "يحسب الجيب الزائدي للعدد المركب."),
+    f("IMSQRT", Engineering, "inumber", "IMSQRT(\"4\")", "Returns the principal square root of a complex number.", "يحسب الجذر التربيعي الرئيسي للعدد المركب."),
+    f("IMSUB", Engineering, "inumber1,inumber2", "IMSUB(\"4+2i\",2)", "Subtracts complex numbers.", "يطرح العدد المركب الثاني من الأول."),
+    f("IMSUM", Engineering, "inumber1,[inumber2],...", "IMSUM(\"4+2i\",2)", "Adds complex numbers.", "يجمع الأعداد المركبة."),
+    f("IMTAN", Engineering, "inumber", "IMTAN(\"0\")", "Returns the tangent of a complex number.", "يحسب الظل للعدد المركب."),
     f("INDEX", Lookup, "array,row,[col]", "INDEX(A2:C6,2,3)", "The cell in this row and column of a range.", "الخلية في هذا الصف والعمود من النطاق."),
     f("INDIRECT", Lookup, "ref_text,[a1_style]", "INDIRECT(\"B2\")", "The cell whose address is written in a text.", "الخلية التي عنوانها مكتوب في نص."),
     f("INT", Math, "number", "INT(7.8)", "Rounds down to a whole number.", "يقرّب إلى أسفل حتى عدد صحيح."),
@@ -702,6 +768,9 @@ const FUNCTIONS: &[Function] = &[
     f("NOT", Logic, "logical", "NOT(B2>100)", "TRUE becomes FALSE, and FALSE becomes TRUE.", "تصبح TRUE‏ FALSE، وتصبح FALSE‏ TRUE."),
     f("NOW", Date, "", "NOW()", "The date and time now.", "التاريخ والوقت الآن."),
     f("NUMBERVALUE", Text, "text,[decimal],[group]", "NUMBERVALUE(\"1.234,5\",\",\",\".\")", "Makes a number of a text, with the signs that you say.", "يحول نصًا إلى رقم، بالفواصل التي تحددها."),
+    f("OCT2BIN", Engineering, "number,[places]", "OCT2BIN(17,5)", "Converts a octal number to binary.", "يحوّل من النظام الثماني إلى النظام الثنائي."),
+    f("OCT2DEC", Engineering, "number", "OCT2DEC(17)", "Converts a octal number to decimal.", "يحوّل من النظام الثماني إلى النظام العشري."),
+    f("OCT2HEX", Engineering, "number,[places]", "OCT2HEX(17)", "Converts a octal number to hexadecimal.", "يحوّل من النظام الثماني إلى النظام السداسي عشر."),
     f("OFFSET", Lookup, "ref,rows,cols,[height],[width]", "OFFSET(A2,1,1)", "The cells some rows and columns away.", "الخلايا التي تبعد عددًا من الصفوف والأعمدة."),
     f("OR", Logic, "logical1,[logical2],...", "OR(B2>100,B3>100)", "TRUE if one condition is true.", "‏TRUE إذا تحقق شرط واحد على الأقل."),
     f("PEARSON", Statistics, "ys,xs", "PEARSON(B2:B6,D2:D6)", "How closely two lists move together, from -1 to 1.", "مدى ارتباط قائمتين، من ‎-1 إلى 1."),
