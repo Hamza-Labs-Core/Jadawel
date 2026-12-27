@@ -610,7 +610,7 @@ fn cached_workbook() -> Workbook {
         1,
         Cell {
             value: CellValue::Number(120.),
-            formula: Some("FACT(A1)".into()),
+            formula: Some("CUBEVALUE(\"Sales\",A1)".into()),
             ..Default::default()
         },
     );
@@ -1045,8 +1045,8 @@ fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
 
 #[test]
 fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
-    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, FACT(5), 0) cached as 0.
-    // Changing A2 from 0 to 1 activates the unsupported FACT() branch in pass 2.
+    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, CUBEVALUE("Sales",5), 0) cached as 0.
+    // Changing A2 from 0 to 1 activates the unsupported CUBEVALUE branch in pass 2.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1079,7 +1079,7 @@ fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
         2,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("IF(B2,FACT(5),0)".into()),
+            formula: Some("IF(B2,CUBEVALUE(\"Sales\",5),0)".into()),
             ..Default::default()
         },
     );
@@ -1780,9 +1780,9 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
 }
 
 fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
-    // Uncached ordinary formula C1 = IF(B2,IFERROR(FACT(5),-1),0) and uncached array
-    // formula C1:C2 = IF(B2,IFERROR(FACT(5),-1),0) must both report unsupported_formulas
-    // when Pass 2 activates FACT(5) after replacing provisional 0 with -1.
+    // Uncached ordinary formula C1 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) and uncached array
+    // formula C1:C2 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) must both report unsupported_formulas
+    // when Pass 2 activates CUBEVALUE("Sales",5) after replacing provisional 0 with -1.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1815,7 +1815,7 @@ fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
         2,
         Cell {
             value: CellValue::Empty,
-            formula: Some("IF(B2,IFERROR(FACT(5),-1),0)".into()),
+            formula: Some("IF(B2,IFERROR(CUBEVALUE(\"Sales\",5),-1),0)".into()),
             array_range: is_array.then(|| MergedRange::clamped(0, 2, 1, 2)),
             ..Default::default()
         },

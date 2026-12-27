@@ -214,3 +214,39 @@ fn roman_help_explains_both_directions() {
         }
     }
 }
+
+#[test]
+fn reopened_math_formulas_use_the_typed_names() {
+    for name in [
+        "ACOT",
+        "ACOTH",
+        "AGGREGATE",
+        "ARABIC",
+        "BASE",
+        "CEILING.MATH",
+        "CEILING.PRECISE",
+        "COMBINA",
+        "COT",
+        "COTH",
+        "CSC",
+        "CSCH",
+        "DECIMAL",
+        "FLOOR.MATH",
+        "FLOOR.PRECISE",
+        "MUNIT",
+        "RANDARRAY",
+        "SEC",
+        "SECH",
+    ] {
+        let example = jadawel_core::formula::functions::function(name)
+            .unwrap()
+            .example;
+        let s = session(&[("H1", &format!("={example}"))]);
+        let wb = reopened(s.workbook());
+        assert_eq!(
+            wb.sheets[0].get_cell(0, 7).unwrap().formula.as_deref(),
+            Some(example),
+            "{name}"
+        );
+    }
+}

@@ -564,6 +564,15 @@ pub fn parse_xlsx_from_zip(
     wb.readings = Arc::new(readings);
     wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
+    for sheet in &mut wb.sheets {
+        for formula in sheet
+            .cells
+            .values_mut()
+            .filter_map(|cell| cell.formula.as_mut())
+        {
+            wb.own_functions.import_math(formula);
+        }
+    }
 
     for index in 0..wb.sheets.len() {
         for ordinal in 0..wb.sheets[index].charts.len() {
