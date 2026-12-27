@@ -403,7 +403,10 @@ pub(super) fn write(
         changes.edits.remove(node);
     }
     let new_rules = [&own.rules, &own.entry_rules].into_iter().flatten();
-    let new_rules: String = new_rules.map(|rules| rules.new.as_str()).collect();
+    let mut new_rules: String = new_rules.map(|rules| rules.new.as_str()).collect();
+    if sheet.sparks_changed {
+        new_rules.push_str(&crate::sparkline::xml(sheet));
+    }
     let new_rules = new_rules.as_str();
     if let Some(list) = child(root, "extLst") {
         if let Some(first) = elements(list).next() {

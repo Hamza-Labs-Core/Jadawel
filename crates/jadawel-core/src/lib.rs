@@ -48,6 +48,7 @@ mod search;
 pub mod security;
 mod sheet_view;
 mod shown;
+pub mod sparkline;
 mod special;
 pub mod table;
 pub mod table_looks;

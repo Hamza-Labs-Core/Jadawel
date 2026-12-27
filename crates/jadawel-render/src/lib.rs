@@ -289,6 +289,15 @@ impl Renderer {
                         mask,
                     );
                 }
+                DisplayCommand::SparkSegment {
+                    from,
+                    to,
+                    width,
+                    color,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    Target::Pixels(&mut pixmap, mask).line(*from, *to, *width, *color, scale);
+                }
                 DisplayCommand::StrokeLine {
                     x1,
                     y1,

@@ -2836,6 +2836,8 @@ impl EditSession {
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let mut dup = foreign.unwrap_or(wb).sheets[sheet_idx].clone();
+            // A copy does not inherit the source sheet's VML relationships.
+            dup.page_parts.pictures.clear();
             dup.excel_view.view.remove("tabSelected");
             if let Some(other) = foreign {
                 sheets::detach(&mut dup, other, wb);
@@ -2843,6 +2845,10 @@ impl EditSession {
             crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
             let mut drawings = crate::chart_parts::Rewriter::for_a_copy();
+            dup.rewrite_sparks(
+                |f| replace_sheet_refs_in_formula(f, &source_name, Some(&target_name)),
+                false,
+            );
             drawings.sheet(&mut dup, |f| {
                 replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))
             });
@@ -4923,6 +4929,7 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
         drawings.sheet(sheet, |f| rewrite(f, &current_name));
+        sheet.rewrite_sparks(|f| rewrite(f, &current_name), true);
         for cell in sheet.cells.values_mut() {
             rewrite_link(cell, |place| rewrite(place, &current_name));
             if let Some(ref f) = cell.formula {
@@ -5045,6 +5052,7 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: She
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
         drawings.sheet(sheet, rewrite);
+        sheet.rewrite_sparks(rewrite, false);
         for cell in sheet.cells.values_mut() {
             rewrite_link(cell, rewrite);
             if let Some(ref f) = cell.formula {

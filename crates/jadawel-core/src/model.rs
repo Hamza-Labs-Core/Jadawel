@@ -921,6 +921,8 @@ pub struct Sheet {
     pub(crate) custom_default_height: bool,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
+    pub sparklines: Vec<crate::sparkline::Group>,
+    pub(crate) sparks_changed: bool,
     pub charts: Vec<ChartModel>,
     /// Original chart parts, indexed by imported chart ordinal.
     pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
@@ -996,6 +998,8 @@ impl Sheet {
             custom_default_height: false,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
+            sparklines: Vec::new(),
+            sparks_changed: false,
             charts: Vec::new(),
             drawing_parts: None,
             lost_drawings: false,
@@ -1328,6 +1332,9 @@ impl Sheet {
     /// Logical extent (number of rows) to expose for scrolling (overflow-safe).
     pub fn extent_rows(&self) -> u32 {
         let mut max_r = self.max_row;
+        for at in self.sparklines.iter().flat_map(|g| g.items.keys()) {
+            max_r = max_r.max(at.0);
+        }
         for m in &self.merged_cells {
             max_r = max_r.max(m.end_row);
         }
@@ -1346,6 +1353,9 @@ impl Sheet {
     /// Logical extent (number of columns) to expose for scrolling (overflow-safe).
     pub fn extent_cols(&self) -> u32 {
         let mut max_c = self.max_col;
+        for at in self.sparklines.iter().flat_map(|g| g.items.keys()) {
+            max_c = max_c.max(at.1);
+        }
         for m in &self.merged_cells {
             max_c = max_c.max(m.end_col);
         }

@@ -286,7 +286,8 @@ fn same_links(old: &Sheet, sheet: &Sheet) -> bool {
 
 /// Everything about a sheet that its XML holds, except for cells and links in them.
 fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
-    old.right_to_left == sheet.right_to_left
+    !sheet.sparks_changed
+        && old.right_to_left == sheet.right_to_left
         && old.show_gridlines == sheet.show_gridlines
         && old.protection == sheet.protection
         && old.protected == sheet.protected
@@ -705,6 +706,10 @@ impl<'a> Plan<'a> {
         let mut rules = Vec::new();
         let by_id = by_id(&links);
         for node in elements(root).chain(list) {
+            if sheet.sparks_changed && crate::sparkline::extension(node) {
+                own.dropped.insert(node.range().start);
+                continue;
+            }
             let ids: Vec<&str> = node
                 .descendants()
                 .flat_map(|n| n.attributes())

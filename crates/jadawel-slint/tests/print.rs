@@ -105,6 +105,16 @@ fn ruled(rtl: bool) -> Workbook {
 
 /// The workbook as it opens with one place in a part of its file changed.
 fn with_part(book: &Workbook, changed: &str, from: &str, to: &str) -> Workbook {
+    with_parts(book, changed, from, to, &[])
+}
+
+fn with_parts(
+    book: &Workbook,
+    changed: &str,
+    from: &str,
+    to: &str,
+    extra: &[(&str, &[u8])],
+) -> Workbook {
     let plain = write_xlsx(book).unwrap();
     let mut old = zip::ZipArchive::new(Cursor::new(plain)).unwrap();
     let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -121,6 +131,11 @@ fn with_part(book: &Workbook, changed: &str, from: &str, to: &str) -> Workbook {
         new.start_file(&*name, zip::write::SimpleFileOptions::default())
             .unwrap();
         new.write_all(&data).unwrap();
+    }
+    for &(name, bytes) in extra {
+        new.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        new.write_all(bytes).unwrap();
     }
     let bytes = new.finish().unwrap().into_inner();
     let session = EditSession::open(&bytes, Some("changed.xlsx"), &Default::default()).unwrap();
@@ -603,6 +618,39 @@ fn a_sheet_is_centered_between_top_and_bottom_if_the_file_says_so() {
     assert!(middle("") < 0.3);
     let down = middle(r#"<printOptions verticalCentered="1"/>"#);
     assert!((down - 0.5).abs() < 0.03, "{down}");
+}
+
+#[test]
+fn embedded_margin_pictures_follow_page_variants_and_physical_edges() {
+    let mut logo = tiny_skia::Pixmap::new(8, 4).unwrap();
+    logo.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let png = logo.encode_png().unwrap();
+    let book = with_parts(&ledger(2, 2, true), "xl/worksheets/sheet1.xml", "</sheetData>",
+        r#"</sheetData><pageMargins left="0.5" right="0.5" top="0.75" bottom="0.75" header="0.25" footer="0.25"/><pageSetup paperSize="9" scale="100"/><headerFooter differentFirst="1" differentOddEven="1" alignWithMargins="0" scaleWithDoc="0"><firstHeader>&amp;L&amp;G&amp;C&amp;A</firstHeader><firstFooter>&amp;R&amp;G</firstFooter><evenHeader>&amp;C&amp;G</evenHeader></headerFooter><legacyDrawingHF xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="hf"/>"#,
+        &[
+            ("xl/worksheets/_rels/sheet1.xml.rels", br#"<Relationships><Relationship Id="hf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/hf.vml"/></Relationships>"#),
+            ("xl/drawings/hf.vml", br#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><v:shape id="LHFIRST" style="width:24pt;height:12pt"><v:imagedata o:relid="img"/></v:shape><v:shape id="RFFIRST" style="width:32px;height:16px"><v:imagedata o:relid="img"/></v:shape><v:shape id="CHEVEN" style="width:10pt;height:5pt"><v:imagedata o:relid="img"/></v:shape><v:shape id="LH" style="width:10pt;height:5pt"><v:imagedata o:relid="external"/></v:shape></xml>"#),
+            ("xl/drawings/_rels/hf.vml.rels", br#"<Relationships><Relationship Id="img" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/logo.png"/><Relationship Id="external" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" TargetMode="External" Target="../media/logo.png"/></Relationships>"#),
+            ("xl/media/logo.png", &png),
+        ]);
+    let sheet = &book.sheets[0];
+    assert!(sheet.images.is_empty());
+    assert_eq!(sheet.page_text_layout(), [false, false]);
+    assert!(sheet.page_picture(2, false, 1).is_some());
+    assert!(sheet.page_picture(1, false, 1).is_none());
+    assert!(sheet.page_picture(3, false, 0).is_none());
+    let paper = Paper::new(book, 0, vec![], "Ledger");
+    let job = build(&paper, &paper.config(true).setup);
+    assert!(!paper.notes().header_pictures);
+    let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+    let page = pdf.page(0, 1., &Cancel::default()).unwrap();
+    let red = |x: u32, y: u32| {
+        let i = ((y * page.width + x) * 4) as usize;
+        page.rgba[i] > 200 && page.rgba[i + 1] < 80
+    };
+    assert!(red(56, 20) && red(76, 28));
+    assert!(!red(50, 20) && !red(80, 20));
+    assert!(red(page.width - 60, page.height - 24));
 }
 
 #[test]
