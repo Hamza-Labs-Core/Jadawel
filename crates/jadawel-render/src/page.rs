@@ -582,6 +582,7 @@ impl Renderer {
                 None => main,
             },
             &mut Target::Page(page),
+            true,
             *rect,
             *clip_rect,
             full,

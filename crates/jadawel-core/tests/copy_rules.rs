@@ -163,6 +163,117 @@ fn rules_go_to_another_sheet_in_their_order() {
     assert_eq!(on(&again(&s), 1), on(&s, 1));
 }
 
+fn population_rules() -> [RuleTest; 4] {
+    [
+        scale(),
+        RuleTest::bar(Color::rgb(8, 90, 20)),
+        RuleTest::icons("3Stars"),
+        RuleTest::Top {
+            rank: 1,
+            is_percent: false,
+            is_bottom: false,
+        },
+    ]
+}
+
+fn check_disjoint_paste(test: RuleTest, sheet: usize) {
+    let mut s = book();
+    add(&mut s, "A1:A10", test.clone());
+    if sheet != 0 {
+        // Even an identical rule at the source coordinates on the other sheet is separate.
+        s.add_format_rule(sheet, &[at("A1:A10")], &spec(test.clone()))
+            .unwrap();
+    }
+    let separate = |s: &EditSession| {
+        let mut rules = on(s, sheet);
+        rules.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            rules,
+            [one(test.clone(), "A1:A10"), one(test.clone(), "F1:F10")]
+        );
+        if sheet != 0 {
+            assert_eq!(told(s), [one(test.clone(), "A1:A10")]);
+        }
+    };
+    let look =
+        |s: &mut EditSession, index, col| s.rules(index).unwrap().look(s.workbook(), (9, col));
+    let high = look(&mut s, 0, 0);
+    assert!(high.is_some());
+    let before = saved(&s);
+    let clip = copy(&s, "A1:A10");
+    assert_eq!(paste_on(&mut s, sheet, "F1", &clip).rules_left, 0);
+    separate(&s);
+    let package = Package::read(&saved(&s));
+    let xml = package.text(if sheet == 0 { SALES } else { package::ARABIC });
+    assert!(xml.contains(r#"sqref="A1:A10""#));
+    assert!(xml.contains(r#"sqref="F1:F10""#));
+    assert!(s.undo());
+    assert!(
+        before == saved(&s),
+        "one undo restores both values and rules"
+    );
+    assert!(s.redo());
+    separate(&s);
+    paste_on(&mut s, sheet, "F1", &clip);
+    separate(&s);
+    assert_eq!(look(&mut s, sheet, 5), high);
+    // Only F10 loses its maximum color, full bar, highest icon or top rank.
+    s.set_cell_input(sheet, 0, 5, "1000").unwrap();
+    let changed = look(&mut s, sheet, 5);
+    assert_ne!(changed, high);
+    assert_eq!(look(&mut s, 0, 0), high);
+    let mut read = again(&s);
+    separate(&read);
+    assert_eq!(look(&mut read, 0, 0), high);
+    assert_eq!(look(&mut read, sheet, 0), high);
+    assert_eq!(look(&mut read, sheet, 5), changed);
+}
+
+// Desktop Excel 16.0 build 20625, A1:A10 filled with 1..10. Both Range.Copy
+// with a destination and clipboard copy followed by Worksheet.Paste at F1
+// gave independent AppliesTo ranges, saved as separate worksheet sqrefs.
+#[test]
+fn a_disjoint_paste_on_the_same_sheet_keeps_the_original_colors_and_ranks() {
+    for test in population_rules() {
+        check_disjoint_paste(test, 0);
+    }
+}
+
+#[test]
+fn another_sheet_gets_an_independent_population_even_with_a_matching_rule() {
+    for test in population_rules() {
+        check_disjoint_paste(test, 1);
+    }
+}
+
+#[test]
+fn a_pasted_three_color_scale_uses_its_own_median() {
+    let mut s = book();
+    add(
+        &mut s,
+        "A1:A10",
+        RuleTest::scale(&[
+            Color::rgb(0, 0, 0),
+            Color::rgb(255, 255, 255),
+            Color::rgb(0, 0, 255),
+        ]),
+    );
+    let clip = copy(&s, "A1:A10");
+    paste(&mut s, "F1", &clip);
+    put(&mut s, "F1", "20");
+    let rules = s.rules(0).unwrap();
+    let ink = |col| {
+        rules
+            .look(s.workbook(), (4, col))
+            .unwrap()
+            .format
+            .fill_color
+    };
+    // A5 and F5 both hold 5. The first ramp runs from 1 to 5.5 in A and 2 to 6.5 in F.
+    assert_eq!(ink(0), Some(Color::rgb(227, 227, 227)));
+    assert_eq!(ink(5), Some(Color::rgb(170, 170, 170)));
+}
+
 /// A color scale on more cells has other colors, so only cells beside it are added.
 #[test]
 fn a_rule_that_compares_cells_only_grows_beside_itself() {

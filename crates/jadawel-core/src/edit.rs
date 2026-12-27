@@ -467,7 +467,7 @@ impl EditSession {
             }
         }
         std::mem::swap(&mut self.wb, &mut view);
-        let result = self.calculate_now();
+        let result = self.calculate_now(None);
         std::mem::swap(&mut self.wb, &mut view);
         let mut report = result?;
         let old = Arc::make_mut(&mut report.old_results);
@@ -500,6 +500,10 @@ impl EditSession {
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
+        self.recalculate_with_restored_rows(None)
+    }
+
+    fn recalculate_with_restored_rows(&mut self, restored: Option<usize>) -> Result<RecalcReport> {
         if self.deferred() {
             self.wb.needs_calculation = true;
             self.wb.circular_path.clear();
@@ -508,9 +512,10 @@ impl EditSession {
                 ..Default::default()
             });
         }
-        self.calculate_now()
+        self.calculate_now(restored)
     }
-    fn calculate_now(&mut self) -> Result<RecalcReport> {
+
+    fn calculate_now(&mut self, restored: Option<usize>) -> Result<RecalcReport> {
         let report = self.calculate_values()?;
         // Filter keys can depend on cells anywhere in the workbook. Check the
         // evaluated results, then refresh visibility-dependent subtotals once.
@@ -519,7 +524,10 @@ impl EditSession {
         let mut pass = self.filter_pass(Pass::AFTER_EDIT);
         for index in 0..self.wb.sheets.len() {
             let sheet = &self.wb.sheets[index];
-            if sheet.filter_hidden_rows.is_empty() {
+            // Row undo/redo restored the exact saved visibility on this sheet.
+            // Recompute SUBTOTAL with those rows, even if Reapply would show
+            // some of them. Keys on other sheets can still depend on this edit.
+            if restored == Some(index) || sheet.filter_hidden_rows.is_empty() {
                 continue;
             }
             let next = visibility(&self.wb, sheet, Visibility::Recalculated, &mut pass);
@@ -594,7 +602,7 @@ impl EditSession {
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.note_inputs();
-        let res = self.calculate_now();
+        let res = self.calculate_now(None);
         self.civil_date = prev_date;
         match res {
             Ok(report) => {
@@ -769,7 +777,10 @@ impl EditSession {
             }
             UndoState::Rows(change) => {
                 change.swap(&mut self.wb);
-                if self.recalculate().is_err() {
+                if self
+                    .recalculate_with_restored_rows(Some(change.index))
+                    .is_err()
+                {
                     change.swap(&mut self.wb);
                     self.history_bytes += entry.approx_bytes;
                     if redo {

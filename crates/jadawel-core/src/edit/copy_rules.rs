@@ -341,6 +341,9 @@ impl CopiedRule {
             let mut areas = self.info.areas.iter();
             areas.any(|own| ranges_intersect(*own, *area))
         };
+        // Desktop Excel 16.0 build 20625 (#235) saved separate sqrefs for
+        // A1:A10 copied to F1:F10 with a scale, bar, icon set or top-N rule.
+        // Joining across the gap would let edits in F change the colors or ranks in A.
         is_home && other.areas.iter().any(shares) && touch(new, &other.areas)
     }
 }

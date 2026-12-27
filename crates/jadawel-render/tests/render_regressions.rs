@@ -167,6 +167,72 @@ fn repro_rich_text_runs_keep_distinct_colors() {
 }
 
 #[test]
+fn a_print_tile_can_show_a_late_rich_text_run_until_another_cell_blocks_it() {
+    use jadawel_core::model::{Color, FontStyle, RichTextRun};
+    use jadawel_core::{TextMeasurer, TextStyleSpec};
+
+    let renderer = Renderer::new();
+    let prefix = "word ".repeat(900);
+    let width = renderer
+        .shaper()
+        .measure(&prefix, &TextStyleSpec::default(), None)
+        .width;
+    let runs = vec![
+        RichTextRun {
+            text: prefix.into(),
+            font: None,
+        },
+        RichTextRun {
+            text: "BLUE ".repeat(10).into(),
+            font: Some(FontStyle {
+                color: Some(Color::rgb(0, 0, 220)),
+                ..Default::default()
+            }),
+        },
+    ];
+    let mut wb = Workbook::new("Print", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("S");
+    sheet.show_gridlines = false;
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::RichText(runs.into()),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(sheet);
+
+    // Start inside the second run, beyond even the editor's largest prefix.
+    let view = Viewport {
+        scroll_x: f64::from(width + 12.),
+        width: 128.,
+        height: 40.,
+        show_headers: false,
+        selection: None,
+        on_paper: true,
+        ..Viewport::default()
+    };
+    let blue = |wb: &Workbook| {
+        let sheet = &wb.sheets[0];
+        let grid = GridLayout::for_editor(sheet);
+        let list = grid.build_display_list(wb, sheet, &view, renderer.shaper());
+        let page = renderer.render(&list, &RenderTheme::light(), 1.);
+        page.pixels().iter().any(|p| p.blue() > 150 && p.red() < 60)
+    };
+    assert!(blue(&wb));
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::text("stop"),
+            ..Default::default()
+        },
+    );
+    assert!(!blue(&wb));
+}
+
+#[test]
 fn repro_font_family_honored_and_rotated_text_clipped() {
     let make_fam = |fam: &str| {
         let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
