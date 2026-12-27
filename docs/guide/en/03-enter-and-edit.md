@@ -224,6 +224,14 @@ All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
 
 There are also `AVERAGEA`, `MAXA`, `MINA`, `AVEDEV`, `DEVSQ`, `GEOMEAN`, `HARMEAN`, `COVARIANCE.S`, `COVARIANCE.P`, `PERCENTILE.EXC`, `QUARTILE.EXC` and `PERCENTRANK.EXC`. Older names such as `RANK`, `STDEV`, `STDEVP`, `PERCENTILE`, `QUARTILE`, `MODE` and `FORECAST` work too.
 
+For probabilities, type `=NORM.S.DIST(1.96,TRUE)` and press Enter. The result is about 0.975. Use `FALSE` for density or, for a discrete distribution such as `BINOM.DIST`, the probability of one count. Use `=NORM.S.INV(0.975)` to go back. The older name `NORMSDIST` always gives a cumulative probability.
+
+- Compare two independent samples with `=T.TEST(A2:A11,B2:B11,2,3)`. The last two numbers select two tails and unequal variances. Use type 1 for paired observations or 2 for equal variances. Other tests include `Z.TEST`, `F.TEST` and `CHISQ.TEST`.
+- Leave room for `=LINEST(B2:B13,A2:A13,TRUE,TRUE)`. The slope and intercept come first, then four rows of statistics. Use `LOGEST` or `GROWTH` for exponential growth with positive values.
+- With equally spaced times in A and values in B, try `=FORECAST.ETS(A14,B2:B13,A2:A13,0)`. Use 0 for no seasonality, 1 for automatic detection or the number of steps in a cycle. `FORECAST.ETS.SEASONALITY` estimates that length, `FORECAST.ETS.CONFINT` gives the margin on each side and `FORECAST.ETS.STAT` reports model statistics. Fitted values and intervals can differ from Excel.
+
+Use the arrow keys and Tab to choose a suggested function. As you type, the screen reader announces the current argument.
+
 To forecast sales from both price and advertising spend, put past sales in C2:C13 and the two inputs in A2:B13. Enter the next three pairs in A14:B16 and type `=TREND(C2:C13,A2:B13,A14:B16)` in C14. Leave C15 and C16 empty for the other two forecasts.
 
 ## Work with text
