@@ -88,7 +88,7 @@ impl EvalCtx<'_, '_> {
         };
         let mut visited = 0usize;
         for arg in refs {
-            let bounds = self.resolve_range_bounds(wb, at.0, arg);
+            let bounds = self.resolve_range_bounds(wb, at, arg);
             if bounds.is_none()
                 && aggregate
                 && !matches!(
