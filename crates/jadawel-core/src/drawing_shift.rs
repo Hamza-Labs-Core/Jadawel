@@ -429,6 +429,7 @@ fn shift_preserved(sheet: &mut Sheet, raw: &DrawingParts, before: Option<Axis>, 
     if lost {
         drop_unreachable(&mut parts);
     }
+    parts.read_shapes();
     sheet.drawing_parts = Some(Arc::new(parts));
 }
 

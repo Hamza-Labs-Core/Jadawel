@@ -3,6 +3,8 @@ import { Tokens } from "@maktab-kit/kit.slint";
 import { Field } from "widgets.slint";
 
 export global Places {
+    callback shape(int,string) -> bool;
+    callback shape-value(int) -> string;
     /// Names, tables and sheets that go with what is typed.
     in property <[string]> names;
     in property <[string]> recent;
