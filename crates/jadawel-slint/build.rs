@@ -64,14 +64,21 @@ fn main() {
     // library path is a Cargo checkout that differs per machine), so it is compiled
     // here, next to the viewer, and the tests include it from OUT_DIR.
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    slint_build::compile_with_output_path(
-        "tests/embed_host.slint",
-        out.join("embed_host.rs"),
-        config.clone(),
-    )
-    .expect("Unable to compile tests/embed_host.slint");
-    slint_build::compile_with_config("ui/jadawel.slint", config)
-        .expect("Unable to compile ui/jadawel.slint");
+    // The Slint compiler recurses through the UI, and the main thread has only 1 MiB
+    // of stack on Windows, which the workbook window has outgrown.
+    let host = out.join("embed_host.rs");
+    std::thread::Builder::new()
+        .name("slint-build".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            slint_build::compile_with_output_path("tests/embed_host.slint", host, config.clone())
+                .expect("Unable to compile tests/embed_host.slint");
+            slint_build::compile_with_config("ui/jadawel.slint", config)
+                .expect("Unable to compile ui/jadawel.slint");
+        })
+        .expect("Unable to start the slint-build thread")
+        .join()
+        .expect("Unable to compile the Slint UI");
 
     // Like Nosos, expose Slint's embedded variable font to the document
     // renderer without a second include_bytes! in a separate codegen unit.
