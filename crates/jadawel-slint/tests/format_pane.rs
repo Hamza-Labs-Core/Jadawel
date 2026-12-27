@@ -1,4 +1,6 @@
 //! The format pane and its two dialogs, with the pointer and with the keyboard alone.
+mod backend;
+
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::BorderLineStyle;
 use jadawel_core::write::write_xlsx;
@@ -8,7 +10,7 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     window(session)
 }
 

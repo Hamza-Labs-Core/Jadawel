@@ -2,9 +2,11 @@
 //! the on-screen raster are derived from its current revision.
 mod accessibility;
 mod areas;
+mod audit;
 mod auto_sum;
 mod brush;
 mod charts;
+mod custom_sort;
 mod cut_numbers;
 mod entry_rules;
 mod filter;
@@ -315,6 +317,7 @@ pub(crate) fn bind_editor_inner(
         accepted_stale: false,
         accepted_ods: String::new(),
         old_page: 0,
+        audit: audit::State::default(),
         session,
         source,
         mark,
@@ -332,6 +335,7 @@ pub(crate) fn bind_editor_inner(
         find_timer: slint::Timer::default(),
         this: Weak::new(),
         copied: None,
+        sort_levels: Vec::new(),
         notice: None,
         info: None,
         told: None,
@@ -592,6 +596,7 @@ pub(crate) fn bind_editor_inner(
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
+    audit::bind(win, &editor);
     accessibility::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
@@ -1426,7 +1431,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve hyperlinks." => {
+            "Invalid sort level." => "تحقق من رقم الحقل والقائمة واللون ونطاق الفرز.",
+ "Sorting cannot preserve hyperlinks." => {
                 "يتعذر الحفاظ على الارتباطات التشعبية عند الفرز."
             }
             r if entry_rules::is_said(r) => return r.to_owned(),
@@ -1629,6 +1635,7 @@ enum Cut {
 }
 
 struct Editor {
+    sort_levels: Vec<custom_sort::Draft>,
     password: Option<crate::password::Password>,
     /// Offered once, until it is answered.
     recovered: Option<crate::store::Recovered>,
@@ -1639,6 +1646,7 @@ struct Editor {
     accepted_ods: String,
     /// Which part of the list of old results is shown.
     old_page: usize,
+    audit: audit::State,
     session: EditSession,
     source: Option<PathBuf>,
     /// The download mark of the file it was opened from, for its copies. It
@@ -2354,6 +2362,7 @@ impl Editor {
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
+                | CustomSort
                 | Action::Cut
                 | Paste
                 | FillDown
@@ -2411,6 +2420,25 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            CustomSort => {
+                if arg != 9 {
+                    return self.edit_level(w, arg);
+                }
+                let b = if r == r2 && c == c2 {
+                    self.filter_range()?
+                } else {
+                    jadawel_core::model::MergedRange::clamped(r, c, r2, c2)
+                };
+                self.sort_selection(w, b)?;
+                self.notice = Some(
+                    if w.get_ui_rtl() {
+                        "تم فرز الخلايا"
+                    } else {
+                        "Cells sorted"
+                    }
+                    .into(),
+                );
             }
             PrepareFilter => return self.prepare_filter(w, arg),
             ClearFilter => self.session.clear_filter(sheet)?,
@@ -2534,11 +2562,17 @@ impl Editor {
                 self.viewport.scroll_x = 0.;
                 self.viewport.scroll_y = 0.;
             }
-            Rename => self
-                .session
-                .rename_sheet(sheet, w.get_parameter().as_str())?,
+            Rename => {
+                let old = self.session.workbook().sheets[sheet].name.clone();
+                self.session
+                    .rename_sheet(sheet, w.get_parameter().as_str())?;
+                self.audit
+                    .rename(&old, &self.session.workbook().sheets[sheet].name);
+            }
             DeleteSheet => {
+                let old = self.session.workbook().sheets[sheet].name.clone();
                 self.session.delete_sheet(sheet)?;
+                self.audit.forget(&old);
             }
             AddSheet => {
                 let mut n = self.session.workbook().sheets.len() + 1;
@@ -2662,6 +2696,7 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | CustomSort
                 | InsertRow
                 | DeleteRow
                 | InsertCol
@@ -3637,6 +3672,7 @@ impl Editor {
         self.sync_rules(w);
         self.sync_entries(w);
         self.sync_old_results(w);
+        self.sync_audit(w);
         self.sync_revision(w);
         self.sync_cut(w);
         self.sync_brush(w);
@@ -3899,6 +3935,7 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         let old = &self.session.recalc_report().old_results;
         self.layout.set_old_results(self.sheet, old);
+        self.layout.show_formulas = self.audit.shows(self.current());
         let preview = self.chart_preview();
         let l = &self.layout;
         let v = &mut self.viewport;
@@ -3962,13 +3999,14 @@ impl Editor {
             x
         });
         w.set_cell_y(y);
-        let dl = l.build_display_list_with_preview(
+        let mut dl = l.build_display_list_with_preview(
             book,
             sheet,
             v,
             self.renderer.shaper(),
             preview.as_ref(),
         );
+        self.audit.draw(self.sheet, l, v, &mut dl);
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);

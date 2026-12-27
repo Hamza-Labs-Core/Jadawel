@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The question about unsaved changes as the user meets it: with a pointer that is too
 //! fast, long names, and another language while it is open.
+mod backend;
+
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use i_slint_core::input::{InternalKeyEvent, KeyEventType};
 use jadawel_core::{EditSession, SecurityLimits};
@@ -20,10 +22,7 @@ fn wait(ms: u64) {
 
 /// A window on a file of this name.
 fn opened(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
-    thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
-    if !READY.replace(true) {
-        i_slint_backend_testing::init_no_event_loop();
-    }
+    backend::init();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(name);
     std::fs::write(&file, "a,1\n").unwrap();

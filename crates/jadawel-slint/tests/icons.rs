@@ -3,6 +3,8 @@
 //! and English, and the tooltip shows on hover (after the delay) and at once on
 //! keyboard focus. Pointer events go to the window (never the system cursor),
 //! with the testing backend's mock clock.
+mod backend;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +70,7 @@ where
 }
 
 fn editor() -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     maktab_kit::settings::start_in(None, Default::default());
@@ -334,7 +336,7 @@ fn viewer_tip(win: &ViewerWindow) -> Option<String> {
 }
 
 fn viewer() -> (ViewerDriver, ViewerWindow) {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(Sheet::new("S"));
     let ctrl = ViewerDriver::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
@@ -453,5 +455,24 @@ fn editor_inspector_captions_show_only_the_active_language() {
             !has_text(label),
             "unexpected Arabic caption {label:?} in English UI"
         );
+    }
+}
+
+#[test]
+fn custom_sort_controls_have_localized_names() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    for (rtl, label, check) in [
+        (false, "Add", "Case-sensitive"),
+        (true, "إضافة", "مراعاة حالة الأحرف"),
+    ] {
+        w.set_ui_rtl(rtl);
+        w.invoke_show_custom_sort();
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Button) && e.size().width > 0.));
+        assert!(ElementHandle::find_by_accessible_label(&w, check).any(|e| e.size().width > 0.));
+        w.invoke_dismiss();
     }
 }

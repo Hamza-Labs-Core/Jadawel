@@ -1,4 +1,6 @@
 //! Row heights and column widths, with the pointer on the headers and with the keyboard.
+mod backend;
+
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{parse_bytes, EditSession, SecurityLimits};
 use jadawel_slint::{bind_editor, CellFormat, CellSize, EditAction as A, JadawelEditor};
@@ -8,7 +10,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 const LONG: &str = "a text that is much longer than the column is wide";
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     window(session)
 }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unsaved work is there again after the app or the computer stopped, once, and only until
 //! it is saved or discarded.
+mod backend;
+
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::chart_edit::ChartInfo;
 use jadawel_core::model::{ChartKind, MergedRange};
@@ -11,7 +13,6 @@ use jadawel_slint::{
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,10 +25,7 @@ fn wait(ms: u64) {
 
 /// A window that keeps its copies in `folder`.
 fn window(folder: &Path, file: Option<&Path>) -> JadawelEditor {
-    thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
-    if !READY.replace(true) {
-        i_slint_backend_testing::init_no_event_loop();
-    }
+    backend::init();
     keep_unsaved_work_in(Some(folder.to_owned()));
     let ui = JadawelEditor::new().unwrap();
     ui.set_ui_rtl(false);

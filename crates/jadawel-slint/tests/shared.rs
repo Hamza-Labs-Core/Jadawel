@@ -1,6 +1,8 @@
 //! Settings and help in the Jadawel window: how they open, that language, theme
 //! and dark page are one choice for all Maktab apps, and that help asks in
 //! Jadawel before it opens a web page.
+mod backend;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -112,7 +114,7 @@ impl Drop for Folder {
 
 #[test]
 fn settings_and_help_open_from_buttons_keys_and_commands() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     settings::start_in(None, choose(Language::English, Theme::Light));
     let ui = window();
     for (language, words) in [
@@ -156,7 +158,7 @@ fn settings_and_help_open_from_buttons_keys_and_commands() {
 
 #[test]
 fn language_theme_and_page_are_one_choice_for_all_maktab_apps() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let folder = Folder::new("settings");
     let another_app = Store::at(&folder.0);
     settings::start_in(
@@ -229,7 +231,7 @@ fn language_theme_and_page_are_one_choice_for_all_maktab_apps() {
 
 #[test]
 fn help_asks_in_jadawel_before_it_opens_the_website() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     settings::start_in(None, choose(Language::English, Theme::Light));
     let ui = window();
     let opened = Rc::new(RefCell::new(Vec::new()));
@@ -295,7 +297,7 @@ fn help_asks_in_jadawel_before_it_opens_the_website() {
 /// the bar of an update.
 #[test]
 fn the_keys_of_settings_and_help_work_all_over_the_window() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     settings::start_in(None, choose(Language::English, Theme::Light));
     let ui = window();
     ui.set_update_phase(UpdatePhase::Available);
@@ -329,7 +331,7 @@ fn the_keys_of_settings_and_help_work_all_over_the_window() {
 
 #[test]
 fn the_online_question_keeps_what_is_being_typed() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     settings::start_in(None, choose(Language::English, Theme::Light));
     let ui = window();
     ui.on_open_online(|_| {});
@@ -370,7 +372,7 @@ fn the_online_question_keeps_what_is_being_typed() {
 /// The rules are the kit's, and tested there.
 #[test]
 fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     settings::start_in(None, choose(Language::Arabic, Theme::Light));
     let ui = window();
     let write = |text: &str| {
@@ -406,7 +408,7 @@ fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
 
 #[test]
 fn settings_and_help_leave_a_cell_edit_open() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let folder = Folder::new("edit");
     settings::start_in(
         Some(Store::at(&folder.0)),

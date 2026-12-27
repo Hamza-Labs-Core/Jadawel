@@ -1,4 +1,6 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
+mod backend;
+
 use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
 use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
@@ -9,7 +11,7 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 mod package;
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -2189,7 +2191,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2456,6 +2458,15 @@ fn toolbar_preserves_quick_commands() {
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
         (158, "Check accessibility"),
+        (220, "Trace Precedents"),
+        (221, "Trace Dependents"),
+        (222, "Remove Arrows"),
+        (223, "Evaluate Formula"),
+        (224, "Error Checking"),
+        (225, "Circular References"),
+        (226, "Watch Window"),
+        (227, "Add Watch"),
+        (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2488,6 +2499,7 @@ fn toolbar_preserves_quick_commands() {
         (140, "Shape outline"),
         (141, "Shape text color"),
         (142, "Delete shape"),
+        (143, "Custom sort"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2527,19 +2539,30 @@ fn toolbar_preserves_quick_commands() {
 #[test]
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
-    let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    let mut names = std::collections::BTreeMap::new();
-    for command in w.get_commands().iter() {
-        assert!((0..files).contains(&command.id), "{}", command.en);
-        if let Some(other) = names.insert(command.id, command.en.clone()) {
-            panic!("{} is both {other} and {}", command.id, command.en);
+    for arabic in [false, true] {
+        w.set_ui_rtl(arabic);
+        let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
+        let mut names = std::collections::BTreeMap::new();
+        for command in w.get_commands().iter() {
+            assert!((0..files).contains(&command.id), "{}", command.en);
+            if let Some(other) = names.insert(command.id, command.en.clone()) {
+                panic!("{} is both {other} and {}", command.id, command.en);
+            }
+        }
+        for (id, name) in [
+            (143, "Custom sort"),
+            (216, "Paste Special"),
+            (220, "Trace Precedents"),
+            (228, "Show Formulas"),
+        ] {
+            assert_eq!(names[&id].as_str(), name);
         }
     }
 }
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2556,7 +2579,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2594,7 +2617,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -3216,5 +3239,29 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
         w.window()
             .dispatch_event(WindowEvent::KeyReleased { text: shift });
         assert!(w.get_calculation_note().is_empty());
+    }
+}
+
+#[test]
+fn custom_sort_keyboard_and_levels() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, v).unwrap();
+    }
+    let w = editor(s);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(143);
+        assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_desc(true);
+        act(&w, A::CustomSort, 2);
+        assert_eq!(w.get_sort_count(), 2);
+        assert!(w.get_sort_desc());
+        act(&w, A::CustomSort, 4);
+        assert_eq!(w.get_sort_index(), 0);
+        act(&w, A::CustomSort, 3);
+        assert_eq!(w.get_sort_count(), 1);
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
     }
 }

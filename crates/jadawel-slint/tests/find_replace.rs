@@ -1,4 +1,6 @@
 //! The find card: its options, replacing one match or all, and the keyboard.
+mod backend;
+
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, FindBar, JadawelEditor};
@@ -25,7 +27,7 @@ fn session(sheets: &[&[&[&str]]]) -> EditSession {
 }
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    backend::init();
     window(session)
 }
 
