@@ -77,6 +77,22 @@ pub(crate) fn has_thousands(text: &str, region: Region) -> bool {
     commas == 0 || region.has_decimal_comma.map_or_else(is_certain, |is| !is)
 }
 
+/// Rule operands can start with zeros. Check precision before conversion.
+fn operand(standard: &str) -> Option<f64> {
+    let text = without_commas(standard)?;
+    let mantissa = text.split(['e', 'E']).next()?;
+    if mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .skip_while(|&b| b == b'0')
+        .count()
+        > 15
+    {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 /// A number that somebody types, with commas between the thousands or not, in the digits of
 /// either language.
 pub fn typed_number(text: &str, region: Region) -> Option<f64> {
@@ -84,7 +100,7 @@ pub fn typed_number(text: &str, region: Region) -> Option<f64> {
     let standard = region.standard(&plain)?;
     let is_comma = region.has_decimal_comma == Some(true);
     (is_comma || has_thousands(text, region))
-        .then(|| read_number(&standard))
+        .then(|| operand(&standard))
         .flatten()
 }
 
@@ -165,8 +181,8 @@ pub(crate) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
     let plain = wb.region.plain(text);
     let standard = wb.region.standard(&plain).unwrap_or_default();
     let number = || match standard.strip_suffix('%') {
-        Some(share) => read_share(share.trim_end()),
-        None => read_number(&standard),
+        Some(share) => operand(share.trim_end()).and_then(|_| read_share(share.trim_end())),
+        None => operand(&standard),
     };
     let is_certain = wb.region.has_decimal_comma == Some(true) || has_thousands(text, wb.region);
     let number = is_certain.then(number).flatten();
@@ -174,13 +190,10 @@ pub(crate) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
         return Ok(CellValue::Number(n));
     }
     let value = parse_literal_input(&standard);
-    if !matches!(value, CellValue::Text(_)) {
+    if matches!(value, CellValue::Bool(_) | CellValue::Error(_)) {
         return Ok(value);
     }
-    // A number that starts with a zero, or has more digits than a number can hold, is a text
-    // in a cell as well.
-    let is_name = plain.bytes().all(|b| b.is_ascii_digit());
-    if !is_name && may_be_number(&plain) {
+    if matches!(value, CellValue::Number(_)) || may_be_number(&plain) {
         return Err(refuse(NUMBER_LIKE_MESSAGE));
     }
     Ok(CellValue::text(text))

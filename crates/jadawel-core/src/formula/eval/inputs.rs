@@ -145,9 +145,11 @@ impl Reads {
             },
             Expr::StructuredRef(_) => self.has_gap = true,
             Expr::Unary { expr, .. } => self.walk(wb, at, expr, names),
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, rest } => {
                 self.walk(wb, at, left, names);
-                self.walk(wb, at, right, names);
+                for (_, right) in rest {
+                    self.walk(wb, at, right, names);
+                }
             }
             Expr::Call { name, args } => {
                 self.function(name);
@@ -501,7 +503,9 @@ fn may_span_sheets(expr: &Expr) -> bool {
             sheet.as_deref().is_some_and(|name| name.contains(':'))
         }
         Expr::Spilled(expr) | Expr::Unary { expr, .. } => may_span_sheets(expr),
-        Expr::Binary { left, right, .. } => may_span_sheets(left) || may_span_sheets(right),
+        Expr::Binary { left, rest } => {
+            may_span_sheets(left) || rest.iter().any(|(_, right)| may_span_sheets(right))
+        }
         Expr::Call { args, .. } => args.iter().any(may_span_sheets),
         _ => false,
     }

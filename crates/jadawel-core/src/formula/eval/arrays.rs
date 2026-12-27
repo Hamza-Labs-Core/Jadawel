@@ -334,7 +334,9 @@ pub(crate) fn is_newer(wb: &Workbook, formula: &str) -> bool {
         match expr {
             Expr::Spilled(_) => true,
             Expr::Unary { expr, .. } => newer(expr),
-            Expr::Binary { left, right, .. } => newer(left) || newer(right),
+            Expr::Binary { left, rest } => {
+                newer(left) || rest.iter().any(|(_, right)| newer(right))
+            }
             Expr::Call { name, args } => {
                 (is_spilling(name) && !OLDER.contains(&&**name)) || args.iter().any(newer)
             }
@@ -430,7 +432,9 @@ pub(super) fn has_blocks(expr: &Expr) -> bool {
     match expr {
         Expr::Array(_) | Expr::Spilled(_) => true,
         Expr::Unary { expr, .. } => has_blocks(expr),
-        Expr::Binary { left, right, .. } => has_blocks(left) || has_blocks(right),
+        Expr::Binary { left, rest } => {
+            has_blocks(left) || rest.iter().any(|(_, right)| has_blocks(right))
+        }
         Expr::Call { name, args } => {
             matches!(
                 name.as_str(),
@@ -498,8 +502,11 @@ fn block(
                 })
         }
         Expr::Unary { expr, .. } => block(wb, at, expr, names, depth, inside),
-        Expr::Binary { left, right, .. } => {
-            block(wb, at, left, names, depth, inside) || block(wb, at, right, names, depth, inside)
+        Expr::Binary { left, rest } => {
+            block(wb, at, left, names, depth, inside)
+                || rest
+                    .iter()
+                    .any(|(_, right)| block(wb, at, right, names, depth, inside))
         }
         // How many cells they mean is not known before.
         _ if is_moving(expr) => true,
@@ -579,7 +586,9 @@ fn from_block(expr: &Expr) -> bool {
     match expr {
         Expr::Array(_) | Expr::Spilled(_) => true,
         Expr::Unary { expr, .. } => from_block(expr),
-        Expr::Binary { left, right, .. } => from_block(left) || from_block(right),
+        Expr::Binary { left, rest } => {
+            from_block(left) || rest.iter().any(|(_, right)| from_block(right))
+        }
         Expr::Call { name, args } if !is_total(name) => {
             has_blocks(expr)
                 && (matches!(name.as_str(), "LET" | "XLOOKUP" | "XMATCH" | "INDEX")
@@ -618,7 +627,9 @@ fn has_spilling_call(expr: &Expr) -> bool {
     match expr {
         Expr::Spilled(_) => true,
         Expr::Unary { expr, .. } => has_spilling_call(expr),
-        Expr::Binary { left, right, .. } => has_spilling_call(left) || has_spilling_call(right),
+        Expr::Binary { left, rest } => {
+            has_spilling_call(left) || rest.iter().any(|(_, right)| has_spilling_call(right))
+        }
         Expr::Call { name, args } => is_spilling(name) || args.iter().any(has_spilling_call),
         _ => false,
     }
@@ -672,9 +683,11 @@ pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u
     match expr {
         Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => *expr = value.clone(),
         Expr::Unary { expr, .. } => substitute(expr, name, value, work),
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, rest } => {
             substitute(left, name, value, work);
-            substitute(right, name, value, work);
+            for (_, right) in rest {
+                substitute(right, name, value, work);
+            }
         }
         Expr::Call { name: call, args } => {
             if call == "LAMBDA" {
@@ -850,26 +863,32 @@ impl EvalCtx<'_, '_> {
                     ctx.eval_unary(wb, *op, &values[0])
                 })
             }
-            Expr::Binary { op, left, right } => {
-                let left = self.grid(wb, at, left);
-                let right = self.grid(wb, at, right);
-                self.each(&[&left, &right], |ctx, values| {
-                    match (&values[0], &values[1]) {
-                        (CellValue::Error(e), _) | (_, CellValue::Error(e)) => CellValue::Error(*e),
-                        (a, b) if unknown(a) || unknown(b) => {
-                            // Nothing times any number is nothing.
-                            let mut nothing = |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
-                            CellValue::Number(
-                                if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
-                                    0.
-                                } else {
-                                    f64::NAN
-                                },
-                            )
+            Expr::Binary { left, rest } => {
+                let mut left = self.grid(wb, at, left);
+                for (op, right) in rest {
+                    let right = self.grid(wb, at, right);
+                    left = self.each(&[&left, &right], |ctx, values| {
+                        match (&values[0], &values[1]) {
+                            (CellValue::Error(e), _) | (_, CellValue::Error(e)) => {
+                                CellValue::Error(*e)
+                            }
+                            (a, b) if unknown(a) || unknown(b) => {
+                                // Nothing times any number is nothing.
+                                let mut nothing =
+                                    |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
+                                CellValue::Number(
+                                    if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
+                                        0.
+                                    } else {
+                                        f64::NAN
+                                    },
+                                )
+                            }
+                            (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
                         }
-                        (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
-                    }
-                })
+                    });
+                }
+                left
             }
             Expr::Call { name, args } => self.call(wb, at, name, args),
             _ => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
