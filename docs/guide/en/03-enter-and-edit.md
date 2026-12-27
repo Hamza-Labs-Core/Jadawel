@@ -286,7 +286,7 @@ To forecast sales from both price and advertising spend, put past sales in C2:C1
 - `=VALUE(A1)` turns text into a number. With `=NUMBERVALUE(A1,",",".")` you say which mark is for the decimals and which one for the thousands. Without them, it reads the marks of your computer. `=FIXED(A1,1)` turns a number into text with those marks.
 - In a region that writes `1.234,5`, both `=VALUE("1,5")` and `=--"1,5"` give `1,5`. Adding one gives `2,5`. If the region is unknown and the marks matter, Jadawel keeps the file’s result or shows `#UNKNOWN!` if there is none.
 - For 1234 and a half in A1, use `=TEXT(A1;"#.##0,0")` to get `1.234,5` in that region. Where the decimal mark is a point and the thousands mark is a comma, use `=TEXT(A1,"#,##0.0")` to get `1,234.5`.
-- Ordinary spaces around a number are ignored. A nonbreaking space (U+00A0) or narrow nonbreaking space (U+202F) counts only between groups of thousands when it matches your region’s mark. Elsewhere, including at the ends, the result is uncertain. Microsoft’s [TRIM guide](https://support.microsoft.com/en-us/excel/functions/trim-function) explains why TRIM leaves nonbreaking spaces in place.
+- Ordinary spaces around a number are ignored. A nonbreaking space (U+00A0) or narrow nonbreaking space (U+202F) counts only between groups of thousands when it matches your region’s mark. Elsewhere, including at the ends, the result is uncertain. The `TRIM` function leaves nonbreaking spaces in place.
 - `=ARRAYTOTEXT(A1:B3)`: all the cells in one text.
 - `=UNICHAR(1580)` and `=UNICODE("ج")` turn the number of a letter into the letter and back.
 
