@@ -1,4 +1,7 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
+#[path = "support/palette.rs"]
+mod palette;
+
 use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
 use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
@@ -778,13 +781,21 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
-        assert!(w.get_omissions().contains(feature));
-    }
+    let en = w.get_omissions();
+    assert!(
+        en.contains("Pictures, charts or shapes that cannot be kept: \u{2068}Other\u{2069}"),
+        "{en}"
+    );
+    assert!(!en.contains("Links in cells"), "{en}");
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(!w.get_omissions().contains("المخططات"));
+    let ar = w.get_omissions();
+    assert!(
+        ar.contains("صور أو مخططات أو أشكال لا يمكن الاحتفاظ بها: \u{2068}Other\u{2069}"),
+        "{ar}"
+    );
+    assert!(!ar.contains("الروابط في الخلايا"), "{ar}");
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
@@ -1879,8 +1890,8 @@ fn title_bar_commands_and_saved_state() {
         1
     );
     assert_eq!(w.invoke_filter(named, "chart".into()).row_count(), 0);
-    // Ctrl+K and F6 leave the grid's editing state alone.
-    ctrl(&w, "k");
+    // Ctrl+Shift+K and F6 leave the grid's editing state alone.
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, Key::F6);
     w.invoke_focus_grid();
@@ -2084,13 +2095,7 @@ fn every_title_bar_control_answers_a_click() {
         w.invoke_focus_grid();
 
         // The command field opens the palette, and a command in it runs.
-        click_label(
-            &w,
-            t(
-                "بحث أو أمر سريع (Ctrl+K)",
-                "Search or run a command (Ctrl+K)",
-            ),
-        );
+        click_label(&w, palette::command_label(&w));
         assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
         let rail = w.get_rail_open();
         // Narrow the list to the command, as a user types it.
@@ -2141,7 +2146,7 @@ fn every_title_bar_control_answers_a_click() {
 fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     let w = editor(EditSession::new_blank(true));
     // Escape closes the palette and the keys go back to the grid.
-    ctrl(&w, "k");
+    w.invoke_open_palette();
     press(&w, Key::Escape);
     press(&w, "7");
     assert_eq!(w.get_draft(), "7");
@@ -2434,6 +2439,19 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (270, "Group"),
+        (271, "Ungroup"),
+        (272, "Show Detail"),
+        (273, "Hide Detail"),
+        (274, "Clear Outline"),
+        (275, "Auto Outline"),
+        (276, "Subtotal"),
+        (277, "Remove All Subtotals"),
+        (278, "Consolidate"),
+        (279, "Group Columns"),
+        (280, "Ungroup Columns"),
+        (281, "Show Column Detail"),
+        (282, "Hide Column Detail"),
         (290, "Goal Seek"),
         (291, "Scenario Manager"),
         (292, "Data Table"),
@@ -2459,6 +2477,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (310, "Remove Duplicates"),
+        (311, "Text to Columns"),
+        (312, "Flash Fill"),
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
@@ -2472,7 +2493,9 @@ fn toolbar_preserves_quick_commands() {
         (41, "Copy selected cells"),
         (43, "Paste"),
         (44, "Paste values only"),
+        (250, "Paste Special"),
         (45, "Fill down"),
+        (240, "Fill Series"),
         (46, "Fill left"),
         (42, "About Jadawel"),
         (50, "Underline"),
@@ -2516,6 +2539,8 @@ fn toolbar_preserves_quick_commands() {
         (225, "Circular References"),
         (226, "Watch Window"),
         (227, "Add Watch"),
+        (235, "Cell hyperlink"),
+        (236, "Cell comment or note"),
         (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
@@ -2602,34 +2627,56 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    assert!(files > 265);
-    let mut names = std::collections::BTreeMap::new();
-    for command in w.get_commands().iter() {
-        assert!((0..files).contains(&command.id), "{}", command.en);
-        if let Some(other) = names.insert(command.id, command.en.clone()) {
-            panic!("{} is both {other} and {}", command.id, command.en);
+    assert!(files > 312);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        // The caption handles CSV and the Kit adds Settings and Help.
+        let mut names = std::collections::BTreeMap::from([
+            (201, SharedString::from("CSV decimal comma")),
+            (9200, SharedString::from("Settings")),
+            (9201, SharedString::from("Help")),
+        ]);
+        for command in w.get_commands().iter() {
+            assert!((0..files).contains(&command.id), "{}", command.en);
+            if let Some(other) = names.insert(command.id, command.en.clone()) {
+                panic!("{} is both {other} and {}", command.id, command.en);
+            }
         }
-    }
-    // These commands also have direct callers that depend on the numeric ID.
-    for (id, label) in [
-        (143, "Custom sort"),
-        (165, "Name Manager"),
-        (166, "Create Names from Selection"),
-        (216, "Format Cells"),
-        (220, "Trace Precedents"),
-        (228, "Show Formulas"),
-        (260, "Insert cells"),
-        (261, "Delete cells"),
-        (262, "Clear all"),
-        (263, "Clear formats"),
-        (264, "Clear comments and notes"),
-        (265, "Clear hyperlinks"),
-        (290, "Goal Seek"),
-        (291, "Scenario Manager"),
-        (292, "Data Table"),
-        (293, "Forecast Sheet"),
-    ] {
-        assert_eq!(names[&id].as_str(), label);
+        // These commands also have direct callers that depend on the numeric ID.
+        for (id, label) in [
+            (143, "Custom sort"),
+            (165, "Name Manager"),
+            (166, "Create Names from Selection"),
+            (216, "Format Cells"),
+            (220, "Trace Precedents"),
+            (228, "Show Formulas"),
+            (229, "New from Template"),
+            (230, "Insert Picture"),
+            (231, "Edit Picture Alt Text"),
+            (235, "Cell hyperlink"),
+            (236, "Cell comment or note"),
+            (240, "Fill Series"),
+            (250, "Paste Special"),
+            (260, "Insert cells"),
+            (261, "Delete cells"),
+            (262, "Clear all"),
+            (263, "Clear formats"),
+            (264, "Clear comments and notes"),
+            (265, "Clear hyperlinks"),
+            (270, "Group"),
+            (276, "Subtotal"),
+            (278, "Consolidate"),
+            (282, "Hide Column Detail"),
+            (290, "Goal Seek"),
+            (291, "Scenario Manager"),
+            (292, "Data Table"),
+            (293, "Forecast Sheet"),
+            (310, "Remove Duplicates"),
+            (311, "Text to Columns"),
+            (312, "Flash Fill"),
+        ] {
+            assert_eq!(names[&id].as_str(), label);
+        }
     }
 }
 
@@ -3310,6 +3357,71 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 }
 
 #[test]
+fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
+    let w = editor(EditSession::new_blank(true));
+    w.invoke_run_command(270);
+    w.invoke_redraw(0., 0.);
+    let fold = w
+        .get_outline_buttons()
+        .iter()
+        .find(|b| b.action == "collapse-rows")
+        .unwrap();
+    assert!(!fold.ar.is_empty() && !fold.en.is_empty());
+    assert!(w
+        .global::<jadawel_slint::CellSize>()
+        .invoke_apply(fold.action, fold.target));
+    assert!(w
+        .get_outline_buttons()
+        .iter()
+        .any(|b| b.action == "expand-rows"));
+    w.invoke_run_command(274);
+    assert_eq!(w.get_outline_buttons().row_count(), 0);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for (id, kind) in [(276, "subtotal"), (278, "consolidate")] {
+            w.invoke_run_command(id);
+            assert_eq!(w.get_dialog(), kind);
+            assert!(!w.get_parameter().is_empty());
+            w.invoke_dismiss();
+        }
+    }
+}
+
+#[test]
+fn fill_series_dialog_and_drag_use_the_same_undoable_action() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "2");
+    assert!(w.invoke_navigate(3, 0, true));
+    w.invoke_run_command(240);
+    assert_eq!(w.get_dialog(), "series");
+    w.set_series_kind(1);
+    w.set_series_step("٣".into());
+    w.set_series_limit("١١".into());
+    w.invoke_apply_series();
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_display_value(), "11");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_display_value(), "");
+    act(&w, A::Redo, 0);
+    assert_eq!(w.get_display_value(), "11");
+    w.set_ui_rtl(true);
+    w.invoke_open_series();
+    press(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
+}
+
+#[test]
+fn drag_fill_months_from_a_single_seed() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "يناير");
+    assert!(w.invoke_drag_series(
+        w.get_series_x() - 8.,
+        w.get_series_y() + (w.get_series_y() - w.get_cell_y()) * 1.5
+    ));
+    assert_eq!(w.get_display_value(), "مارس");
+}
+
+#[test]
 fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
     let w = editor(EditSession::new_blank(true));
     for id in [173, 174, 175, 228] {
@@ -3343,13 +3455,18 @@ fn custom_sort_keyboard_and_levels() {
         s.set_cell_input(0, r as u32, 0, v).unwrap();
     }
     let w = editor(s);
+    w.on_next_saved_list(|_| "z،a".into());
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(143);
         assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_kind(8);
+        w.invoke_choose_saved_list();
+        assert_eq!(w.get_sort_detail(), "z،a");
         w.set_sort_desc(true);
         act(&w, A::CustomSort, 2);
         assert_eq!(w.get_sort_count(), 2);
+        assert_eq!(w.get_sort_detail(), "z،a");
         assert!(w.get_sort_desc());
         act(&w, A::CustomSort, 4);
         assert_eq!(w.get_sort_index(), 0);
@@ -3358,6 +3475,89 @@ fn custom_sort_keyboard_and_levels() {
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
     }
+}
+
+#[test]
+fn keyboard_cell_details_are_accessible_and_return_to_grid() {
+    let w = editor(EditSession::new_blank(true));
+    w.set_ui_rtl(true);
+    ctrl(&w, "k");
+    assert_eq!(w.get_dialog(), "cell-link");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "عنوان الرابط")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("https://example.org".into());
+    press(&w, Key::Tab);
+    w.set_detail_label("رابط".into());
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    w.invoke_run_command(235);
+    assert_eq!(w.get_detail_text(), "https://example.org");
+    press(&w, Key::Escape);
+    let text: SharedString = Key::Shift.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    press(&w, Key::F2);
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    assert_eq!(w.get_dialog(), "cell-note");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "نص التعليق")
+            .next()
+            .is_some()
+    );
+    w.set_detail_text("ملاحظة".into());
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(236);
+    assert_eq!(w.get_detail_text(), "ملاحظة");
+    press(&w, Key::Escape);
+    ctrl(&w, "z");
+    assert_eq!(w.get_discussion(), "");
+    ctrl(&w, "y");
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(264);
+    assert_eq!(w.get_discussion(), "");
+    w.invoke_run_command(236);
+    assert!(!w.get_detail_exists());
+    press(&w, Key::Escape);
+    ctrl(&w, "z");
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    w.invoke_run_command(265);
+    w.invoke_run_command(235);
+    assert!(!w.get_detail_exists());
+    press(&w, Key::Escape);
+    assert_eq!(w.get_discussion(), "ملاحظة");
+    ctrl(&w, "z");
+    w.invoke_run_command(235);
+    assert_eq!(w.get_detail_text(), "https://example.org");
+    press(&w, Key::Escape);
+}
+
+#[test]
+fn opening_links_confirms_only_external_addresses() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    let open = |address: &str| {
+        w.invoke_run_command(235);
+        w.set_detail_text(address.into());
+        for _ in 0..3 {
+            press(&w, Key::Tab);
+        }
+        press(&w, Key::Return);
+    };
+    open("javascript:alert(1)");
+    assert_eq!(w.get_dialog(), "cell-link");
+    press(&w, Key::Escape);
+    open("mailto:hello@example.org");
+    assert_eq!(w.get_dialog(), "online");
+    assert_eq!(w.get_online_address(), "mailto:hello@example.org");
+    press(&w, Key::Escape);
+    open("Sheet1!B3");
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]
@@ -3490,4 +3690,96 @@ fn what_if_dialogs_are_keyboard_accessible_and_goal_cancel_is_inert() {
             assert_eq!(w.get_original(), original);
         }
     }
+}
+
+#[test]
+fn cleanup_keyboard_and_result_announcements() {
+    use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+    init_platform(true);
+    for arabic in [false, true] {
+        let mut s = EditSession::new_blank(false);
+        for (r, name) in ["Name", "علي", "علي", "هند"].iter().enumerate() {
+            s.set_cell_input(0, r as u32, 0, name).unwrap();
+        }
+        let w = editor(s);
+        w.set_ui_rtl(arabic);
+        assert!(w.invoke_navigate(3, 0, true));
+        w.invoke_run_command(310);
+        assert_eq!(w.get_dialog(), "dedup");
+        // Render the lazy dialog before sending keys to its first focus stop.
+        w.window().take_snapshot().unwrap();
+        press(&w, Key::Backtab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        let label = if arabic {
+            "عدد الصفوف المكررة المحذوفة 1، وعدد الصفوف الفريدة المتبقية 2."
+        } else {
+            "Duplicate rows removed: 1. Unique rows remaining: 2."
+        };
+        assert_eq!(w.get_info(), label);
+        if jadawel_slint::ui_has_debug_info() {
+            assert!(ElementHandle::find_by_accessible_label(&w, label)
+                .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
+        }
+        act(&w, A::Undo, 0);
+        w.invoke_run_command(311);
+        assert_eq!(w.get_dialog(), "split");
+        w.window().take_snapshot().unwrap();
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn ctrl_e_fills_adjacent_english_and_arabic_names() {
+    for (first, next, example, want, key) in [
+        ("Ada Lane", "John Doe", "Ada", "John", "e"),
+        ("علي زيد", "هند عمر", "علي", "هند", "ث"),
+    ] {
+        let mut s = EditSession::new_blank(false);
+        s.set_cell_input(0, 0, 0, first).unwrap();
+        s.set_cell_input(0, 1, 0, next).unwrap();
+        s.set_cell_input(0, 0, 1, example).unwrap();
+        let w = editor(s);
+        assert!(w.invoke_navigate(0, 1, false));
+        w.invoke_focus_grid();
+        ctrl(&w, key);
+        assert!(w.invoke_navigate(1, 0, false));
+        assert_eq!(w.get_draft(), want);
+    }
+}
+
+#[test]
+fn split_preview_changes_with_separator_and_waits_for_overwrite() {
+    use jadawel_slint::CleanupForm;
+    let mut s = EditSession::new_blank(true);
+    s.set_cell_input(0, 0, 0, "007؛هند").unwrap();
+    s.set_cell_input(0, 0, 1, "keep").unwrap();
+    let w = editor(s);
+    w.set_ui_rtl(false);
+    w.invoke_run_command(311);
+    let form = w.global::<CleanupForm>();
+    assert_eq!(form.get_columns().row_count(), 1);
+    form.set_separator("؛".into());
+    act(&w, A::PreviewSplit, 0);
+    assert_eq!(form.get_columns().row_count(), 2);
+    assert_eq!(
+        form.get_columns()
+            .row_data(1)
+            .unwrap()
+            .samples
+            .row_data(0)
+            .unwrap(),
+        "هند"
+    );
+    form.invoke_choose(0, 3);
+    assert!(!w.invoke_action(A::SplitColumns, 0));
+    assert!(form.get_confirming());
+    assert_eq!(w.get_draft(), "007؛هند");
+    act(&w, A::SplitColumns, 0);
+    w.invoke_dismiss();
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_draft(), "هند");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_draft(), "007؛هند");
 }

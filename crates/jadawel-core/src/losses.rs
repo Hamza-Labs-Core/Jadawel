@@ -233,12 +233,6 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
             },
             LossKind::ConditionalFormatting,
         );
-        // Links can be pasted and removed, so the cells know best.
-        also(
-            !matches!(wb.source_format, SourceFormat::Xls | SourceFormat::Xlsb)
-                && sheet.cells.values().any(|c| c.hyperlink.is_some()),
-            LossKind::Links,
-        );
         also(
             sheet.loses_drawings() || (!sheet.images.is_empty() && !sheet.keeps_pictures()),
             LossKind::Drawings,

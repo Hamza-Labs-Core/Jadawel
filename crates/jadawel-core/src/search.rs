@@ -25,9 +25,14 @@ pub struct FindOptions {
 
 /// Arabic marks, tatweel, and the invisible characters that set a direction.
 fn is_ignored(c: char) -> bool {
+    is_arabic_mark(c)
+        || matches!(c, '\u{061C}' | '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Vowel marks, recitation signs and tatweel, without folding letters or digits.
+pub(crate) fn is_arabic_mark(c: char) -> bool {
     matches!(c,
         '\u{0610}'..='\u{061A}'
-        | '\u{061C}'
         | '\u{0640}'
         | '\u{064B}'..='\u{065F}'
         | '\u{0670}'
@@ -37,9 +42,6 @@ fn is_ignored(c: char) -> bool {
         | '\u{06EA}'..='\u{06ED}'
         | '\u{08D3}'..='\u{08E1}'
         | '\u{08E3}'..='\u{08FF}'
-        | '\u{200C}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}'
-        | '\u{2066}'..='\u{2069}'
     )
 }
 

@@ -4,7 +4,9 @@
 //! These replace whatever is on the clipboard, so they are for machines that nobody
 //! uses: they need both `--ignored` and `JADAWEL_TEST_SYSTEM_CLIPBOARD=1`, which only
 //! the CI workflow sets.
-use i_slint_backend_testing::init_no_event_loop;
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use jadawel_core::{model::MergedRange, EditSession, StylePatch};
 use jadawel_slint::{
     bind_editor_with_clipboard, ClipboardProvider, EditAction as A, JadawelEditor, SystemClipboard,
@@ -104,7 +106,7 @@ fn put_text(text: &str) {
 #[ignore = "replaces what is on the clipboard"]
 fn the_system_clipboard() {
     allowed();
-    init_no_event_loop();
+    test_platform::init_platform(false);
     cells_go_to_another_window();
     large_ranges_go_through();
     cut_cells_move_once();
@@ -282,7 +284,7 @@ fn copies_and_leaves() {
         return;
     }
     allowed();
-    init_no_event_loop();
+    test_platform::init_platform(false);
     let w = window(session(&[(0, 0, "4"), (0, 1, "=A1*2")]));
     select(&w, (0, 0), (0, 1));
     w.invoke_copy_selection();

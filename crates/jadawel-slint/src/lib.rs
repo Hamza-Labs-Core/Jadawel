@@ -10,6 +10,10 @@ fn register_document_font() {
         .expect("the kit must provide the Alexandria variable font");
 }
 
+#[cfg(test)]
+#[path = "../tests/support/platform.rs"]
+mod test_backend;
+
 pub mod chrome;
 mod composing;
 pub mod data;

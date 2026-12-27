@@ -100,9 +100,11 @@ impl crate::EditSession {
         let book = self.workbook();
         let sheet = book.sheets.get(index).ok_or(NoSpecial::Missing)?;
         let ranges = match kind {
-            SpecialMetadata::Comments => {
-                crate::keep::comment_cells(book, sheet).unwrap_or_default()
-            }
+            SpecialMetadata::Comments => book
+                .annotations(sheet)
+                .keys()
+                .map(|&(r, c)| MergedRange::clamped(r, c, r, c))
+                .collect(),
             SpecialMetadata::ConditionalFormats => self
                 .format_rules(index)
                 .into_iter()

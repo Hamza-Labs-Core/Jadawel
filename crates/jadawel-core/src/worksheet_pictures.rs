@@ -49,7 +49,7 @@ fn pictures<'a, 'b>(doc: &'a Document<'b>) -> impl Iterator<Item = Node<'a, 'b>>
 }
 
 /// Return the index where the new anchors start. Legacy previews follow the anchors.
-fn append<'a>(
+pub(crate) fn append<'a>(
     book: &Workbook,
     sheet: &Sheet,
     used: &mut HashSet<String>,

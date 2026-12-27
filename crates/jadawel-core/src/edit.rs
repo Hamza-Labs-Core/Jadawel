@@ -8,12 +8,14 @@ mod axis;
 mod cells;
 pub use cells::ClearKind;
 mod cell_change;
+pub mod cleanup;
 pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
 pub(crate) mod names;
 pub use names::{Headings, ManagedName};
+pub mod outline;
 mod paint;
 mod paste;
 mod pivot;
@@ -21,6 +23,7 @@ mod protection;
 pub mod queries;
 mod replace;
 mod rules;
+pub mod series;
 mod sheet_ranges;
 mod sheets;
 pub use protection::SheetPermission;
@@ -84,9 +87,9 @@ pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
 pub use paste::{
-    PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
-    PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
-    PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
+    PasteMode, PasteOperation, PasteOptions, PasteReport, ARRAY_IN_TABLE_MESSAGE,
+    PASTE_ARRAY_FILTER_MESSAGE, PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE,
+    PASTE_MERGE_MESSAGE, PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 use sheet_ranges::{Ends, SheetChange};
 
@@ -286,6 +289,9 @@ pub struct EditSession {
     eval_limits: EvalLimits,
     eval_time: Option<NaiveDateTime>,
     civil_date: Option<CivilDate>,
+    // Numeric input normally normalizes digits. Remember only the position and
+    // revision so a subsequent series can inherit the script, never the input.
+    indic_seed: Option<(u64, CellCoord)>,
     clock: Arc<dyn CalcClock>,
     recalc: RecalcReport,
     revision: u64,
@@ -355,6 +361,7 @@ impl EditSession {
             eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
+            indic_seed: None,
             clock: Arc::new(SystemClock),
             recalc,
             revision: 0,
@@ -1223,6 +1230,105 @@ impl EditSession {
         Ok(())
     }
 
+    /// Change only the link unless a new literal label was requested.
+    pub fn set_hyperlink(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        target: Option<&str>,
+        label: &str,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet, row, col)?;
+        self.check_content_edit(sheet, MergedRange::clamped(row, col, row, col))?;
+        self.check_permission(sheet, SheetPermission::InsertHyperlinks)?;
+        let old = self.wb.sheets[sheet].get_cell(row, col);
+        let mut display = None;
+        let mut link = None;
+        if let Some(address) = target {
+            check_text_length(address)?;
+            check_text_length(label)?;
+            let external = Workbook::safe_external_link(address);
+            let internal = || {
+                is_place(address)
+                    && crate::find_places_at(
+                        &self.wb,
+                        sheet,
+                        (row, col),
+                        address.trim_start_matches('#'),
+                    )
+                    .is_ok()
+            };
+            if !(external || internal()) {
+                return Err(JadawelError::MalformedContent("Invalid hyperlink".into()));
+            }
+            let prior = old.and_then(|c| c.hyperlink.as_ref());
+            if !label.is_empty() && prior.and_then(|l| l.display.as_deref()) != Some(label) {
+                display = Some(label);
+            } else if old.is_none_or(|c| c.value.is_empty() && c.formula.is_none()) {
+                display = Some(address);
+            }
+            link = Some(Arc::new(crate::model::Hyperlink {
+                target: address.into(),
+                display: (!label.is_empty()).then(|| label.into()),
+                tooltip: prior.and_then(|l| l.tooltip.clone()),
+                is_external: external,
+            }));
+        }
+        self.as_one_step(|edit| {
+            if let Some(text) = display {
+                edit.put_input(sheet, row, col, &format!("'{text}"), false)?;
+            }
+            edit.push_undo_checkpoint();
+            if let Some(cell) = edit.wb.sheets[sheet].get_cell_mut(row, col) {
+                cell.hyperlink = link;
+            }
+            Ok(())
+        })
+    }
+
+    /// An empty override hides a deleted note in an opened Excel package.
+    pub fn set_comment(
+        &mut self,
+        index: usize,
+        row: u32,
+        col: u32,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, row, col)?;
+        self.check_content_edit(index, MergedRange::clamped(row, col, row, col))?;
+        self.check_permission(index, SheetPermission::Objects)?;
+        let text = text.unwrap_or_default();
+        check_text_length(text)?;
+        if !text.is_empty()
+            && self.wb.sheets[index].get_cell(row, col).is_none()
+            && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS
+        {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".into(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let sheet = &mut self.wb.sheets[index];
+        if text.is_empty() && sheet.kept.is_none() {
+            sheet.comments.remove(&(row, col));
+            sheet.note_authors.remove(&(row, col));
+        } else {
+            sheet.comments.insert((row, col), text.into());
+        }
+        if !text.is_empty() && sheet.get_cell(row, col).is_none() {
+            sheet.set_cell(row, col, Cell::default());
+        }
+        sheet.has_comments = sheet
+            .kept
+            .as_ref()
+            .is_some_and(|k| !k.comments.text.is_empty())
+            || sheet.comments.values().any(|s| !s.is_empty());
+        Ok(())
+    }
+
     /// Parse raw user input (`""`, `"=SUM(A1:A5)"`, `"42.5"`, `"TRUE"`, `"#N/A"`, or text),
     /// update cell `(row, col)` on `sheet_idx`, and immediately recalculate dependent formulas.
     pub fn set_cell_input(
@@ -1232,7 +1338,11 @@ impl EditSession {
         col: u32,
         raw: &str,
     ) -> Result<RecalcReport> {
-        self.put_input(sheet_idx, row, col, raw, true)
+        let report = self.put_input(sheet_idx, row, col, raw, true)?;
+        self.indic_seed = raw
+            .contains(['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'])
+            .then_some((self.revision, (sheet_idx, row, col)));
+        Ok(report)
     }
 
     /// The same. With `grows_table`, a table right above the cell gets its row.
@@ -5931,14 +6041,6 @@ impl ReferenceShift {
             ..a
         })
     }
-
-    fn range(self, a: ParsedA1, b: Option<ParsedA1>) -> Option<String> {
-        let first = self.cell(a)?.format();
-        match b {
-            Some(b) => Some(format!("{first}:{}", self.cell(b)?.format())),
-            None => Some(first),
-        }
-    }
 }
 
 pub(crate) fn shift_formula_relative(formula: &str, rows: i64, cols: i64) -> String {
@@ -5969,6 +6071,22 @@ fn shift_references(formula: &str, shift: ReferenceShift) -> String {
     if shift.rows == 0 && shift.cols == 0 {
         return formula.to_string();
     }
+    remap_formula(formula, shift, |a| shift.cell(a))
+}
+
+// Keep sheet qualifiers and defined names intact when transposing a copied formula.
+fn remap_formula(
+    formula: &str,
+    shift: ReferenceShift,
+    cell: impl Fn(ParsedA1) -> Option<ParsedA1>,
+) -> String {
+    let range = |a, b: Option<ParsedA1>| {
+        let first = cell(a)?.format();
+        match b {
+            Some(b) => Some(format!("{first}:{}", cell(b)?.format())),
+            None => Some(first),
+        }
+    };
     let bytes = formula.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 8);
@@ -6008,7 +6126,7 @@ fn shift_references(formula: &str, shift: ReferenceShift) -> String {
             let prefix = parse_sheet_prefix(&formula[i..]).map_or(0, |(len, _)| len);
             let rest = &formula[i + prefix..];
             let reference = parse_a1_cell_or_range(rest)
-                .map(|(len, (a, b))| (len, shift.range(a, b)))
+                .map(|(len, (a, b))| (len, range(a, b)))
                 .or_else(|| shift_whole_axis(rest, shift));
             if let Some((len, shifted)) = reference {
                 out.push_str(&formula[i..i + prefix]);
@@ -6113,6 +6231,7 @@ impl FillMergePlan {
         let page = &wb.sheets[sheet];
         let rows = (target.start_row..=target.end_row).filter(|&row| !page.filtered_out(row));
         let landing = Landing {
+            skipped: Vec::new(),
             rows: rows.map(|row| (row - target.start_row, row)).collect(),
             cols: (target.start_col..=target.end_col)
                 .map(|col| (col - target.start_col, col))

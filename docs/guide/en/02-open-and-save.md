@@ -6,7 +6,7 @@ Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook
 
 ## Start from a template
 
-Choose **File** > **New from Template** or press <kbd>Ctrl+Shift+N</kbd>. You can also find the command with <kbd>Ctrl+K</kbd>. The gallery starts in the window language. To switch between English and Arabic, press <kbd>Shift+Tab</kbd> from the first template and then <kbd>Enter</kbd>.
+Choose **File** > **New from Template** or press <kbd>Ctrl+Shift+N</kbd>. You can also find the command with <kbd>Ctrl+Shift+K</kbd>. The gallery starts in the window language. To switch between English and Arabic, press <kbd>Shift+Tab</kbd> from the first template and then <kbd>Enter</kbd>.
 
 Use the up and down arrows to choose Monthly Budget, Invoice, Project Tracker, Expense Report or Inventory. Press <kbd>Enter</kbd> to open a separate workbook or <kbd>Esc</kbd> to go back. Arabic sheets run from right to left and show amounts in Saudi riyals. English sheets run from left to right and use dollars.
 
@@ -39,7 +39,7 @@ Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Choose **I
 
 ## Open a recent file
 
-The **File** menu lists the last ten files you opened or saved under a new name. Click one to open it. The command field (<kbd>Ctrl+K</kbd>) finds them by name or folder too.
+The **File** menu lists the last ten files you opened or saved under a new name. Click one to open it. The command field (<kbd>Ctrl+Shift+K</kbd>) finds them by name or folder too.
 
 - **Keep a file in the list.** Click the pin beside it. Pinned files come first.
 - **Take a file off the list.** Go to it with the arrow keys and press <kbd>Delete</kbd>. The file itself stays where it is.
@@ -80,7 +80,7 @@ If the file cannot be replaced, a message says why. It can be read-only, open in
 
 ### Macros, templates and OpenDocument files
 
-A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel saves OpenDocument files (`.ods`), keeping the sheet direction, values, dates and OpenFormula formulas. Extra files in the package stay intact. Sheet formatting, charts, links and Excel features such as macros can be lost. Review the warning before replacing the original.
+A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel saves OpenDocument files (`.ods`), keeping the sheet direction, values, dates, cell links, notes and OpenFormula formulas. Extra files in the package stay intact. Sheet formatting, charts, threaded replies and Excel features such as macros can be lost. Review the warning before replacing the original.
 
 Edit the numbers and save as `.xlsm` to keep the macros, buttons, ActiveX controls, embedded objects, sheet backgrounds and custom XML. Jadawel never runs macros or activates objects. When a preview is available, use **Next picture** in the command field to move to it and hear its description. If you choose `.xlsx`, Jadawel warns you before removing macros from the saved copy.
 
@@ -145,7 +145,7 @@ Some things cannot stay. Jadawel names them before it saves, with their sheets:
 
 Export writes a file and leaves the saved state of the workbook as it was.
 
-1. Press <kbd>Ctrl+K</kbd> and run **Export workbook or active sheet**, choose **Export** on the side rail, or choose **File** > **Export workbook or active sheet**.
+1. Press <kbd>Ctrl+Shift+K</kbd> and run **Export workbook or active sheet**, choose **Export** on the side rail, or choose **File** > **Export workbook or active sheet**.
 2. The save window of your system opens. Choose the folder, the name and the type.
 3. Choose **Save**. You cannot export over the file that is open in the window. A file that another program changes meanwhile is not replaced, as with **Save as**.
 
@@ -158,7 +158,7 @@ When exporting CSV or TSV, choose the separator and encoding after choosing the 
 
 ## Print or save as PDF
 
-1. Press <kbd>Ctrl+P</kbd>, click **Print** on the side rail, or press <kbd>Ctrl+K</kbd> and run **Print or save as PDF…**.
+1. Press <kbd>Ctrl+P</kbd>, click **Print** on the side rail, or press <kbd>Ctrl+Shift+K</kbd> and run **Print or save as PDF…**.
 2. Look at the pages. They are the pages that will come out.
 3. Choose what to print: this sheet, the print area, the selection or every sheet. Each [selected area](03-enter-and-edit.md#select-several-areas) starts a new page.
 4. Choose the paper and the scale. **Fit to width** puts all columns on one page. **Repeat headings** prints the heading rows on every page. **Gridlines** prints the lines between the cells.
@@ -183,7 +183,7 @@ When you save an `.xlsx` file, Jadawel keeps the paper size, orientation, margin
 
 ## Page setup
 
-Press <kbd>Ctrl+K</kbd> and run **Page setup…**. Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Press <kbd>Space</kbd> to choose a button or toggle a box. **Apply** saves the choices for this sheet. <kbd>Esc</kbd> cancels them. Preview with <kbd>Ctrl+P</kbd>.
+Press <kbd>Ctrl+Shift+K</kbd> and run **Page setup…**. Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Press <kbd>Space</kbd> to choose a button or toggle a box. **Apply** saves the choices for this sheet. <kbd>Esc</kbd> cancels them. Preview with <kbd>Ctrl+P</kbd>.
 
 - **Page** sets paper size, orientation and page order. In a right-to-left sheet the first columns print on the right. Choose a percentage of normal size or fit to a number of pages wide and tall. For one page across and as many down as needed, enter 1 and 0.
 - **Margins** sets all six distances in inches. Header and footer distances start at the paper edges. You can center the cells horizontally, vertically or both.

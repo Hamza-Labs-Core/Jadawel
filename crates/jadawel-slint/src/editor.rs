@@ -6,6 +6,7 @@ mod audit;
 mod auto_sum;
 mod brush;
 mod charts;
+mod cleanup;
 mod custom_sort;
 mod cut_numbers;
 mod entry_rules;
@@ -24,6 +25,7 @@ mod point_sheets;
 mod queries;
 mod replace;
 mod rules;
+mod series;
 mod shapes;
 mod sheets;
 mod size;
@@ -604,6 +606,73 @@ pub(crate) fn bind_editor_inner(
     });
     let model = editor.clone();
     let weak = win.as_weak();
+    win.on_cell_details(move |kind, operation| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let (r, c) = e.active();
+        let index = e.sheet;
+        let note = kind == "cell-note";
+        if operation == "load" {
+            let book = e.session.workbook();
+            let link = book.sheets[index]
+                .get_cell(r, c)
+                .and_then(|v| v.hyperlink.as_ref());
+            let value = if note {
+                book.comment_body(index, r, c)
+            } else {
+                link.map(|l| l.target.to_string())
+            };
+            w.set_detail_exists(value.is_some());
+            w.set_detail_text(value.unwrap_or_default().into());
+            w.set_detail_label(
+                link.and_then(|l| l.display.as_deref())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            return true;
+        }
+        let value = w.get_detail_text();
+        let text = value.trim();
+        let remove = operation == "remove";
+        let result = if operation == "open" {
+            if jadawel_core::Workbook::safe_external_link(text) {
+                return true;
+            }
+            e.go_to(text.trim_start_matches('#'))
+        } else if w.get_read_only() {
+            return false;
+        } else if note {
+            if !remove && text.is_empty() {
+                return false;
+            }
+            e.session
+                .set_comment(index, r, c, (!remove).then_some(value.as_str()))
+        } else {
+            e.session.set_hyperlink(
+                index,
+                r,
+                c,
+                (!remove).then_some(text),
+                &w.get_detail_label(),
+            )
+        };
+        if result.is_err() && !note {
+            e.told = Some(
+                if w.get_ui_rtl() {
+                    "تحقق من العنوان أو مرجع الخلية وإذن التعديل."
+                } else {
+                    "Check the address, cell reference and editing permissions."
+                }
+                .to_owned(),
+            );
+        }
+        e.finish(&w, result)
+    });
+    win.on_external_cell_link(|value| jadawel_core::Workbook::safe_external_link(value.trim()));
+    let model = editor.clone();
+    let weak = win.as_weak();
     win.on_update_link(move |typed| {
         use std::io::Read;
         let Some(w) = weak.upgrade().filter(can_change) else {
@@ -723,6 +792,7 @@ pub(crate) fn bind_editor_inner(
     table::bind(win, &editor);
     what_if::bind(win, &editor);
     page::bind(win, &editor);
+    cleanup::bind(win);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
@@ -913,6 +983,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let model = editor.clone();
+    series::bind(win, &editor);
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
             return false;
@@ -931,11 +1002,7 @@ pub(crate) fn bind_editor_inner(
         let mut e = model.borrow_mut();
         w.set_moving_cut(false);
         let result = e.execute(&w, action, arg);
-        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING) {
-            w.set_dialog("large-edit".into());
-            return false;
-        }
-        e.finish(&w, result)
+        e.finish_range_action(&w, result)
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1449,6 +1516,14 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid series or seed values" => {
+                return if arabic {
+                    "تحقق من القيم الأولى والخطوة والحد ونطاق التعبئة."
+                } else {
+                    "Check the seed values, step, limit and fill range."
+                }
+                .into()
+            }
             "Invalid separator" => {
                 return if arabic {
                     "اختر حرفًا واحدًا غير علامة الاقتباس."
@@ -1471,7 +1546,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "To save with a password, choose an Excel file instead of ODS."
                 }
-                .into()
+                .into();
             }
             "protected export" => {
                 return if arabic {
@@ -1479,7 +1554,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "CSV and TSV cannot be protected. Choose Excel."
                 }
-                .into()
+                .into();
             }
             "encryption failed" => {
                 return if arabic {
@@ -1487,7 +1562,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 } else {
                     "Could not encrypt the workbook."
                 }
-                .into()
+                .into();
             }
             _ => {}
         }
@@ -1611,6 +1686,9 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
             r if rules::arabic(r).is_some() => rules::arabic(r).unwrap_or_default(),
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Copy columns in this workbook first." => "انسخ أعمدة من هذا المصنف أولاً.",
+            "Copy cells in this workbook first." => "انسخ خلايا من هذا المصنف أولاً.",
+            "Cannot add a picture to this drawing." => "تعذّر إضافة صورة إلى هذا الرسم.",
             "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
             "Could not paste. The clipboard is not available right now." => {
                 "تعذّر اللصق. الحافظة غير متاحة الآن."
@@ -1673,6 +1751,11 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            jadawel_core::edit::cleanup::BAD_RANGE => "حدّد نطاقًا متصلًا بلا خلايا مدمجة أو رؤوس جدول أو صيغ صفيف.",
+            jadawel_core::edit::cleanup::NO_PATTERN => "أدخل مثالًا متسقًا بجانب البيانات واترك خلايا للتعبئة.",
+            cleanup::SEPARATOR => "أدخل فاصلًا واحدًا أو مواضع فصل متزايدة مثل 3، 8.",
+            cleanup::COLUMNS => "اختر عمودًا واحدًا على الأقل.",
+            cleanup::OVERWRITE => "تحتوي خلايا الوجهة على بيانات. اختر استبدال للمتابعة.",
             r if filter::in_arabic(r).is_some() => filter::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
@@ -1688,6 +1771,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Enter width and height in pixels." => "أدخل العرض والارتفاع بالبكسل.",
             "Enter a six-digit RGB color." => "أدخل رمز لون RGB من ست خانات.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
+            "Check the outline or summary range." => "تحقّق من المخطط التفصيلي أو نطاق التلخيص.",
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
@@ -2198,7 +2282,7 @@ impl Editor {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
                     SAVE_FORMATS
-                }))
+                }));
             }
         }
         if !export {
@@ -2420,6 +2504,15 @@ impl Editor {
         }
     }
 
+    fn finish_range_action(&mut self, w: &Window, result: Result<()>) -> bool {
+        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING)
+        {
+            w.set_dialog("large-edit".into());
+            return false;
+        }
+        self.finish(w, result)
+    }
+
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
@@ -2535,7 +2628,7 @@ impl Editor {
             }
             // The cells behind a chart are not what anybody means.
             Paste if self.has_chart() => return self.run_chart(w, "paste"),
-            Paste if arg != 1 && self.paste_chart()? => return Ok(()),
+            Paste if arg == 0 && self.paste_chart()? => return Ok(()),
             _ => {}
         }
         if self.viewport.selection.is_none()
@@ -2561,6 +2654,11 @@ impl Editor {
             action,
             Sparkline
                 | InsertChart
+                | PrepareCleanup
+                | PreviewSplit
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2569,6 +2667,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | InsertCells
                 | DeleteCells
                 | InsertRow
@@ -2625,6 +2724,9 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            PrepareCleanup | PreviewSplit | RemoveDuplicates | SplitColumns | FlashFill => {
+                self.cleanup(w, action, arg)?;
             }
             CustomSort => {
                 if arg != 9 {
@@ -2726,7 +2828,12 @@ impl Editor {
                 self.session.ensure_editable()?;
                 self.notice = self.copy(w.get_ui_rtl(), true);
             }
-            Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            Paste => self.paste(w, (r, c, r2, c2), arg)?,
+            FillSeries => self.series(
+                w,
+                jadawel_core::model::MergedRange::clamped(r, c, r2, c2),
+                arg,
+            )?,
             FillDown | FillRight => {
                 let direction = if action == FillDown {
                     FillDirection::Down
@@ -2936,6 +3043,9 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | RemoveDuplicates
+                | SplitColumns
+                | FlashFill
                 | CustomSort
                 | InsertCells
                 | DeleteCells
@@ -2946,6 +3056,7 @@ impl Editor {
                 | Paste
                 | FillDown
                 | FillRight
+                | FillSeries
                 | Merge
                 | Unmerge
                 | Freeze
@@ -3310,7 +3421,9 @@ impl Editor {
     }
 
     /// Paste at the selection, then select what was pasted.
-    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), values: bool) -> Result<()> {
+    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), arg: i32) -> Result<()> {
+        use jadawel_core::{PasteOperation, PasteOptions};
+        let values = arg % 16 == 1;
         self.session.ensure_editable()?;
         let (r, c, r2, c2) = at;
         let arabic = w.get_ui_rtl();
@@ -3326,10 +3439,10 @@ impl Editor {
         let mut misfits = None;
         let range = match cut {
             Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
-            Some(Cut::Pending { .. }) if values => {
+            Some(Cut::Pending { .. }) if arg != 0 => {
                 return Err(invalid(
                     "Cut cells move with everything in them. Copy them to paste only their values.",
-                ))
+                ));
             }
             Some(&Cut::Pending {
                 sheet,
@@ -3346,17 +3459,53 @@ impl Editor {
             _ if stale && !values => return Err(invalid(STALE_COPY_MESSAGE)),
             cut => {
                 left_in_place = matches!(cut, Some(Cut::Pending { .. }));
-                let mode = if values {
-                    PasteMode::Values
+                // The dialog encodes mode in bits 0–3, operation in 4–6 and the
+                // two modifiers in 7–8. Bit 9 distinguishes a special paste from Ctrl+V.
+                let options = PasteOptions {
+                    mode: match arg % 16 {
+                        1 => PasteMode::Values,
+                        2 => PasteMode::Formulas,
+                        3 => PasteMode::Formats,
+                        4 => PasteMode::Notes,
+                        5 => PasteMode::Rules,
+                        6 => PasteMode::ColumnWidths,
+                        7 => PasteMode::FormulasAndNumberFormats,
+                        8 => PasteMode::ValuesAndNumberFormats,
+                        9 => PasteMode::Link,
+                        10 => PasteMode::Picture,
+                        _ => PasteMode::All,
+                    },
+                    operation: match (arg / 16) % 8 {
+                        1 => PasteOperation::Add,
+                        2 => PasteOperation::Subtract,
+                        3 => PasteOperation::Multiply,
+                        4 => PasteOperation::Divide,
+                        _ => PasteOperation::None,
+                    },
+                    skip_blanks: arg & 128 != 0,
+                    transpose: arg & 256 != 0,
+                };
+                let clip = if options.mode == PasteMode::Picture {
+                    Rc::new(clip.render_snapshot(
+                        self.session.workbook().sheets[self.sheet].right_to_left,
+                        options.transpose,
+                        |wb, view| {
+                            self.renderer
+                                .render_sheet_png(wb, 0, view, &RenderTheme::light(), 1.)
+                                .map_err(|_| invalid("Cannot add a picture to this drawing."))
+                        },
+                    )?)
                 } else {
-                    PasteMode::All
+                    clip
                 };
                 let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
                 let sheet = self.sheet;
                 misfits = self.try_here(arabic, |session| {
-                    Ok(vec![session.paste(sheet, area, &clip, mode)?.range])
+                    Ok(vec![
+                        session.paste_special(sheet, area, &clip, options)?.range,
+                    ])
                 })?;
-                let report = self.session.paste(sheet, area, &clip, mode)?;
+                let report = self.session.paste_special(sheet, area, &clip, options)?;
                 if report.formulas_as_values > 0 {
                     let (en, ar) = FORMULAS_AS_RESULTS;
                     notices.push(say(en, ar));
@@ -4220,6 +4369,13 @@ impl Editor {
             }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
+        let edge = x + raw_w * v.zoom;
+        w.set_series_x(if sheet.right_to_left {
+            v.width - edge
+        } else {
+            edge
+        });
+        w.set_series_y(y + raw_h * v.zoom);
         w.set_cell_width(cell_width);
         w.set_cell_height((raw_h * v.zoom).max(24.));
         w.set_cell_x(if sheet.right_to_left {
@@ -4235,6 +4391,34 @@ impl Editor {
             self.renderer.shaper(),
             preview.as_ref(),
         );
+        let buttons = dl
+            .outline
+            .iter()
+            .filter(|m| !m.symbol.is_empty())
+            .map(|m| {
+                let (axis, ar) = if m.columns {
+                    ("columns", "الأعمدة")
+                } else {
+                    ("rows", "الصفوف")
+                };
+                let (action, en, verb, n) = match m.symbol.as_str() {
+                    "+" => ("expand", "Show detail", "إظهار التفاصيل", m.index + 1),
+                    "−" => ("collapse", "Hide detail", "إخفاء التفاصيل", m.index + 1),
+                    _ => ("level", "Level", "المستوى", m.index),
+                };
+                crate::OutlineButton {
+                    px: m.rect.x,
+                    py: m.rect.y,
+                    span: m.rect.w,
+                    tall: m.rect.h,
+                    action: format!("{action}-{}", if m.columns { "cols" } else { "rows" }).into(),
+                    target: m.index.to_string().into(),
+                    en: format!("{en} {axis} {n}").into(),
+                    ar: format!("{verb} {ar} {n}").into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        w.set_outline_buttons(ModelRc::from(Rc::new(VecModel::from(buttons))));
         self.audit.draw(self.sheet, l, v, &mut dl);
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
@@ -4328,11 +4512,13 @@ mod arabic_text_tests {
     fn what_is_lost_twice_is_named_once() {
         use jadawel_core::losses::LossKind;
         let demo = crate::demo_workbook();
-        let missing = [LossKind::Signature, LossKind::Links];
+        let missing = [LossKind::Signature, LossKind::Links, LossKind::Drawings];
         let text = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(text.matches("Pictures, charts").count(), 1, "{text}");
         assert_eq!(text.matches("Links in cells").count(), 1, "{text}");
         assert_eq!(text.matches("digital signature").count(), 1, "{text}");
         let same = crate::loss_text::for_replacing(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(same.matches("Pictures, charts").count(), 1, "{same}");
         assert_eq!(same.matches("Links in cells").count(), 1, "{same}");
     }
 
@@ -4342,11 +4528,11 @@ mod arabic_text_tests {
         let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], false);
         let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], true);
         assert!(
-            en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
+            en.contains("XLSX") && en.contains("Pictures") && !en.contains("Links in cells"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && ar.contains("صور") && ar.contains("الروابط في الخلايا"),
+            ar.contains("XLSX") && ar.contains("صور") && !ar.contains("الروابط في الخلايا"),
             "ar={ar}"
         );
 

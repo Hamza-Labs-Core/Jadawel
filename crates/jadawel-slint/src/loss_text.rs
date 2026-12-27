@@ -27,16 +27,13 @@ pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> St
             "تنسيق الخلايا ودمجها والأوراق المخفية وتخطيط الصفوف والأعمدة",
         );
     }
-    if sheets.iter().any(|s| {
-        !s.charts.is_empty()
-            || s.has_comments
-            || s.cells
-                .values()
-                .any(|c| c.hyperlink.is_some() || c.picture.is_some())
-    }) {
+    if sheets
+        .iter()
+        .any(|s| !s.charts.is_empty() || s.cells.values().any(|c| c.picture.is_some()))
+    {
         add(
-            "Charts, comments, pictures in cells and links",
-            "المخططات والتعليقات والصور داخل الخلايا والروابط",
+            "Charts and pictures in cells",
+            "المخططات والصور داخل الخلايا",
         );
     }
     if !book.defined_names.is_empty()
@@ -98,7 +95,9 @@ pub(crate) fn for_copy(
     }
     let name = kind.extension().to_uppercase();
     let head = if arabic {
-        format!("لا يستطيع جداول حفظ كل ما في هذا المصنف. لن يحتوي ملف \u{2066}{name}\u{2069} الجديد على:")
+        format!(
+            "لا يستطيع جداول حفظ كل ما في هذا المصنف. لن يحتوي ملف \u{2066}{name}\u{2069} الجديد على:"
+        )
     } else {
         format!(
             "Jadawel cannot save everything in this workbook. The new {name} file will not have:"
@@ -134,9 +133,13 @@ fn macros(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
     let names: Vec<_> = missing.iter().map(String::as_str).collect();
     let names = sheet_names(&names, arabic);
     if arabic {
-        format!("تبقى وحدات الماكرو، لكنها قد لا تعمل إذا كانت تستخدم أوراقًا غيّرت اسمها أو حذفتها: {names}")
+        format!(
+            "تبقى وحدات الماكرو، لكنها قد لا تعمل إذا كانت تستخدم أوراقًا غيّرت اسمها أو حذفتها: {names}"
+        )
     } else {
-        format!("The macros stay, but may not work if they use sheets that you renamed or deleted: {names}")
+        format!(
+            "The macros stay, but may not work if they use sheets that you renamed or deleted: {names}"
+        )
     }
 }
 
@@ -390,30 +393,24 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jadawel_core::{model::Hyperlink, Cell, Sheet, SourceFormat};
+    use jadawel_core::{Sheet, SourceFormat};
 
-    fn book(names: &[&str], linked: usize) -> Workbook {
+    fn linked_line(names: &[&str], count: usize, arabic: bool) -> String {
         let mut book = Workbook::new("b.xlsx", SourceFormat::Xlsx);
-        for (index, name) in names.iter().enumerate() {
-            let mut sheet = Sheet::new(*name);
-            let link = Hyperlink {
-                target: "https://example.com".into(),
-                display: None,
-                tooltip: None,
-                is_external: true,
-            };
-            let hyperlink = (index < linked).then(|| link.into());
-            sheet.set_cell(
-                0,
-                0,
-                Cell {
-                    hyperlink,
-                    ..Default::default()
-                },
-            );
-            book.sheets.push(sheet);
+        for name in names {
+            book.sheets.push(Sheet::new(*name));
         }
-        book
+        if count == 0 {
+            return String::new();
+        }
+        line(
+            &Loss {
+                kind: LossKind::Links,
+                sheets: (0..count).collect(),
+            },
+            &book,
+            arabic,
+        )
     }
 
     #[test]
@@ -443,7 +440,7 @@ mod tests {
     fn sheets_are_named_and_the_rest_are_counted() {
         let names: Vec<_> = (1..=9).map(|n| format!("ورقة{n}")).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
-        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, &[], arabic);
+        let text = |linked, arabic| linked_line(&names, linked, arabic);
         assert_eq!(text(0, false), "");
         assert_eq!(text(1, false), "• Links in cells: \u{2068}ورقة1\u{2069}");
         assert!(!text(4, false).contains("more"));
@@ -474,12 +471,7 @@ mod tests {
 
     #[test]
     fn a_sheet_name_cannot_rearrange_the_message() {
-        let text = list(
-            &book(&["a\n\u{202e}b\u{2069}"], 1),
-            ExcelKind::Xlsx,
-            &[],
-            false,
-        );
+        let text = linked_line(&["a\n\u{202e}b\u{2069}"], 1, false);
         assert_eq!(text, "• Links in cells: \u{2068}ab\u{2069}");
     }
 }

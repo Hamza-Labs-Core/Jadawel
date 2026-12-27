@@ -261,7 +261,7 @@ fn each_element_of_a_sheet_that_is_lost_is_named_with_its_sheet() {
         ),
         (
             r#"<hyperlinks><hyperlink ref="A1" location="Sales!A1"/></hyperlinks>"#,
-            Some(K::Links),
+            None,
         ),
         (r#"<printOptions gridLines="1"/>"#, None),
         (

@@ -1,5 +1,13 @@
 # Sort, filter, tables and charts
 
+## Clean up a list
+
+Open the command field with <kbd>Ctrl+Shift+K</kbd>. Each command changes ordinary cells. Use <kbd>Ctrl+Z</kbd> to undo the whole operation or <kbd>Ctrl+Y</kbd> to redo it.
+
+- **Remove Duplicates** keeps the first matching row. Select the full rectangle so related columns move together. Check the columns to compare and turn off **My data has headers** if the first row contains data. Ignore Arabic vowel marks and kashida to match عَلِي and عـلي without changing the spelling you keep. The result counts exclude the header.
+- **Text to Columns** starts in the selected column. Pick a delimiter or enter a custom character. Choose the text qualifier for quoted fields and whether repeated delimiters count as one. Switch to **Fixed width** to enter character positions such as 3, 8. Check the preview and cycle each column through General, Text, DMY, MDY, YMD or Skip. Choose Text for 007. Output goes right on left-to-right sheets and left on right-to-left sheets. Confirm before replacing existing data.
+- **Flash Fill** uses a nearby example. Next to Ada Lane, enter Ada, select that example and press <kbd>Ctrl+E</kbd>. For more examples select the output range including examples and blanks. Try joining names, changing case, extracting digits or reformatting dates. Check the inferred values before saving.
+
 ## Sort and filter
 
 1. Select the cells to sort or filter. Include the header row. One click in a column is enough: Jadawel uses the block of filled cells around it.
@@ -21,6 +29,8 @@ For quick sorting, jadawel does not sort rows that hold merged cells, array form
 Select the rectangle to rearrange and run **Custom sort** from the command field. Column 1 means the first column of the selection. For **Sort left to right**, enter a row number instead. **My data has headers** keeps the first row or, when sorting horizontally, the first column in place.
 
 Choose **Cell values** or a weekday or month list in English or Arabic. For **Custom list**, type values in order, separated by commas, such as Low,Medium,High. Unlisted values follow the list. Use **Case-sensitive** to distinguish capitals. For Arabic names, **Ignore leading ال** compares الزيتون as زيتون.
+
+In **Custom list**, choose **Next saved list** to cycle through your Fill Series lists. **Save list** adds the current order locally. Edit or delete saved lists in **Fill Series**.
 
 For **Fill colour** or **Font colour**, enter a code such as #FF0000. This includes colours from formatting rules. For **Rule icon**, enter the Excel icon set and its zero-based index, such as 3Arrows:0. Choose whether matches come first or last.
 
@@ -245,7 +255,7 @@ Jadawel shows the pictures of a workbook where the file puts them, over the cell
 - For a picture in a cell, the formula field shows the word “Picture” and its description.
 - A large picture can take a moment to appear. You can go on working.
 
-To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
+To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+Shift+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
 
 - Click the picture or run **Next picture**. Drag the middle to move it or a handle to resize it.
 - Use the arrow keys to move. Hold <kbd>Shift</kbd> to resize or add <kbd>Ctrl</kbd> for one-pixel steps. On a right-to-left sheet, <kbd>Shift+←</kbd> makes the picture wider.
@@ -275,7 +285,7 @@ Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also 
 
 ## Shapes and text boxes
 
-To point to a chart, select the cell where the arrow should start. Press <kbd>Ctrl+K</kbd>, choose **Insert arrow** and press <kbd>Enter</kbd>. Select another cell and use **Insert text box** to add a note. Enter the text and press <kbd>Enter</kbd>. Arabic text starts on the right. You can also insert a rectangle, ellipse or line.
+To point to a chart, select the cell where the arrow should start. Press <kbd>Ctrl+Shift+K</kbd>, choose **Insert arrow** and press <kbd>Enter</kbd>. Select another cell and use **Insert text box** to add a note. Enter the text and press <kbd>Enter</kbd>. Arabic text starts on the right. You can also insert a rectangle, ellipse or line.
 
 - **Next shape** cycles through the objects. The screen reader announces the kind, position in the list, name, text, cell and size. A new shape is selected automatically.
 - To move the selected object, go to the destination cell and run **Move shape to active cell**. For **Resize shape**, type width and height in pixels separated by a space, such as `180 90`.
@@ -286,20 +296,20 @@ Save as XLSX to keep the drawings. Group members and stored SmartArt previews ar
 
 ## Sales by month as a percentage of the total
 
-Select a rectangle with headings and at least one data row. For example, select Date, Region, Sales and Cost in that order. Dates must be spreadsheet dates. Press <kbd>Ctrl+K</kbd>, choose **Create pivot table**, type `1 3 month grand slicer=2 timeline=1 chart` and press <kbd>Enter</kbd>. Each month now shows its share of the sales in the current filter. January sales of 40 and February sales of 60 give 40% and 60%.
+Select a rectangle with headings and at least one data row. For example, select Date, Region, Sales and Cost in that order. Dates must be spreadsheet dates. Press <kbd>Ctrl+Shift+K</kbd>, choose **Create pivot table**, type `1 3 month grand slicer=2 timeline=1 chart` and press <kbd>Enter</kbd>. Each month now shows its share of the sales in the current filter. January sales of 40 and February sales of 60 give 40% and 60%.
 
 - Count columns from 1 inside the selection. The first number groups rows and the second gives the values to sum. Use `3-4` for sales less cost. A calculation can combine two columns with `+`, `-`, `*` or `/`. Calculation errors contribute zero.
 - Group by `year`, `quarter`, `month`, `day` or `hijri` for Umm al-Qura months. In Arabic the report opens right to left with Arabic month names. For numbers, `bin=20` groups values from 0 up to but excluding 20, then 20 up to 40, and so on. Use `desc` to reverse the order.
 - Add `columns=2` to compare regions across the page, or `then=2` for a second row field. Use `compact` to combine labels, `outline` to show each outer label once or `tabular` to repeat it. Add `accent` for colored headings.
 - Choose `sum`, `grand`, `row` or `column` for amounts or percentages of the grand, row or column total. A zero denominator gives zero. Use `difference` for change from the preceding row (zero for the first) or `running` for cumulative amounts.
 - With `slicer=2`, select B1 and run **Open the list of the cell** to choose a region. With `timeline=1`, choose the first and last dates in D1 and F1. Clear an input to remove that limit. The figures and optional column chart update together. Groups without matches show zero.
-- Select a figure and run **Show pivot details** from <kbd>Ctrl+K</kbd>. A new sheet lists the matching records for that group before percentage or running calculations.
+- Select a figure and run **Show pivot details** from <kbd>Ctrl+Shift+K</kbd>. A new sheet lists the matching records for that group before percentage or running calculations.
 
 Save as XLSX. Jadawel writes worksheet formulas, dropdowns and a range chart. Excel recalculates the formulas. Excel PivotTable Refresh and native slicer objects are unavailable. Create a fresh report after changing grouping keys or adding records. Leave the hidden calculation rows in place. The report supports up to 10,000 source rows, 256 fields, 50,000 source data cells and 10,000 result values. Charts support up to 12 series and 4,096 groups.
 
 ## Get data from files and folders
 
-Press <kbd>Ctrl+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type the full path and press <kbd>Enter</kbd> to read it. Jadawel puts values on a new sheet starting at A1. The first row must have a distinct, nonempty heading for each column.
+Press <kbd>Ctrl+Shift+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type the full path and press <kbd>Enter</kbd> to read it. Jadawel puts values on a new sheet starting at A1. The first row must have a distinct, nonempty heading for each column.
 
 - Enter a CSV or TSV path such as C:\Sales\April.csv. Arabic text can use UTF-8, UTF-16 or Windows-1256.
 - For an XLSX or ODS workbook, append a vertical bar and the sheet name, as in C:\Sales\April.xlsx|Orders. You can also specify an Excel table name. Leave the name off to use the first visible sheet.
@@ -307,7 +317,7 @@ Press <kbd>Ctrl+K</kbd>, choose **Get Data** and press <kbd>Enter</kbd>. Type th
 
 ### Review and refresh
 
-Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to review each path, destination, row count and status. Cached means the saved data is on screen. Opening this list or a workbook does not read the sources. Excel provider connections and linked workbooks appear for reference.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to review each path, destination, row count and status. Cached means the saved data is on screen. Opening this list or a workbook does not read the sources. Excel provider connections and linked workbooks appear for reference.
 
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
@@ -315,7 +325,7 @@ Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel
 
 ## Summarize records by field
 
-Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
+Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+Shift+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
 
 For Region, Product and Sales, enter `rows=1,2 values=3:sum,3:average`. Swap the row numbers to group by product first. Try `rows=1 columns=2 values=3:sum filter=1:East at=F1` for one region on the same sheet. Omit `at=F1` for a new sheet. Separate filter items with a vertical bar. Use `count` for nonempty records, `numbers` for numeric records, or `min` and `max` for extremes.
 
@@ -324,17 +334,29 @@ Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose a heading. Press <kbd>Ctrl+1</kb
 
 Excel saves report filters and selected items in the pivot definition for new workbooks. Select a result in a supported imported worksheet pivot and open **Create pivot table** to edit its current layout or type `refresh`. External data sources and unsupported calculations remain read-only. ODS keeps the displayed cells and refresh instructions.
 
+## Group rows and columns
+
+Select detail rows and leave the summary outside the selection. Press <kbd>Alt+Shift+Right</kbd> to group or <kbd>Alt+Shift+Left</kbd> to ungroup. Select whole columns for a column group. In right-to-left sheets the row controls appear on the right.
+
+Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+Shift+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
+
+## Subtotals and consolidation
+
+Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+Shift+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
+
+Select an empty destination and choose **Consolidate**. Enter `SUM position A1:B4; Sheet2!A1:B4` to add matching positions. Replace `position` with `top`, `left` or `both` to match headings, row labels or both. Use SUM, AVERAGE, COUNT, MAX or MIN. The result is a snapshot.
+
 ## Find a price with Goal Seek
 
 Suppose A1 holds the selling price, A2 holds the cost per item and A3 holds the quantity. Put `=(A1-A2)*A3` in B1 to calculate profit.
 
-Press <kbd>Ctrl+K</kbd> and choose **Goal Seek**. Enter B1 as the formula cell, 500 as the target and A1 as the changing cell. Choose **Seek**. Review the proposed price and resulting profit, then choose **Apply**. Press <kbd>Esc</kbd> to leave the original price in place. If no solution converges, check the formula, try another starting price or change the target.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Goal Seek**. Enter B1 as the formula cell, 500 as the target and A1 as the changing cell. Choose **Seek**. Review the proposed price and resulting profit, then choose **Apply**. Press <kbd>Esc</kbd> to leave the original price in place. If no solution converges, check the formula, try another starting price or change the target.
 
 Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between fields and buttons in these dialogs. Press <kbd>Enter</kbd> to activate a button. Use <kbd>Ctrl+Z</kbd> to undo an applied change.
 
 ## Compare prices with a data table
 
-Keep the profit example above. Leave the result cells empty. Select the complete rectangle, including headings, press <kbd>Ctrl+K</kbd> and choose **Data Table**. Use one of these layouts.
+Keep the profit example above. Leave the result cells empty. Select the complete rectangle, including headings, press <kbd>Ctrl+Shift+K</kbd> and choose **Data Table**. Use one of these layouts.
 
 - To try prices down a column, put `=B1` in E1 and prices in D2:D5. Select D1:E5 and enter A1 as the column input. Leave the row input empty.
 - To try prices across a row, put `=B1` in D2 and prices in E1:H1. Select D1:H2 and enter A1 as the row input. Leave the column input empty.
@@ -344,7 +366,7 @@ Choose **Create**. The original inputs stay in place. Change a heading to refres
 
 ## Save and compare scenarios
 
-Press <kbd>Ctrl+K</kbd> and choose **Scenario Manager**. Choose **New**, enter a name such as Weekend and enter `A1=12;A3=50` for the changing cells. To capture current values, enter just the addresses, as in `A1;A3`. Add a comment and choose **Add**. Each scenario holds up to 32 input cells on the current sheet.
+Press <kbd>Ctrl+Shift+K</kbd> and choose **Scenario Manager**. Choose **New**, enter a name such as Weekend and enter `A1=12;A3=50` for the changing cells. To capture current values, enter just the addresses, as in `A1;A3`. Add a comment and choose **Add**. Each scenario holds up to 32 input cells on the current sheet.
 
 Use **Previous** and **Next** to review saved scenarios. Choose **Save changes** after editing, **Show** to apply saved values or **Delete** and **Confirm delete** to remove a scenario. Save as XLSX to keep the scenarios.
 
@@ -352,6 +374,6 @@ Enter B1 under **Summary result cells** or separate several addresses with comma
 
 ## Forecast a series
 
-Select two columns of numeric data without headings, for example A2:B13. Use at least three observations at equal increasing time intervals. Press <kbd>Ctrl+K</kbd> and choose **Forecast Sheet**. Check the timeline and values ranges. Enter a later number or an end date such as `2027-06-30` and a confidence percentage such as 95.
+Select two columns of numeric data without headings, for example A2:B13. Use at least three observations at equal increasing time intervals. Press <kbd>Ctrl+Shift+K</kbd> and choose **Forecast Sheet**. Check the timeline and values ranges. Enter a later number or an end date such as `2027-06-30` and a confidence percentage such as 95.
 
 For seasonality, enter 1 for automatic detection, 0 for nonseasonal smoothing, or a cycle length such as 4 for quarterly observations with a yearly cycle. Include at least two full cycles. Enter `linear` for a straight trend. Choose **Create** for a linked worksheet with forecasts, lower and upper bounds and a line chart below the data. The final point is the last whole time step through the end you chose.
