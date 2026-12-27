@@ -46,7 +46,10 @@ pub(super) fn settle_lines(
             *expr = settled;
             return;
         }
-        Some(2..) if !has_blocks(expr) && is_known(wb, at, &mut settled, Asked::Element) => {
+        Some(2..)
+            if !arrays::needs_grid(expr, true)
+                && is_known(wb, at, &mut settled, Asked::Element) =>
+        {
             *expr = settled;
             return;
         }
@@ -88,7 +91,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     .all(|(_, right)| settle(wb, at, right, part, names))
         }
         Expr::Name(name) if names < 8 => {
-            let Some((scope, mut def)) = definition(wb, at.0, name) else {
+            let Some((scope, mut def)) = definition(wb, at, name) else {
                 return true;
             };
             if size(&def).is_none() {
@@ -116,7 +119,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
             match name.as_str() {
                 "@APPLY" | "LAMBDA" | "REDUCE" | "PERCENTOF" | "ISOMITTED" | "MAP" | "SCAN"
                 | "MAKEARRAY" | "BYROW" | "BYCOL" | "GROUPBY" | "PIVOTBY" => return true,
-                _ if super::arrays::named_lambda(wb, at.0, name).is_some() => return true,
+                _ if super::arrays::named_lambda(wb, at, name).is_some() => return true,
                 "SUMPRODUCT" => return args.iter().all(|arg| works_in_product(wb, at, arg, names)),
                 "LET" => return settle_let(wb, at, args.clone(), asked, names),
                 // It takes a list apart like `SUMPRODUCT`: `LOOKUP(2,1/(A1:A9<>""),B1:B9)`.
@@ -156,7 +159,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     Expr::RangeRef { .. } => size(arg),
                     // As many cells as there are.
                     Expr::Spilled(_) => Some((2, 2)),
-                    Expr::Name(name) => definition(wb, at.0, name).and_then(|(_, def)| match def {
+                    Expr::Name(name) => definition(wb, at, name).and_then(|(_, def)| match def {
                         Expr::Spilled(_) => Some((2, 2)),
                         def => size(&def),
                     }),
@@ -201,10 +204,10 @@ fn works_in_product(wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) -> 
     let is_cells = |expr: &Expr| {
         is_reference(expr)
             || matches!(expr, Expr::Name(name)
-                if definition(wb, at.0, name).is_some_and(|(_, def)| is_reference(&def)))
+                if definition(wb, at, name).is_some_and(|(_, def)| is_reference(&def)))
     };
     match expr {
-        Expr::Name(name) if names < 8 => definition(wb, at.0, name)
+        Expr::Name(name) if names < 8 => definition(wb, at, name)
             .is_none_or(|(scope, def)| works_in_product(wb, (scope, at.1, at.2), &def, names + 1)),
         Expr::Unary { expr, .. } => works_in_product(wb, at, expr, names),
         Expr::Binary { left, rest } => {
@@ -312,10 +315,6 @@ fn own_cell(expr: &Expr, row: u32, col: u32) -> Option<Expr> {
 }
 
 /// What a name stands for, and the sheet where that is.
-pub(super) fn definition(wb: &Workbook, sheet: usize, name: &str) -> Option<(usize, Expr)> {
-    let (scope, def) = wb.resolve_name(sheet, name)?;
-    let depth = EvalLimits::default().max_depth;
-    let mut def = wb.parse_formula(def, depth).ok()?;
-    tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
-    Some((scope, def))
+pub(super) fn definition(wb: &Workbook, at: CellCoord, name: &str) -> Option<(usize, Expr)> {
+    tables::definition(wb, at, name, EvalLimits::default().max_depth)
 }

@@ -95,6 +95,18 @@ fn values_are_compared() {
 }
 
 #[test]
+fn a_relative_name_is_based_on_each_formatted_cell() {
+    let rule = r#"<cfRule type="expression" dxfId="0" priority="1"><formula>Beside&gt;75</formula></cfRule>"#;
+    let mut wb = rules("A3:A10", rule).workbook().clone();
+    wb.defined_names.insert("Beside".into(), "B1".into());
+    let mut s = EditSession::from_workbook(wb);
+    assert_eq!(filled(&mut s, "A"), [8, 9, 10]);
+    put(&mut s, "B4", "80");
+    put(&mut s, "B9", "0");
+    assert_eq!(filled(&mut s, "A"), [4, 8, 10]);
+}
+
+#[test]
 fn a_formula_is_worked_out_for_each_cell() {
     let rule = |formula: &str| {
         format!(

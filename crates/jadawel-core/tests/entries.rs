@@ -217,6 +217,22 @@ fn a_rule_that_is_not_known_can_be_removed_but_not_changed() {
 }
 
 #[test]
+fn validation_and_lists_read_names_at_the_cell_being_checked() {
+    let mut wb = book().workbook().clone();
+    wb.defined_names.insert("LimitHere".into(), "$B1".into());
+    wb.defined_names.insert("Choices".into(), "$A1:$A2".into());
+    let mut s = EditSession::from_workbook(wb);
+    add(&mut s, "D3:D9", &formula("=D3<LimitHere"));
+    add(&mut s, "E3:E9", &source("=Choices"));
+    assert!(!fits(&mut s, "D3", "35"));
+    assert!(fits(&mut s, "D4", "35"));
+    assert_eq!(listed(&mut s, "E3"), ["3", "4"]);
+    assert_eq!(listed(&mut s, "E4"), ["4", "5"]);
+    put(&mut s, "B4", "20");
+    assert!(!fits(&mut s, "D4", "35"));
+}
+
+#[test]
 fn lists_come_from_the_rule_or_from_cells() {
     let mut s = book();
     for (cell, text) in [("F1", "تفاح"), ("F3", "موز"), ("F4", "007")] {
