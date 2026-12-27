@@ -30,6 +30,7 @@ use crate::xml_text::from_file;
 
 mod cell_pictures;
 mod comments;
+mod pivots;
 mod previews;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -2004,7 +2005,15 @@ fn parse_worksheet(
         let doc = parse_xml_safe(&path, &xml, limits)?;
         if let Some(location) = crate::keep::child(doc.root_element(), "location") {
             if let Some(area) = location.attribute("ref").and_then(parse_range_ref) {
-                kept.pivots.push(crate::keep::pivot_area(location, area));
+                let protected = crate::keep::pivot_area(location, area);
+                kept.pivots.push(protected);
+                if let Some(summary) =
+                    pivots::read(zip, &path, doc.root_element(), area, protected, limits)?
+                {
+                    sheet
+                        .summaries
+                        .insert((area.start_row, area.start_col), summary);
+                }
             }
         }
     }

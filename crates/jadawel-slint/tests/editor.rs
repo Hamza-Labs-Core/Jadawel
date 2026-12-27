@@ -2305,7 +2305,7 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(155);
-        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert_eq!(w.get_parameter(), "rows=1 values=2:sum");
         assert!(!w.invoke_pivot("1 2".into()));
         assert!(!w.get_message().is_empty());
         w.invoke_dismiss();
@@ -3298,5 +3298,51 @@ fn custom_sort_keyboard_and_levels() {
         assert_eq!(w.get_sort_count(), 1);
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn pivot_keyboard_uses_logical_field_order_and_announces_the_zones() {
+    for rtl in [false, true] {
+        let mut e = EditSession::new_blank(rtl);
+        for (c, name) in ["Region", "Sales", "Product"].into_iter().enumerate() {
+            e.set_cell_input(0, 0, c as u32, name).unwrap();
+        }
+        let w = editor(e);
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(1, 2, true));
+        w.invoke_run_command(155);
+        let labels = if rtl {
+            ["الصفوف", "الأعمدة", "القيم", "عوامل التصفية"]
+        } else {
+            ["Rows", "Columns", "Values", "Filters"]
+        };
+        let positions = labels.map(|label| {
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .find(|e| e.size().width > 0.)
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .absolute_position()
+                .x
+        });
+        assert_eq!(positions[0] > positions[3], rtl);
+        let input = if rtl {
+            "حقل الصفوف والقيمة والخيارات"
+        } else {
+            "Row field, measure and options"
+        };
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, input)
+                .next()
+                .is_some()
+        );
+        press(&w, Key::UpArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=1,3 values=2:sum");
+        press(&w, Key::DownArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=3,1 values=2:sum");
+        ctrl(&w, "2");
+        assert_eq!(w.get_parameter(), "rows=3 columns=1 values=2:sum");
+        press(&w, Key::Escape);
     }
 }
