@@ -114,6 +114,57 @@ const ALIGN: [HorizontalAlign; 4] = [
     HorizontalAlign::Right,
 ];
 
+fn assign_pivot(command: &str, n: i32, zone: i32) -> String {
+    let mut axes: [Vec<String>; 4] = Default::default();
+    let mut extra = vec![];
+    let field = n.to_string();
+    let mut item = field.clone();
+    for word in command.split_whitespace() {
+        let Some((key, items)) = word.split_once('=') else {
+            continue;
+        };
+        let index = match key {
+            "rows" => 0,
+            "columns" => 1,
+            "values" => 2,
+            "filter" => 3,
+            _ => {
+                extra.push(word.to_owned());
+                continue;
+            }
+        };
+        for part in items.split(if index == 3 { '\0' } else { ',' }) {
+            if part.split(':').next() == Some(field.as_str()) {
+                if index as i32 == zone {
+                    item = part.to_owned();
+                }
+            } else if !part.is_empty() && part != "-" {
+                axes[index].push(part.to_owned());
+            }
+        }
+    }
+    if zone == 3 && !item.contains(':') {
+        item.push(':');
+    }
+    if let Some(axis) = axes.get_mut(zone as usize) {
+        axis.push(item);
+    }
+    if axes[0].is_empty() {
+        axes[0].push("-".into());
+    }
+    let mut words = vec![format!("rows={}", axes[0].join(","))];
+    if !axes[1].is_empty() {
+        words.push(format!("columns={}", axes[1].join(",")));
+    }
+    words.push(format!("values={}", axes[2].join(",")));
+    words.extend(axes[3].iter().map(|v| format!("filter={v}")));
+    words.extend(extra);
+    if command.starts_with("edit ") {
+        words.insert(0, "edit".into());
+    }
+    words.join(" ")
+}
+
 /// Bind a session without the bytes it came from: Save asks for a new path.
 /// Use [`bind_opened`] to save in place.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
@@ -602,6 +653,30 @@ pub(crate) fn bind_editor_inner(
     });
     let model = editor.clone();
     let weak = win.as_weak();
+    win.on_prepare_pivot(move || {
+        let Some(w) = weak.upgrade() else { return };
+        let e = model.borrow();
+        let (r, c) = e.active();
+        let (source, a, layout) = e.session.pivot_layout(e.sheet, r, c).map_or_else(
+            || (e.sheet, e.pivot_source(), "rows=1 values=2:sum".to_owned()),
+            |(source, area, spec)| (source, area, format!("edit {spec}")),
+        );
+        w.set_pivot_initial(layout.into());
+        let sheet = &e.session.workbook().sheets[source];
+        let names = (a.start_col..=a.end_col)
+            .map(|c| {
+                let name = sheet
+                    .get_cell(a.start_row, c)
+                    .map(|cell| cell.value.to_plain_string())
+                    .unwrap_or_default();
+                SharedString::from(format!("{} {name}", c - a.start_col + 1))
+            })
+            .collect::<Vec<_>>();
+        w.set_pivot_fields(ModelRc::from(Rc::new(VecModel::from(names))));
+    });
+    win.on_assign_pivot(|command, n, zone| assign_pivot(command.as_str(), n, zone).into());
+    let model = editor.clone();
+    let weak = win.as_weak();
     win.on_pivot(move |command| {
         let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
@@ -614,11 +689,22 @@ pub(crate) fn bind_editor_inner(
             let (row, col) = e.active();
             e.session.pivot_details(sheet, row, col)
         } else {
-            let (r, c, end, right) = e.selected_cells();
-            let area = jadawel_core::model::MergedRange::clamped(r, c, end, right);
+            let area = e.pivot_source();
             e.session.create_pivot(sheet, area, command.as_str(), rtl)
         };
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains("Pivot destination contains data"))
+        {
+            e.told = Some(
+                if rtl {
+                    "تحتوي وجهة الجدول المحوري على بيانات. اختر مساحة فارغة."
+                } else {
+                    "Pivot destination contains data. Choose an empty area."
+                }
+                .into(),
+            );
+        } else if result.is_err() {
             let message = match (details, rtl) {
                 (true, true) => "حدّد خلية قيمة في جدول محوري أنشأه جداول.",
                 (true, false) => "Select a value in a pivot created by Jadawel.",
@@ -2184,6 +2270,20 @@ impl Editor {
     }
 
     /// The first and last row and column that an action is for.
+    fn pivot_source(&self) -> jadawel_core::model::MergedRange {
+        let (r, c, end, right) = self.selected_cells();
+        if r == end && c == right {
+            if let Some(t) = self.session.workbook().sheets[self.sheet].table_at(r, c) {
+                let mut area = t.range;
+                if t.is_total_row(area.end_row) {
+                    area.end_row -= 1;
+                }
+                return area;
+            }
+        }
+        jadawel_core::model::MergedRange::clamped(r, c, end, right)
+    }
+
     fn selected_cells(&self) -> (u32, u32, u32, u32) {
         corners(self.viewport.cells_of(self.selection(), self.current()))
     }
@@ -3870,6 +3970,9 @@ impl Editor {
             .viewport
             .selection
             .and_then(|_| book.pivot_ranges(sheet).find(|area| area.contains(r, c)));
+        w.set_pivot_editable(
+            pivot.is_some() && self.session.pivot_layout(self.sheet, r, c).is_some(),
+        );
         w.set_pivot_range(
             pivot
                 .map(|area| {

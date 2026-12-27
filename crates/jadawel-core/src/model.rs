@@ -1003,6 +1003,7 @@ pub(crate) struct DrawingParts {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     pub scenarios: Vec<crate::what_if::Scenario>,
+    pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -1093,6 +1094,72 @@ pub struct Sheet {
 /// Matching cells and the next search cursor.
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct PivotOrigin {
+    pub table: String,
+    pub cache: String,
+    pub protected: MergedRange,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PivotSummary {
+    pub origin: Option<PivotOrigin>,
+    pub filters: BTreeMap<u32, Vec<String>>,
+    pub source: String,
+    pub range: MergedRange,
+    pub output: MergedRange,
+    pub rows: Vec<u32>,
+    pub columns: Vec<u32>,
+    pub measures: Vec<(u32, String, String)>,
+}
+
+impl PivotSummary {
+    pub(crate) fn command(&self) -> String {
+        let number = |c: &u32| (c - self.range.start_col + 1).to_string();
+        let fields = |cs: &[u32]| cs.iter().map(number).collect::<Vec<_>>().join(",");
+        let mut words = vec![format!(
+            "rows={}",
+            if self.rows.is_empty() {
+                "-".into()
+            } else {
+                fields(&self.rows)
+            }
+        )];
+        if !self.columns.is_empty() {
+            words.push(format!("columns={}", fields(&self.columns)));
+        }
+        let values = self
+            .measures
+            .iter()
+            .map(|(c, op, _)| {
+                format!(
+                    "{}:{}",
+                    number(c),
+                    if op == "countNums" { "numbers" } else { op }
+                )
+            })
+            .collect::<Vec<_>>();
+        words.push(format!("values={}", values.join(",")));
+        for (c, items) in &self.filters {
+            if items.is_empty() {
+                words.push(format!("filter={}:*", number(c)));
+                continue;
+            }
+            let items = items
+                .iter()
+                .map(|s| {
+                    s.replace('%', "%25")
+                        .replace(' ', "%20")
+                        .replace('|', "%7C")
+                })
+                .collect::<Vec<_>>();
+            words.push(format!("filter={}:{}", number(c), items.join("|")));
+        }
+        words.join(" ")
+    }
+}
+
 impl Sheet {
     pub(crate) fn shift_comments(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
         if self.comments.is_empty() {
@@ -1143,6 +1210,7 @@ impl Sheet {
             tab_color: None,
             excel_view: Default::default(),
             scenarios: Vec::new(),
+            summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),

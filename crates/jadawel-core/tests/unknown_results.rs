@@ -42,9 +42,9 @@ fn a_typed_formula_never_shows_a_guess() {
     let mut s = session(TABLE);
     for formula in [
         SUM,
-        "=IFERROR(FACT(5),-1)",
+        "=IFERROR(CUBEVALUE(\"Sales\",5),-1)",
         "=ROUND(INDEX(ROW(A:A),5000),0)",
-        "=IF(FACT(5)>1,1,2)&\"\"",
+        "=IF(CUBEVALUE(\"Sales\",5)>1,1,2)&\"\"",
     ] {
         put(&mut s, "E1", formula);
         let found = shown(&s, "E1");
@@ -54,10 +54,10 @@ fn a_typed_formula_never_shows_a_guess() {
         let found = shown(&s, "E1");
         assert!(found == UNKNOWN || found == "#NAME?", "{formula}: {found}");
     }
-    put(&mut s, "E1", "=IFERROR(FACT(5),-1)");
+    put(&mut s, "E1", "=IFERROR(CUBEVALUE(\"Sales\",5),-1)");
     assert_eq!(shown(&s, "E1"), UNKNOWN);
     // An unknown name is its own reason.
-    put(&mut s, "E1", "=FACT(5)");
+    put(&mut s, "E1", "=CUBEVALUE(\"Sales\",5)");
     assert_eq!(shown(&s, "E1"), "#NAME?");
 }
 
@@ -189,7 +189,7 @@ fn parts(s: &EditSession) -> Vec<(String, String)> {
 
 #[test]
 fn what_reads_an_unknown_cell_is_unknown() {
-    for unknown in [SUM, "=FACT(5)"] {
+    for unknown in [SUM, "=CUBEVALUE(\"Sales\",5)"] {
         let mut s = session(TABLE);
         put(&mut s, "E1", unknown);
         for formula in [
@@ -332,7 +332,7 @@ fn no_part_of_a_file_has_an_error_of_our_own() {
 
 /// An older array formula: `{=B1:B2*2}` in C1:C2, with nothing known about B2.
 fn older_array(reader: &str, result: Option<CellValue>) -> EditSession {
-    let cells = [("B1", "1"), ("B2", "=IFERROR(FACT(5),1)")];
+    let cells = [("B1", "1"), ("B2", "=IFERROR(CUBEVALUE(\"Sales\",5),1)")];
     let mut wb = session(&cells).workbook().clone();
     let array = Cell {
         formula: Some("B1:B2*2".into()),
@@ -388,7 +388,7 @@ fn what_reads_the_cells_of_an_unknown_block_is_unknown() {
         put(&mut s, "D3", "=COUNTIF(C2:C3,\">0\")");
         put(&mut s, "D4", "=SUM(E1:E3)");
         assert_eq!(shown(&s, "D1"), known, "{block}");
-        put(&mut s, "B2", "=IFERROR(FACT(5),1)");
+        put(&mut s, "B2", "=IFERROR(CUBEVALUE(\"Sales\",5),1)");
         for edit in ["1", "2", "3"] {
             for cell in ["C1", "D1", "D2", "D3"] {
                 assert_eq!(shown(&s, cell), UNKNOWN, "{block} {cell} {edit}");
@@ -400,7 +400,7 @@ fn what_reads_the_cells_of_an_unknown_block_is_unknown() {
         assert_eq!(shown(&s, "D1"), known, "{block}");
     }
     // It may as well be typed with nothing known from the start.
-    let mut s = session(&[("B1", "1"), ("B2", "=FACT(5)"), ("B3", "3")]);
+    let mut s = session(&[("B1", "1"), ("B2", "=CUBEVALUE(\"Sales\",5)"), ("B3", "3")]);
     put(&mut s, "D1", "=SUM(C2:C3)");
     assert_eq!(shown(&s, "D1"), "0");
     put(&mut s, "C1", "=SORT(B1:B3)");
@@ -446,7 +446,7 @@ fn an_unknown_block_ends_before_the_next_cell_with_something_in_it() {
     for row in 20..=60 {
         put(&mut s, &format!("C{row}"), &row.to_string());
     }
-    put(&mut s, "C30", "=IFERROR(FACT(5),1)");
+    put(&mut s, "C30", "=IFERROR(CUBEVALUE(\"Sales\",5),1)");
     put(&mut s, "C1", "=SORT(C20:C60)");
     put(&mut s, "G1", "=C20:C25*2");
     put(&mut s, "H1", "=SUM(G2:G6)");
@@ -459,7 +459,10 @@ fn an_unknown_block_ends_before_the_next_cell_with_something_in_it() {
         assert_eq!(shown(&s, "D1"), UNKNOWN);
     }
 
-    let mut s = session(&[("B1", "=IFERROR(FACT(5),1)"), ("C1", "=SEQUENCE(B1)")]);
+    let mut s = session(&[
+        ("B1", "=IFERROR(CUBEVALUE(\"Sales\",5),1)"),
+        ("C1", "=SEQUENCE(B1)"),
+    ]);
     for row in 10..=20 {
         put(&mut s, &format!("C{row}"), "2");
     }
@@ -473,7 +476,7 @@ fn an_unknown_block_ends_before_the_next_cell_with_something_in_it() {
 #[test]
 fn a_circle_that_is_in_doubt_stays_with_its_own_formula() {
     let mut s = session(&[
-        ("B1", "=IFERROR(FACT(5),1)"),
+        ("B1", "=IFERROR(CUBEVALUE(\"Sales\",5),1)"),
         ("D1", "=SUM(C2:C3)"),
         ("G1", "=A1:A3+1"),
     ]);
