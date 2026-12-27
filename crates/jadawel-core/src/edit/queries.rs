@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Staged value-only imports. Only the host can supply source bytes.
+use super::*;
+use crate::model::parse_cell_ref;
+use crate::parser::csv;
+
+const SOURCE: &str = "_JadawelSource";
+pub(crate) const RANGE: &str = "_JadawelData";
+fn bad() -> JadawelError {
+    JadawelError::MalformedContent("Invalid or incompatible query data".into())
+}
+
+/// Display metadata from Excel. Never evaluate provider commands or disclose
+/// connection strings, which may contain credentials.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    pub source: String,
+    pub destinations: Vec<(String, String, Option<u32>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub path: String,
+    pub selector: String,
+    pub folder: bool,
+    pub rows: u32,
+    pub columns: u32,
+    pub(crate) page: u32,
+    pub(crate) delimiter: char,
+}
+
+impl Sheet {
+    pub fn query(&self) -> Option<Query> {
+        // The two hidden names travel with the sheet through rename, move,
+        // undo and the Excel writer. Only the range is an Excel reference.
+        let raw = self
+            .local_names
+            .get(SOURCE)?
+            .strip_prefix('"')?
+            .strip_suffix('"')?
+            .replace("\"\"", "\"");
+        let mut parts = raw.splitn(5, '|');
+        let folder = match parts.next()? {
+            "file" => false,
+            "folder" => true,
+            _ => return None,
+        };
+        let page = parts.next()?.parse().ok()?;
+        let delimiter = char::from_u32(parts.next()?.parse().ok()?)?;
+        let selector = parts.next()?.to_owned();
+        let path = parts.next()?.to_owned();
+        if path.is_empty()
+            || path.chars().any(char::is_control)
+            || selector.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let range = self
+            .local_names
+            .get(RANGE)?
+            .rsplit_once('!')?
+            .1
+            .replace('$', "");
+        let (rows, last) = parse_cell_ref(range.strip_prefix("A1:")?)?;
+        Some(Query {
+            path,
+            selector,
+            folder,
+            rows,
+            columns: last + 1,
+            page,
+            delimiter,
+        })
+    }
+}
+
+pub struct Import {
+    q: Query,
+    headers: BTreeMap<String, u32>,
+    sheet: Sheet,
+    bytes: u64,
+}
+impl Import {
+    pub fn new(path: String, selector: String, folder: bool) -> Self {
+        Self {
+            q: Query {
+                path,
+                selector,
+                folder,
+                rows: 0,
+                columns: 0,
+                delimiter: ',',
+                page: 0,
+            },
+            headers: BTreeMap::new(),
+            sheet: Sheet::new("Data"),
+            bytes: 0,
+        }
+    }
+    /// Count staged cells so a multi-source refresh can bound the whole batch.
+    pub fn cell_count(&self) -> usize {
+        self.sheet.cells.len()
+    }
+
+    pub fn append(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let limits = SecurityLimits::default();
+        self.bytes += bytes.len() as u64;
+        if self.bytes > limits.max_package_bytes() || (!self.q.folder && !self.headers.is_empty()) {
+            return Err(bad());
+        }
+        let book = parse_bytes(bytes, Some(name), &limits)?;
+        if matches!(book.source_format, SourceFormat::Csv | SourceFormat::Tsv) && !self.q.folder {
+            let (text, label) = csv::decode_text_auto(bytes);
+            self.q.page = match label {
+                "utf-16le" | "utf-16le-nobom" => 1200,
+                "utf-16be" | "utf-16be-nobom" => 1201,
+                "windows-1256" => 1256,
+                "utf-8" | "utf-8-bom" => 65001,
+                _ => 1252,
+            };
+            self.q.delimiter = if matches!(book.source_format, SourceFormat::Tsv) {
+                '\t'
+            } else {
+                csv::detect_delimiter(&text)
+            };
+        }
+        let sel = &self.q.selector;
+        let (sheet, area) = book
+            .sheets
+            .iter()
+            .filter(|s| s.is_visible())
+            .find_map(|s| {
+                if sel.is_empty() || s.name == *sel {
+                    Some((s, MergedRange::clamped(0, 0, s.max_row, s.max_col)))
+                } else {
+                    s.tables
+                        .iter()
+                        .find(|t| t.header_row && t.name == *sel)
+                        .map(|t| {
+                            let mut a = t.range;
+                            if t.total_row {
+                                a.end_row = a.end_row.saturating_sub(1);
+                            }
+                            (s, a)
+                        })
+                }
+            })
+            .ok_or_else(bad)?;
+        if self.q.selector.is_empty()
+            && !self.q.folder
+            && matches!(book.source_format, SourceFormat::Xlsx | SourceFormat::Ods)
+        {
+            self.q.selector = sheet.name.clone();
+        }
+        if sheet.truncated || sheet.is_unread || area.end_row < area.start_row {
+            return Err(bad());
+        }
+        let width = area.end_col - area.start_col + 1;
+        let height = area.end_row - area.start_row;
+        let end = self.q.rows.checked_add(height).ok_or_else(bad)?;
+        if end > limits.max_row_index
+            || width > limits.max_col_index + 1
+            || u64::from(width) * (u64::from(end) + 1) > MAX_EDIT_WORKBOOK_CELLS as u64
+            || u64::from(width) * (u64::from(end) + 1) > limits.max_materialized_cells as u64
+        {
+            return Err(bad());
+        }
+        // For a folder the first file supplies the output order. Subsequent
+        // files can use any permutation of the same case-insensitive names.
+        let mut fields = BTreeMap::new();
+        for c in 0..width {
+            let key = sheet
+                .get_cell(area.start_row, area.start_col + c)
+                .ok_or_else(bad)?
+                .value
+                .to_plain_string()
+                .trim()
+                .to_lowercase();
+            if key.is_empty() || fields.insert(key, c).is_some() {
+                return Err(bad());
+            }
+        }
+        let first = self.headers.is_empty();
+        if first {
+            self.headers = fields.clone();
+            self.q.columns = width;
+        }
+        if !self.headers.keys().eq(fields.keys()) {
+            return Err(bad());
+        }
+        for (key, col) in fields {
+            let dest = self.headers[&key];
+            for row in u32::from(!first)..=height {
+                if let Some(cell) = sheet.get_cell(area.start_row + row, area.start_col + col) {
+                    let value = match &cell.value {
+                        CellValue::RichText(_) => CellValue::text(cell.value.to_plain_string()),
+                        v => v.clone(),
+                    };
+                    self.sheet.set_cell(
+                        self.q.rows + row,
+                        dest,
+                        Cell {
+                            value,
+                            ..Cell::default()
+                        },
+                    );
+                }
+            }
+        }
+        self.sheet.right_to_left |= sheet.right_to_left;
+        self.q.rows = end;
+        Ok(())
+    }
+    fn finish(mut self, name: &str) -> Result<Sheet> {
+        let q = self.q;
+        if q.columns == 0
+            || q.selector.chars().any(char::is_control)
+            || q.selector.contains('|')
+            || q.path.is_empty()
+            || q.path.chars().any(char::is_control)
+        {
+            return Err(bad());
+        }
+        let kind = if q.folder { "folder" } else { "file" };
+        let raw = format!(
+            "{kind}|{}|{}|{}|{}",
+            q.page, q.delimiter as u32, q.selector, q.path
+        );
+        if raw.encode_utf16().count() > 255 {
+            return Err(bad());
+        }
+        let range = format!(
+            "'{}'!$A$1:${}${}",
+            name.replace('\'', "''"),
+            crate::write::col_index_to_letters(q.columns - 1),
+            q.rows + 1
+        );
+        self.sheet.name = name.into();
+        for (key, val) in [
+            (SOURCE, format!("\"{}\"", raw.replace('"', "\"\""))),
+            (RANGE, range),
+        ] {
+            self.sheet.local_names.insert(key.into(), val);
+            self.sheet.hidden_names.insert(key.to_lowercase());
+        }
+        Ok(self.sheet)
+    }
+}
+
+impl EditSession {
+    pub fn import_data(&mut self, data: Import, rtl: bool) -> Result<usize> {
+        if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
+            return Err(bad());
+        }
+        let new = self.report_sheet(if rtl { "بيانات" } else { "Data" }, rtl)?;
+        let mut sheet = data.finish(&new.name)?;
+        sheet.right_to_left |= rtl;
+        let index = self.wb.sheets.len();
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| wb.sheets.push(sheet))?;
+        Ok(index)
+    }
+    pub fn refresh_data(&mut self, updates: Vec<(usize, Import)>) -> Result<()> {
+        self.ensure_editable()?;
+        if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
+            return Err(bad());
+        }
+        if updates.is_empty() {
+            return Err(bad());
+        }
+        let mut ready = Vec::new();
+        for (index, data) in updates {
+            let s = self.wb.sheets.get(index).ok_or_else(bad)?;
+            let old = s.query().ok_or_else(bad)?;
+            if old.path != data.q.path
+                || old.folder != data.q.folder
+                || old.selector != data.q.selector
+                || old.columns != data.q.columns
+                || !s.is_visible()
+                || s.protected
+            {
+                return Err(bad());
+            }
+            let area = MergedRange::clamped(0, 0, old.rows.max(data.q.rows), old.columns - 1);
+            self.check_content_edit(index, area)?;
+            if !s.tables.is_empty()
+                || !s.merged_cells.is_empty()
+                || s.cells.iter().any(|(&(r, c), cell)| {
+                    c < old.columns
+                        && r <= area.end_row
+                        && (cell.formula.is_some() || (r > old.rows && !cell.value.is_empty()))
+                })
+            {
+                return Err(bad());
+            }
+            let fresh = data.finish(&s.name)?;
+            if (0..old.columns).any(|c| {
+                s.get_cell(0, c).map(|v| &v.value) != fresh.get_cell(0, c).map(|v| &v.value)
+            }) {
+                return Err(bad());
+            }
+            ready.push((index, old, fresh));
+        }
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            for (index, old, fresh) in ready {
+                let s = &mut wb.sheets[index];
+                s.cells.retain(|&(r, c), cell| {
+                    if r > old.rows || c >= old.columns {
+                        return true;
+                    }
+                    cell.value = CellValue::Empty;
+                    cell.style_id != 0
+                });
+                s.local_names.extend(fresh.local_names);
+                for ((r, c), mut cell) in fresh.cells {
+                    if let Some(previous) = s.get_cell(r, c) {
+                        cell.style_id = previous.style_id;
+                    }
+                    s.set_cell(r, c, cell);
+                }
+            }
+        })?;
+        Ok(())
+    }
+}

@@ -40,6 +40,7 @@ use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
 pub(crate) use adjust::part_id;
+pub(crate) use package::connections::attach;
 use package::Archive;
 pub(crate) use plan::hyperlink;
 pub(crate) use results::{

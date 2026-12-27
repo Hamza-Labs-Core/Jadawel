@@ -43,6 +43,22 @@ pub fn decode_text_auto(bytes: &[u8]) -> (String, &'static str) {
         return (s.to_string(), "utf-8");
     }
 
+    // Short Arabic headers often give the statistical detector too little
+    // context. An Arabic definite article at a field boundary followed by
+    // Arabic letters is a strong hint, even with ASCII values below it.
+    if bytes
+        .split(|b| matches!(b, b',' | b';' | b'\t' | b'\n' | b'\r' | b'"' | b' '))
+        .any(|word| {
+            word.starts_with(&[0xc7, 0xe1])
+                && word.len() >= 4
+                && word[2..4]
+                    .iter()
+                    .all(|b| matches!(b,0xc1..=0xd6|0xd8..=0xdf|0xe1|0xe3..=0xe6|0xec|0xed))
+        })
+    {
+        let (text, _, _) = encoding_rs::WINDOWS_1256.decode(bytes);
+        return (text.into_owned(), "windows-1256");
+    }
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     detector.feed(bytes, true);
     let enc = detector.guess(None, Utf8Detection::Allow);

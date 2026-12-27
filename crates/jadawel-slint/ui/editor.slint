@@ -560,6 +560,8 @@ export component JadawelEditor inherits Window {
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
     /// What a file with this name will not have, in Arabic or English.
+    callback query-list(bool) -> string;
+    callback run-query(bool, string) -> bool;
     callback linked-files(bool) -> string;
     callback pivot(string) -> bool;
     callback update-link(string) -> bool;
@@ -1022,7 +1024,7 @@ export component JadawelEditor inherits Window {
             // What was wrong with a formula is not what this asks.
             if (kind == "discard") { root.message = ""; }
             root.dialog = kind;
-            root.omissions = kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
+            root.omissions = kind == "queries" ? root.query-list(root.ui-rtl) : kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
             root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
@@ -1172,6 +1174,10 @@ export component JadawelEditor inherits Window {
         else if (root.dialog == "pivot") {
             if (root.pivot(root.parameter)) { root.dismiss(); }
         }
+        else if (root.dialog == "queries" || root.dialog == "get-data") {
+            if root.run-query(root.dialog == "get-data", root.parameter) { root.dismiss(); }
+            else if root.dialog == "queries" { root.omissions = root.query-list(root.ui-rtl); }
+        }
         else if (root.dialog == "links") {
             if (root.update-link(root.parameter)) { root.dismiss(); }
         }
@@ -1275,6 +1281,9 @@ export component JadawelEditor inherits Window {
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
+        { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
+        { id: 171, ar: "الاستعلامات والاتصالات", en: "Queries & Connections", keys: "" },
+        { id: 172, ar: "تحديث الكل", en: "Refresh All", keys: "" },
         { id: 128, ar: "المصنفات المرتبطة", en: "Linked workbooks", keys: "" },
         { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
         { id: 125, ar: "نسخ ورقة إلى مصنف آخر", en: "Copy sheet to another workbook", keys: "" },
@@ -1504,6 +1513,9 @@ export component JadawelEditor inherits Window {
         if id == 34 { root.show-filter(0); return; }
         if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
+        if id == 170 { root.open-dialog("get-data", ""); return; }
+        if id == 171 { root.open-dialog("queries", ""); return; }
+        if id == 172 { root.open-dialog("queries", root.ui-rtl ? "الكل" : "all"); return; }
         if id == 128 { root.open-dialog("links", ""); return; }
         if id == 127 {
             if (root.sheets.length <= 1 || SheetTools.run("copy-sheet","")) { root.request-sheet-deletion(); }
@@ -3198,6 +3210,8 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
+                        : root.dialog == "queries" ? (root.ui-rtl ? "الاستعلامات والاتصالات" : "Queries & Connections")
+                        : root.dialog == "get-data" ? (root.ui-rtl ? "الحصول على بيانات" : "Get Data")
                         : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
@@ -3221,8 +3235,10 @@ export component JadawelEditor inherits Window {
                         accessible-label: root.dialog == "shape" ? root.shape-title
                             : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
                             : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
+                            : root.dialog == "queries" ? (root.ui-rtl ? "رقم المصدر أو الكل" : "Source number or all")
+                            : root.dialog == "get-data" ? (root.ui-rtl ? "مسار الملف أو المجلد" : "File or folder path")
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
+                        accessible-description: root.dialog == "queries" || root.dialog == "get-data" || root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
@@ -3252,6 +3268,10 @@ export component JadawelEditor inherits Window {
                         : root.message != "" ? root.message : root.dialog == "pivot"
                         ? (root.ui-rtl ? "رقّم الأعمدة من ١. اكتب رقم حقل الصفوف ثم القيمة. المثال يحسب نسبة كل شهر من الإجمالي. أضف hijri للشهور الهجرية أو chart للرسم البياني."
                         : "Number selected columns from 1. Enter row field then value field. The example shows each month’s share of the total. Replace month with hijri for Hijri months. Add chart for a linked chart.")
+                        : root.dialog == "queries"
+                        ? (root.ui-rtl ? "راجع المسارات قبل التحديث. أدخل رقم المصدر أو الكل لقراءة المصادر المرقمة واستبدال بياناتها." : "Review the paths. Enter a number or all to read the numbered sources and replace their data.")
+                        : root.dialog == "get-data"
+                        ? (root.ui-rtl ? "أدخل المسار الكامل لملف CSV أو TSV أو XLSX أو ODS أو مجلد. أضف | ثم اسم الورقة أو الجدول لاختياره." : "Enter a full CSV, TSV, XLSX, ODS or folder path. Append | and a sheet or table name to select it.")
                         : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale
@@ -3285,6 +3305,8 @@ export component JadawelEditor inherits Window {
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء" : "Create")
+                        : root.dialog == "queries" ? (root.ui-rtl ? "تحديث" : "Refresh")
+                        : root.dialog == "get-data" ? (root.ui-rtl ? "استيراد" : "Import")
                         : root.dialog == "links" ? (root.ui-rtl ? "تحديث" : "Update")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")

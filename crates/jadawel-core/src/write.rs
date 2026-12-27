@@ -145,6 +145,7 @@ pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     if crate::keep::is_opened(wb, &saved) {
         return Ok(saved);
     }
+    let saved = crate::keep::attach(wb, saved)?;
     Ok(crate::keep::add_results(wb, saved))
 }
 
