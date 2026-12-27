@@ -57,6 +57,45 @@ fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
         ask_save(&win, export);
         true
     });
+    let weak = win.as_weak();
+    win.on_ask_picture(move || {
+        let Some(win) = weak.upgrade() else {
+            return false;
+        };
+        let ar = win.get_ui_rtl();
+        let question = Ask {
+            title: if ar {
+                "إدراج صورة"
+            } else {
+                "Insert Picture"
+            }
+            .into(),
+            kinds: vec![(
+                if ar { "صور" } else { "Pictures" }.into(),
+                ["png", "jpg", "jpeg", "webp"].map(String::from).to_vec(),
+            )],
+            folder: None,
+            many: false,
+        };
+        let weak = win.as_weak();
+        win.set_choosing(true);
+        files::open(win.window(), question, move |answer| {
+            let Some(win) = weak.upgrade() else { return };
+            win.set_choosing(files::asking());
+            match answer {
+                Answer::Files(files) => {
+                    if let Some(path) = files.first() {
+                        win.invoke_picture_file(path.to_string_lossy().as_ref().into());
+                    }
+                    win.invoke_focus_grid();
+                }
+                Answer::Cancelled => win.invoke_focus_grid(),
+                Answer::Unavailable => win.invoke_picture_path(),
+            }
+        });
+        win.set_choosing(files::asking());
+        true
+    });
     win.on_text_kind(|value| {
         let path = Path::new(value.as_str());
         if !crate::reopen::is_text(path) {

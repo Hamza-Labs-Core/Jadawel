@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pictures in the editor: over the cells and in them, for the eye, for the keyboard, for a
 //! screen reader and on paper.
+#[path = "support/platform.rs"]
+mod test_platform;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
@@ -294,8 +296,7 @@ fn window(session: EditSession, rtl: bool) -> JadawelEditor {
 }
 
 fn shown(session: EditSession, rtl: bool) -> JadawelEditor {
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
+    test_platform::init_platform(true);
     window(session, rtl)
 }
 
@@ -453,15 +454,7 @@ fn pictures_of_the_pictures() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    // The testing backend with the renderer of the app, which can draw.
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    test_platform::init_platform(true);
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
@@ -509,5 +502,123 @@ fn keyboard_shape_commands_announce_the_box_in_both_languages() {
         assert!(w.invoke_action(A::Undo, 0));
         w.invoke_run_command(130);
         assert!(w.get_info().contains("مبيعات 2026"));
+    }
+}
+
+#[test]
+fn inserting_and_editing_a_floating_picture_by_keyboard_and_pointer() {
+    use jadawel_slint::ChartBox;
+    use slint::{platform::PointerEventButton, LogicalPosition};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("قارب.png");
+    std::fs::write(&path, small((220, 80, 30))).unwrap();
+    for rtl in [false, true] {
+        let w = shown(EditSession::new_blank(rtl), rtl);
+        assert!(w.invoke_navigate(2, 2, false));
+        let cell = w.get_address();
+        w.on_ask_picture(|| false);
+        w.invoke_run_command(230);
+        assert_eq!(w.get_dialog(), "picture-path");
+        w.set_parameter(path.to_string_lossy().as_ref().into());
+        w.invoke_confirm();
+        assert_eq!(w.get_dialog(), "", "{}", w.get_message());
+        assert!(w
+            .invoke_file_omissions("picture.ods".into(), rtl)
+            .is_empty());
+        assert!(w
+            .invoke_file_omissions("picture.xlsx".into(), rtl)
+            .is_empty());
+        let outline = w.global::<ChartBox>();
+        assert!(outline.get_picture() && outline.get_selected());
+        assert!(outline.get_name().contains(cell.as_str()));
+        assert!(w.get_can_undo());
+        key(&w, Key::F2);
+        assert_eq!(w.get_dialog(), "picture-alt");
+        let label = if rtl {
+            "النص البديل للصورة"
+        } else {
+            "Picture Alt Text"
+        };
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .next()
+            .is_some());
+        w.set_parameter("شراع أحمر".into());
+        key(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        assert!(w.get_chart_summary().contains("شراع أحمر"));
+        assert!(outline.get_name().contains("شراع أحمر"));
+        let x = outline.get_at_x();
+        key(&w, Key::RightArrow);
+        assert!(outline.get_at_x() > x);
+        let width = outline.get_width();
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        key(&w, if rtl { Key::LeftArrow } else { Key::RightArrow });
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        assert!(outline.get_width() > width);
+        let drag = |x: f32, y: f32, dx: f32, dy: f32| {
+            let button = PointerEventButton::Left;
+            let at = |k: f32| {
+                LogicalPosition::new(w.get_grid_x() + x + k * dx, w.get_grid_y() + y + k * dy)
+            };
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: at(0.) });
+            w.window().dispatch_event(WindowEvent::PointerPressed {
+                position: at(0.),
+                button,
+            });
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: at(0.5) });
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: at(1.) });
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: at(1.),
+                button,
+            });
+        };
+        let y = outline.get_at_y();
+        drag(
+            outline.get_at_x() + outline.get_width() / 2.,
+            y + outline.get_height() / 2.,
+            0.,
+            21.,
+        );
+        assert!((outline.get_at_y() - y - 21.).abs() < 1.);
+        let h = outline.get_height();
+        drag(
+            outline.get_at_x() + outline.get_width() / 2.,
+            outline.get_at_y() + h - 1.,
+            0.,
+            15.,
+        );
+        assert!((outline.get_height() - h - 15.).abs() < 1.);
+        key(&w, Key::Delete);
+        assert!(!w.get_chart_summary().contains("شراع أحمر"));
+        assert!(w.invoke_action(A::Undo, 0));
+        assert!(w.get_chart_summary().contains("شراع أحمر"));
+        assert!(w.invoke_action(A::Redo, 0));
+        assert!(!w.get_chart_summary().contains("شراع أحمر"));
+    }
+}
+
+#[test]
+fn newly_inserted_pictures_are_printed_in_both_directions() {
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        s.insert_picture(0, (1, 1), "Bay", bay(), (480, 280))
+            .unwrap();
+        let printed = to_pdf(s.workbook().clone(), None, "Bay").unwrap();
+        assert!(!printed.partial);
+        let pdf = Preview::open(Arc::new(printed.pdf)).unwrap();
+        let page = pdf.page(0, 2., &Cancel::default()).unwrap();
+        assert!(page
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0].abs_diff(252) < 8 && p[1].abs_diff(236) < 8 && p[2].abs_diff(204) < 8));
     }
 }

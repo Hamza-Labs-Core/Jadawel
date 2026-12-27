@@ -162,7 +162,7 @@ impl Workbook {
     }
 }
 
-fn describe(xml: &str, node: Node<'_, '_>, text: &str) -> Result<Arc<str>> {
+pub(super) fn describe(xml: &str, node: Node<'_, '_>, text: &str) -> Result<Arc<str>> {
     let p = props(node).ok_or_else(gone)?;
     let mut edits = crate::keep::Edits::new(xml);
     edits.attribute(p, "descr", Some(text));
@@ -223,31 +223,7 @@ impl EditSession {
                 Arc::make_mut(charts.drawing.as_mut().ok_or_else(gone)?).xml = xml;
                 Ok(())
             }),
-            Problem::Picture(at) => {
-                let drawing = sheet.drawing_parts.as_ref().ok_or_else(gone)?;
-                let doc = Document::parse(&drawing.xml).map_err(|_| gone())?;
-                let pic = doc
-                    .root_element()
-                    .children()
-                    .filter(is_anchor)
-                    .flat_map(|n| n.children())
-                    .filter(|n| n.has_tag_name("pic"))
-                    .nth(at)
-                    .ok_or_else(gone)?;
-                sheet.images.get(at).ok_or_else(gone)?;
-                let xml = describe(&drawing.xml, pic, text)?;
-                let grown = xml.len().saturating_sub(drawing.xml.len());
-                if chart_parts::stored_bytes(self.workbook()) + grown > MAX_STORED_BYTES {
-                    return Err(crate::edit::drawings_too_large());
-                }
-                let mut updated = drawing.clone();
-                Arc::make_mut(&mut updated).xml = xml;
-                self.replace_sheet(i, |s| {
-                    s.drawing_parts = Some(updated);
-                    s.images[at].description = Some(text.into());
-                });
-                Ok(())
-            }
+            Problem::Picture(at) => self.set_picture_description(i, at, text),
         }
     }
 }

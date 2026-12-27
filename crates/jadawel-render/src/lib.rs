@@ -39,7 +39,7 @@ mod cell_ink;
 mod rules;
 use cell_ink::CellInk;
 use page::Target;
-pub use pictures::PictureLimits;
+pub use pictures::{prepare_picture, PictureLimits};
 use pictures::{Pictures, Seen};
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
