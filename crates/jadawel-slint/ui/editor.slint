@@ -2659,6 +2659,12 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: root.calculation-note;
+                    accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: SheetTools.group-status;
                     accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
@@ -2789,7 +2795,6 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    accessible-live-region: root.calculation-note == "" && root.notice == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                     text: root.calculation-note + (SheetTools.group-status == "" ? "" : SheetTools.group-status + "   ·   ")
                         + (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")

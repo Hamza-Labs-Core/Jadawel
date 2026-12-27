@@ -3078,6 +3078,17 @@ fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
 
 #[test]
 fn manual_and_circular_announcements_follow_keyboard_calculation() {
+    fn assert_announced_once(w: &JadawelEditor) {
+        use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+        if jadawel_slint::ui_has_debug_info() {
+            let note = w.get_calculation_note();
+            let announcements = ElementHandle::find_by_accessible_label(w, note.as_str())
+                .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+                .count();
+            assert_eq!(announcements, 1);
+        }
+    }
+
     let w = editor(EditSession::new_blank(false));
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
@@ -3094,6 +3105,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
         assert!(w
             .get_calculation_note()
             .contains(if rtl { "احسب" } else { "Calculate" }));
+        assert_announced_once(&w);
         w.invoke_focus_grid();
         press(&w, Key::F9);
         assert!(w.get_calculation_note().contains("A1 -> A1"));
@@ -3102,6 +3114,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
         } else {
             "Circular reference"
         }));
+        assert_announced_once(&w);
         input(&w, "1");
         let shift: SharedString = Key::Shift.into();
         w.window().dispatch_event(WindowEvent::KeyPressed {
