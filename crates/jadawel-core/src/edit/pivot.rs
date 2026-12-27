@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod summary;
 const MARKER: &str = "Jadawel Pivot 1";
 fn bad() -> JadawelError {
     JadawelError::MalformedContent("Invalid pivot selection or fields".into())
@@ -247,6 +248,9 @@ impl EditSession {
         rtl: bool,
     ) -> Result<usize> {
         self.check_permission(index, crate::edit::SheetPermission::PivotTables)?;
+        if command.starts_with("rows=") || command == "refresh" || command.starts_with("edit ") {
+            return self.pivot_summary(index,a,command,rtl);
+        }
         let mut out = self.report_sheet(if rtl { "محور" } else { "Pivot" }, rtl)?;
         if a.start_row >= a.end_row
             || a.start_col >= a.end_col
