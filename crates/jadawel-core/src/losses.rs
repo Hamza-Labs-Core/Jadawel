@@ -145,6 +145,9 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         lost.add(sheet.unkept.kinds);
         lost.add(sheet.unkept.extensions);
         lost.add(sheet.unkept.rows);
+        if sheet.loses_ods_drawings() {
+            lost.insert(LossKind::Drawings);
+        }
         if !sheet.sparklines.is_empty() {
             lost.insert(LossKind::Sparklines);
         }

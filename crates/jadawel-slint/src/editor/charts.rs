@@ -92,10 +92,26 @@ struct Grip {
 
 const WHOLE: Grip = Grip { across: 0, down: 0 };
 
-/// A chart on its way to another place or size.
+/// Pictures and charts share hit testing, resize handles, RTL geometry and key repeat.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Object {
+    Chart(usize),
+    Picture(usize),
+}
+
+impl Object {
+    fn place(self, session: &mut EditSession, sheet: usize, place: [f64; 4]) -> Result<()> {
+        match self {
+            Self::Chart(i) => session.place_chart(sheet, i, place),
+            Self::Picture(i) => session.place_picture(sheet, i, place),
+        }
+    }
+}
+
+/// An object on its way to another place or size.
 #[derive(Clone, Copy)]
 struct Moving {
-    chart: usize,
+    object: Object,
     grip: Grip,
     /// Where the pointer took it, or `None` for the keys.
     from: Option<(f32, f32)>,
@@ -112,6 +128,7 @@ struct Copied {
 #[derive(Default)]
 pub(super) struct State {
     selected: Option<usize>,
+    picture: Option<(usize, u64)>,
     /// The one that the pane is about.
     shown: Option<usize>,
     /// The sheet, how many charts it had, and the selected cells.
@@ -138,7 +155,7 @@ impl State {
 /// What is done to a chart and not in the workbook yet, for a copy of the work.
 pub(super) struct Waiting {
     sheet: usize,
-    place: Option<(usize, [f64; 4])>,
+    place: Option<(Object, [f64; 4])>,
     change: Option<(usize, ChartChange)>,
 }
 
@@ -158,7 +175,7 @@ impl Waiting {
         let sheet = self.sheet;
         let placed = self
             .place
-            .map(|(chart, place)| session.place_chart(sheet, chart, place));
+            .map(|(object, place)| object.place(&mut session, sheet, place));
         let changed = self
             .change
             .map(|(chart, change)| session.change_chart(sheet, chart, &change));
@@ -175,31 +192,27 @@ impl Waiting {
 
 pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     Some(match message {
-            NO_CHARTS => "لا توجد مخططات في هذه الورقة.",
-            NUMBER_MESSAGE => "اكتب رقمًا مثل 1500.5، أو اترك الحقل فارغًا.",
-            STALE_CHART_MESSAGE => {
-                "تغيّرت الورقة بعد نسخ هذا المخطط، فسيعرض خلايا أخرى. انسخه من جديد."
-            }
-            CHART_GONE_MESSAGE => "لم يعد هذا المخطط موجودًا.",
-            CHART_FIXED_MESSAGE => "لا يستطيع جداول بعد تغيير هذا الإعداد في هذا النوع من المخططات.",
-            CHART_SHARED_MESSAGE => "تشترك ورقتان في هذا المخطط، فلا يمكن تغييره.",
-            CHART_CELLS_MESSAGE => {
-                "اكتب خلايا في صف واحد أو عمود واحد، مثل B2:B10، فيها رقم واحد على الأقل."
-            }
-            CHART_LABELS_MESSAGE => {
-                "اكتب خلايا في صف واحد أو عمود واحد، مثل A2:A10، أو اترك الحقل فارغًا."
-            }
-            CHART_RANGE_MESSAGE => {
-                "اكتب نطاقًا في صفه الأول وعموده الأول أسماء، وفي باقي خلاياه أرقام."
-            }
-            CHART_NEGATIVE_MESSAGE => "لا يعرض المخطط الدائري قيمًا سالبة.",
-            CHART_SCALE_MESSAGE => {
-                "يجب أن تكون أصغر قيمة للمحور أقل من أكبر قيمة، وأن تكون الخطوة أكبر من 0 وغير صغيرة جدًا."
-            }
-            CHART_LAST_SERIES_MESSAGE => "يحتاج المخطط إلى سلسلة واحدة على الأقل.",
-            CHARTS_FULL_MESSAGE => "تتسع الورقة إلى 128 مخططًا.",
-            _ => return None,
-        })
+        NO_CHARTS => "لا توجد مخططات في هذه الورقة.",
+        NUMBER_MESSAGE => "اكتب رقمًا مثل 1500.5، أو اترك الحقل فارغًا.",
+        STALE_CHART_MESSAGE => "تغيّرت الورقة بعد نسخ هذا المخطط، فسيعرض خلايا أخرى. انسخه من جديد.",
+        CHART_GONE_MESSAGE => "لم يعد هذا المخطط موجودًا.",
+        CHART_FIXED_MESSAGE => "لا يستطيع جداول بعد تغيير هذا الإعداد في هذا النوع من المخططات.",
+        CHART_SHARED_MESSAGE => "تشترك ورقتان في هذا المخطط، فلا يمكن تغييره.",
+        CHART_CELLS_MESSAGE => {
+            "اكتب خلايا في صف واحد أو عمود واحد، مثل B2:B10، فيها رقم واحد على الأقل."
+        }
+        CHART_LABELS_MESSAGE => {
+            "اكتب خلايا في صف واحد أو عمود واحد، مثل A2:A10، أو اترك الحقل فارغًا."
+        }
+        CHART_RANGE_MESSAGE => "اكتب نطاقًا في صفه الأول وعموده الأول أسماء، وفي باقي خلاياه أرقام.",
+        CHART_NEGATIVE_MESSAGE => "لا يعرض المخطط الدائري قيمًا سالبة.",
+        CHART_SCALE_MESSAGE => {
+            "يجب أن تكون أصغر قيمة للمحور أقل من أكبر قيمة، وأن تكون الخطوة أكبر من 0 وغير صغيرة جدًا."
+        }
+        CHART_LAST_SERIES_MESSAGE => "يحتاج المخطط إلى سلسلة واحدة على الأقل.",
+        CHARTS_FULL_MESSAGE => "تتسع الورقة إلى 128 مخططًا.",
+        _ => return None,
+    })
 }
 
 pub(super) fn kind_name(kind: ChartKind, ar: bool) -> &'static str {
@@ -372,11 +385,39 @@ impl Editor {
         self.charts.selected.is_some()
     }
 
-    fn chart_rect(&self, chart: usize) -> Option<Rect> {
-        let moving = self.charts.moving.filter(|m| m.chart == chart);
+    pub(super) fn chosen_picture(&self) -> Option<usize> {
+        let (i, revision) = self.charts.picture?;
+        (revision == self.session.revision()
+            && self.charts.of.0 == self.sheet
+            && i < self.current().images.len())
+        .then_some(i)
+    }
+
+    pub(super) fn choose_picture(&mut self, at: Option<usize>) {
+        self.charts.selected = None;
+        self.charts.picture = at.map(|i| (i, self.session.revision()));
+        self.charts.of = self.charts_of();
+    }
+
+    fn selected_object(&self) -> Option<Object> {
+        self.charts
+            .selected
+            .map(Object::Chart)
+            .or_else(|| self.chosen_picture().map(Object::Picture))
+    }
+
+    fn object_place(&self, object: Object) -> Option<[f64; 4]> {
+        match object {
+            Object::Chart(i) => self.chart_place(i),
+            Object::Picture(i) => Some(self.layout.place_of(&self.current().images.get(i)?.anchor)),
+        }
+    }
+
+    fn object_rect(&self, object: Object) -> Option<Rect> {
+        let moving = self.charts.moving.filter(|m| m.object == object);
         let place = match moving {
             Some(moving) => moving.now,
-            None => self.chart_place(chart)?,
+            None => self.object_place(object)?,
         };
         Some(self.layout.on_screen(place, &self.viewport))
     }
@@ -387,7 +428,7 @@ impl Editor {
     }
 
     /// The chart under the pointer, and where it would be held.
-    fn chart_at(&self, x: f32, y: f32) -> Option<(usize, Grip)> {
+    fn chart_at(&self, x: f32, y: f32) -> Option<(Object, Grip)> {
         let (l, v) = (&self.layout, &self.viewport);
         let (side, top) = (
             l.header_col_width() * v.zoom,
@@ -399,35 +440,48 @@ impl Editor {
             return None;
         }
         // The handles of the selected one are above all others.
-        if let Some(chart) = self.charts.selected {
-            if let Some(grip) = self.chart_rect(chart).and_then(|r| grip_at(r, x, y, rtl)) {
-                return Some((chart, grip));
+        if let Some(object) = self.selected_object() {
+            if let Some(grip) = self.object_rect(object).and_then(|r| grip_at(r, x, y, rtl)) {
+                return Some((object, grip));
             }
         }
-        let charts = (0..self.current().charts.len()).rev();
-        let mut charts = charts.filter(|chart| {
-            self.chart_rect(*chart)
-                .is_some_and(|r| r.w >= 1. && r.h >= 1. && holds(r, x, y))
-        });
-        charts.next().map(|chart| (chart, WHOLE))
+        let charts = (0..self.current().charts.len()).rev().map(Object::Chart);
+        let pictures = self
+            .current()
+            .images
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, img)| !img.is_hidden && img.picture.is_some())
+            .map(|(i, _)| Object::Picture(i));
+        charts
+            .chain(pictures)
+            .find(|object| {
+                self.object_rect(*object)
+                    .is_some_and(|r| r.w >= 1. && r.h >= 1. && holds(r, x, y))
+            })
+            .map(|object| (object, WHOLE))
     }
 
     fn press_chart(&mut self, w: &Window, x: f32, y: f32) -> bool {
         // In the last selection a formula may still pick cells.
-        let Some((chart, grip)) = self.chart_at(x, y) else {
-            if self.charts.selected.is_some() {
+        let Some((object, grip)) = self.chart_at(x, y) else {
+            if self.selected_object().is_some() {
                 let result = self.commit_here(w);
-                self.charts.selected = None;
+                self.choose_picture(None);
                 self.finish(w, result);
             }
             return false;
         };
         let result = self.commit_here(w);
         if self.finish(w, result) {
-            self.select_chart(chart);
+            match object {
+                Object::Chart(chart) => self.select_chart(chart),
+                Object::Picture(i) => self.choose_picture(Some(i)),
+            }
             if self.session.ensure_editable().is_ok() {
-                self.charts.moving = self.chart_place(chart).map(|place| Moving {
-                    chart,
+                self.charts.moving = self.object_place(object).map(|place| Moving {
+                    object,
                     grip,
                     from: Some((x, y)),
                     was: place,
@@ -446,6 +500,7 @@ impl Editor {
             self.charts.row = 0;
             self.charts.new = None;
         }
+        self.charts.picture = None;
         self.charts.selected = Some(chart);
         self.charts.of = self.charts_of();
     }
@@ -486,23 +541,23 @@ impl Editor {
             Some("down") => (0., 1.),
             _ => return false,
         };
-        let Some(chart) = self.charts.selected else {
+        let Some(object) = self.selected_object() else {
             return true;
         };
         // Then the reason is said below, once.
         if self.session.ensure_editable().is_err() {
             return false;
         }
-        let Some(place) = self.chart_place(chart) else {
+        let Some(place) = self.object_place(object) else {
             return true;
         };
         let grip = match is_size {
             true => Grip { across: 1, down: 1 },
             false => WHOLE,
         };
-        let old = self.charts.moving.filter(|m| m.chart == chart);
+        let old = self.charts.moving.filter(|m| m.object == object);
         let mut moving = old.unwrap_or(Moving {
-            chart,
+            object,
             grip,
             from: None,
             was: place,
@@ -614,7 +669,7 @@ impl Editor {
         });
         Waiting {
             sheet: self.sheet,
-            place: moving.map(|m| (m.chart, m.now)),
+            place: moving.map(|m| (m.object, m.now)),
             change,
         }
     }
@@ -622,7 +677,10 @@ impl Editor {
     pub(super) fn chart_preview(&self) -> Option<ChartPreview> {
         let waiting = self.waiting_in_charts();
         if let Some((chart, place)) = waiting.place {
-            return Some(ChartPreview::Place(chart, place));
+            return Some(match chart {
+                Object::Picture(i) => ChartPreview::Picture(i, place),
+                Object::Chart(i) => ChartPreview::Place(i, place),
+            });
         }
         let (chart, change) = waiting.change.or_else(|| {
             if !self.charts.has_new() || self.charts.typed.is_some() {
@@ -665,9 +723,15 @@ impl Editor {
         }
         let before = self.place();
         let sheet = self.sheet;
-        if let Some(Moving { chart, now, .. }) = moving {
-            self.session.place_chart(sheet, chart, now)?;
-            self.show_chart_place(chart);
+        if let Some(Moving { object, now, .. }) = moving {
+            object.place(&mut self.session, sheet, now)?;
+            match object {
+                Object::Chart(i) => self.show_chart_place(i),
+                Object::Picture(i) => {
+                    self.choose_picture(Some(i));
+                    self.show_place(now);
+                }
+            }
         }
         if let (Some((field, index, text)), Some(chart)) = (typed, self.charts.shown) {
             if let Some(change) = self.typed_change(chart, &field, index as usize, &text)? {
@@ -774,6 +838,23 @@ impl Editor {
 
     pub(super) fn run_chart(&mut self, w: &Window, kind: &str) -> Result<()> {
         let ar = w.get_ui_rtl();
+        if let Some(i) = self.chosen_picture() {
+            match kind {
+                "leave" => {
+                    self.choose_picture(None);
+                    return Ok(());
+                }
+                "commit" => return Ok(()),
+                "delete" => {
+                    let before = self.place();
+                    self.session.delete_picture(self.sheet, i)?;
+                    self.choose_picture(None);
+                    self.remember_place(before);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let count = self.current().charts.len();
         let chosen = self.charts.selected.filter(|chart| *chart < count);
         match kind {
@@ -930,9 +1011,12 @@ impl Editor {
 
     /// Scroll to a chart. Of one that is larger than the grid, its start is seen.
     fn show_chart_place(&mut self, chart: usize) {
-        let Some([x, y, width, height]) = self.chart_place(chart) else {
-            return;
-        };
+        if let Some(place) = self.chart_place(chart) {
+            self.show_place(place);
+        }
+    }
+
+    fn show_place(&mut self, [x, y, width, height]: [f64; 4]) {
         let (view_w, view_h) = self.grid_size();
         let v = &mut self.viewport;
         let to = |old: f64, start: f64, size: f64, view: f64| {
@@ -1150,9 +1234,40 @@ impl Editor {
         let sheet = self.current();
         let chosen = self.charts.selected.and_then(|at| {
             let chart = sheet.charts.get(at)?;
-            Some((at, chart, self.chart_rect(at)?))
+            Some((at, chart, self.object_rect(Object::Chart(at))?))
         });
         chart_box.set_held(self.charts.moving.is_some_and(|m| m.from.is_some()));
+        chart_box.set_picture(self.chosen_picture().is_some());
+        if let Some(i) = self.chosen_picture() {
+            if let Some(rect) = self.object_rect(Object::Picture(i)) {
+                let image = &sheet.images[i];
+                let label = image
+                    .description
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&image.name);
+                let [x, y, width, height] = self
+                    .charts
+                    .moving
+                    .map(|m| m.now)
+                    .unwrap_or_else(|| self.layout.place_of(&image.anchor));
+                let cell = format_cell_ref(self.layout.row_at_y(y), self.layout.col_at_x(x));
+                let size = format!("\u{2066}{cell} · {width:.0} × {height:.0}\u{2069}");
+                let kind = if ar { "صورة" } else { "Picture" };
+                chart_box.set_at_x(rect.x);
+                chart_box.set_at_y(rect.y);
+                chart_box.set_width(rect.w);
+                chart_box.set_height(rect.h);
+                chart_box.set_name(format!("{kind} \u{2068}{label}\u{2069} · {size}").into());
+                chart_box.set_note(if self.charts.moving.is_some_and(|m| m.has_moved) {
+                    size.into()
+                } else {
+                    SharedString::default()
+                });
+                chart_box.set_selected(true);
+                return;
+            }
+        }
         let Some((at, chart, rect)) = chosen else {
             chart_box.set_selected(false);
             chart_box.set_name("".into());
@@ -1233,6 +1348,7 @@ impl Editor {
         } else if now.2 != old.2 {
             // Somebody went to other cells. The pane stays, so that they can be used in it.
             self.charts.selected = None;
+            self.charts.picture = None;
         }
         self.charts.of = now;
         self.sync_chart_box(w);
@@ -1544,7 +1660,7 @@ mod tests {
         session.set_cell_input(0, 0, 0, "kept").unwrap();
         let waiting = Waiting {
             sheet: 0,
-            place: Some((9, [0., 0., 200., 100.])),
+            place: Some((Object::Chart(9), [0., 0., 200., 100.])),
             change: None,
         };
         let (book, is_all) = waiting.put_in(session.workbook().clone());

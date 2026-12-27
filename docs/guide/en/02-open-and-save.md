@@ -4,6 +4,14 @@
 
 Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook opens in a window of its own. In Arabic, its sheet runs from right to left. The workbook you were in stays open as it was.
 
+## Start from a template
+
+Choose **File** > **New from Template** or press <kbd>Ctrl+Shift+N</kbd>. You can also find the command with <kbd>Ctrl+K</kbd>. The gallery starts in the window language. To switch between English and Arabic, press <kbd>Shift+Tab</kbd> from the first template and then <kbd>Enter</kbd>.
+
+Use the up and down arrows to choose Monthly Budget, Invoice, Project Tracker, Expense Report or Inventory. Press <kbd>Enter</kbd> to open a separate workbook or <kbd>Esc</kbd> to go back. Arabic sheets run from right to left and show amounts in Saudi riyals. English sheets run from left to right and use dollars.
+
+Replace the examples in column A and enter numbers in columns B and C on rows 4 through 15. Formulas calculate each result in column D and the totals in row 16. Project Tracker also shows each task's status in column E. Press <kbd>Ctrl+S</kbd> to give the file a name.
+
 ## Open a file
 
 Press <kbd>Ctrl+O</kbd>, or choose **File** > **Open**, and pick one file or several. You can also double-click a file, or drop it on the Jadawel shortcut. Jadawel reads `.xls`, `.xlsb`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
