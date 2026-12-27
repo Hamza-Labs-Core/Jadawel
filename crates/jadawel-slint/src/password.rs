@@ -3,16 +3,6 @@ use jadawel_core::{JadawelError, Result};
 use slint::ComponentHandle;
 use zeroize::Zeroizing;
 
-/// Ordinary BIFF workbooks share the compound-file header with encrypted OOXML.
-/// Only the latter can be opened by this password dialog.
-pub(crate) fn needs_prompt(data: &[u8]) -> bool {
-    msoffice_crypto::is_cfb_office(data)
-        && matches!(
-            msoffice_crypto::classify(data).document,
-            msoffice_crypto::Document::OoxmlPackage
-        )
-}
-
 pub(crate) struct Password(Zeroizing<String>);
 
 impl std::fmt::Debug for Password {
@@ -57,6 +47,11 @@ pub(crate) fn readable(data: &[u8], sheets: usize) -> bool {
         .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
 }
 
+/// Plain BIFF workbooks share the compound-file signature with protected OOXML.
+pub(crate) fn needs_password(data: &[u8]) -> bool {
+    msoffice_crypto::classify(data).document == msoffice_crypto::Document::OoxmlPackage
+}
+
 type Unlocked = (Password, Zeroizing<Vec<u8>>);
 
 /// Only used before the main window starts. The editor retains the ciphertext
@@ -95,6 +90,13 @@ mod tests {
     use jadawel_core::{edit::EditSession, write_xlsx};
 
     #[test]
+    fn plain_binary_excel_does_not_need_the_ooxml_password_dialog() {
+        let xls = include_bytes!("../../jadawel-core/tests/fixtures/data.xls");
+        assert!(msoffice_crypto::is_cfb_office(xls));
+        assert!(!needs_password(xls));
+    }
+
+    #[test]
     fn opens_standard_and_agile_and_saves_agile() {
         #[derive(Clone, Default)]
         struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -118,19 +120,15 @@ mod tests {
         let book = EditSession::new_blank(false);
         let plain = write_xlsx(book.workbook()).unwrap();
         let password = Password::new("salary-canary-123");
-        assert!(!needs_prompt(&plain));
-        assert!(!needs_prompt(include_bytes!(
-            "../../jadawel-core/tests/fixtures/data.xls"
-        )));
         for bits in [128, 192, 256] {
             let file =
                 msoffice_crypto::encrypt_ooxml_standard_with_key_bits(&plain, &password.0, bits)
                     .unwrap();
-            assert!(needs_prompt(&file));
+            assert!(needs_password(&file));
             assert_eq!(*password.open(&file).unwrap(), plain);
         }
         let file = password.seal(plain.clone()).unwrap();
-        assert!(needs_prompt(&file));
+        assert!(needs_password(&file));
         assert_eq!(*password.open(&file).unwrap(), plain);
         let wrong = Password::new("wrong-canary");
         let error = wrong.open(&file).unwrap_err();

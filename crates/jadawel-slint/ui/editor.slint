@@ -9,6 +9,7 @@ import {
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     RecoveredAnswer, RecoveredDialog, MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
+import { StyleDialog } from "style-dialog.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
 import { AppInk, Keyboard, Label, Tool, DialogButton, Caption, Field } from "widgets.slint";
@@ -561,7 +562,7 @@ export component JadawelEditor inherits Window {
     callback pivot(string) -> bool;
     callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
-    /// The kind of Excel file that a name belongs to, such as `XLSM`.
+    /// The kind of spreadsheet that a name belongs to, such as `XLSM`.
     pure callback excel-kind(string) -> string;
     private property <string> file-kind: root.file-dialog ? root.excel-kind(root.parameter) : "";
     /// The kind that the list of losses is for.
@@ -1192,6 +1193,7 @@ export component JadawelEditor inherits Window {
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
+        { id: 157, ar: "أنماط الخلايا ونُسق المصنف", en: "Cell styles and workbook themes", keys: "" },
         { id: 4, ar: "غامق", en: "Bold", keys: "Ctrl+B" },
         { id: 5, ar: "مائل", en: "Italic", keys: "Ctrl+I" },
         { id: 6, ar: "محاذاة إلى اليسار", en: "Align left", keys: "" },
@@ -1414,6 +1416,13 @@ export component JadawelEditor inherits Window {
             } else {
                 Places.shape(id,"");
                 root.focus-work(false);
+            }
+            return;
+        }
+        if id == 157 {
+            if (!root.read-only && root.dialog == "" && root.action(EditAction.commit,0)) {
+                root.dialog = "styles";
+                styles.enter();
             }
             return;
         }
@@ -1732,6 +1741,13 @@ export component JadawelEditor inherits Window {
                     if (functions.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
                 if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && functions.step(ev.text == Key.UpArrow ? -1 : 1)) { return accept; }
+                return reject;
+            }
+            if (root.dialog == "styles") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if (styles.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
+                }
                 return reject;
             }
             if (root.dialog == "colour" || root.dialog == "number-format") {
@@ -2839,6 +2855,12 @@ export component JadawelEditor inherits Window {
             }
             cancel => { root.leave-colours(); }
         }
+        styles := StyleDialog {
+            visible: root.dialog == "styles"; width: 100%; height: 100%;
+            rtl: root.ui-rtl; message: root.message;
+            apply(kind,value) => { if (CellFormat.apply(kind,value)) { root.dismiss(); } }
+            cancel => { root.dismiss(); }
+        }
         number-formats := NumberFormatDialog {
             visible: root.dialog == "number-format"; width: 100%; height: 100%;
             message: root.message;
@@ -2894,14 +2916,14 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "styles" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
-                // The formats of an export need a row, and a message needs room only when there is one.
-                property <length> message-y: root.dialog == "export" ? 122px : 86px;
+                // Leave room for the formats below the file name.
+                property <length> message-y: root.file-dialog ? 122px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -2932,12 +2954,22 @@ export component JadawelEditor inherits Window {
                         visible: root.dialog != "protect";
                         horizontal-alignment: root.dialog == "shape" && root.ui-rtl ? right : left;
                         accessible-label: root.dialog == "shape" ? root.shape-title
-                            : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options") : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : "";
+                            : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
+                            : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
+                            : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
+                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
                 if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
+                if root.dialog == "save": HorizontalLayout {
+                    x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
+                    for ext in ["xlsx","ods"]: Tool {
+                        width: 218px; ghost: true; available: !root.confirming-stale;
+                        label: ext == "xlsx" ? "Excel (.xlsx)" : (root.ui-rtl ? "جدول بيانات \u{2066}OpenDocument\u{2069}" : "OpenDocument Spreadsheet");
+                        clicked => { root.change-extension(ext); }
+                    }
+                }
                 if root.dialog == "export": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
@@ -2963,7 +2995,11 @@ export component JadawelEditor inherits Window {
                 losses := Flickable {
                     x: 20px; y: parent.below-message; width: 440px; height: parent.loss-height; visible: root.omissions != "";
                     content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
-                    loss-text := Text { y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
+                    loss-text := Text {
+                        accessible-role: text;
+                        accessible-label: root.omissions;
+                        accessible-live-region: AccessibleLiveness.polite;
+                        y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
                         font-size: 12px; horizontal-alignment: root.ui-rtl ? right : left;
                         color: Tokens.warn-ink; text: root.omissions; }
                 }

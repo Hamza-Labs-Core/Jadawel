@@ -41,9 +41,9 @@ When a workbook has hidden sheets, the sheets pane lists **Show hidden sheets…
 
 ## Save
 
-Press <kbd>Ctrl+S</kbd>, or click **Save** in the title bar. Jadawel writes to the open Excel file. It writes the new version beside the file, checks it, and only then puts it in place of the old one. The status bar then says **Saved on this device**.
+Press <kbd>Ctrl+S</kbd>, or click **Save** in the title bar. Jadawel writes to the open Excel or OpenDocument file. It writes the new version beside the file, checks it, and only then puts it in place of the old one. The status bar then says **Saved on this device**.
 
-A new workbook, a `.csv` file and a `.tsv` file have no Excel file yet, so Jadawel asks where to save it.
+For a new workbook or an imported CSV or TSV file, Jadawel asks where to save the workbook.
 
 A question opens first in these cases:
 
@@ -57,7 +57,7 @@ If the file cannot be replaced, a message says why. It can be read-only, open in
 
 ### Macros, templates and OpenDocument files
 
-A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel cannot save OpenDocument files (`.ods`), so such a file stays as it is and Jadawel offers **Save a copy**.
+A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel saves OpenDocument files (`.ods`), keeping the sheet direction, values, dates and OpenFormula formulas. Extra files in the package stay intact. Sheet formatting, charts, links and Excel features such as macros can be lost. Review the warning before replacing the original.
 
 Edit the numbers and save as `.xlsm` to keep the macros, buttons, ActiveX controls, embedded objects, sheet backgrounds and custom XML. Jadawel never runs macros or activates objects. When a preview is available, use **Next picture** in the command field to move to it and hear its description. If you choose `.xlsx`, Jadawel warns you before removing macros from the saved copy.
 
@@ -66,7 +66,7 @@ Cells that use a function from the macros keep their last result. Jadawel cannot
 ## Save as
 
 1. Press <kbd>Ctrl+Shift+S</kbd> or <kbd>F12</kbd>, or choose **File** > **Save as**.
-2. The save window of your system opens with a suggested name. Choose the folder, the name and the type: `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros).
+2. The save window of your system opens with a suggested name. Choose the folder, the name and the type: **OpenDocument Spreadsheet** (`.ods`), `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros).
 3. Choose **Save**.
 
 If you choose a file that is already there, the system asks before you replace it. If another program changes that file while Jadawel saves, Jadawel leaves it as it is and tells you. Save again to replace it. Some Linux desktops have no save window. There Jadawel asks for a path, and a path you type never replaces a file. After the save, the title bar shows the new file, and <kbd>Ctrl+S</kbd> saves there.
@@ -98,7 +98,7 @@ Jadawel deletes the copy when you save, or when you choose **Discard changes**. 
 
 Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. To change a result, edit the source data, save the workbook and refresh the pivot table in Excel.
 
-Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
+When you save in Excel format, Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. An ODS copy keeps the displayed results and sheet direction but loses the interactive pivot table, slicers and timelines. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
 
 ## What a saved file loses
 
@@ -183,6 +183,6 @@ A message box shows **Error opening**, the path of the file and the reason, in E
 
 Choose **File → Save with password** or press `Shift+F12`. Enter a new password, press `Enter`, then choose a new Excel file. Keep the password somewhere safe. Jadawel cannot recover it.
 
-Applying the password turns off automatic recovery and protects subsequent Excel saves in this window, even if you cancel the file picker. The original file remains unchanged until you replace it. Save frequently with `Ctrl+S`. CSV and TSV export is unavailable while protected.
+Applying the password turns off automatic recovery and protects subsequent Excel saves in this window, even if you cancel the file picker. The original file remains unchanged until you replace it. Save frequently with `Ctrl+S`. While protection is on, choose an Excel format. Saving as ODS and exporting to CSV or TSV are unavailable.
 
 Open a protected workbook as usual. Type the password and press `Enter`. If it is incorrect, try again or press `Esc` to cancel. Jadawel opens Standard and Agile files and saves with Agile encryption.
