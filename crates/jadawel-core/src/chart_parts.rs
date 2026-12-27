@@ -378,6 +378,78 @@ pub(crate) fn own_color(index: usize, pie: bool) -> String {
 }
 
 /// A whole series. `id` is its number in the file and `order` its place among the others.
+pub(crate) fn numeric_ref(tag: &str, formula: Option<&str>, values: Vec<f64>) -> String {
+    let data = ChartSeries {
+        values_formula: formula.map(str::to_owned),
+        cached_values: values,
+        ..Default::default()
+    };
+    reference(&data, true, "General")
+        .replace("<c:val>", &format!("<c:{tag}>"))
+        .replace("</c:val>", &format!("</c:{tag}>"))
+}
+pub(crate) fn xy_ref(s: &ChartSeries, y: bool, fmt: &str) -> String {
+    if y {
+        return reference(s, true, fmt).replace("c:val>", "c:yVal>");
+    }
+    numeric_ref(
+        "xVal",
+        s.categories_formula.as_deref(),
+        s.cached_categories
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                x.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or((i + 1) as f64)
+            })
+            .collect(),
+    )
+}
+pub(crate) fn trend_xml(t: Trend, eq: bool, r2: bool) -> String {
+    use Trend::*;
+    let (kind, option) = match t {
+        Linear => ("linear", String::new()),
+        Power => ("power", String::new()),
+        Logarithmic => ("log", String::new()),
+        Exponential => ("exp", String::new()),
+        Polynomial(n) => ("poly", format!(r#"<c:order val="{}"/>"#, n.clamp(2, 6))),
+        MovingAverage(n) => (
+            "movingAvg",
+            format!(r#"<c:period val="{}"/>"#, n.clamp(2, 255)),
+        ),
+    };
+    format!(
+        r#"<c:trendline><c:trendlineType val="{kind}"/>{option}<c:dispRSqr val="{}"/><c:dispEq val="{}"/></c:trendline>"#,
+        u8::from(r2),
+        u8::from(eq)
+    )
+}
+pub(crate) fn errors_xml(e: &Errors, x: bool, side: i8) -> String {
+    use Errors::*;
+    let val = |v: &f64| format!(r#"<c:val val="{v}"/>"#);
+    let (kind, data) = match e {
+        Fixed(v) => ("fixedVal", val(v)),
+        Percentage(v) => ("percentage", val(v)),
+        Deviation(v) => ("stdDev", val(v)),
+        Standard => ("stdErr", String::new()),
+        Custom { plus, minus } => (
+            "cust",
+            numeric_ref("plus", None, plus.clone()) + &numeric_ref("minus", None, minus.clone()),
+        ),
+    };
+    let dir = if x { "x" } else { "y" };
+    let which = match side {
+        1 => "plus",
+        -1 => "minus",
+        _ => "both",
+    };
+    format!(
+        r#"<c:errBars><c:errDir val="{dir}"/><c:errBarType val="{which}"/><c:errValType val="{kind}"/>{data}</c:errBars>"#
+    )
+}
+pub(crate) const TABLE: &str = r#"<c:dTable><c:showHorzBorder val="1"/><c:showVertBorder val="1"/><c:showOutline val="1"/><c:showKeys val="1"/></c:dTable>"#;
 pub(crate) fn series_xml(
     kind: ChartKind,
     id: usize,
@@ -387,16 +459,56 @@ pub(crate) fn series_xml(
 ) -> String {
     let mut xml = format!(r#"<c:ser><c:idx val="{id}"/><c:order val="{order}"/>"#);
     xml.extend(name_xml(series));
-    if kind == ChartKind::Pie {
-        for i in 0..series.cached_values.len() {
-            let fill = format!("<a:solidFill>{}</a:solidFill>", own_color(i, true));
-            xml.push_str(&slice_xml(i, &fill));
+    use ChartKind::*;
+    match kind.base() {
+        Pie | Doughnut => {
+            for i in 0..series.cached_values.len() {
+                let fill = format!("<a:solidFill>{}</a:solidFill>", own_color(i, true));
+                xml.push_str(&slice_xml(i, &fill));
+            }
+        }
+        StockOhlc => xml.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
+        Scatter if kind == Scatter => {
+            xml.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#);
+            xml.push_str(r#"<c:marker><c:symbol val="circle"/></c:marker>"#);
+        }
+        Scatter | Radar => xml.push_str(&series_look(Line, &own_color(id, false))),
+        base => xml.push_str(&series_look(base, &own_color(id, false))),
+    }
+    if kind.supports_analysis() {
+        if let Some(t) = series.trend {
+            xml.push_str(&trend_xml(t, series.equation, series.r_squared));
+        }
+        if let Some(e) = &series.errors {
+            xml.push_str(&errors_xml(e, series.error_x, series.error_side));
+        }
+    }
+    if kind.xy() {
+        xml.push_str(&xy_ref(series, false, format));
+        xml.push_str(&xy_ref(series, true, format));
+        if kind == Bubble {
+            let sizes = if series.sizes.is_empty() {
+                vec![1.; series.cached_values.len()]
+            } else {
+                series.sizes.clone()
+            };
+            xml.push_str(&numeric_ref(
+                "bubbleSize",
+                series.size_formula.as_deref(),
+                sizes,
+            ));
+        } else {
+            write!(
+                xml,
+                r#"<c:smooth val="{}"/>"#,
+                u8::from(kind == ScatterSmooth)
+            )
+            .unwrap();
         }
     } else {
-        xml.push_str(&series_look(kind, &own_color(id, false)));
+        xml.push_str(&reference(series, false, format));
+        xml.push_str(&reference(series, true, format));
     }
-    xml.push_str(&reference(series, false, format));
-    xml.push_str(&reference(series, true, format));
     xml.push_str("</c:ser>");
     xml
 }
@@ -438,6 +550,41 @@ fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String
                     ));
                 }
             }
+        }
+        if series.group.xy() {
+            for (tag, changed) in [
+                (
+                    "xVal",
+                    series.cached_categories != prev.cached_categories
+                        || series.categories_formula != prev.categories_formula,
+                ),
+                (
+                    "yVal",
+                    series.cached_values != prev.cached_values
+                        || series.missing != prev.missing
+                        || series.values_formula != prev.values_formula,
+                ),
+                (
+                    "bubbleSize",
+                    series.sizes != prev.sizes || series.size_formula != prev.size_formula,
+                ),
+            ] {
+                if !changed {
+                    continue;
+                }
+                if let Some(old) = node.children().find(|n| n.has_tag_name(tag)) {
+                    let data = if tag == "bubbleSize" {
+                        numeric_ref(tag, series.size_formula.as_deref(), series.sizes.clone())
+                    } else {
+                        xy_ref(series, tag == "yVal", "General")
+                    };
+                    edits.push((
+                        old.range(),
+                        data.replacen('>', &format!(r#" xmlns:c="{C}">"#), 1),
+                    ));
+                }
+            }
+            continue;
         }
         for (numeric, formula) in [
             (true, &series.values_formula),
@@ -630,6 +777,135 @@ pub(crate) fn has_room_for_chart(wb: &Workbook) -> bool {
     stored_bytes(wb) + NEW_CHART_BYTES <= MAX_STORED_BYTES
 }
 
+pub(crate) fn advanced_plot(
+    kind: ChartKind,
+    series: &[ChartSeries],
+    rtl: bool,
+    fmt: &str,
+    table: bool,
+) -> Result<String> {
+    use ChartKind::*;
+    let mut xml = String::from("<c:plotArea><c:layout/>");
+    let split = series
+        .iter()
+        .position(|s| s.secondary)
+        .unwrap_or(series.len());
+    for (start, end) in [(0, split), (split, series.len())] {
+        if start == end {
+            continue;
+        }
+        let k = if split == series.len() {
+            kind
+        } else {
+            series[start].group
+        };
+        let base = k.base();
+        let grouping = if k.percent() {
+            "percentStacked"
+        } else if k.stacked() {
+            "stacked"
+        } else if matches!(base, Bar | Column) {
+            "clustered"
+        } else {
+            "standard"
+        };
+        let tag = match base {
+            Bar | Column => "barChart",
+            Line => "lineChart",
+            Area => "areaChart",
+            Scatter => "scatterChart",
+            Pie => "pieChart",
+            Doughnut => "doughnutChart",
+            Radar => "radarChart",
+            Bubble => "bubbleChart",
+            StockOhlc => "stockChart",
+            _ => {
+                return Err(JadawelError::MalformedContent(
+                    "Unsupported chart group".into(),
+                ))
+            }
+        };
+        write!(xml, "<c:{tag}>").unwrap();
+        if matches!(base, Column | Bar) {
+            let d = if base == Bar { "bar" } else { "col" };
+            write!(xml, r#"<c:barDir val="{d}"/>"#).unwrap();
+        }
+        match base {
+            Bar | Column | Area | Line => write!(xml, r#"<c:grouping val="{grouping}"/>"#).unwrap(),
+            Scatter => {
+                let style = match k {
+                    ScatterStraight => "lineMarker",
+                    ScatterSmooth => "smoothMarker",
+                    _ => "marker",
+                };
+                write!(xml, r#"<c:scatterStyle val="{style}"/>"#).unwrap();
+            }
+            Radar => xml.push_str(r#"<c:radarStyle val="marker"/>"#),
+            Pie | Doughnut => xml.push_str(r#"<c:varyColors val="1"/>"#),
+            _ => {}
+        }
+        for (i, s) in series.iter().enumerate().take(end).skip(start) {
+            xml.push_str(&series_xml(k, i, i, s, fmt));
+            if xml.len() > MAX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "Chart exceeds part budget".into(),
+                ));
+            }
+        }
+        match base {
+            Bar | Column if k.stacked() => xml.push_str(r#"<c:overlap val="100"/>"#),
+            Doughnut => xml.push_str(r#"<c:holeSize val="50"/>"#),
+            StockOhlc => {
+                xml.push_str("<c:hiLowLines/>");
+                if end - start == 4 {
+                    xml.push_str(r#"<c:upDownBars><c:gapWidth val="100"/><c:upBars/><c:downBars/></c:upDownBars>"#);
+                }
+            }
+            _ => {}
+        }
+        if !matches!(base, Pie | Doughnut) {
+            let id = if start == 0 { 1 } else { 3 };
+            write!(xml, r#"<c:axId val="{id}"/><c:axId val="{}"/>"#, id + 1).unwrap();
+        }
+        write!(xml, "</c:{tag}>").unwrap();
+    }
+    if !matches!(kind, Pie | Doughnut) {
+        for pair in 0..=usize::from(split < series.len()) {
+            let bar = kind.base() == Bar;
+            let side = if rtl ^ (pair == 1) { "r" } else { "l" };
+            for value in [false, true] {
+                let tag = if value || kind.xy() { "valAx" } else { "catAx" };
+                let id = 1 + pair * 2 + usize::from(value);
+                let cross = 1 + pair * 2 + usize::from(!value);
+                let pos = if value ^ bar { side } else { "b" };
+                let dir = if rtl && value == bar {
+                    "maxMin"
+                } else {
+                    "minMax"
+                };
+                let hidden = u8::from(pair == 1 && !value);
+                write!(xml,r#"<c:{tag}><c:axId val="{id}"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:delete val="{hidden}"/><c:axPos val="{pos}"/>"#).unwrap();
+                if value && pair == 0 {
+                    xml.push_str("<c:majorGridlines/>");
+                }
+                if value && kind.percent() {
+                    xml.push_str(r#"<c:numFmt formatCode="0%" sourceLinked="0"/>"#);
+                }
+                write!(xml, r#"<c:crossAx val="{cross}"/>"#).unwrap();
+                if pair == 1 && value {
+                    xml.push_str(r#"<c:crosses val="max"/>"#);
+                }
+                write!(xml, "</c:{tag}>").unwrap();
+            }
+        }
+    }
+    if table {
+        xml.push_str(TABLE);
+    }
+    xml.push_str("</c:plotArea>");
+    Ok(xml)
+}
+
 pub(crate) fn generate(
     book: &Workbook,
     sheet: &Sheet,
@@ -642,6 +918,7 @@ pub(crate) fn generate(
         for series in &mut chart.series {
             series.cached_values.clear();
             series.cached_categories.clear();
+            series.sizes.clear();
             series.missing.clear();
         }
     }
@@ -671,39 +948,52 @@ pub(crate) fn generate(
     if let Some(title) = &chart.title {
         write!(xml,"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx></c:title>",escape(title)).unwrap();
     }
-    write!(xml, "<c:plotArea><c:layout/><c:{tag}>{options}").unwrap();
-    for (id, s) in chart.series.iter().enumerate() {
-        xml.push_str(&series_xml(chart.kind, id, id, s, fmt));
-        if xml.len() > MAX_PART_BYTES {
-            return Err(JadawelError::SecurityLimit(
-                "Chart exceeds part budget".into(),
-            ));
+    if !matches!(
+        chart.kind,
+        ChartKind::Line | ChartKind::Area | ChartKind::Pie | ChartKind::Column
+    ) {
+        xml.push_str(&advanced_plot(
+            chart.kind,
+            &chart.series,
+            sheet.right_to_left,
+            fmt,
+            chart.look.data_table,
+        )?);
+    } else {
+        write!(xml, "<c:plotArea><c:layout/><c:{tag}>{options}").unwrap();
+        for (id, s) in chart.series.iter().enumerate() {
+            xml.push_str(&series_xml(chart.kind, id, id, s, fmt));
+            if xml.len() > MAX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "Chart exceeds part budget".into(),
+                ));
+            }
         }
-    }
-    if chart.kind == ChartKind::Pie {
-        xml.push_str(r#"<c:dLbls><c:showVal val="0"/><c:showPercent val="1"/></c:dLbls>"#);
-    }
-    if chart.kind == ChartKind::Column {
-        if chart.series.len() == 1 && chart.series[0].cached_values.len() <= 6 {
-            xml.push_str(r#"<c:dLbls><c:dLblPos val="outEnd"/><c:showVal val="1"/></c:dLbls>"#);
+        if chart.kind == ChartKind::Pie {
+            xml.push_str(r#"<c:dLbls><c:showVal val="0"/><c:showPercent val="1"/></c:dLbls>"#);
         }
-        xml.push_str(r#"<c:gapWidth val="67"/>"#);
+        if chart.kind == ChartKind::Column {
+            if chart.series.len() == 1 && chart.series[0].cached_values.len() <= 6 {
+                xml.push_str(r#"<c:dLbls><c:dLblPos val="outEnd"/><c:showVal val="1"/></c:dLbls>"#);
+            }
+            xml.push_str(r#"<c:gapWidth val="67"/>"#);
+        }
+        if chart.kind != ChartKind::Pie {
+            xml.push_str(r#"<c:axId val="1"/><c:axId val="2"/>"#);
+        }
+        write!(xml, "</c:{tag}>").unwrap();
+        if chart.kind != ChartKind::Pie {
+            let dir = if sheet.right_to_left {
+                "maxMin"
+            } else {
+                "minMax"
+            };
+            let code = escape(fmt).replace('"', "&quot;");
+            let axis = if sheet.right_to_left { "r" } else { "l" };
+            write!(xml,r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{axis}"/><c:majorGridlines/><c:numFmt formatCode="{code}" sourceLinked="1"/><c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#).unwrap();
+        }
+        xml.push_str("</c:plotArea>");
     }
-    if chart.kind != ChartKind::Pie {
-        xml.push_str(r#"<c:axId val="1"/><c:axId val="2"/>"#);
-    }
-    write!(xml, "</c:{tag}>").unwrap();
-    if chart.kind != ChartKind::Pie {
-        let dir = if sheet.right_to_left {
-            "maxMin"
-        } else {
-            "minMax"
-        };
-        let code = escape(fmt).replace('"', "&quot;");
-        let axis = if sheet.right_to_left { "r" } else { "l" };
-        write!(xml,r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{axis}"/><c:majorGridlines/><c:numFmt formatCode="{code}" sourceLinked="1"/><c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#).unwrap();
-    }
-    xml.push_str("</c:plotArea>");
     if chart.show_legend {
         // The one of a pie is beside it.
         let place = match (chart.kind, sheet.right_to_left) {
@@ -815,6 +1105,7 @@ impl Rewriter {
             for f in [
                 &mut series.categories_formula,
                 &mut series.values_formula,
+                &mut series.size_formula,
                 &mut series.name_formula,
             ]
             .into_iter()

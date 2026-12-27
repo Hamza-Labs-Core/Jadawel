@@ -775,11 +775,75 @@ pub enum ChartKind {
     Scatter,
     Doughnut,
     Radar,
+    BarStacked,
+    BarPercent,
+    ColumnStacked,
+    ColumnPercent,
+    LineStacked,
+    LinePercent,
+    AreaStacked,
+    AreaPercent,
+    ScatterStraight,
+    ScatterSmooth,
+    Bubble,
+    StockHlc,
+    StockOhlc,
+    StockVolumeHlc,
+    StockVolumeOhlc,
+    Combo,
+    Surface,
+
     #[default]
     Unknown,
 }
 
 impl ChartKind {
+    pub fn base(self) -> Self {
+        use ChartKind::*;
+        match self {
+            BarStacked | BarPercent => Bar,
+            ColumnStacked | ColumnPercent => Column,
+            LineStacked | LinePercent => Line,
+            AreaStacked | AreaPercent => Area,
+            ScatterStraight | ScatterSmooth => Scatter,
+            StockVolumeHlc | StockHlc | StockVolumeOhlc => StockOhlc,
+            _ => self,
+        }
+    }
+    pub fn percent(self) -> bool {
+        matches!(
+            self,
+            Self::ColumnPercent | Self::BarPercent | Self::LinePercent | Self::AreaPercent
+        )
+    }
+    pub fn stacked(self) -> bool {
+        self.percent()
+            || matches!(
+                self,
+                Self::ColumnStacked | Self::BarStacked | Self::LineStacked | Self::AreaStacked
+            )
+    }
+    pub fn xy(self) -> bool {
+        matches!(self.base(), Self::Scatter | Self::Bubble)
+    }
+    pub fn accepts(self, count: usize) -> bool {
+        use ChartKind::*;
+        match self {
+            Unknown | Surface => false,
+            StockHlc => count == 3,
+            StockOhlc | StockVolumeHlc => count == 4,
+            StockVolumeOhlc => count == 5,
+            Combo => count >= 2,
+            _ => count > 0,
+        }
+    }
+    pub fn supports_analysis(self) -> bool {
+        matches!(
+            self.base(),
+            Self::Column | Self::Bar | Self::Area | Self::Line | Self::Scatter | Self::Bubble
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Bar => "Bar Chart",
@@ -790,6 +854,23 @@ impl ChartKind {
             Self::Scatter => "Scatter Chart",
             Self::Doughnut => "Doughnut Chart",
             Self::Radar => "Radar Chart",
+            Self::BarStacked => "Stacked bar",
+            Self::BarPercent => "100% stacked bar",
+            Self::ColumnStacked => "Stacked column",
+            Self::ColumnPercent => "100% stacked column",
+            Self::LineStacked => "Stacked line",
+            Self::LinePercent => "100% stacked line",
+            Self::AreaStacked => "Stacked area",
+            Self::AreaPercent => "100% stacked area",
+            Self::ScatterStraight => "Straight scatter",
+            Self::ScatterSmooth => "Smooth scatter",
+            Self::Bubble => "Bubble",
+            Self::StockHlc => "High-low-close",
+            Self::StockOhlc => "Open-high-low-close",
+            Self::StockVolumeHlc => "Volume and HLC",
+            Self::StockVolumeOhlc => "Volume and OHLC",
+            Self::Combo => "Column and line, second axis",
+            Self::Surface => "Surface",
             Self::Unknown => "Chart",
         }
     }
@@ -803,9 +884,36 @@ pub enum ChartBlanks {
     Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Trend {
+    Linear,
+    Exponential,
+    Logarithmic,
+    Polynomial(u8),
+    Power,
+    MovingAverage(usize),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Errors {
+    Fixed(f64),
+    Percentage(f64),
+    Deviation(f64),
+    Standard,
+    Custom { plus: Vec<f64>, minus: Vec<f64> },
+}
 /// A single data series inside a modeled chart.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChartSeries {
+    pub group: ChartKind,
+    pub secondary: bool,
+    pub size_formula: Option<String>,
+    pub sizes: Vec<f64>,
+    pub trend: Option<Trend>,
+    pub equation: bool,
+    pub r_squared: bool,
+    pub errors: Option<Errors>,
+    pub error_x: bool,
+    pub error_side: i8,
     pub name_formula: Option<String>,
     pub plot_hidden: bool,
     pub blanks: ChartBlanks,
