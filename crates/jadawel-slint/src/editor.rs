@@ -838,8 +838,29 @@ pub(crate) fn bind_editor_inner(
             return false;
         }
         let mut e = model.borrow_mut();
+        w.set_moving_cut(false);
         let result = e.execute(&w, action, arg);
+        if matches!(&result, Err(JadawelError::SecurityLimit(message)) if message == jadawel_core::edit::UNDO_WARNING) {
+            w.set_dialog("large-edit".into());
+            return false;
+        }
         e.finish(&w, result)
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_answer_large_edit(move |accept| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let mut e = model.borrow_mut();
+        if e.session.confirm_range_edit(accept) {
+            if w.get_moving_cut() {
+                if let Some(copied) = &mut e.copied {
+                    copied.cut = Cut::Done;
+                }
+            }
+            e.finish(&w, Ok(()));
+        }
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -3206,6 +3227,7 @@ impl Editor {
                 range,
                 revision,
             }) if revision == self.session.revision() => {
+                w.set_moving_cut(true);
                 let moved = self.session.move_range(sheet, range, self.sheet, (r, c))?;
                 if let Some(copied) = &mut self.copied {
                     copied.cut = Cut::Done;

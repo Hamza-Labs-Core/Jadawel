@@ -68,15 +68,32 @@ impl EditSession {
         if areas.is_empty() {
             return Ok(());
         }
-        self.as_one_step(|edit| {
+        if kind == All {
+            self.check_content_edits(index, areas)?;
+        }
+        // Prepare both rule families before changing cells. If the undo budget is
+        // exceeded, confirmation must apply every part of Clear All together.
+        use crate::keep::{self, Family};
+        let mut rules = Vec::new();
+        for family in [Family::Formats, Family::Entries] {
+            if kind == All || (kind == Formats && family == Family::Formats) {
+                let old = keep::alone_of(&self.wb, index, family);
+                let new = keep::clear_of(&old, areas, &[], family)
+                    .map_err(|()| refuse(crate::rules::CLEAR_MESSAGE))?;
+                if new != old {
+                    rules.push((family, new));
+                }
+            }
+        }
+        let targets: Vec<_> = areas.iter().map(|&area| (index, area)).collect();
+        self.edit_cells(&targets, ArrayBudgetProjection::None, |wb| {
             if kind == All {
-                edit.clear_areas(index, areas)?;
-                edit.clear_entry_rules(index, areas)?;
+                clear_cells(wb, index, areas);
             }
-            if matches!(kind, All | Formats) {
-                edit.clear_format_rules(index, areas)?;
+            for (family, xml) in rules {
+                keep::set_of(wb, index, xml, family);
             }
-            let sheet = &mut edit.wb.sheets[index];
+            let sheet = &mut wb.sheets[index];
             let selected = |r, c| areas.iter().any(|a| a.contains(r, c));
             for (&(r, c), cell) in &mut sheet.cells {
                 if selected(r, c) {
@@ -95,12 +112,11 @@ impl EditSession {
                         sheet: sheet.name.clone(),
                         areas: areas.to_vec(),
                     };
-                    edit.wb.record(step);
+                    wb.record(step);
                 }
             }
-            edit.revision = edit.alloc_revision();
-            Ok(())
         })
+        .map(drop)
     }
 
     /// Sideways always advances column indices on insertion, even on RTL sheets.
@@ -207,7 +223,7 @@ impl EditSession {
             delete,
         };
         let pass = self.filter_pass(Pass::AFTER_EDIT);
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+        self.edit_cells(&[(index, band)], ArrayBudgetProjection::None, |wb| {
             let follow = |r: MergedRange| match step.reference(&name, r) {
                 Moved::Stays(r) => Some(r),
                 _ => None,
@@ -344,6 +360,31 @@ mod tests {
                 assert!(s.wb.sheets[0].cells[&(0, 0)].hyperlink.is_some());
             }
         }
+    }
+
+    #[test]
+    fn shift_and_clear_only_charge_changed_cells_to_history() {
+        let mut s = EditSession::new_blank(false);
+        let one = MergedRange::clamped(0, 0, 0, 0);
+        s.set_cell_input(0, 0, 0, "42").unwrap();
+        s.wb.sheets[0].set_cell(
+            0,
+            1,
+            Cell {
+                value: CellValue::text("x".repeat(MAX_HISTORY_BYTES)),
+                ..Cell::default()
+            },
+        );
+        s.shift_cells(0, one, true, false).unwrap();
+        let moved = MergedRange::clamped(1, 0, 1, 0);
+        s.clear_selected(0, &[moved], ClearKind::All).unwrap();
+        assert!(s.undo());
+        assert_eq!(s.wb.sheets[0].cells[&(1, 0)].value.to_plain_string(), "42");
+        assert!(s.undo());
+        assert_eq!(s.wb.sheets[0].cells[&(0, 0)].value.to_plain_string(), "42");
+        assert!(s.redo());
+        assert!(s.redo());
+        assert!(!s.wb.sheets[0].cells.contains_key(&(1, 0)));
     }
 
     #[test]
