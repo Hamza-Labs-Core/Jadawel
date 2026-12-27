@@ -456,36 +456,40 @@ impl EditSession {
             makes_room,
         };
         let rules = (!makes_room).then(|| self.cut_rules(from, source, to, target, &step));
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            for (idx, range) in [(from, source), (to, target)] {
-                let sheet = &mut wb.sheets[idx];
-                let gone: Vec<_> = cells_in(sheet, range).map(|(&key, _)| key).collect();
-                for key in gone {
-                    sheet.cells.remove(&key);
+        self.edit_cells(
+            &[(from, source), (to, target)],
+            ArrayBudgetProjection::None,
+            |wb| {
+                for (idx, range) in [(from, source), (to, target)] {
+                    let sheet = &mut wb.sheets[idx];
+                    let gone: Vec<_> = cells_in(sheet, range).map(|(&key, _)| key).collect();
+                    for key in gone {
+                        sheet.cells.remove(&key);
+                    }
+                    sheet.merged_cells.retain(|&m| !ranges_intersect(m, range));
                 }
-                sheet.merged_cells.retain(|&m| !ranges_intersect(m, range));
-            }
-            // The cells on their way have their new formulas already.
-            rewrite_every_formula(wb, |f, home| mv.formula(f, home, home));
-            let sheet = &mut wb.sheets[to];
-            for ((r, c), cell) in cells {
-                sheet.set_cell(r, c, cell);
-            }
-            for (place, cell) in formats {
-                sheet.cells.entry(place).or_insert(cell);
-            }
-            sheet
-                .merged_cells
-                .extend(landing.iter().map(|&m| mv.shifted(m)));
-            for idx in [from, to] {
-                recompute_sheet_extents(&mut wb.sheets[idx]);
-                wb.sheets[idx].moved = true;
-            }
-            wb.record(step);
-            if let Some(rules) = rules {
-                rules.put(wb);
-            }
-        })?;
+                // The cells on their way have their new formulas already.
+                rewrite_every_formula(wb, |f, home| mv.formula(f, home, home));
+                let sheet = &mut wb.sheets[to];
+                for ((r, c), cell) in cells {
+                    sheet.set_cell(r, c, cell);
+                }
+                for (place, cell) in formats {
+                    sheet.cells.entry(place).or_insert(cell);
+                }
+                sheet
+                    .merged_cells
+                    .extend(landing.iter().map(|&m| mv.shifted(m)));
+                for idx in [from, to] {
+                    recompute_sheet_extents(&mut wb.sheets[idx]);
+                    wb.sheets[idx].moved = true;
+                }
+                wb.record(step);
+                if let Some(rules) = rules {
+                    rules.put(wb);
+                }
+            },
+        )?;
         Ok(target)
     }
 
