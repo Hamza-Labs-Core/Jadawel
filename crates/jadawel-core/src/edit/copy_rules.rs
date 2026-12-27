@@ -322,19 +322,10 @@ impl CopiedRule {
             let mut areas = self.info.areas.iter();
             areas.any(|own| ranges_intersect(*own, *area))
         };
-        // A single worksheet-local sqref can list disjoint ranges (ISO 29500
-        // §18.3.1.18). For #235 use one population for these four kinds even
-        // across a gap. This is a Jadawel choice: Excel 16.0 build 20625 saved
-        // separate sqrefs for A1:A10 copied to F1:F10. Never pool another
-        // sheet's cells or an unrelated rule just because it looks the same.
-        let across_gap = matches!(
-            self.info.spec.test,
-            RuleTest::Scale(_)
-                | RuleTest::Bar { .. }
-                | RuleTest::Icons { .. }
-                | RuleTest::Top { .. }
-        );
-        is_home && other.areas.iter().any(shares) && (across_gap || touch(new, &other.areas))
+        // Desktop Excel 16.0 build 20625 (#235) saved separate sqrefs for
+        // A1:A10 copied to F1:F10 with a scale, bar, icon set or top-N rule.
+        // Joining across the gap would let edits in F change the colors or ranks in A.
+        is_home && other.areas.iter().any(shares) && touch(new, &other.areas)
     }
 }
 
