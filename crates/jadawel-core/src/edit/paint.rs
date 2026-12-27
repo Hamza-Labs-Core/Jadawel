@@ -386,6 +386,7 @@ impl EditSession {
         selection: MergedRange,
         look: &CellLook,
     ) -> Result<PaintReport> {
+        self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, selection.start_row, selection.start_col)?;
         self.check_coords(sheet_idx, selection.end_row, selection.end_col)?;

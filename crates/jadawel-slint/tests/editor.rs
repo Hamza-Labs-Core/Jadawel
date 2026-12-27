@@ -2349,6 +2349,12 @@ fn toolbar_preserves_quick_commands() {
         (0, "Save"),
         (101, "Save as"),
         (205, "Save with password"),
+        (210, "Protect Sheet"),
+        (211, "Protect Workbook Structure"),
+        (212, "Lock Cells"),
+        (213, "Unlock Cells"),
+        (214, "Hide Formulas When Protected"),
+        (215, "Show Formulas When Protected"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
@@ -2497,12 +2503,20 @@ fn toolbar_preserves_quick_commands() {
         for width in [1024., 1440.] {
             w.window().set_size(LogicalSize::new(width, 700.));
             let commands = w.get_commands();
-            assert_eq!(commands.row_count(), expected.len());
-            for (id, name) in expected {
-                let command = commands.iter().find(|c| c.id == id).unwrap();
+            let mut remaining = std::collections::BTreeMap::from(expected);
+            assert_eq!(
+                remaining.len(),
+                expected.len(),
+                "duplicate expected command id"
+            );
+            for command in commands.iter() {
+                let name = remaining
+                    .remove(&command.id)
+                    .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
             }
+            assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
     }
 }
@@ -3099,6 +3113,58 @@ fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
     assert!(pane.invoke_visit(0, true, "".into()));
     assert_eq!(pane.get_count(), 1);
     assert!(w.get_can_undo());
+}
+
+#[test]
+fn protection_commands_work_from_the_keyboard_and_announce_changes() {
+    use i_slint_backend_testing::ElementHandle;
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    w.invoke_run_command(213);
+    assert_eq!(w.get_info(), "Cells unlocked");
+    w.invoke_run_command(210);
+    assert_eq!(w.get_dialog(), "sheet-lock");
+    for label in ["Select locked cells", "Format rows", "Edit scenarios"] {
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .next()
+            .is_some());
+    }
+    press(&w, Key::Tab);
+    press(&w, " ");
+    assert_eq!(w.get_rights().row_data(0), Some(false));
+    press(&w, Key::Backtab);
+    press(&w, Key::Return);
+    assert!(w.get_sheet_protected());
+    assert_eq!(w.get_info(), "Sheet protected");
+    input(&w, "42");
+    w.invoke_run_command(212);
+    assert!(w.get_message().contains("protected"));
+    w.invoke_run_command(210);
+    press(&w, Key::Return);
+    assert!(!w.get_sheet_protected());
+    w.set_ui_rtl(true);
+    w.invoke_run_command(210);
+    assert!(ElementHandle::find_by_accessible_label(&w, "تنسيق الصفوف")
+        .next()
+        .is_some());
+    press(&w, Key::Escape);
+    assert!(!w.get_sheet_protected());
+    w.invoke_run_command(211);
+    let digit = std::process::id() % 10;
+    let entry = digit.to_string();
+    let other = ((digit + 1) % 10).to_string();
+    press(&w, entry.as_str());
+    press(&w, Key::Return);
+    assert!(w.get_book_protected());
+    w.invoke_run_command(211);
+    press(&w, other.as_str());
+    press(&w, Key::Return);
+    assert!(w.get_book_protected());
+    assert!(w.get_message().contains("كلمة مرور"));
+    press(&w, entry.as_str());
+    press(&w, Key::Return);
+    assert!(!w.get_book_protected());
+    assert_eq!(w.get_info(), "أُلغيت حماية بنية المصنف");
 }
 
 #[test]

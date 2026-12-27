@@ -31,6 +31,7 @@ impl EditSession {
 
     /// Import from another workbook, retaining its name when available.
     pub fn import_sheet(&mut self, book: &Workbook, index: usize) -> Result<usize> {
+        self.check_structure()?;
         let sheet = book
             .sheets
             .get(index)
@@ -126,6 +127,7 @@ impl EditSession {
 
     /// Give the tab of a sheet a color, or take it away.
     pub fn set_tab_color(&mut self, sheet_idx: usize, color: Option<Color>) -> Result<()> {
+        self.check_structure()?;
         self.check_sheet(sheet_idx)?;
         if self.wb.sheets[sheet_idx].tab_color != color {
             self.push_undo_checkpoint();

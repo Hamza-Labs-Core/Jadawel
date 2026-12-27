@@ -108,6 +108,7 @@ impl EditSession {
         to: (u32, u32),
         unique: bool,
     ) -> Result<usize> {
+        self.check_permission(index, super::SheetPermission::AutoFilter)?;
         self.ensure_editable()?;
         self.check_coords(index, list.end_row, list.end_col)?;
         self.check_coords(index, criteria.end_row, criteria.end_col)?;

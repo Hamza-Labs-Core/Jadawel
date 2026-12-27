@@ -52,6 +52,7 @@ impl EditSession {
         column: u32,
         rule: FilterRule,
     ) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::AutoFilter)?;
         // Only log fixed categories. Rules can contain cell values and raw file XML.
         let kind = match &rule {
             FilterRule::Values(_) => "values",
@@ -132,6 +133,7 @@ impl EditSession {
         color: Color,
         font: bool,
     ) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::AutoFilter)?;
         self.ensure_editable()?;
         let before = self.wb.dxf_styles.len();
         let format = super::rules::format_id(&mut self.wb, &ColorRule::format_for(color, font))?;
@@ -165,6 +167,7 @@ impl EditSession {
 
     /// Look at all rows again, with the numbers, the colors and the day of now.
     pub fn reapply_filter(&mut self, index: usize) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::AutoFilter)?;
         tracing::debug!(target: "jadawel_core::filter", "reapply filter");
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
@@ -200,6 +203,7 @@ impl EditSession {
     }
 
     pub fn clear_filter(&mut self, index: usize) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::AutoFilter)?;
         tracing::debug!(target: "jadawel_core::filter", "clear filter");
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
@@ -222,6 +226,7 @@ impl EditSession {
         key: u32,
         descending: bool,
     ) -> Result<RecalcReport> {
+        self.check_permission(index, crate::edit::SheetPermission::Sort)?;
         self.ensure_editable()?;
         self.check_coords(index, first, key)?;
         self.check_coords(index, last, key)?;
@@ -235,6 +240,16 @@ impl EditSession {
             sheet,
             MergedRange::clamped(first, 0, last, MAX_EXCEL_COLS - 1),
         )?;
+        // Whole rows move, including cells outside the sort key.
+        if sheet.protected {
+            let (left, right) = sheet
+                .cells
+                .range((first, 0)..=(last, u32::MAX))
+                .fold((key, key), |(lo, hi), (&(_, col), _)| {
+                    (lo.min(col), hi.max(col))
+                });
+            self.check_unlocked(sheet, MergedRange::clamped(first, left, last, right))?;
+        }
         let overlaps = |range: &MergedRange| range.start_row <= last && range.end_row >= first;
         if sheet.auto_filter.as_ref().is_some_and(|f| {
             overlaps(&f.range)

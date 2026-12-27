@@ -184,6 +184,7 @@ impl EditSession {
         range: MergedRange,
         patch: &BorderPatch,
     ) -> Result<()> {
+        self.check_permission(sheet_idx, crate::edit::SheetPermission::FormatCells)?;
         self.within_formats(|edit| edit.draw_borders(sheet_idx, range, patch))
     }
 

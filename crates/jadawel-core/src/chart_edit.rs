@@ -624,6 +624,7 @@ impl EditSession {
     /// and its height in pixels at 100%, as [`crate::layout::GridLayout::place_of`] has them.
     #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn place_chart(&mut self, index: usize, chart: usize, place: [f64; 4]) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
         if place.iter().any(|n| !n.is_finite()) {
             return Err(gone());
         }
@@ -637,6 +638,7 @@ impl EditSession {
 
     #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn delete_chart(&mut self, index: usize, chart: usize) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
         self.change_charts(index, |_, _, charts| {
             if chart >= charts.models.len() {
                 return Err(gone());
@@ -673,6 +675,7 @@ impl EditSession {
     /// Add a copied chart with its corner at `at`, and return its number.
     #[tracing::instrument(skip_all, fields(sheet_index = index))]
     pub fn paste_chart(&mut self, index: usize, copy: &ChartCopy, at: (f64, f64)) -> Result<usize> {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
         let mut number = 0;
         self.change_charts(index, |wb, sheet, charts| {
             number = charts.models.len();
@@ -863,6 +866,7 @@ impl EditSession {
 
     #[tracing::instrument(skip_all, fields(sheet_index = index, chart_index = chart))]
     pub fn change_chart(&mut self, index: usize, chart: usize, change: &ChartChange) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
         self.change_charts(index, |book, sheet, charts| {
             charts.change(book, sheet, chart, change)
         })
