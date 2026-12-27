@@ -6,7 +6,7 @@
 use jadawel_core::{model::Sheet, write_xlsx, SourceFormat, Workbook};
 use jadawel_slint::{
     reopen::{start_window, Opening},
-    update::{parse_release_public_key, UpdateBackend, UpdateInjection, RELEASE_PUB_HEX},
+    update::{parse_release_public_key, UpdateInjection, RELEASE_PUB_HEX},
     EditAction, JadawelEditor, UpdatePhase,
 };
 use maktab_kit::update::{
@@ -77,10 +77,12 @@ fn append(path: &Path, line: &str) {
 /// The installer of the test only says that it ran.
 struct Installer {
     root: PathBuf,
-    ready: bool,
 }
 
-impl UpdateBackend for Installer {
+#[path = "support/installer.rs"]
+mod installer;
+
+impl installer::UpdateBackend for Installer {
     fn check_and_stage(
         &self,
         _: &UpdateConfig,
@@ -88,7 +90,7 @@ impl UpdateBackend for Installer {
         _: &AtomicBool,
         _: &(dyn Fn() + Send + Sync),
     ) -> Result<Option<StagedUpdate>, TransferError> {
-        Ok(self.ready.then(|| StagedUpdate {
+        Ok(Some(StagedUpdate {
             version: "0.2.0".into(),
             target: "test".into(),
             path: "setup".into(),
@@ -137,10 +139,14 @@ fn window(root: &Path) {
     let updates = UpdateInjection {
         config: config(root, &version),
         installed: true,
-        backend: Arc::new(Installer {
-            root: root.into(),
-            ready: name == "A",
-        }),
+        backend: if name == "A" {
+            installer::driver(Arc::new(Installer { root: root.into() }))
+        } else {
+            // Real peer controllers, with scheduled network checks disabled.
+            Box::new(|config, _, host| {
+                jadawel_slint::update::kit_driver(config, false, host).unwrap()
+            })
+        },
         on_exit: Arc::new(move |_: &JadawelEditor| {
             append(&ended, "closed for the update");
             closing.store(true, Ordering::SeqCst);
