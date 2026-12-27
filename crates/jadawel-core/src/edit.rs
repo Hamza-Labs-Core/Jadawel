@@ -12,6 +12,7 @@ pub(crate) mod entries;
 mod format;
 mod paint;
 mod paste;
+mod pivot;
 mod replace;
 mod rules;
 mod sheet_ranges;

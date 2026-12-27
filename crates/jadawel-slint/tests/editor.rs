@@ -2238,6 +2238,19 @@ fn linked_workbooks_command_lists_files_in_both_languages() {
 }
 
 #[test]
+fn pivot_command_offers_a_keyboard_example_in_both_languages() {
+    let w = editor(EditSession::new_blank(false));
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(155);
+        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert!(!w.invoke_pivot("1 2".into()));
+        assert!(!w.get_message().is_empty());
+        w.invoke_dismiss();
+    }
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
@@ -2275,6 +2288,8 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (155, "Create pivot table"),
+        (156, "Show pivot details"),
         (128, "Linked workbooks"),
         (21, "Delete sheet"),
         (22, "Zoom in"),
