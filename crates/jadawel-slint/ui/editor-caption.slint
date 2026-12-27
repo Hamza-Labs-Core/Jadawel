@@ -498,11 +498,11 @@ export component TitleBar inherits Rectangle {
                 property <bool> present: self.current || root.installed[i];
                 height: 28px;
                 border-radius: 5px;
-                background: self.current ? Tokens.control : item.has-hover ? Tokens.surface : transparent;
+                background: self.current ? Tokens.control : menu-hit.has-hover ? Tokens.surface : transparent;
                 accessible-role: button;
                 accessible-label: (Tokens.rtl ? app.ar : app.en) + (self.present ? "" : " · " + KitText.not-installed-hint);
                 accessible-action-default => { root.launch(i); suite.close(); }
-                item := TouchArea {
+                menu-hit := TouchArea {
                     clicked => { root.launch(i); suite.close(); }
                 }
                 Row {
@@ -517,7 +517,7 @@ export component TitleBar inherits Rectangle {
                         Image { width: 18px; height: 18px; source: app.icon; opacity: present ? 1 : 0.55; }
                         app-name := Text {
                             text: Tokens.rtl ? app.ar : app.en;
-                            color: current || item.has-hover ? Tokens.ink : Tokens.ink-secondary;
+                            color: current || menu-hit.has-hover ? Tokens.ink : Tokens.ink-secondary;
                             font-size: 13px;
                             font-weight: current ? 600 : 400;
                             vertical-alignment: center;
@@ -552,11 +552,11 @@ export component TitleBar inherits Rectangle {
         keys := FocusScope {
             // Keep the chosen row inside the list's visible part.
             function reveal() {
-                if root.chosen * 32px + list.content-y < 0px {
-                    list.content-y = -root.chosen * 32px;
+                if root.chosen * 32px + command-list.content-y < 0px {
+                    command-list.content-y = -root.chosen * 32px;
                 }
-                if (root.chosen + 1) * 32px + list.content-y > list.height {
-                    list.content-y = list.height - (root.chosen + 1) * 32px;
+                if (root.chosen + 1) * 32px + command-list.content-y > command-list.height {
+                    command-list.content-y = command-list.height - (root.chosen + 1) * 32px;
                 }
             }
             capture-key-pressed(e) => {
@@ -605,7 +605,7 @@ export component TitleBar inherits Rectangle {
                                     text <=> root.query;
                                     edited => {
                                         root.chosen = 0;
-                                        list.content-y = 0px;
+                                        command-list.content-y = 0px;
                                     }
                                     color: Tokens.ink;
                                     font-size: 13px;
@@ -630,10 +630,10 @@ export component TitleBar inherits Rectangle {
                     }
                     Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border-card; }
                 }
-                list := Flickable {
+                command-list := Flickable {
                     content-height: max(1, root.results.length) * 32px;
                     if root.results.length == 0: Text {
-                        width: list.width;
+                        width: command-list.width;
                         height: 32px;
                         text: KitText.no-match;
                         color: Tokens.ink-body;
@@ -643,7 +643,7 @@ export component TitleBar inherits Rectangle {
                     }
                     for item[i] in root.results: Rectangle {
                         y: i * 32px;
-                        width: list.width;
+                        width: command-list.width;
                         height: 32px;
                         border-radius: 6px;
                         background: i == root.chosen ? Tokens.control : row-area.has-hover ? Tokens.surface : transparent;
