@@ -460,6 +460,36 @@ pub(crate) fn bind_editor_inner(
         }
         e.finish(&w, result)
     });
+    let model = editor.clone();
+    let weak = win.as_weak();
+    win.on_pivot(move |command| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let sheet = e.sheet;
+        let rtl = w.get_ui_rtl();
+        let details = command.as_str() == "details";
+        let result = if details {
+            let (row, col) = e.active();
+            e.session.pivot_details(sheet, row, col)
+        } else {
+            let (r, c, end, right) = e.selected_cells();
+            let area = jadawel_core::model::MergedRange::clamped(r, c, end, right);
+            e.session.create_pivot(sheet, area, command.as_str(), rtl)
+        };
+        if result.is_err() {
+            let message = match (details, rtl) {
+                (true, true) => "حدّد خلية قيمة في جدول محوري أنشأه جداول.",
+                (true, false) => "Select a value in a pivot created by Jadawel.",
+                (false, true) => "تحقق من العناوين والبيانات وأرقام الحقول والتجميع.",
+                (false, false) => "Check headings, data, field numbers and grouping.",
+            };
+            e.told = Some(message.into());
+        }
+        let result = result.map(|index| e.open_sheet(index));
+        e.finish(&w, result)
+    });
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
@@ -1202,6 +1232,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 }
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
+            jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
             "The workbook structure is protected." => "بنية المصنف محمية.",
@@ -3404,6 +3435,22 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        let pivot = self
+            .viewport
+            .selection
+            .and_then(|_| book.pivot_ranges(sheet).find(|area| area.contains(r, c)));
+        w.set_pivot_range(
+            pivot
+                .map(|area| {
+                    format!(
+                        "{}:{}",
+                        format_cell_ref(area.start_row, area.start_col),
+                        format_cell_ref(area.end_row, area.end_col)
+                    )
+                })
+                .unwrap_or_default()
+                .into(),
+        );
         w.set_discussion(
             self.viewport
                 .selection
@@ -3717,6 +3764,10 @@ mod arabic_text_tests {
         let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
         let ar_undo = editor_error(&undo_err, true);
         for (message, arabic) in [
+            (
+                jadawel_core::edit::PIVOT_MESSAGE,
+                "هذه الخلايا جزء من جدول محوري",
+            ),
             (jadawel_core::edit::IN_TABLE_MESSAGE, "لا يوضع المجموع"),
             (jadawel_core::edit::SHEET_END_MESSAGE, "ينتهي الجدول"),
         ] {
