@@ -455,3 +455,22 @@ fn editor_inspector_captions_show_only_the_active_language() {
         );
     }
 }
+
+#[test]
+fn custom_sort_controls_have_localized_names() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    for (rtl, label, check) in [
+        (false, "Add", "Case-sensitive"),
+        (true, "إضافة", "مراعاة حالة الأحرف"),
+    ] {
+        w.set_ui_rtl(rtl);
+        w.invoke_show_custom_sort();
+        assert!(ElementHandle::find_by_accessible_label(&w, label)
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Button) && e.size().width > 0.));
+        assert!(ElementHandle::find_by_accessible_label(&w, check).any(|e| e.size().width > 0.));
+        w.invoke_dismiss();
+    }
+}

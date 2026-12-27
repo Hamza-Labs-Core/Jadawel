@@ -2386,19 +2386,19 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
-        (216, "Group"),
-        (217, "Ungroup"),
-        (218, "Show Detail"),
-        (219, "Hide Detail"),
-        (220, "Clear Outline"),
-        (221, "Auto Outline"),
-        (222, "Subtotal"),
-        (223, "Remove All Subtotals"),
-        (224, "Consolidate"),
-        (225, "Group Columns"),
-        (226, "Ungroup Columns"),
-        (227, "Show Column Detail"),
-        (228, "Hide Column Detail"),
+        (230, "Group"),
+        (231, "Ungroup"),
+        (232, "Show Detail"),
+        (233, "Hide Detail"),
+        (234, "Clear Outline"),
+        (235, "Auto Outline"),
+        (236, "Subtotal"),
+        (237, "Remove All Subtotals"),
+        (238, "Consolidate"),
+        (239, "Group Columns"),
+        (240, "Ungroup Columns"),
+        (241, "Show Column Detail"),
+        (242, "Hide Column Detail"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -2468,6 +2468,15 @@ fn toolbar_preserves_quick_commands() {
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
         (158, "Check accessibility"),
+        (220, "Trace Precedents"),
+        (221, "Trace Dependents"),
+        (222, "Remove Arrows"),
+        (223, "Evaluate Formula"),
+        (224, "Error Checking"),
+        (225, "Circular References"),
+        (226, "Watch Window"),
+        (227, "Add Watch"),
+        (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2500,6 +2509,7 @@ fn toolbar_preserves_quick_commands() {
         (140, "Shape outline"),
         (141, "Shape text color"),
         (142, "Delete shape"),
+        (143, "Custom sort"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2540,12 +2550,19 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    let mut names = std::collections::BTreeMap::new();
-    for command in w.get_commands().iter() {
-        assert!((0..files).contains(&command.id), "{}", command.en);
-        if let Some(other) = names.insert(command.id, command.en.clone()) {
-            panic!("{} is both {other} and {}", command.id, command.en);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        let mut names = std::collections::BTreeMap::new();
+        for command in w.get_commands().iter() {
+            assert!((0..files).contains(&command.id), "{}", command.en);
+            if let Some(other) = names.insert(command.id, command.en.clone()) {
+                panic!("{} is both {other} and {}", command.id, command.en);
+            }
         }
+        // These command families have separate dispatch paths.
+        assert_eq!(names[&143], "Custom sort");
+        assert_eq!(names[&220], "Trace Precedents");
+        assert_eq!(names[&230], "Group");
     }
 }
 
@@ -3234,7 +3251,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 #[test]
 fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
     let w = editor(EditSession::new_blank(true));
-    w.invoke_run_command(216);
+    w.invoke_run_command(230);
     w.invoke_redraw(0., 0.);
     let fold = w
         .get_outline_buttons()
@@ -3249,15 +3266,39 @@ fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
         .get_outline_buttons()
         .iter()
         .any(|b| b.action == "expand-rows"));
-    w.invoke_run_command(220);
+    w.invoke_run_command(234);
     assert_eq!(w.get_outline_buttons().row_count(), 0);
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
-        for (id, kind) in [(222, "subtotal"), (224, "consolidate")] {
+        for (id, kind) in [(236, "subtotal"), (238, "consolidate")] {
             w.invoke_run_command(id);
             assert_eq!(w.get_dialog(), kind);
             assert!(!w.get_parameter().is_empty());
             w.invoke_dismiss();
         }
+    }
+}
+
+#[test]
+fn custom_sort_keyboard_and_levels() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, v).unwrap();
+    }
+    let w = editor(s);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(143);
+        assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_desc(true);
+        act(&w, A::CustomSort, 2);
+        assert_eq!(w.get_sort_count(), 2);
+        assert!(w.get_sort_desc());
+        act(&w, A::CustomSort, 4);
+        assert_eq!(w.get_sort_index(), 0);
+        act(&w, A::CustomSort, 3);
+        assert_eq!(w.get_sort_count(), 1);
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
     }
 }

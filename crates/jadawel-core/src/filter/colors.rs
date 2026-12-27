@@ -99,9 +99,12 @@ impl Painted {
         pass.ran_out |= self.looks.len() < cells.len();
     }
 
+    pub(crate) fn icon(&self, at: (u32, u32)) -> Option<crate::rules::Icon> {
+        self.looks.get(&at)?.as_ref()?.icon
+    }
     /// `None` when there was no time for the rules of the cell, and `Some(None)` when it has no
     /// color.
-    fn color(
+    pub(crate) fn color(
         &self,
         wb: &Workbook,
         sheet: &Sheet,

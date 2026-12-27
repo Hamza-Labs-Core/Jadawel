@@ -2,6 +2,7 @@
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
 mod lambda;
+mod shape;
 use super::lookup::Attempt;
 use super::moving::is_moving;
 use super::text_order::TextOrder;
@@ -230,6 +231,14 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "TAKE",
+    "DROP",
+    "EXPAND",
+    "TOCOL",
+    "TOROW",
+    "TRIMRANGE",
+    "WRAPCOLS",
+    "WRAPROWS",
     "ACCRINT",
     "ACCRINTM",
     "GROWTH",
@@ -928,6 +937,10 @@ impl EvalCtx<'_, '_> {
                     Ok(mode) => self.extracted(wb, at, args, mode),
                     Err(error) => Err(error),
                 }
+            }
+            "TAKE" | "DROP" | "EXPAND" | "CHOOSECOLS" | "CHOOSEROWS" | "HSTACK" | "VSTACK"
+            | "TOCOL" | "TOROW" | "WRAPCOLS" | "WRAPROWS" | "TRIMRANGE" => {
+                self.shape(wb, at, name, args)
             }
             "TRANSPOSE" => match args {
                 [arg] => Ok(self.grid(wb, at, arg).transposed()),
