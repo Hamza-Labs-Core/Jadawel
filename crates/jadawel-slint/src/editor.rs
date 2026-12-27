@@ -4218,11 +4218,13 @@ mod arabic_text_tests {
     fn what_is_lost_twice_is_named_once() {
         use jadawel_core::losses::LossKind;
         let demo = crate::demo_workbook();
-        let missing = [LossKind::Signature, LossKind::Links];
+        let missing = [LossKind::Signature, LossKind::Links, LossKind::Drawings];
         let text = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(text.matches("Pictures, charts").count(), 1, "{text}");
         assert_eq!(text.matches("Links in cells").count(), 1, "{text}");
         assert_eq!(text.matches("digital signature").count(), 1, "{text}");
         let same = crate::loss_text::for_replacing(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(same.matches("Pictures, charts").count(), 1, "{same}");
         assert_eq!(same.matches("Links in cells").count(), 1, "{same}");
     }
 
@@ -4232,11 +4234,11 @@ mod arabic_text_tests {
         let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], false);
         let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], true);
         assert!(
-            en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
+            en.contains("XLSX") && en.contains("Pictures") && !en.contains("Links in cells"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && ar.contains("صور") && ar.contains("الروابط في الخلايا"),
+            ar.contains("XLSX") && ar.contains("صور") && !ar.contains("الروابط في الخلايا"),
             "ar={ar}"
         );
 

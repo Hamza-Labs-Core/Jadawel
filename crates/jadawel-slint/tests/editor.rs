@@ -1,4 +1,7 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
+#[path = "support/palette.rs"]
+mod palette;
+
 use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
 use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
@@ -787,13 +790,21 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
-        assert!(w.get_omissions().contains(feature));
-    }
+    let en = w.get_omissions();
+    assert!(
+        en.contains("Pictures, charts or shapes that cannot be kept: \u{2068}Other\u{2069}"),
+        "{en}"
+    );
+    assert!(!en.contains("Links in cells"), "{en}");
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(!w.get_omissions().contains("المخططات"));
+    let ar = w.get_omissions();
+    assert!(
+        ar.contains("صور أو مخططات أو أشكال لا يمكن الاحتفاظ بها: \u{2068}Other\u{2069}"),
+        "{ar}"
+    );
+    assert!(!ar.contains("الروابط في الخلايا"), "{ar}");
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
@@ -2069,13 +2080,7 @@ fn every_title_bar_control_answers_a_click() {
         w.invoke_focus_grid();
 
         // The command field opens the palette, and a command in it runs.
-        click_label(
-            &w,
-            t(
-                "بحث أو أمر سريع (Ctrl+Shift+K)",
-                "Search or run a command (Ctrl+Shift+K)",
-            ),
-        );
+        click_label(&w, palette::command_label(&w));
         assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
         let rail = w.get_rail_open();
         // Narrow the list to the command, as a user types it.
