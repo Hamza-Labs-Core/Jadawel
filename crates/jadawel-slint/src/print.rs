@@ -123,8 +123,8 @@ impl Notes {
         }
         if self.header_pictures {
             out.push(match arabic {
-                false => "Pictures in headers and footers are not printed.".into(),
-                true => "لا تُطبع الصور في رؤوس الصفحات وتذييلاتها.".into(),
+                false => "Some header or footer pictures could not be printed.".into(),
+                true => "تعذّرت طباعة بعض الصور في رؤوس الصفحات أو تذييلاتها.".into(),
             });
         }
         if self.other_area {
@@ -944,7 +944,8 @@ impl Pages for Leaves<'_> {
             // First/even variants restart on each sheet. Page fields keep
             // their original job numbers even when printing a page range.
             let first = self.leaves.partition_point(|item| item.part < leaf.part);
-            let markup = part.sheet.page_text(page - first + 1);
+            let sheet_page = page - first + 1;
+            let markup = part.sheet.page_text(sheet_page);
             let [scaled, aligned] = part.sheet.page_text_layout();
             let [top, right, bottom, left] = part.margins;
             let (left, right) = if aligned { (left, right) } else { (54., 54.) };
@@ -968,13 +969,54 @@ impl Pages for Leaves<'_> {
                     scale,
                     &self.book.theme_colors,
                 );
-                if picture {
-                    self.pictures.set(true);
-                }
                 if bounds.w > 0. && bounds.h > 0. {
+                    let mut text_bounds = [bounds; 3];
+                    for (section, requested) in picture.into_iter().enumerate() {
+                        if !requested {
+                            continue;
+                        }
+                        let Some(image) = part.sheet.page_picture(sheet_page, footer, section)
+                        else {
+                            self.pictures.set(true);
+                            continue;
+                        };
+                        // Keep the aspect ratio and stay inside the printable margin.
+                        let factor = scale
+                            .min(bounds.w / image.width)
+                            .min(bounds.h / image.height);
+                        let w = image.width * factor;
+                        let h = image.height * factor;
+                        let x = bounds.x + (bounds.w - w) * section as f32 / 2.;
+                        let y = if footer {
+                            bounds.y + bounds.h - h
+                        } else {
+                            bounds.y
+                        };
+                        if !self.renderer.draw_margin_picture(
+                            &mut self.page(part, canvas, cancel),
+                            Rect::new(x, y, w, h),
+                            &image.picture,
+                        ) {
+                            self.pictures.set(true);
+                            continue;
+                        }
+                        // Leave room for text in the same section as a logo.
+                        let area = &mut text_bounds[section];
+                        if section == 1 {
+                            area.h -= h;
+                            if !footer {
+                                area.y += h;
+                            }
+                        } else {
+                            area.w -= w;
+                            if section == 0 {
+                                area.x += w;
+                            }
+                        }
+                    }
                     self.renderer.draw_margin_text(
                         &sections,
-                        bounds,
+                        text_bounds,
                         footer,
                         part.sheet.right_to_left,
                         &mut self.page(part, canvas, cancel),

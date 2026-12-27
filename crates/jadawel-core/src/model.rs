@@ -41,6 +41,8 @@ pub fn visible_size_px(explicit: Option<f32>, default_px: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceFormat {
     Xlsx,
+    Xls,
+    Xlsb,
     Ods,
     Csv,
     Tsv,
@@ -894,6 +896,8 @@ pub struct Sheet {
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
     pub has_comments: bool,
+    /// Plain text notes imported from binary Excel sheets.
+    pub comments: BTreeMap<(u32, u32), Arc<str>>,
     pub has_conditional_formats: bool,
     /// What the file had here that saving leaves out.
     pub(crate) unkept: crate::losses::Unkept,
@@ -921,6 +925,8 @@ pub struct Sheet {
     pub(crate) custom_default_height: bool,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
+    pub sparklines: Vec<crate::sparkline::Group>,
+    pub(crate) sparks_changed: bool,
     pub charts: Vec<ChartModel>,
     /// Original chart parts, indexed by imported chart ordinal.
     pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
@@ -949,6 +955,29 @@ pub struct Sheet {
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
 impl Sheet {
+    pub(crate) fn shift_comments(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
+        if self.comments.is_empty() {
+            return;
+        }
+        for ((mut r, mut c), text) in std::mem::take(&mut self.comments) {
+            let axis = if rows { &mut r } else { &mut c };
+            if *axis >= at {
+                if delete {
+                    if *axis - at < count {
+                        continue;
+                    }
+                    *axis -= count;
+                } else {
+                    *axis = axis.saturating_add(count);
+                }
+            }
+            if r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS {
+                self.comments.insert((r, c), text);
+            }
+        }
+        self.has_comments = !self.comments.is_empty();
+    }
+
     pub fn is_visible(&self) -> bool {
         matches!(self.visibility.as_deref(), None | Some("visible"))
     }
@@ -979,6 +1008,7 @@ impl Sheet {
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             has_comments: false,
+            comments: BTreeMap::new(),
             has_conditional_formats: false,
             rules: None,
             entry_rules: None,
@@ -996,6 +1026,8 @@ impl Sheet {
             custom_default_height: false,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
+            sparklines: Vec::new(),
+            sparks_changed: false,
             charts: Vec::new(),
             drawing_parts: None,
             lost_drawings: false,
@@ -1328,6 +1360,9 @@ impl Sheet {
     /// Logical extent (number of rows) to expose for scrolling (overflow-safe).
     pub fn extent_rows(&self) -> u32 {
         let mut max_r = self.max_row;
+        for at in self.sparklines.iter().flat_map(|g| g.items.keys()) {
+            max_r = max_r.max(at.0);
+        }
         for m in &self.merged_cells {
             max_r = max_r.max(m.end_row);
         }
@@ -1346,6 +1381,9 @@ impl Sheet {
     /// Logical extent (number of columns) to expose for scrolling (overflow-safe).
     pub fn extent_cols(&self) -> u32 {
         let mut max_c = self.max_col;
+        for at in self.sparklines.iter().flat_map(|g| g.items.keys()) {
+            max_c = max_c.max(at.1);
+        }
         for m in &self.merged_cells {
             max_c = max_c.max(m.end_col);
         }

@@ -1573,6 +1573,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     for (idx, sheet) in wb.sheets.iter().enumerate() {
+        let binary = matches!(
+            wb.source_format,
+            crate::SourceFormat::Xls | crate::SourceFormat::Xlsb
+        );
+        let notes = !sheet.comments.is_empty();
+        let links = binary && sheet.cells.values().any(|c| c.hyperlink.is_some());
         let sheet_tables = &prepared_tables_by_sheet[idx];
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
@@ -1601,6 +1607,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         if total_sheet_table_parts > 0
             || sheet.drawing_parts.is_some()
             || !sheet.charts.is_empty()
+            || notes
+            || links
             || sheet.filter_parts.headers.contains_key("xmlns:r")
         {
             w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
@@ -2095,7 +2103,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("</mergeCells>")?;
         }
-        let mut new_rules = String::new();
+        let mut new_rules = if sheet.filter_parts.extensions.is_none() || sheet.sparks_changed {
+            crate::sparkline::xml(sheet)
+        } else {
+            String::new()
+        };
         for family in [crate::keep::Family::Formats, crate::keep::Family::Entries] {
             if let Some(rules) = crate::keep::written(wb, idx, true, family) {
                 w.charge_nodes(rules.old.matches('<').count())?;
@@ -2103,12 +2115,29 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 new_rules += &rules.new;
             }
         }
+        if links {
+            w.charge_nodes(1)?;
+            w.push_str("<hyperlinks>")?;
+            for (&(row, col), cell) in &sheet.cells {
+                if let Some(link) = &cell.hyperlink {
+                    w.charge_nodes(1)?;
+                    let xml =
+                        crate::keep::hyperlink(row, col, link, &mut |_| format!("link{row}_{col}"));
+                    w.push_str(&xml)?;
+                }
+            }
+            w.push_str("</hyperlinks>")?;
+        }
         let page = sheet.page_parts.last();
         w.charge_nodes(page.matches('<').count())?;
         w.push_str(&page)?;
         if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
+        }
+        if notes {
+            w.charge_nodes(1)?;
+            w.push_str(r#"<legacyDrawing r:id="noteShapes"/>"#)?;
         }
         if total_sheet_table_parts > 0 {
             w.charge_nodes(1)?;
@@ -2143,7 +2172,49 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
         w.push_str("</worksheet>")?;
 
-        if total_sheet_table_parts > 0 || sheet.drawing_parts.is_some() || !sheet.charts.is_empty()
+        let sid = idx + 1;
+        if notes {
+            let path = format!("xl/comments{sid}.xml");
+            extra_content_types.insert(
+                format!("/{path}"),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml".into(),
+            );
+            zip.start_file(path, opts)
+                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+            let mut cw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+            cw.charge_nodes(5)?;
+            cw.push_str(&format!(r#"<comments xmlns="{SS_NS}"><authors><author>Jadawel</author></authors><commentList>"#))?;
+            for (&(row, col), text) in &sheet.comments {
+                cw.charge_nodes(4)?;
+                let cell = cell_ref_a1(row, col);
+                cw.push_str(&format!(
+                    r#"<comment ref="{cell}" authorId="0"><text><t xml:space="preserve">"#
+                ))?;
+                cw.write_escaped_text(text)?;
+                cw.push_str("</t></text></comment>")?;
+            }
+            cw.push_str("</commentList></comments>")?;
+            let path = format!("xl/drawings/notes{sid}.vml");
+            extra_content_types.insert(
+                format!("/{path}"),
+                "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
+            );
+            zip.start_file(path, opts)
+                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+            let mut vw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+            vw.charge_nodes(4)?;
+            vw.push_str(r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>"#)?;
+            for (i, (row, col)) in sheet.comments.keys().enumerate() {
+                vw.charge_nodes(8)?;
+                vw.push_str(&format!(r##"<v:shape id="_x0000_s{}" type="#_x0000_t202" style="position:absolute;width:108pt;height:59pt;visibility:hidden" fillcolor="#ffffe1"><v:textbox><div/></v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Row>{row}</x:Row><x:Column>{col}</x:Column></x:ClientData></v:shape>"##,1025+i))?;
+            }
+            vw.push_str("</xml>")?;
+        }
+        if notes
+            || links
+            || total_sheet_table_parts > 0
+            || sheet.drawing_parts.is_some()
+            || !sheet.charts.is_empty()
         {
             let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", idx + 1);
             zip.start_file(rels_name, opts)
@@ -2154,6 +2225,25 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
                  <Relationships xmlns=\"{REL_NS}\">"
             ))?;
+            if notes {
+                rw.charge_nodes(2)?;
+                rw.push_str(&format!(r#"<Relationship Id="notes" Type="{R_NS}/comments" Target="../comments{sid}.xml"/><Relationship Id="noteShapes" Type="{R_NS}/vmlDrawing" Target="../drawings/notes{sid}.vml"/>"#))?;
+            }
+            if links {
+                for (&(row, col), cell) in &sheet.cells {
+                    if let Some(link) = cell.hyperlink.as_ref().filter(|l| l.is_external) {
+                        rw.charge_nodes(1)?;
+                        rw.push_str(&format!(r#"<Relationship Id="link{row}_{col}" Type="{R_NS}/hyperlink" TargetMode="External" Target=""#))?;
+                        let url = link
+                            .target
+                            .split_once('#')
+                            .filter(|(a, _)| !a.is_empty())
+                            .map_or(link.target.as_ref(), |(a, _)| a);
+                        rw.write_escaped_attr(url)?;
+                        rw.push_str(r#""/>"#)?;
+                    }
+                }
+            }
             for tbl in sheet_tables {
                 rw.push_str("<Relationship Id=\"")?;
                 rw.write_escaped_attr(&tbl.rel_id)?;
@@ -3074,6 +3164,15 @@ pub fn save_xlsx_atomic(
     protected_input: Option<&Path>,
     allow_overwrite: bool,
 ) -> Result<()> {
+    if target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xls") || e.eq_ignore_ascii_case("xlsb"))
+    {
+        return Err(JadawelError::MalformedContent(
+            "Save a copy as .xlsx".into(),
+        ));
+    }
     let bytes = write_excel(wb, ExcelKind::of(target).unwrap_or_default())?;
     write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
 }
