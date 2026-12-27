@@ -376,6 +376,7 @@ impl Renderer {
                             None => eff_color,
                         },
                         &mut Target::Pixels(&mut pixmap, None),
+                        dl.on_paper,
                         *rect,
                         *clip_rect,
                         cur_clip,
