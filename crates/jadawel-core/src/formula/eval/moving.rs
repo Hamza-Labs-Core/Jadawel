@@ -38,8 +38,11 @@ pub(super) fn moves(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) ->
     fn search(wb: &Workbook, sheet: usize, expr: &Expr, names: usize) -> bool {
         match expr {
             Expr::Unary { expr, .. } => search(wb, sheet, expr, names),
-            Expr::Binary { left, right, .. } => {
-                search(wb, sheet, left, names) || search(wb, sheet, right, names)
+            Expr::Binary { left, rest } => {
+                search(wb, sheet, left, names)
+                    || rest
+                        .iter()
+                        .any(|(_, right)| search(wb, sheet, right, names))
             }
             Expr::Call { args, .. } => {
                 is_moving(expr) || args.iter().any(|arg| search(wb, sheet, arg, names))
@@ -60,7 +63,9 @@ fn moves_in_branch(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> 
     fn chooses(expr: &Expr) -> bool {
         match expr {
             Expr::Unary { expr, .. } => chooses(expr),
-            Expr::Binary { left, right, .. } => chooses(left) || chooses(right),
+            Expr::Binary { left, rest } => {
+                chooses(left) || rest.iter().any(|(_, right)| chooses(right))
+            }
             Expr::Call { name, args } => CHOOSING.contains(&&**name) || args.iter().any(chooses),
             _ => false,
         }
@@ -68,9 +73,11 @@ fn moves_in_branch(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> 
     fn search(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool, names: usize) -> bool {
         match expr {
             Expr::Unary { expr, .. } => search(wb, sheet, expr, in_names, names),
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, rest } => {
                 search(wb, sheet, left, in_names, names)
-                    || search(wb, sheet, right, in_names, names)
+                    || rest
+                        .iter()
+                        .any(|(_, right)| search(wb, sheet, right, in_names, names))
             }
             // A name of it can be used anywhere in it.
             Expr::Call { name, .. } if name == "LET" => {
@@ -339,9 +346,11 @@ impl EvalCtx<'_, '_> {
     ) {
         match expr {
             Expr::Unary { expr, .. } => self.walk(wb, at, expr, false, placing),
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, rest } => {
                 self.walk(wb, at, left, false, placing);
-                self.walk(wb, at, right, false, placing);
+                for (_, right) in rest {
+                    self.walk(wb, at, right, false, placing);
+                }
             }
             Expr::Name(_) if placing.names < MAX_NAMES => {
                 self.place_name(wb, at, expr, is_located, placing);
@@ -671,9 +680,12 @@ fn on_sheet(wb: &Workbook, scope: usize, home: usize, expr: &mut Expr) -> bool {
         // The same name can be another one there.
         Expr::Name(name) => wb.resolve_name(scope, name) == wb.resolve_name(home, name),
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => on_sheet(wb, scope, home, expr),
-        Expr::Binary { left, right, .. } => {
-            let left = on_sheet(wb, scope, home, left);
-            on_sheet(wb, scope, home, right) && left
+        Expr::Binary { left, rest } => {
+            let mut all = on_sheet(wb, scope, home, left);
+            for (_, right) in rest {
+                all &= on_sheet(wb, scope, home, right);
+            }
+            all
         }
         Expr::Call { args, .. } => {
             let mut all = true;

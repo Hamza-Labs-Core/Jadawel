@@ -1079,7 +1079,8 @@ fn repeated_rows_rules_and_formats_are_read_once() {
 
 #[test]
 fn errors_of_our_own_are_saved_as_one_that_excel_knows() {
-    let long = format!("=1{}", "+1".repeat(99));
+    // Each percent nests another unary operation, exceeding evaluation depth.
+    let long = format!("=1{}", "%".repeat(64));
     let mut s = session(&[("A1", &long), ("A2", "=A2"), ("A3", "=1/0")]);
     paste(&mut s, "B1", &Clip::from_text("#LIMIT!\n#CIRC!").unwrap());
     assert_eq!(

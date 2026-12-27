@@ -280,7 +280,7 @@ fn release(wb: &mut Workbook, home: usize, table: &Table) {
 
 impl EditSession {
     /// Run several edits as one step. Nothing changes when one of them fails.
-    pub(super) fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = (self.wb.clone(), self.recalc.clone(), self.revision);
         let undo = std::mem::take(&mut self.undo_stack);
         let redo = std::mem::take(&mut self.redo_stack);
@@ -689,6 +689,7 @@ impl EditSession {
                 if formula.is_some() && !counts {
                     let above = wb.style(style(wb, row - 1)).clone();
                     let mut next = wb.style(style_id).clone();
+                    next.format_source = above.format_source;
                     next.num_fmt_id = above.num_fmt_id;
                     next.num_fmt_code = above.num_fmt_code;
                     style_id = intern_style_in(wb, next);

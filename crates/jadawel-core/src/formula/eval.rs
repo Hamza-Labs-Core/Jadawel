@@ -669,6 +669,15 @@ fn recalculate_once(
                         };
                     }
                     cell.set_result(result);
+                    let id = cell.style_id;
+                    if let Some(format) =
+                        crate::typing::sum_format(wb, coord, expr, ctx.limits.max_range_elements)
+                    {
+                        let style = crate::edit::with_format(wb, id, format);
+                        if let Some(cell) = wb.sheets[coord.0].get_cell_mut(coord.1, coord.2) {
+                            cell.style_id = style;
+                        }
+                    }
                 }
             }
             if stable || ctx.timed_out || ctx.deadline.clock_error().is_some() {
@@ -1618,16 +1627,40 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
                 eval_unary(*op, &v)
             }
-            Expr::Binary { op, left, right } => {
-                let lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
-                if let CellValue::Error(e) = lv {
-                    return CellValue::Error(e);
+            Expr::Binary { left, rest } => {
+                let mut lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
+                // Avoid copying the entire accumulated string at each ampersand.
+                if rest.iter().all(|(op, _)| *op == BinaryOp::Concat) && !rest.is_empty() {
+                    if matches!(lv, CellValue::Error(_)) {
+                        return lv;
+                    }
+                    let mut text = lv.to_plain_string();
+                    let mut len = text.chars().count();
+                    for (_, right) in rest {
+                        let value = self.eval_expr(wb, sheet_idx, cur_row, cur_col, right);
+                        if matches!(value, CellValue::Error(_)) {
+                            return value;
+                        }
+                        let next = value.to_plain_string();
+                        len = len.saturating_add(next.chars().count());
+                        if len > MAX_CELL_TEXT_CHARS {
+                            return CellValue::Error(CellError::Value);
+                        }
+                        text.push_str(&next);
+                    }
+                    return CellValue::Text(text.into());
                 }
-                let rv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, right);
-                if let CellValue::Error(e) = rv {
-                    return CellValue::Error(e);
+                for (op, right) in rest {
+                    if let CellValue::Error(e) = lv {
+                        return CellValue::Error(e);
+                    }
+                    let rv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, right);
+                    if let CellValue::Error(e) = rv {
+                        return CellValue::Error(e);
+                    }
+                    lv = eval_binary(*op, lv, rv);
                 }
-                eval_binary(*op, lv, rv)
+                lv
             }
             Expr::Call { name, .. }
                 if has_blocks(expr) || arrays::named_lambda(wb, sheet_idx, name).is_some() =>
@@ -3795,10 +3828,12 @@ fn project_array_expr(expr: &Expr, dr: u32, dc: u32) -> Expr {
             op: *op,
             expr: Box::new(project_array_expr(expr, dr, dc)),
         },
-        Expr::Binary { op, left, right } => Expr::Binary {
-            op: *op,
+        Expr::Binary { left, rest } => Expr::Binary {
             left: Box::new(project_array_expr(left, dr, dc)),
-            right: Box::new(project_array_expr(right, dr, dc)),
+            rest: rest
+                .iter()
+                .map(|(op, right)| (*op, project_array_expr(right, dr, dc)))
+                .collect(),
         },
         // Keep RangeRef arguments intact inside aggregate/lookup function calls (e.g. SUM(A1:A2)).
         other => other.clone(),
