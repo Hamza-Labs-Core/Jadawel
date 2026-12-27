@@ -3,7 +3,52 @@
 //! changed, and everything that is not a cell.
 use super::*;
 
-type Changed = Vec<((u32, u32), Option<Cell>)>;
+type Record = ((u32, u32), Option<Saved>);
+type Changed = Vec<Record>;
+type Input<'a> = (&'a CellValue, Option<&'a str>);
+
+// Keep a blank destination or a plain value inline. Only a cell with
+// additional state needs storage for a full Cell, in either direction.
+#[derive(Debug, Clone)]
+enum Saved {
+    Plain(CellValue, usize),
+    Full(Box<Cell>),
+}
+
+impl Saved {
+    fn pack(cell: Cell) -> Self {
+        if cell.formula.is_none()
+            && cell.hyperlink.is_none()
+            && cell.array_range.is_none()
+            && cell.spill.is_none()
+            && cell.picture.is_none()
+            && !cell.worked_out.0
+            && cell.inputs.0 == 0
+        {
+            Self::Plain(cell.value, cell.style_id)
+        } else {
+            Self::Full(Box::new(cell))
+        }
+    }
+
+    fn unpack(self) -> Cell {
+        match self {
+            Self::Plain(value, style_id) => Cell {
+                value,
+                style_id,
+                ..Cell::default()
+            },
+            Self::Full(cell) => *cell,
+        }
+    }
+
+    fn input(&self) -> Input<'_> {
+        match self {
+            Self::Plain(value, _) => (value, None),
+            Self::Full(cell) => (&cell.value, cell.formula.as_deref()),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct CellChange {
@@ -19,7 +64,9 @@ fn changed(old: &Sheet, new: &Sheet) -> Changed {
         .cells
         .iter()
         .filter(|(at, cell)| new.cells.get(*at) != Some(*cell));
-    let mut out: Changed = gone.map(|(&at, cell)| (at, Some(cell.clone()))).collect();
+    let mut out: Changed = gone
+        .map(|(&at, cell)| (at, Some(Saved::pack(cell.clone()))))
+        .collect();
     let added = new.cells.keys().filter(|at| !old.cells.contains_key(*at));
     out.extend(added.map(|&at| (at, None)));
     out
@@ -42,10 +89,10 @@ impl CellChange {
             let mut cells = std::mem::take(&mut wb.sheets[i].cells);
             for (at, cell) in changed {
                 let other = match cell.take() {
-                    Some(cell) => cells.insert(*at, cell),
+                    Some(cell) => cells.insert(*at, cell.unpack()),
                     None => cells.remove(at),
                 };
-                *cell = other;
+                *cell = other.map(Saved::pack);
             }
             self.shell.sheets[i].cells = cells;
         }
@@ -53,17 +100,22 @@ impl CellChange {
     }
 
     pub(super) fn size(&self) -> usize {
-        let text = |cell: &Cell| {
-            let value = match &cell.value {
+        let retained = |cell: &Saved| {
+            let (value, formula) = cell.input();
+            let extra = match cell {
+                Saved::Plain(..) => 0,
+                Saved::Full(_) => std::mem::size_of::<Cell>(),
+            };
+            let value = match value {
                 CellValue::Text(text) => text.len(),
                 CellValue::RichText(runs) => runs.iter().map(|run| 64 + run.text.len()).sum(),
                 _ => 0,
             };
-            value + cell.formula.as_ref().map_or(0, |formula| formula.len())
+            extra + value + formula.map_or(0, str::len)
         };
         let cells = self.cells.iter().flatten().map(|(_, cell)| {
-            let own = std::mem::size_of::<((u32, u32), Option<Cell>)>();
-            own + cell.as_ref().map_or(0, text)
+            let own = std::mem::size_of::<Record>();
+            own + cell.as_ref().map_or(0, retained)
         });
         approx_workbook_bytes(&self.shell).saturating_add(cells.sum())
     }
@@ -139,7 +191,7 @@ impl CellChange {
             let mut edits: Changed = std::mem::take(&mut old.cells)
                 .into_iter()
                 .filter(|(at, cell)| new.cells.get(at) != Some(cell))
-                .map(|(at, cell)| (at, Some(cell)))
+                .map(|(at, cell)| (at, Some(Saved::pack(cell))))
                 .collect();
             let mut previous = keys.into_iter().peekable();
             for &at in new.cells.keys() {
@@ -159,12 +211,12 @@ impl CellChange {
     pub(super) fn originals(
         &self,
         sheet: usize,
-    ) -> impl Iterator<Item = ((u32, u32), Option<&Cell>)> {
+    ) -> impl Iterator<Item = ((u32, u32), Option<Input<'_>>)> {
         self.cells
             .get(sheet)
             .into_iter()
             .flatten()
-            .map(|(at, cell)| (*at, cell.as_ref()))
+            .map(|(at, cell)| (*at, cell.as_ref().map(Saved::input)))
     }
 }
 
@@ -284,8 +336,7 @@ mod tests {
             s.set_cell_input(0, 1, 0, "previous").unwrap();
             let mut shell = s.wb.clone();
             shell.sheets[0].cells.clear();
-            let overhead =
-                approx_workbook_bytes(&shell) + std::mem::size_of::<((u32, u32), Option<Cell>)>();
+            let overhead = approx_workbook_bytes(&shell) + std::mem::size_of::<Record>();
             s.wb.sheets[0].set_cell(
                 0,
                 0,

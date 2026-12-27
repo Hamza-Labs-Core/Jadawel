@@ -177,7 +177,7 @@ impl EditSession {
         Ok(
             entries.matching_entries(&session.wb, &areas, now, MAX_MISFITS, false, |at, cell| {
                 originals.get(&at).is_some_and(|old| {
-                    old.is_none_or(|old| old.value != cell.value || old.formula != cell.formula)
+                    old.is_none_or(|input| input != (&cell.value, cell.formula.as_deref()))
                 })
             }),
         )

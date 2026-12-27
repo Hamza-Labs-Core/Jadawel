@@ -991,6 +991,12 @@ fn reading_stops_at_the_most_cells_that_can_be_pasted() {
     let limit = row.repeat(250);
     let mut s = session(&[]);
     paste(&mut s, "A1", &Clip::from_text(&limit).unwrap());
+    assert_eq!(s.workbook().sheets[0].cells.len(), 250_000);
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].cells.is_empty());
+    assert!(s.redo());
+    assert_eq!(s.workbook().sheets[0].cells.len(), 250_000);
+    drop(s);
 
     let text = Clip::from_text(&(limit.clone() + &row.repeat(500))).unwrap();
     let html = format!("<table>{}</table>", "<tr><td>x</tr>".repeat(300_000));
