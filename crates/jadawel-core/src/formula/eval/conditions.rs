@@ -7,7 +7,6 @@ use super::dates::{
 use super::lookup::Attempt;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::OnceLock;
 
 /// The most conditions that Excel takes.
 const MAX_CONDITIONS: usize = 127;
@@ -46,8 +45,7 @@ pub(super) struct Block {
     /// In small letters.
     texts: HashMap<String, Places>,
     /// The cells that are numbers, without text, and the same from small to large.
-    amounts: Vec<f64>,
-    sorted: OnceLock<Vec<f64>>,
+    runs: Vec<Vec<f64>>,
 }
 
 struct Condition {
@@ -102,9 +100,30 @@ impl Block {
             unsure: Places::new(),
             dated: HashMap::new(),
             texts: HashMap::new(),
-            amounts: Vec::new(),
-            sorted: OnceLock::new(),
+            runs: Vec::new(),
         }
+    }
+
+    // Like carrying a binary digit, merge equal-sized sorted runs. Each number
+    // moves at most once per level, even when every prefix asks for a rank.
+    fn add_number(&mut self, n: f64) {
+        let mut run = vec![n];
+        while self.runs.last().is_some_and(|last| last.len() == run.len()) {
+            let mut left = self.runs.pop().unwrap().into_iter().peekable();
+            let mut right = run.into_iter().peekable();
+            let mut merged = Vec::with_capacity(left.len() + right.len());
+            while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+                merged.push(if a.total_cmp(b).is_le() {
+                    left.next().unwrap()
+                } else {
+                    right.next().unwrap()
+                });
+            }
+            merged.extend(left);
+            merged.extend(right);
+            run = merged;
+        }
+        self.runs.push(run);
     }
 
     fn has(&self, rows: Rows) -> bool {
@@ -123,8 +142,7 @@ impl Block {
         match value {
             CellValue::Number(n) if !n.is_nan() => {
                 add(self.numbers.entry(key(*n)).or_default());
-                self.amounts.push(*n);
-                self.sorted.take();
+                self.add_number(*n);
             }
             CellValue::Text(_) | CellValue::RichText(_) => {
                 let text: String = lower_chars(&value.to_plain_string()).into_iter().collect();
@@ -226,6 +244,27 @@ impl EvalCtx<'_, '_> {
         result.map_or_else(CellValue::Error, CellValue::Number)
     }
 
+    pub(super) fn ordered_count(
+        &mut self,
+        wb: &Workbook,
+        range: RangeKey,
+        test: Criteria,
+    ) -> Attempt<f64> {
+        self.reads_range(range);
+        self.load(wb, range)?;
+        let block = self.block(range).ok_or(CellError::Ref)?;
+        let condition = Condition {
+            range,
+            block,
+            test,
+            blank: false,
+        };
+        if let Some(count) = self.count_at_once(&condition)? {
+            return Ok(count as f64);
+        }
+        Ok(self.places(wb, &[condition], None)?.len() as f64)
+    }
+
     fn count_ifs(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<f64> {
         let conditions = self.conditions(wb, at, args, None)?;
         if let [condition] = conditions.as_slice() {
@@ -274,23 +313,25 @@ impl EvalCtx<'_, '_> {
         if !is_order || part(&block.filled, rows).len() < block.filled.len() {
             return Ok(None);
         }
-        if block.sorted.get().is_none() {
-            if let Some(error) = self.charge_work(block.amounts.len() as u64 * 16) {
-                return Err(error);
-            }
+        if let Some(error) = self.charge_work(block.runs.len() as u64) {
+            return Err(error);
         }
-        let sorted = block.sorted.get_or_init(|| {
-            let mut sorted = block.amounts.clone();
-            sorted.sort_unstable_by(f64::total_cmp);
-            sorted
-        });
-        let up_to = |most: i32| sorted.partition_point(|x| compare_numbers(*x, n) <= most);
-        Ok(Some(match test.op {
-            CriteriaOp::Lt => up_to(-1),
-            CriteriaOp::Le => up_to(0),
-            CriteriaOp::Gt => sorted.len() - up_to(0),
-            _ => sorted.len() - up_to(-1),
-        }))
+        Ok(Some(
+            block
+                .runs
+                .iter()
+                .map(|sorted| {
+                    let up_to =
+                        |most: i32| sorted.partition_point(|x| compare_numbers(*x, n) <= most);
+                    match test.op {
+                        CriteriaOp::Lt => up_to(-1),
+                        CriteriaOp::Le => up_to(0),
+                        CriteriaOp::Gt => sorted.len() - up_to(0),
+                        _ => sorted.len() - up_to(-1),
+                    }
+                })
+                .sum(),
+        ))
     }
 
     fn total_ifs(

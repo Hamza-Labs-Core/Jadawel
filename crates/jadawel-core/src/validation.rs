@@ -246,17 +246,29 @@ impl SheetEntries {
         most: usize,
         before: Option<&Workbook>,
     ) -> Misfits {
+        let old = before.and_then(|wb| wb.sheets.get(self.sheet));
+        let is_new = |at: (u32, u32), cell: &crate::model::Cell| {
+            let old = old.and_then(|page| page.get_cell(at.0, at.1));
+            old.is_none_or(|old| old.value != cell.value || old.formula != cell.formula)
+        };
+        self.matching_entries(wb, areas, now, most, before.is_none(), is_new)
+    }
+
+    pub(crate) fn matching_entries(
+        &self,
+        wb: &Workbook,
+        areas: &[MergedRange],
+        now: Option<NaiveDateTime>,
+        most: usize,
+        include_blanks: bool,
+        is_new: impl Fn((u32, u32), &crate::model::Cell) -> bool,
+    ) -> Misfits {
         let mut found = Misfits {
             is_cut: self.is_too_much,
             ..Misfits::default()
         };
         let Some(page) = wb.sheets.get(self.sheet) else {
             return found;
-        };
-        let old = before.and_then(|wb| wb.sheets.get(self.sheet));
-        let is_new = |at: (u32, u32), cell: &crate::model::Cell| {
-            let old = old.and_then(|page| page.get_cell(at.0, at.1));
-            old.is_none_or(|old| old.value != cell.value || old.formula != cell.formula)
         };
         let last_row = page.cells.last_key_value().map(|((row, _), _)| *row);
         let mut places: Vec<(u32, u32, usize)> = Vec::new();
@@ -290,7 +302,7 @@ impl SheetEntries {
                         break;
                     }
                     let Some(last_row) =
-                        last_row.filter(|_| before.is_none() && !entry.info.rule.allows_blank)
+                        last_row.filter(|_| include_blanks && !entry.info.rule.allows_blank)
                     else {
                         continue;
                     };
@@ -335,7 +347,7 @@ impl SheetEntries {
                     found.is_cut = true;
                     // An edit is refused for the first value that may not stay.
                     let stops = misfit.severity == Some(Severity::Stop);
-                    if before.is_none() || stops {
+                    if include_blanks || stops {
                         found.cells.extend(stops.then_some(misfit));
                         left = &[];
                         break;

@@ -747,3 +747,56 @@ fn a_new_workbook_can_have_rules() {
     assert!(text.contains(MAIN) && text.contains(r#"<formula1>"نعم,لا"</formula1>"#));
     assert_eq!(listed(&mut again(&s), "A2"), ["نعم", "لا"]);
 }
+
+#[test]
+fn validation_borrows_the_large_sheet_and_reverts_each_trial() {
+    use jadawel_core::model::{Cell, CellValue, Sheet};
+    let mut s = book();
+    add(&mut s, "D1:D4", &items(&["yes"]));
+    put(&mut s, "D1", "no");
+    let mut wb = s.workbook().clone();
+    let mut other = Sheet::new("Large");
+    use std::sync::Arc;
+    for row in 0..700 {
+        other.set_cell(
+            row,
+            0,
+            Cell {
+                value: CellValue::text("x".repeat(30_000)),
+                ..Cell::default()
+            },
+        );
+    }
+    let CellValue::Text(sample) = other.cells[&(350, 0)].value.clone() else {
+        unreachable!()
+    };
+    wb.sheets.push(other);
+    let mut s = EditSession::from_workbook(wb);
+    let clip = copy(&s, "D1");
+    let references = Arc::strong_count(&sample);
+    for _ in 0..4 {
+        assert!(s.check_entry(0, 1, 3, "no").unwrap().is_some());
+        assert!(s.check_entry(0, 1, 3, "yes").unwrap().is_none());
+    }
+    for fill in [true, false] {
+        let found = s
+            .try_entries(0, |trial| {
+                if fill {
+                    trial.fill_range(0, 0, 3, 3, 3, FillDirection::Down)?;
+                } else {
+                    trial.paste(0, at("D2:D4"), &clip, PasteMode::Values)?;
+                }
+                // A clone of the other sheet retains at least one more reference.
+                assert_eq!(Arc::strong_count(&sample), references);
+                Ok(vec![at("D1:D4")])
+            })
+            .unwrap();
+        assert_eq!(found.cells.len(), 3);
+        assert_eq!(Arc::strong_count(&sample), references);
+        assert_eq!(s.revision(), 0);
+        assert!(!s.can_undo());
+        for row in 1..4 {
+            assert!(s.workbook().sheets[0].get_cell(row, 3).is_none());
+        }
+    }
+}
