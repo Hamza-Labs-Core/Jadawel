@@ -137,6 +137,19 @@ fn ask_save_with(
         let tsv = sheet("الورقة النشطة بصيغة TSV", "Active sheet as TSV");
         kinds.insert(1, (csv, vec!["csv".into()]));
         kinds.insert(2, (tsv, vec!["tsv".into()]));
+    } else {
+        let name = if rtl {
+            "جدول بيانات OpenDocument"
+        } else {
+            "OpenDocument Spreadsheet"
+        };
+        let first = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ods"));
+        kinds.insert(
+            if first { 0 } else { kinds.len() },
+            (name.into(), vec!["ods".into()]),
+        );
     }
     let title = match (export, rtl) {
         (false, false) => "Save as",
@@ -563,7 +576,8 @@ mod tests {
         let save = asked.borrow()[0].clone();
         assert!(save.name.ends_with(".xlsx"), "{}", save.name);
         assert_eq!(save.kinds[0].1, ["xlsx"]);
-        assert_eq!(save.kinds.len(), 4);
+        assert_eq!(save.kinds.len(), 5);
+        assert_eq!(save.kinds[4].1, ["ods"]);
 
         win.invoke_quick_save(false);
         assert!(same(&path(&win), &new), "{}", win.get_message());

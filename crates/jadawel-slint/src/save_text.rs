@@ -29,9 +29,9 @@ pub(crate) fn other_format(extension: &str, arabic: bool) -> String {
         };
     }
     if arabic {
-        format!("لا يحفظ جداول إلا ملفات \u{2066}Excel\u{2069}، لذلك يبقى ملف \u{2066}.{extension}\u{2069} هذا كما هو.")
+        format!("لا يتطابق ملف \u{2066}.{extension}\u{2069} مع الحزمة الأصلية. احفظ نسخة منفصلة بصيغة OpenDocument أو Excel.")
     } else {
-        format!("Jadawel can only save Excel files, so this .{extension} file stays as it is.")
+        format!("This .{extension} file does not match the original package. Save a separate OpenDocument or Excel copy.")
     }
 }
 

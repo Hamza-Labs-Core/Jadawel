@@ -43,6 +43,38 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn keyboard_focus_announces_the_read_only_pivot_range_in_both_languages() {
+    let file = package::Package::new()
+        .part("xl/pivotTables/pivotTable1.xml", "pivotTable", format!(
+            r#"<pivotTableDefinition xmlns="{}" name="P" cacheId="1"><location ref="B1:C3" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/></pivotTableDefinition>"#, package::MAIN))
+        .link(package::SALES, "rId1", "pivotTable", "../pivotTables/pivotTable1.xml");
+    let w =
+        editor(EditSession::open(&file.bytes(), Some("report.xlsx"), &Default::default()).unwrap());
+    w.set_ui_rtl(false);
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_pivot_range(), "B1:C3");
+    for (rtl, label) in [
+        (false, "B1 Pivot table B1:C3, read only "),
+        (true, "B1 جدول محوري B1:C3 للقراءة فقط "),
+    ] {
+        w.set_ui_rtl(rtl);
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .next()
+                .is_some()
+        );
+    }
+    press(&w, "9");
+    press(&w, Key::Return);
+    assert!(w.get_message().contains("جدول محوري"));
+    assert!(!w.get_dirty());
+    press(&w, Key::Escape);
+    w.set_ui_rtl(false);
+    press(&w, Key::LeftArrow);
+    assert_eq!(w.get_pivot_range(), "");
+}
+
+#[test]
 fn sparkline_controls_announce_edits_and_undo() {
     let w = editor(EditSession::new_blank(false));
     let labelled = |label: &str| {
@@ -2238,6 +2270,19 @@ fn linked_workbooks_command_lists_files_in_both_languages() {
 }
 
 #[test]
+fn pivot_command_offers_a_keyboard_example_in_both_languages() {
+    let w = editor(EditSession::new_blank(false));
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(155);
+        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert!(!w.invoke_pivot("1 2".into()));
+        assert!(!w.get_message().is_empty());
+        w.invoke_dismiss();
+    }
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
@@ -2248,6 +2293,7 @@ fn toolbar_preserves_quick_commands() {
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
+        (157, "Cell styles and workbook themes"),
         (4, "Bold"),
         (5, "Italic"),
         (6, "Align left"),
@@ -2275,6 +2321,8 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (155, "Create pivot table"),
+        (156, "Show pivot details"),
         (128, "Linked workbooks"),
         (21, "Delete sheet"),
         (22, "Zoom in"),
@@ -2350,7 +2398,7 @@ fn toolbar_preserves_quick_commands() {
         (152, "Go to special: conditional formats"),
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
-        (155, "Check spelling"),
+        (158, "Check spelling"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2836,6 +2884,26 @@ fn a_frozen_column_that_grew_is_drawn_wider_at_once() {
 }
 
 #[test]
+fn style_dialog_works_in_both_directions() {
+    let w = editor(EditSession::new_blank(false));
+    let format = w.global::<jadawel_slint::CellFormat>();
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(157);
+        assert_eq!(w.get_dialog(), "styles");
+        assert_eq!(format.get_gallery().row_data(4).unwrap(), "Input");
+        assert_eq!(format.get_gallery_ar().row_data(4).unwrap(), "إدخال");
+        press(&w, Key::Tab);
+        press(&w, Key::Escape);
+        assert!(w.get_dialog().is_empty());
+    }
+    assert!(format.invoke_apply("named".into(), "Output".into()));
+    assert!(w.get_bold());
+    act(&w, A::Undo, 0);
+    assert!(!w.get_bold());
+}
+
+#[test]
 fn protected_save_as_and_overwrite_keep_the_password() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("salary.xlsx");
@@ -2909,7 +2977,7 @@ fn spelling_by_keyboard_announces_mixed_text_and_changes_all_in_one_step() {
     assert_eq!(w.get_draft(), original);
     act(&w, A::Redo, 0);
     w.set_ui_rtl(true);
-    w.invoke_run_command(155);
+    w.invoke_run_command(158);
     assert!(ElementHandle::find_by_accessible_label(&w, "تجاهل الكل")
         .next()
         .is_some());

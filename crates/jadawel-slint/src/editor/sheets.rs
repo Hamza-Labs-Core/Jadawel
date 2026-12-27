@@ -226,7 +226,7 @@ impl Editor {
     }
 
     /// Go to the first cell of a sheet.
-    fn open_sheet(&mut self, sheet: usize) {
+    pub(super) fn open_sheet(&mut self, sheet: usize) {
         self.sheet = sheet;
         self.viewport.selection = Some(SelectionRange::single(0, 0));
         self.viewport.scroll_x = 0.;

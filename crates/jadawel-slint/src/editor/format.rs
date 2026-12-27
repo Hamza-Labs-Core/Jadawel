@@ -49,6 +49,13 @@ fn style_note(style: &CellStyle, ar: bool) -> String {
     let e = &style.font.effects;
     let b = style.borders;
     let mut words = Vec::new();
+    if let Some(name) = style.named.as_deref().filter(|name| *name != "Normal") {
+        let label = jadawel_core::styles::GALLERY
+            .iter()
+            .find(|g| g.0 == name)
+            .map_or(name, |g| if ar { g.1 } else { g.0 });
+        words.push(label);
+    }
     for (show, en, arabic) in [
         (
             style.fill.has_other_fill
@@ -295,6 +302,34 @@ impl Editor {
         format.set_ink(style.font.color.map(shown).unwrap_or_default());
         format.set_code(self.format_code().into());
         let (value, book) = (self.value(), self.session.workbook());
+        let mut en = Vec::new();
+        let mut ar = Vec::new();
+        let mut names = Vec::new();
+        for (name, arabic, _) in jadawel_core::styles::GALLERY {
+            en.push(SharedString::from(name));
+            ar.push(SharedString::from(arabic));
+            names.push(SharedString::from(name));
+        }
+        for n in &book.named_styles {
+            if !jadawel_core::styles::GALLERY
+                .iter()
+                .any(|g| g.0 == &*n.name)
+            {
+                let name = SharedString::from(&*n.name);
+                en.push(name.clone());
+                ar.push(name.clone());
+                names.push(name);
+            }
+        }
+        format.set_gallery(ModelRc::from(Rc::new(VecModel::from(en))));
+        format.set_gallery_ar(ModelRc::from(Rc::new(VecModel::from(ar))));
+        format.set_style_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        format.set_theme_pair(book.theme_pair as i32);
+        format.set_palette(match book.theme_colors.get(4).map(|c| (c.r, c.g, c.b)) {
+            Some((0, 109, 119)) => 1,
+            Some((128, 61, 88)) => 2,
+            _ => 0,
+        });
         let samples = FORMATS.map(|code| sample(book, &value, code).into());
         format.set_samples(ModelRc::from(Rc::new(VecModel::from(samples.to_vec()))));
         format.set_revision(format.get_revision().wrapping_add(1));
@@ -329,6 +364,18 @@ impl Editor {
         let (sheet, areas) = (self.sheet, self.picked_areas());
         let mut patch = StylePatch::default();
         match kind {
+            "named" => patch = self.session.style_patch(value)?,
+            "create-style" | "modify-style" => {
+                let st = self.style().clone();
+                return self
+                    .session
+                    .capture_style(value, st, kind == "modify-style");
+            }
+            "delete-style" => return self.session.delete_style(value),
+            "workbook-theme" => {
+                let choice = index() as usize;
+                return self.session.set_theme(choice / 3, choice % 3);
+            }
             "line" => {
                 format.set_line_colour(shown(colour()?));
                 return Ok(());
@@ -410,7 +457,10 @@ impl Editor {
             let (r1, c1, r2, c2) = corners(area);
             session.set_range_style(sheet, r1, c1, r2, c2, &patch)
         })?;
-        if matches!(kind, "size" | "font" | "wrap" | "indent" | "number-format") {
+        if matches!(
+            kind,
+            "named" | "size" | "font" | "wrap" | "indent" | "number-format"
+        ) {
             // Rows grow with their text.
             self.lay_out();
             self.reveal();

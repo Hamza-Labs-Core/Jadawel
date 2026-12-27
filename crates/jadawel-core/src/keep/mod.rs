@@ -277,6 +277,8 @@ pub(crate) struct Kept {
     path: String,
     /// The place of the sheet in the list of the workbook.
     pub position: usize,
+    /// Output ranges in the original sheet, including any page filters.
+    pub pivots: Vec<crate::model::MergedRange>,
     /// The XML without the cells. Empty if this is not an ordinary sheet.
     shell: String,
     /// Where the cells are in the XML.
@@ -288,6 +290,31 @@ pub(crate) struct Kept {
     /// The sheet of the model, without its cells.
     model: Option<Box<Sheet>>,
 }
+
+impl Workbook {
+    /// Read-only pivot results in current sheet coordinates. A copied sheet
+    /// only has the values. The pivot and its links stay on the original.
+    pub fn pivot_ranges<'a>(
+        &'a self,
+        sheet: &'a Sheet,
+    ) -> impl Iterator<Item = crate::model::MergedRange> + 'a {
+        let track = steps::track_of(self, sheet);
+        sheet
+            .kept
+            .iter()
+            .filter(|_| sheet.copied.is_none())
+            .flat_map(|kept| &kept.pivots)
+            .filter_map(move |&area| {
+                if sheet.moved {
+                    track?.block(area)
+                } else {
+                    Some(area)
+                }
+            })
+    }
+}
+
+pub(crate) use adjust::pivot_area;
 
 impl PartialEq for Kept {
     fn eq(&self, other: &Self) -> bool {
@@ -307,6 +334,7 @@ impl Kept {
             comments: Comments::default(),
             path: path.to_owned(),
             position,
+            pivots: Vec::new(),
             shell: String::new(),
             cells: 0..0,
             print: 0,

@@ -8,6 +8,11 @@ export struct TypedColour { valid: bool, colour: color }
 export struct FormatSample { valid: bool, text: string }
 
 export global CellFormat {
+    in property <[string]> gallery;
+    in property <[string]> gallery-ar;
+    in property <[string]> style-names;
+    in property <int> theme-pair;
+    in property <int> palette;
     in property <string> style-note;
     in property <bool> underline;
     in property <bool> strikethrough;

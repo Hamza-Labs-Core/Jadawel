@@ -92,11 +92,34 @@ pub fn parse_xlsx_from_zip(
         }
     }
 
+    let mut theme_fonts = HashMap::new();
     // 1. Optional theme colors (`xl/theme/theme1.xml`).
     if let Some(theme_xml) = zip.read_utf8("xl/theme/theme1.xml")? {
         if let Ok(colors) = parse_theme_colors(&theme_xml, limits) {
             if !colors.is_empty() {
                 wb.theme_colors = colors;
+                account_bytes(&mut total_bytes, theme_xml.len(), limits)?;
+                let doc = parse_xml_safe(crate::styles::THEME, &theme_xml, limits)?;
+                for (kind, scheme) in [("majorFont", "major"), ("minorFont", "minor")] {
+                    if let Some(face) = doc
+                        .descendants()
+                        .find(|n| n.has_tag_name(kind))
+                        .and_then(|n| crate::keep::child(n, "latin"))
+                        .and_then(|n| n.attribute("typeface"))
+                        .filter(|name| !name.is_empty() && name.len() <= 255)
+                    {
+                        theme_fonts.insert(scheme, Arc::<str>::from(face));
+                    }
+                }
+                wb.theme_pair = theme_fonts
+                    .get("major")
+                    .and_then(|face| {
+                        crate::styles::PAIRS
+                            .iter()
+                            .position(|p| p.0 == face.as_ref())
+                    })
+                    .unwrap_or(0);
+                wb.theme_xml = Some(Arc::from(theme_xml.as_str()));
             }
         }
     }
@@ -142,6 +165,22 @@ pub fn parse_xlsx_from_zip(
         )?;
     }
 
+    // Excel may cache a previous font name alongside a major/minor scheme.
+    for style in wb
+        .styles
+        .iter_mut()
+        .chain(wb.named_styles.iter_mut().map(|n| &mut n.style))
+    {
+        if let Some(face) = style
+            .font
+            .effects
+            .scheme
+            .as_deref()
+            .and_then(|scheme| theme_fonts.get(scheme))
+        {
+            style.font.family = face.clone();
+        }
+    }
     let mut readings = crate::keep::Readings::default();
     // 4. Shared strings (`xl/sharedStrings.xml`).
     let shared_strings: Vec<CellValue> =
@@ -530,6 +569,9 @@ fn note_unkept_parts(
     let mut hold = |path: &str| {
         held.insert(path.trim_start_matches('/').to_ascii_lowercase());
     };
+    if wb.theme_xml.is_some() {
+        hold(crate::styles::THEME);
+    }
     preserved.drawings.keys().for_each(|path| hold(path));
     for link in &wb.links {
         hold(&link.path);
@@ -858,7 +900,8 @@ fn parse_styles(
 ) -> Result<()> {
     let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
     let root = doc.root_element();
-    wb.unkept.styles(root, lost_content);
+    let mut ink_links = Vec::new();
+    let mut fill_links = Vec::new();
 
     // Parse optional custom workbook indexed color palette first so fonts/fills/borders can resolve it.
     if let Some(colors_node) = root
@@ -907,6 +950,8 @@ fn parse_styles(
             }
             "fonts" => {
                 for f in section.children().filter(|n| n.tag_name().name() == "font") {
+                    ink_links
+                        .push(crate::keep::child(f, "color").and_then(crate::styles::Link::read));
                     fonts.push(parse_font_node(
                         f,
                         &wb.theme_colors,
@@ -918,6 +963,12 @@ fn parse_styles(
             }
             "fills" => {
                 for fill in section.children().filter(|n| n.tag_name().name() == "fill") {
+                    fill_links.push(
+                        crate::keep::child(fill, "patternFill")
+                            .filter(|n| n.attribute("patternType") == Some("solid"))
+                            .and_then(|n| crate::keep::child(n, "fgColor"))
+                            .and_then(crate::styles::Link::read),
+                    );
                     fills.push(parse_fill_node(
                         fill,
                         &wb.theme_colors,
@@ -1070,8 +1121,7 @@ fn parse_styles(
             .filter(|n| n.has_tag_name("xf"))
             .map(|n| protection(n).unwrap_or_default())
             .collect();
-        let mut parsed_styles = Vec::new();
-        for xf in cell_xfs.children().filter(|n| n.tag_name().name() == "xf") {
+        let parse_xf = |xf: Node<'_, '_>| {
             let num_fmt_id = xf
                 .attribute("numFmtId")
                 .and_then(|s| s.parse::<u32>().ok())
@@ -1112,7 +1162,10 @@ fn parse_styles(
             let quote_prefix = matches!(xf.attribute("quotePrefix"), Some("1") | Some("true"));
 
             // FontStyle::clone and Arc<str>::clone are O(1) refcount bumps (zero amplification).
-            let style = CellStyle {
+            CellStyle {
+                named: None,
+                theme_fill: fill_links.get(fill_id).copied().flatten(),
+                theme_ink: ink_links.get(font_id).copied().flatten(),
                 font: fonts.get(font_id).cloned().unwrap_or_default(),
                 fill: fills.get(fill_id).cloned().unwrap_or_default(),
                 borders: borders.get(border_id).copied().unwrap_or_default(),
@@ -1123,7 +1176,46 @@ fn parse_styles(
                 unlocked,
                 hidden_formula,
                 origin: Default::default(),
+            }
+        };
+        let definitions: Vec<_> = crate::keep::child(root, "cellStyleXfs")
+            .into_iter()
+            .flat_map(crate::keep::elements)
+            .filter(|n| n.has_tag_name("xf"))
+            .collect();
+        let mut names = HashMap::new();
+        for n in crate::keep::child(root, "cellStyles")
+            .into_iter()
+            .flat_map(crate::keep::elements)
+            .filter(|n| n.has_tag_name("cellStyle"))
+        {
+            let Some(id) = n.attribute("xfId").and_then(|s| s.parse::<usize>().ok()) else {
+                continue;
             };
+            let (Some(name), Some(st)) = (n.attribute("name"), definitions.get(id)) else {
+                continue;
+            };
+            account_bytes(
+                total_bytes,
+                name.len()
+                    .saturating_add(std::mem::size_of::<crate::styles::Named>()),
+                limits,
+            )?;
+            let name: Arc<str> = name.into();
+            names.insert(id, name.clone());
+            wb.named_styles.push(crate::styles::Named {
+                name,
+                builtin: n.attribute("builtinId").and_then(|s| s.parse().ok()),
+                style: parse_xf(*st),
+            });
+        }
+        let mut parsed_styles = Vec::new();
+        for xf in cell_xfs.children().filter(|n| n.has_tag_name("xf")) {
+            let mut style = parse_xf(xf);
+            style.named = xf
+                .attribute("xfId")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|id| names.get(&id).cloned());
             parsed_styles.push(style);
         }
         if !parsed_styles.is_empty() {
@@ -1137,6 +1229,7 @@ fn parse_styles(
             wb.styles = parsed_styles;
         }
     }
+    wb.unkept.styles(root, lost_content, wb.named_styles.len());
 
     Ok(())
 }
@@ -1743,7 +1836,26 @@ fn parse_worksheet(
     let mut sheet = Sheet::new(name);
     let links = rels.values().map(|r| r.rel_type.as_str());
     sheet.unkept.sheet(root, links, lost_content);
-    sheet.kept = Some(Arc::new(crate::keep::Kept::new(part_path, root)));
+    let mut kept = crate::keep::Kept::new(part_path, root);
+    // Pivot tables are linked directly by the sheet, without a worksheet element.
+    let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let paths: BTreeSet<_> = rels
+        .values()
+        .filter(|rel| !rel.external && rel.rel_type.ends_with("/pivotTable"))
+        .filter_map(|rel| resolve_ooxml_target(base_dir, &rel.target).ok())
+        .collect();
+    for path in paths {
+        let Some(xml) = zip.read_utf8(&path)? else {
+            continue;
+        };
+        let doc = parse_xml_safe(&path, &xml, limits)?;
+        if let Some(location) = crate::keep::child(doc.root_element(), "location") {
+            if let Some(area) = location.attribute("ref").and_then(parse_range_ref) {
+                kept.pivots.push(crate::keep::pivot_area(location, area));
+            }
+        }
+    }
+    sheet.kept = Some(Arc::new(kept));
     let mut special = crate::keep::Special::new();
     sheet.has_comments = rels.values().any(|r| comments::kind(r).is_some());
     sheet.has_conditional_formats = root
@@ -2192,7 +2304,6 @@ fn parse_worksheet(
     }
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
-    let base_dir = part_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     for rid in drawing_rids {
         if let Some(rel) = rels.get(&rid) {
             if rel.external {
