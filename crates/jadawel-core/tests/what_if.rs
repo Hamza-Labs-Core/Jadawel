@@ -5,7 +5,7 @@ use jadawel_core::{
     edit::Forecast,
     model::{parse_cell_ref, parse_range_ref, ChartKind},
     what_if::Scenario,
-    write_ods, write_xlsx, CellValue, EditSession, EvalLimits,
+    write_ods, write_xlsx, EditSession, EvalLimits,
 };
 use package::{Package, SALES};
 
