@@ -18,6 +18,7 @@ mod chart_xml;
 pub mod clipboard;
 pub mod clock;
 pub mod columns;
+pub mod controls;
 pub mod decimal;
 mod drawing_shift;
 pub mod edit;

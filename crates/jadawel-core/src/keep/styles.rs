@@ -416,6 +416,24 @@ pub(super) fn extend(
                 if changed_protection && other.has_tag_name("protection") {
                     continue;
                 }
+                if other.has_tag_name("extLst") && old.checkbox != style.checkbox {
+                    let mut edits = Edits::new(xml);
+                    for ext in elements(other).filter(|ext| {
+                        ext.descendants()
+                            .any(|n| n.has_tag_name((crate::controls::NS, "xfComplement")))
+                    }) {
+                        edits.remove(ext);
+                    }
+                    if style.checkbox {
+                        let end = other.range().start + raw(other).rfind("</")?;
+                        let ext = crate::controls::EXT
+                            .strip_prefix("<extLst>")?
+                            .strip_suffix("</extLst>")?;
+                        edits.replace(end..end, adopt(ext, root));
+                    }
+                    content += &edits.finish_part(other.range());
+                    continue;
+                }
                 content += raw(other);
             }
         } else {
@@ -426,6 +444,9 @@ pub(super) fn extend(
                 format += " applyProtection=\"1\"";
                 content += &adopt(raw(protection), root);
             }
+        }
+        if style.checkbox && !base.is_some_and(|(node, _)| child(node, "extLst").is_some()) {
+            content += &adopt(crate::controls::EXT, root);
         }
         if style.quote_prefix {
             format += " quotePrefix=\"1\"";

@@ -43,6 +43,44 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 #[test]
+fn click_checkbox_changes_its_boolean() {
+    let mut s = EditSession::new_blank(false);
+    s.set_checkboxes(0, MergedRange::clamped(0, 0, 0, 0), true)
+        .unwrap();
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let w = editor(s);
+    assert!(w.invoke_pick(
+        layout.header_col_width() + 10.,
+        layout.header_row_height() + 10.,
+        false
+    ));
+    assert!(w.get_control_en().starts_with("Checked"));
+}
+
+#[test]
+fn checkbox_keyboard_and_bilingual_labels() {
+    let w = editor(EditSession::new_blank(true));
+    w.set_ui_rtl(false);
+    act(&w, A::Checkboxes, 1);
+    assert!(w.get_control_en().starts_with("Unchecked"));
+    press(&w, " ");
+    assert!(w.get_control_en().starts_with("Checked"));
+    w.set_ui_rtl(true);
+    let label = format!("A1 {} ", w.get_control_ar());
+    assert!(label.contains("مربع اختيار محدد"));
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, &label)
+            .next()
+            .is_some()
+    );
+    act(&w, A::Undo, 0);
+    assert!(w.get_control_en().starts_with("Unchecked"));
+    act(&w, A::Redo, 0);
+    act(&w, A::Checkboxes, 0);
+    assert!(w.get_control_ar().is_empty());
+}
+
+#[test]
 fn sparkline_controls_announce_edits_and_undo() {
     let w = editor(EditSession::new_blank(false));
     let labelled = |label: &str| {
@@ -2350,6 +2388,8 @@ fn toolbar_preserves_quick_commands() {
         (152, "Go to special: conditional formats"),
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
+        (155, "Insert checkboxes"),
+        (156, "Remove checkboxes"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),

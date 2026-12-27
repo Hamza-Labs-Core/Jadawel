@@ -41,6 +41,7 @@ pub(super) fn read(
     limits: &SecurityLimits,
     sheet: &mut Sheet,
 ) {
+    let mut groups = HashMap::new();
     let mut names = HashMap::new();
     let mut shown = HashSet::new();
     let before = sheet.images.len();
@@ -71,6 +72,28 @@ pub(super) fn read(
         let Some(anchor) = props.children().find(|n| n.has_tag_name("anchor")) else {
             continue;
         };
+        if let Some(path) =
+            attr_any_ns(object, "id").and_then(|id| target(dir, rels, id, "/ctrlProp"))
+        {
+            let xml = preserved
+                .read(zip, &path, limits)
+                .and_then(|part| part.text);
+            if let Some(doc) = xml
+                .as_deref()
+                .and_then(|xml| parse_xml_safe(&path, xml, limits).ok())
+            {
+                let data = doc.root_element();
+                if data.has_tag_name("formControlPr") {
+                    let anchor = parse_drawing_anchor(anchor);
+                    let at = (anchor.from_row, anchor.from_col);
+                    add_control(sheet, &mut groups, anchor, data, name);
+                    if sheet.controls.contains_key(&at) {
+                        shown.insert(shape);
+                        continue;
+                    }
+                }
+            }
+        }
         let Some(path) = attr_any_ns(props, "id").and_then(|id| target(dir, rels, id, "/image"))
         else {
             continue;
@@ -96,6 +119,14 @@ pub(super) fn read(
         .and_then(|n| attr_any_ns(n, "id"))
         .and_then(|id| target(dir, rels, id, "/vmlDrawing"));
     if let Some(path) = path {
+        if let Some(xml) = preserved
+            .read(zip, &path, limits)
+            .and_then(|part| part.text)
+        {
+            if let Ok(doc) = parse_xml_safe(&path, &xml, limits) {
+                read_controls(doc.root_element(), sheet);
+            }
+        }
         legacy_pictures(&path, zip, preserved, limits, sheet, &names, &shown);
     }
     if let Some(path) = root
@@ -110,6 +141,91 @@ pub(super) fn read(
         margin_pictures = sheet.page_parts.pictures.len(),
         count = sheet.images.len() - before,
         "read embedded previews"
+    );
+}
+
+fn read_controls(root: Node<'_, '_>, sheet: &mut Sheet) {
+    let mut groups = HashMap::new();
+    for data in root.descendants().filter(|n| n.has_tag_name("ClientData")) {
+        let field = |name: &str| {
+            data.children()
+                .find(|n| n.has_tag_name(name))
+                .and_then(|n| n.text())
+                .map(str::trim)
+        };
+        let Some(anchor) = field("Anchor").and_then(legacy_anchor) else {
+            continue;
+        };
+        let caption = data
+            .parent()
+            .and_then(|p| p.children().find(|n| n.has_tag_name("textbox")))
+            .map(|n| {
+                n.descendants()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        add_control(sheet, &mut groups, anchor, data, &caption);
+    }
+}
+
+fn add_control(
+    sheet: &mut Sheet,
+    groups: &mut HashMap<String, i64>,
+    anchor: DrawingAnchor,
+    data: Node<'_, '_>,
+    caption: &str,
+) {
+    use crate::controls::{Control, Kind};
+    let field = |name: &str| {
+        let mut attr = name.to_owned();
+        attr[..1].make_ascii_lowercase();
+        data.attribute(attr.as_str())
+            .or_else(|| {
+                data.children()
+                    .find(|n| n.has_tag_name(name))
+                    .and_then(|n| n.text())
+            })
+            .map(str::trim)
+    };
+    let Some(link) = field("FmlaLink") else {
+        return;
+    };
+    let number = |key, default| {
+        field(key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(default)
+    };
+    let kind = match field("ObjectType") {
+        Some("Checkbox") => Kind::Check,
+        Some("Radio") => {
+            let index = groups.entry(link.to_owned()).or_insert(0);
+            *index += 1;
+            Kind::Radio(*index)
+        }
+        Some("Spin") => {
+            let min = number("Min", 0);
+            Kind::Spin(min, number("Max", 100).max(min), number("Inc", 1).max(1))
+        }
+        Some("Drop" | "List") => {
+            let Some(range) = field("FmlaRange") else {
+                return;
+            };
+            Kind::List(range.into())
+        }
+        _ => return,
+    };
+    let at = (anchor.from_row, anchor.from_col);
+    sheet.max_row = sheet.max_row.max(at.0);
+    sheet.max_col = sheet.max_col.max(at.1);
+    sheet.controls.insert(
+        at,
+        Control {
+            link: link.into(),
+            caption: caption.into(),
+            kind,
+        },
     );
 }
 

@@ -1804,6 +1804,13 @@ impl GridLayout {
                 } else {
                     sheet.get_cell(anchor_r, anchor_c)
                 };
+                let control = sheet.control(wb, anchor_r, anchor_c, false);
+                let shown_control = control.map(|state| crate::model::Cell {
+                    value: CellValue::text(state.display),
+                    style_id: cell_opt.map_or(0, |cell| cell.style_id),
+                    ..Default::default()
+                });
+                let cell_opt = shown_control.as_ref().or(cell_opt);
                 let table_hit = if row_tables.is_empty() {
                     None
                 } else if anchor_r == r && anchor_c == c && !is_outside {
@@ -1849,6 +1856,15 @@ impl GridLayout {
                         };
                     if let Some(look) = look {
                         look.apply(style_cow.to_mut());
+                    }
+                    if shown_control.is_some() {
+                        let alignment = &mut style_cow.to_mut().alignment;
+                        alignment.horizontal = if self.right_to_left {
+                            HorizontalAlign::Right
+                        } else {
+                            HorizontalAlign::Left
+                        };
+                        alignment.reading_order = if self.right_to_left { 2 } else { 1 };
                     }
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
@@ -2057,7 +2073,8 @@ impl GridLayout {
                                     }
                                 }
                             }
-                            let clip_rect = if number.is_none()
+                            let clip_rect = if shown_control.is_none()
+                                && number.is_none()
                                 && !style.alignment.shrink_to_fit
                                 && h_align != HorizontalAlign::CenterContinuous
                                 && !style.alignment.wrap_text

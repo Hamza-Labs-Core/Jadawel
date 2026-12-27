@@ -1702,6 +1702,99 @@ impl EditSession {
         )
     }
 
+    /// Insert checkboxes on empty or boolean cells, or remove just their formatting.
+    pub fn set_checkboxes(&mut self, sheet: usize, area: MergedRange, enabled: bool) -> Result<()> {
+        self.check_style_range(sheet, area)?;
+        self.check_content_edit(sheet, area)?;
+        self.within_formats(|edit| {
+            edit.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+                let mut ids = BTreeMap::new();
+                for r in area.start_row..=area.end_row {
+                    if wb.sheets[sheet].filtered_out(r) {
+                        continue;
+                    }
+                    for c in area.start_col..=area.end_col {
+                        let old = format::base_style(wb, &wb.sheets[sheet], r, c);
+                        if !enabled && !wb.style(old).checkbox {
+                            continue;
+                        }
+                        let mut cell = wb.sheets[sheet].get_cell(r, c).cloned().unwrap_or_default();
+                        if enabled && !matches!(cell.value, CellValue::Bool(_) | CellValue::Empty) {
+                            continue;
+                        }
+                        if enabled && cell.value.is_empty() && cell.formula.is_none() {
+                            cell.value = CellValue::Bool(false);
+                        }
+                        cell.style_id = *ids.entry(old).or_insert_with(|| {
+                            let mut style = wb.style(old).clone();
+                            style.checkbox = enabled;
+                            intern_style_in(wb, style)
+                        });
+                        wb.sheets[sheet].set_cell(r, c, cell);
+                    }
+                }
+            })?;
+            Ok(())
+        })
+    }
+
+    pub fn activate_control(&mut self, sheet: usize, r: u32, c: u32, reverse: bool) -> Result<()> {
+        self.check_coords(sheet, r, c)?;
+        let Some(state) = self.wb.sheets[sheet].control(&self.wb, r, c, reverse) else {
+            return Ok(());
+        };
+        self.apply_control(state)
+    }
+
+    pub fn pick_control(&mut self, sheet: usize, r: u32, c: u32, index: usize) -> Result<()> {
+        self.check_coords(sheet, r, c)?;
+        let Some(mut state) = self.wb.sheets[sheet].control(&self.wb, r, c, false) else {
+            return Ok(());
+        };
+        if state.source.is_some_and(|source| index < source.count) {
+            state.input = CellValue::Number((index + 1) as f64);
+            self.apply_control(state)?;
+        }
+        Ok(())
+    }
+
+    fn apply_control(&mut self, state: crate::controls::State) -> Result<()> {
+        let (s, row, col) = state.target;
+        if self.wb.sheets[s]
+            .get_cell(row, col)
+            .is_some_and(|cell| cell.formula.is_some())
+        {
+            return Ok(());
+        }
+        // A control supplies a typed value, even if the target uses a text or percent format.
+        let area = MergedRange::clamped(row, col, row, col);
+        self.check_style_range(s, area)?;
+        self.check_content_edit(s, area)?;
+        let style_id = format::base_style(&self.wb, &self.wb.sheets[s], row, col);
+        let adds_cell = self.wb.sheets[s].get_cell(row, col).is_none();
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::SetCell {
+                sheet: s,
+                row,
+                col,
+                adds_cell,
+                removes_cell: false,
+            },
+            |wb| {
+                wb.sheets[s].set_cell(
+                    row,
+                    col,
+                    Cell {
+                        style_id,
+                        value: state.input,
+                        ..Default::default()
+                    },
+                );
+            },
+        )?;
+        Ok(())
+    }
+
     /// Apply a [`StylePatch`] to every cell in an inclusive rectangular range (deduplicating styles).
     pub fn set_range_style(
         &mut self,

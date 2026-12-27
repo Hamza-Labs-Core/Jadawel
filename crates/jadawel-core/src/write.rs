@@ -1330,6 +1330,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     u8::from(st.hidden_formula)
                 ))?;
             }
+            if st.checkbox {
+                w.charge_nodes(3)?;
+                w.push_str(crate::controls::EXT)?;
+            }
             w.push_str("</xf>")?;
         }
         w.push_str("</cellXfs>")?;
@@ -1505,6 +1509,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     // workbook that opens can be saved, and opens again with all of them.
     let mut drawing_room = crate::chart_parts::SaveRoom::new(wb, &chart_paths);
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
+    use crate::controls::{BAG, MIME, PATH, REL};
+    let checkboxes = wb.styles.iter().any(|s| s.checkbox);
+    if checkboxes {
+        zip.start_file(PATH, opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        BudgetZipWriter::new(&mut zip, &mut total_uncompressed).push_str(BAG)?;
+        extra_content_types.insert(format!("/{PATH}"), MIME.into());
+    }
     for link in &wb.links {
         for (path, xml) in [(&link.path, &link.xml), (&link.rels_path, &link.rels)] {
             zip.start_file(path.as_str(), opts)
@@ -2751,6 +2763,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             let rid = idx + 3;
             w.push_str(&format!(
                 "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
+            ))?;
+        }
+        if checkboxes {
+            w.push_str(&format!(
+                r#"<Relationship Id="checkboxes" Type="{REL}" Target="/{PATH}"/>"#
             ))?;
         }
         w.charge_nodes(wb.links.len())?;

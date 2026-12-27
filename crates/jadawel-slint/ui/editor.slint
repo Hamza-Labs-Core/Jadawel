@@ -34,7 +34,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart, sparkline,
+    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart, sparkline, checkboxes, activate-control,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
@@ -588,6 +588,10 @@ export component JadawelEditor inherits Window {
     callback redraw(float, float);
     callback chart-tip(float,float) -> string;
     in-out property <string> chart-hover;
+    in property <bool> control-list;
+    in property <string> control-en;
+    in property <string> control-ar;
+    property <string> control-note: root.ui-rtl ? root.control-ar : root.control-en;
     callback printable(string) -> bool;
     /// Close the window. Changes that are not saved go with it.
     callback discard();
@@ -671,7 +675,7 @@ export component JadawelEditor inherits Window {
     /// The list of the active cell. `false` if it has none.
     public function open-list() -> bool {
         // A formula is not something to look for.
-        if (root.update-installing || root.read-only || root.dialog != "" || PrintState.open || !EntryCheck.has-list || root.writes-formula) { return false; }
+        if (root.update-installing || root.read-only || root.dialog != "" || PrintState.open || (!EntryCheck.has-list && !root.control-list) || root.writes-formula) { return false; }
         let typed = root.pending ? root.draft : "";
         if ((root.inline-edit || root.pending) && !root.action(EditAction.cancel,0)) { return false; }
         if (!EntryPick.read(typed)) { return false; }
@@ -1240,6 +1244,8 @@ export component JadawelEditor inherits Window {
         { id: 152, ar: "تحديد خاص: التنسيق الشرطي", en: "Go to special: conditional formats", keys: "" },
         { id: 153, ar: "تحديد خاص: التحقق من صحة البيانات", en: "Go to special: data validation", keys: "" },
         { id: 154, ar: "تحديد خاص: المنطقة الحالية", en: "Go to special: current region", keys: "" },
+        { id: 155, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
+        { id: 156, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
         { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
@@ -1419,6 +1425,7 @@ export component JadawelEditor inherits Window {
         }
         if (id == 119) { root.run-chart("next"); return; }
         if (id == 120) { root.open-chart(); return; }
+        if (id == 155 || id == 156) { root.run-action(EditAction.checkboxes,id == 155 ? 1 : 0); return; }
         if (id == 118) { root.go-to-special("picture"); return; }
         if (id >= 90 && id <= 94) {
             root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
@@ -2224,7 +2231,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2260,6 +2267,10 @@ export component JadawelEditor inherits Window {
                                 return accept;
                             }
                             return reject;
+                        }
+                        if (ev.text == " " && root.control-note != "" && !root.read-only) {
+                            root.run-action(EditAction.activate-control,ev.modifiers.shift ? -1 : 1);
+                            return accept;
                         }
                         if (ev.text == Key.Home) { root.jump-cell("home",ev.modifiers.shift); return accept; }
                         if (ev.text == Key.End) { root.jump-cell("end",ev.modifiers.shift); return accept; }
@@ -2349,7 +2360,10 @@ export component JadawelEditor inherits Window {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.formats-open = false;
                             root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
-                            if (root.selecting) { root.focus-grid(); }
+                            if (root.selecting) {
+                                root.focus-grid();
+                                if (root.control-list && !ev.modifiers.shift && root.open-list()) { root.selecting = false; }
+                            }
                         } else if (ev.kind == PointerEventKind.up) {
                             // Not in an open cell: a click there, or the end of the double click that opened it.
                             if (root.selecting && grid-keys.has-focus && root.pointed == "" && root.brush-cells != "") { root.use-brush("apply"); }
