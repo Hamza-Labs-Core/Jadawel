@@ -2998,7 +2998,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             | "DOLLARFR" | "DURATION" | "INTRATE" | "ISPMT" | "MDURATION" | "ODDFPRICE"
             | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICE" | "PRICEDISC" | "PRICEMAT"
             | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELD" | "YIELDDISC"
-            | "YIELDMAT" => self.financial(wb, (sheet_idx, cur_row, cur_col), name, args),
+            | "YIELDMAT" | "PMT" | "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" | "PV" | "FV"
+            | "NPER" | "RATE" | "NPV" | "IRR" | "MIRR" | "XNPV" | "XIRR" | "EFFECT" | "NOMINAL"
+            | "RRI" | "PDURATION" | "FVSCHEDULE" | "SLN" | "SYD" | "DB" | "DDB" | "VDB" => {
+                self.financial(wb, (sheet_idx, cur_row, cur_col), name, args)
+            }
             "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
             | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
             | "EOMONTH" | "DATEDIF" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS"
