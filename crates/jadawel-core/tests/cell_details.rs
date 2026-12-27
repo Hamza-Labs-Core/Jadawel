@@ -118,3 +118,37 @@ fn insert_first_note_in_opened_xlsx() {
         Some("first")
     );
 }
+
+#[test]
+fn range_undo_restores_links_and_keeps_notes() {
+    use jadawel_core::model::MergedRange;
+
+    let mut edit = EditSession::new_blank(false);
+    let url = "https://example.org";
+    edit.set_hyperlink(0, 0, 0, Some(url), "Site").unwrap();
+    edit.set_comment(0, 0, 0, Some("Review")).unwrap();
+    edit.set_cell_input(0, 2, 2, "42").unwrap();
+    let areas = [
+        MergedRange::clamped(0, 0, 0, 0),
+        MergedRange::clamped(2, 2, 2, 2),
+    ];
+    edit.clear_areas(0, &areas).unwrap();
+    assert!(edit.undo());
+    let sheet = &edit.workbook().sheets[0];
+    let cell = sheet.get_cell(0, 0).unwrap();
+    assert_eq!(cell.hyperlink.as_ref().unwrap().target.as_ref(), url);
+    assert_eq!(cell.value.to_plain_string(), "Site");
+    assert_eq!(sheet.get_cell(2, 2).unwrap().value.to_plain_string(), "42");
+    assert_eq!(
+        edit.workbook().comment_body(0, 0, 0).as_deref(),
+        Some("Review")
+    );
+    assert!(edit.redo());
+    assert!(edit.workbook().sheets[0]
+        .get_cell(2, 2)
+        .is_none_or(|c| c.value.is_empty()));
+    assert_eq!(
+        edit.workbook().comment_body(0, 0, 0).as_deref(),
+        Some("Review")
+    );
+}

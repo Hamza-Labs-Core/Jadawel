@@ -408,7 +408,7 @@ impl Editor {
     pub(super) fn try_here(
         &mut self,
         ar: bool,
-        edit: impl FnOnce(&mut EditSession) -> Result<Vec<MergedRange>>,
+        edit: impl FnOnce(&mut jadawel_core::edit::EntryTrial<'_>) -> Result<Vec<MergedRange>>,
     ) -> Result<Option<String>> {
         let sheet = self.sheet;
         let rules = self.session.entry_rules(sheet);

@@ -94,6 +94,43 @@ component ScrollThumb inherits Rectangle {
     }
 }
 
+component LargeEditQuestion inherits FocusScope {
+    callback answer(bool);
+    init => { cancel-edit.focus(); }
+    capture-key-pressed(ev) => {
+        if (ev.text == Key.Escape) { root.answer(false); return accept; }
+        if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+            if (cancel-edit.has-focus) { proceed.focus(); } else { cancel-edit.focus(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(ev) => { accept } }
+        Card {
+            width: 440px; height: warning.height + 116px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            title: Tokens.rtl ? "متابعة دون إمكانية التراجع؟" : "Continue without undo?";
+            warning := Text {
+                x: 18px; y: 46px; width: parent.width - 36px; height: self.preferred-height;
+                text: Tokens.rtl ? "لا يمكن التراجع عن هذا التغيير الكبير. ستُمسح كل خطوات التراجع والإعادة السابقة." : "This edit is too large to undo. Continuing will clear all previous undo and redo steps.";
+                wrap: word-wrap; font-size: 13px; color: Tokens.ink-body;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-live-region: assertive;
+            }
+            cancel-edit := DialogButton {
+                x: Tokens.rtl ? 18px : 302px; y: parent.height - 48px; width: 120px; primary: true;
+                label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.answer(false); }
+            }
+            proceed := DialogButton {
+                x: Tokens.rtl ? 146px : 174px; y: parent.height - 48px; width: 120px;
+                label: Tokens.rtl ? "متابعة" : "Continue"; clicked => { root.answer(true); }
+            }
+        }
+    }
+}
+
 export component JadawelEditor inherits Window {
     title: (root.dirty || root.pending ? "● " : "") + root.workbook-title + " — Jadawel";
     icon: @image-url("../../../assets/logo.png");
@@ -649,6 +686,8 @@ export component JadawelEditor inherits Window {
         }
     }
     callback action(EditAction, int) -> bool;
+    callback answer-large-edit(bool);
+    in-out property <bool> moving-cut;
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
     /// Ctrl is held: what is picked next is selected as well.
@@ -1972,7 +2011,7 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
-            if root.dialog == "cell-note" || root.dialog == "cell-link" { return reject; }
+            if (root.dialog == "large-edit" || root.dialog == "cell-note" || root.dialog == "cell-link") { return reject; }
             if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "" && !PrintState.open {
                 if ev.text == Key.F11 || (root.full-view && ev.text == Key.Escape && !root.inline-edit && !root.find-open) { root.run-command(189); return accept; }
@@ -3557,6 +3596,13 @@ export component JadawelEditor inherits Window {
             done => { root.dismiss(); }
             cancel => { root.dismiss(); }
         }
+        if root.dialog == "large-edit": LargeEditQuestion {
+            width: 100%; height: 100%;
+            answer(yes) => {
+                root.dismiss();
+                root.answer-large-edit(yes);
+            }
+        }
         entry-question := EntryQuestion {
             visible: root.dialog == "entry"; width: 100%; height: 100%;
             answer(kind) => { root.answer-entry(kind); }
@@ -3594,7 +3640,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "cell-note" && root.dialog != "cell-link" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "large-edit" && root.dialog != "cell-note" && root.dialog != "cell-link" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
