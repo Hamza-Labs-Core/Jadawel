@@ -9,6 +9,7 @@ import {
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     RecoveredAnswer, RecoveredDialog, MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
+import { TextExport } from "text-options.slint";
 import { StyleDialog } from "style-dialog.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
@@ -571,6 +572,16 @@ export component JadawelEditor inherits Window {
     in property <string> narrow-note;
     in property <string> save-path;
     in property <string> export-path;
+    in property <bool> text-dialogs;
+    out property <int> export-separator: -1;
+    out property <string> export-custom;
+    out property <int> export-coding: 1;
+    private property <string> text-target;
+    public function text-export(path:string, tabs:bool) {
+        root.text-target = path;
+        root.dialog = "text-export";
+        text-settings.enter(tabs ? 2 : root.csv-comma ? 1 : 0);
+    }
     in-out property <bool> csv-comma: false;
     // Updates reopen the source with its original separators even after a different export.
     in property <bool> opened-csv-comma: false;
@@ -1271,6 +1282,9 @@ export component JadawelEditor inherits Window {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
             else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
         }
+        else if root.dialog == "export" && root.text-dialogs && root.export-separator < 0 && root.text-kind(root.parameter) > 0 {
+            root.text-export(root.parameter, root.text-kind(root.parameter) == 2);
+        }
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
@@ -1449,7 +1463,8 @@ export component JadawelEditor inherits Window {
         { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
         { id: 50, ar: "تسطير", en: "Underline", keys: "Ctrl+U" },
         { id: 51, ar: "يتوسطه خط", en: "Strikethrough", keys: "Ctrl+5" },
-        { id: 52, ar: "تنسيق رقم مخصص", en: "Custom number format", keys: "Ctrl+1" },
+        { id: 52, ar: "تنسيق رقم مخصص", en: "Custom number format", keys: "" },
+        { id: 216, ar: "تنسيق الخلايا", en: "Format Cells", keys: "Ctrl+1" },
         { id: 53, ar: "لون التعبئة", en: "Fill color", keys: "" },
         { id: 54, ar: "لون النص", en: "Text color", keys: "" },
         { id: 55, ar: "محاذاة إلى الأعلى", en: "Align top", keys: "" },
@@ -1746,7 +1761,7 @@ export component JadawelEditor inherits Window {
         if (id == 112) { root.run-action(EditAction.clear-print-area,0); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
-        if (id == 52) { root.open-number-format(); return; }
+        if (id == 52 || id == 216) { root.open-number-format(); return; }
         if (id == 53) { root.open-colours("fill"); return; }
         if (id == 54) { root.open-colours("ink"); return; }
         if (id >= 55 && id <= 57) { root.run-format("vertical",id - 55); return; }
@@ -2024,6 +2039,13 @@ export component JadawelEditor inherits Window {
                     if (functions.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
                 if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && functions.step(ev.text == Key.UpArrow ? -1 : 1)) { return accept; }
+                return reject;
+            }
+            if (root.dialog == "text-export") {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    if text-settings.wrap(ev.modifiers.shift || ev.text == Key.Backtab) { return accept; }
+                }
                 return reject;
             }
             if (root.dialog == "styles") {
@@ -2888,6 +2910,8 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        horizontal-alignment: root.writes-formula ? left : CellFormat.order == 2
+                            || (CellFormat.order == 0 && (root.sheet-rtl || CellFormat.reads-right(self.text))) ? right : left;
                         edited => { root.end-pointing(); }
                         changed has-focus => { if (self.has-focus) { root.in-formula = false; root.in-pane = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
@@ -3468,6 +3492,17 @@ export component JadawelEditor inherits Window {
             }
             cancel => { root.leave-colours(); }
         }
+        text-settings := TextExport {
+            visible: root.dialog == "text-export"; width: 100%; height: 100%; ar: root.ui-rtl;
+            apply(choice,custom,coding) => {
+                root.export-separator = choice;
+                root.export-custom = custom;
+                root.export-coding = coding;
+                root.dialog = "";
+                root.save-to(root.text-target,true);
+            }
+            cancel => { root.dismiss(); }
+        }
         styles := StyleDialog {
             visible: root.dialog == "styles"; width: 100%; height: 100%;
             rtl: root.ui-rtl; message: root.message;
@@ -3477,7 +3512,8 @@ export component JadawelEditor inherits Window {
         number-formats := NumberFormatDialog {
             visible: root.dialog == "number-format"; width: 100%; height: 100%;
             message: root.message;
-            apply(code) => { if (CellFormat.apply("number-format",code)) { root.dismiss(); } }
+            family: root.font-name; bold: root.bold; italic: root.italic;
+            apply(code) => { if (CellFormat.apply("cells",code)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
         sizes := SizeDialog {
@@ -3533,7 +3569,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "names" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "names" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
@@ -3733,6 +3769,7 @@ export component JadawelEditor inherits Window {
     /// Open or delete the version an interrupted save left.
     callback answer-recovered(bool);
     /// Open a file in a window of its own. False when it could not start.
+    pure callback text-kind(string) -> int;
     callback open-file(string) -> bool;
     /// Open a blank workbook in a window of its own. False when it could not start.
     callback new-workbook() -> bool;
@@ -3782,6 +3819,8 @@ export component JadawelEditor inherits Window {
         if root.update-installing || root.update-asking { return; }
         if !root.action(EditAction.commit,0) { root.after-entry("export",""); return; }
         root.leave-command(true);
+        root.export-separator = -1;
+        root.export-coding = 1;
         if !root.ask-save(true) { root.open-dialog("export",root.export-path); }
     }
     /// Save as, or export to, the file chosen in the system's window. What it

@@ -11,7 +11,7 @@ pub fn parse_formula(input: &str, max_depth: usize) -> Result<Expr> {
         pos: 0,
         depth: 0,
         max_depth,
-        joined: 0,
+        percent_depth: 0,
     };
     let expr = parser.parse_comparison()?;
     if !matches!(parser.peek(), Token::Eof) {
@@ -61,13 +61,20 @@ struct Parser {
     pos: usize,
     depth: usize,
     max_depth: usize,
-    /// How many operators have been read. `1+1+1` is as deep as it is long.
-    joined: usize,
+    percent_depth: usize,
 }
 
-/// The most operators in one formula. Everything that walks through a formula goes as
-/// deep as this, which has to fit on the stack.
-const MAX_OPERATORS: usize = 1_000;
+// Keep one node per precedence level, including for mixed + / - chains.
+fn binary(left: Expr, rest: Vec<(BinaryOp, Expr)>) -> Expr {
+    if rest.is_empty() {
+        left
+    } else {
+        Expr::Binary {
+            left: Box::new(left),
+            rest,
+        }
+    }
+}
 
 impl Parser {
     fn peek(&self) -> &Token {
@@ -88,16 +95,6 @@ impl Parser {
             return Err(JadawelError::SecurityLimit(format!(
                 "formula AST depth exceeds limit {}",
                 self.max_depth
-            )));
-        }
-        Ok(())
-    }
-
-    fn join(&mut self) -> Result<()> {
-        self.joined += 1;
-        if self.joined > MAX_OPERATORS {
-            return Err(JadawelError::SecurityLimit(format!(
-                "formula has more than {MAX_OPERATORS} operators"
             )));
         }
         Ok(())
@@ -139,7 +136,8 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
-        let mut left = self.parse_concat()?;
+        let left = self.parse_concat()?;
+        let mut rest = Vec::new();
         loop {
             let op = match self.peek() {
                 Token::Eq => BinaryOp::Eq,
@@ -151,34 +149,26 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            self.join()?;
             let right = self.parse_concat()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            rest.push((op, right));
         }
-        Ok(left)
+        Ok(binary(left, rest))
     }
 
     fn parse_concat(&mut self) -> Result<Expr> {
-        let mut left = self.parse_add_sub()?;
+        let left = self.parse_add_sub()?;
+        let mut rest = Vec::new();
         while matches!(self.peek(), Token::Ampersand) {
             self.advance();
-            self.join()?;
             let right = self.parse_add_sub()?;
-            left = Expr::Binary {
-                op: BinaryOp::Concat,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            rest.push((BinaryOp::Concat, right));
         }
-        Ok(left)
+        Ok(binary(left, rest))
     }
 
     fn parse_add_sub(&mut self) -> Result<Expr> {
-        let mut left = self.parse_mul_div()?;
+        let left = self.parse_mul_div()?;
+        let mut rest = Vec::new();
         loop {
             let op = match self.peek() {
                 Token::Plus => BinaryOp::Add,
@@ -186,19 +176,15 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            self.join()?;
             let right = self.parse_mul_div()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            rest.push((op, right));
         }
-        Ok(left)
+        Ok(binary(left, rest))
     }
 
     fn parse_mul_div(&mut self) -> Result<Expr> {
-        let mut left = self.parse_power()?;
+        let left = self.parse_power()?;
+        let mut rest = Vec::new();
         loop {
             let op = match self.peek() {
                 Token::Star => BinaryOp::Mul,
@@ -206,30 +192,21 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            self.join()?;
             let right = self.parse_power()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            rest.push((op, right));
         }
-        Ok(left)
+        Ok(binary(left, rest))
     }
 
     fn parse_power(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let left = self.parse_unary()?;
+        let mut rest = Vec::new();
         while matches!(self.peek(), Token::Caret) {
             self.advance();
-            self.join()?;
             let right = self.parse_unary()?;
-            left = Expr::Binary {
-                op: BinaryOp::Pow,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            rest.push((BinaryOp::Pow, right));
         }
-        Ok(left)
+        Ok(binary(left, rest))
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -258,11 +235,12 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
+        // Sibling operands share no nesting. Keep only the deepest suffix path.
+        let sibling_depth = std::mem::take(&mut self.percent_depth);
         let mut expr = self.parse_primary()?;
         if matches!(&expr,Expr::Call{name,..} if name=="LAMBDA")
             && matches!(self.peek(), Token::LParen)
         {
-            self.join()?;
             self.enter()?;
             let mut args = self.arguments("LAMBDA")?;
             self.leave();
@@ -274,12 +252,18 @@ impl Parser {
         }
         while matches!(self.peek(), Token::Percent) {
             self.advance();
-            self.join()?;
+            self.percent_depth += 1;
+            if self.percent_depth > self.max_depth {
+                return Err(JadawelError::SecurityLimit(
+                    "too many postfix operators".into(),
+                ));
+            }
             expr = Expr::Unary {
                 op: UnaryOp::Percent,
                 expr: Box::new(expr),
             };
         }
+        self.percent_depth = self.percent_depth.max(sibling_depth);
         Ok(expr)
     }
 

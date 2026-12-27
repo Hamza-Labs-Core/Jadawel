@@ -224,6 +224,7 @@ impl Start {
             let mut value = args.clone();
             match arg.as_str() {
                 "--dark" => start.opening.dark = true,
+                "--import-text" => start.opening.import_text = true,
                 "--csv-comma" => start.opening.csv_comma = true,
                 "--rtl" => start.opening.rtl = Some(true),
                 "--ltr" => start.opening.rtl = Some(false),
