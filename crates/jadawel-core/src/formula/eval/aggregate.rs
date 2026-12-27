@@ -8,7 +8,7 @@ fn nested(expr: &Expr) -> bool {
             matches!(name.as_str(), "SUBTOTAL" | "AGGREGATE") || args.iter().any(nested)
         }
         Expr::Unary { expr, .. } => nested(expr),
-        Expr::Binary { left, right, .. } => nested(left) || nested(right),
+        Expr::Binary { left, rest } => nested(left) || rest.iter().any(|(_, term)| nested(term)),
         _ => false,
     }
 }

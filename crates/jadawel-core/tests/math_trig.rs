@@ -95,6 +95,29 @@ fn forms_and_errors() {
 }
 
 #[test]
+fn nested_totals_at_either_end_of_long_operator_chains() {
+    let mut s = session(&[("A1", "2")]);
+    put(
+        &mut s,
+        "A2",
+        &format!("={}SUBTOTAL(9,A1)", "1+".repeat(128)),
+    );
+    put(
+        &mut s,
+        "A3",
+        &format!("=AGGREGATE(9,0,A1){}", "+1".repeat(128)),
+    );
+    for (formula, expected) in [
+        ("=SUBTOTAL(9,A1:A3)", "2"),
+        ("=AGGREGATE(9,0,A1:A3)", "2"),
+        ("=AGGREGATE(9,4,A1:A3)", "262"),
+    ] {
+        put(&mut s, "B1", formula);
+        assert_eq!(shown(&s, "B1"), expected, "{formula}");
+    }
+}
+
+#[test]
 fn all_aggregate_options() {
     let mut s = session(&[
         ("A1", "2"),
