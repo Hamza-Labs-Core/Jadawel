@@ -92,6 +92,43 @@ component ScrollThumb inherits Rectangle {
     }
 }
 
+component LargeEditQuestion inherits FocusScope {
+    callback answer(bool);
+    init => { cancel-edit.focus(); }
+    capture-key-pressed(ev) => {
+        if (ev.text == Key.Escape) { root.answer(false); return accept; }
+        if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+            if (cancel-edit.has-focus) { proceed.focus(); } else { cancel-edit.focus(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(ev) => { accept } }
+        Card {
+            width: 440px; height: warning.height + 116px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            title: Tokens.rtl ? "متابعة دون إمكانية التراجع؟" : "Continue without undo?";
+            warning := Text {
+                x: 18px; y: 46px; width: parent.width - 36px; height: self.preferred-height;
+                text: Tokens.rtl ? "لا يمكن التراجع عن هذا التغيير الكبير. ستُمسح كل خطوات التراجع والإعادة السابقة." : "This edit is too large to undo. Continuing will clear all previous undo and redo steps.";
+                wrap: word-wrap; font-size: 13px; color: Tokens.ink-body;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-live-region: assertive;
+            }
+            cancel-edit := DialogButton {
+                x: Tokens.rtl ? 18px : 302px; y: parent.height - 48px; width: 120px; primary: true;
+                label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.answer(false); }
+            }
+            proceed := DialogButton {
+                x: Tokens.rtl ? 146px : 174px; y: parent.height - 48px; width: 120px;
+                label: Tokens.rtl ? "متابعة" : "Continue"; clicked => { root.answer(true); }
+            }
+        }
+    }
+}
+
 export component JadawelEditor inherits Window {
     title: (root.dirty || root.pending ? "● " : "") + root.workbook-title + " — Jadawel";
     icon: @image-url("../../../assets/logo.png");
@@ -3864,42 +3901,5 @@ export component JadawelEditor inherits Window {
         note: root.dialog == "update" && root.message != "" ? root.message : !root.brought-in ? ""
             : root.ui-rtl ? "يشمل ذلك ما أدخلته أو اخترته ولم تطبّقه بعد." : "This includes what you entered or chose but had not applied yet.";
         answered(chosen) => { root.answer-unsaved(chosen); }
-    }
-}
-
-component LargeEditQuestion inherits FocusScope {
-    callback answer(bool);
-    init => { cancel-edit.focus(); }
-    capture-key-pressed(ev) => {
-        if (ev.text == Key.Escape) { root.answer(false); return accept; }
-        if (ev.text == Key.Tab || ev.text == Key.Backtab) {
-            if (cancel-edit.has-focus) { proceed.focus(); } else { cancel-edit.focus(); }
-            return accept;
-        }
-        return reject;
-    }
-    Rectangle {
-        background: Tokens.scrim;
-        TouchArea { scroll-event(ev) => { accept } }
-        Card {
-            width: 440px; height: warning.height + 116px;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            title: Tokens.rtl ? "?????? ??? ??????? ????????" : "Continue without undo?";
-            warning := Text {
-                x: 18px; y: 46px; width: parent.width - 36px; height: self.preferred-height;
-                text: Tokens.rtl ? "?? ???? ??????? ?? ??? ??????? ??????. ?????? ?? ????? ??????? ???????? ???????." : "This edit is too large to undo. Continuing will clear all previous undo and redo steps.";
-                wrap: word-wrap; font-size: 13px; color: Tokens.ink-body;
-                horizontal-alignment: Tokens.rtl ? right : left;
-                accessible-live-region: assertive;
-            }
-            cancel-edit := DialogButton {
-                x: Tokens.rtl ? 18px : 302px; y: parent.height - 48px; width: 120px; primary: true;
-                label: Tokens.rtl ? "?????" : "Cancel"; clicked => { root.answer(false); }
-            }
-            proceed := DialogButton {
-                x: Tokens.rtl ? 146px : 174px; y: parent.height - 48px; width: 120px;
-                label: Tokens.rtl ? "??????" : "Continue"; clicked => { root.answer(true); }
-            }
-        }
     }
 }
