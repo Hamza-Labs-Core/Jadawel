@@ -12,6 +12,7 @@ mod format;
 mod formula_help;
 mod go_to;
 mod missing;
+mod names;
 mod old_results;
 pub(crate) mod over;
 mod page;
@@ -482,6 +483,7 @@ pub(crate) fn bind_editor_inner(
     brush::bind(win, &editor);
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
+    names::bind(win, &editor);
     shapes::bind(win, &editor);
     queries::bind(win, &editor);
     let model = editor.clone();

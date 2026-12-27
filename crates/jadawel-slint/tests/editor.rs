@@ -2469,6 +2469,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),

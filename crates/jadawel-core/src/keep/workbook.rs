@@ -294,6 +294,13 @@ fn names(
             changed |= node.attribute("localSheetId") != Some(&*index);
             edits.attribute(node, "localSheetId", Some(&index));
         }
+        if let Some(new) = value {
+            let comment = new.attribute("comment");
+            if node.attribute("comment") != comment {
+                changed = true;
+                edits.attribute(node, "comment", comment);
+            }
+        }
         if let Some(value) = value.map(|n| text(*n)).filter(|new| *new != text(node)) {
             changed = true;
             let mut content = node.children();

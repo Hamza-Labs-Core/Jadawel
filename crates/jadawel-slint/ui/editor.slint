@@ -17,6 +17,7 @@ import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
+import { NameManager } from "name-manager.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
@@ -1396,6 +1397,8 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 165, ar: "إدارة الأسماء", en: "Name Manager", keys: "Ctrl+F3" },
+        { id: 166, ar: "إنشاء أسماء من التحديد", en: "Create Names from Selection", keys: "" },
         { id: 162, ar: "خيارات الحساب", en: "Calculation options", keys: "" },
         { id: 163, ar: "حساب المصنف", en: "Calculate workbook", keys: "F9" },
         { id: 164, ar: "حساب الورقة", en: "Calculate sheet", keys: "Shift+F9" },
@@ -1579,6 +1582,13 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
+        if id == 165 || id == 166 {
+            if !root.read-only && root.no-question && root.action(EditAction.commit,0) {
+                root.dialog = "names";
+                manager.start(id == 166);
+            }
+            return;
+        }
         if id >= 162 && id <= 164 { root.calculation-command(id); return; }
         if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
@@ -1824,6 +1834,11 @@ export component JadawelEditor inherits Window {
                 return accept;
             }
             if (titlebar.shared-key(ev)) { return accept; }
+            if root.dialog == "names" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if manager.handle(ev) { return accept; }
+                return reject;
+            }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
                 if ev.modifiers.alt && ev.text == Key.F1 { spark-range-field.focus(); return accept; }
@@ -2000,6 +2015,7 @@ export component JadawelEditor inherits Window {
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
+            if (ev.modifiers.control && ev.text == Key.F3) { if !ev.repeat { root.run-command(165); } return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             if (ev.text == Key.F3 && ev.modifiers.shift) { root.open-functions(); return accept; }
             // Option with this key is another sign on a Mac.
@@ -2939,6 +2955,11 @@ export component JadawelEditor inherits Window {
         }
 
         Rectangle {
+            visible: root.dialog == "names";
+            width: 100%; height: 100%;
+            manager := NameManager { width: 100%; height: 100%; rtl: root.ui-rtl; close => { root.dismiss(); } }
+        }
+        Rectangle {
             visible: root.dialog == "calculation"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
@@ -3238,7 +3259,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "names" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

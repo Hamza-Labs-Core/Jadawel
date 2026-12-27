@@ -883,6 +883,8 @@ pub struct Sheet {
     pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
+    /// Extra XLSX attributes by original spelling, including the comment.
+    pub(crate) name_attributes: BTreeMap<String, BTreeMap<String, String>>,
     /// Those of them that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
@@ -1003,6 +1005,7 @@ impl Sheet {
             protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
+            name_attributes: Default::default(),
             hidden_names: Default::default(),
             truncated: false,
             is_unread: false,
@@ -1438,6 +1441,8 @@ pub struct Workbook {
     pub(crate) theme_xml: Option<Arc<str>>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
+    /// Extra XLSX attributes by original spelling, including the comment.
+    pub(crate) name_attributes: BTreeMap<String, BTreeMap<String, String>>,
     /// Those of the workbook's names that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
@@ -1515,11 +1520,32 @@ impl Workbook {
 
     // Unqualified references in a local name resolve on its owning sheet.
     pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
-        self.sheets
-            .get(sheet)
-            .and_then(|s| s.local_names.get(name))
-            .map(|s| (sheet, s.as_str()))
-            .or_else(|| self.defined_names.get(name).map(|s| (0, s.as_str())))
+        let (sheet, name) = match name.rsplit_once('!') {
+            Some((on, key)) => (self.sheet_index_by_name(on)?, key),
+            None => (sheet, name),
+        };
+        let lower = name.to_lowercase();
+        if let Some(on) = self.sheets.get(sheet) {
+            let names = &on.local_names;
+            if let Some(value) = names.get(name).or_else(|| {
+                names
+                    .iter()
+                    .find(|(k, _)| k.to_lowercase() == lower)
+                    .map(|(_, v)| v)
+            }) {
+                return Some((sheet, value));
+            }
+        }
+        let names = &self.defined_names;
+        names
+            .get(name)
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|(k, _)| k.to_lowercase() == lower)
+                    .map(|(_, v)| v)
+            })
+            .map(|v| (0, v.as_str()))
     }
 
     pub fn new(title: impl Into<String>, source_format: SourceFormat) -> Self {
@@ -1548,6 +1574,7 @@ impl Workbook {
             theme_xml: None,
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
+            name_attributes: Default::default(),
             hidden_names: Default::default(),
             properties: Vec::new(),
             links: Vec::new(),

@@ -359,3 +359,51 @@ fn special_is_announced_and_uses_the_active_region() {
         assert_eq!(w.get_address(), "B2");
     }
 }
+
+#[test]
+fn manage_names_with_the_keyboard_in_both_languages() {
+    use jadawel_slint::NameForm;
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        s.set_name(None, None, "Rate", "=2", "tax").unwrap();
+        s.set_name(Some(0), None, "Wrong", "=#REF!", "").unwrap();
+        let w = window(s, rtl);
+        press(&w, &[Key::Control.into(), Key::F3.into()]);
+        assert_eq!(w.get_dialog(), "names");
+        let form = w.global::<NameForm>();
+        assert_eq!(form.get_items().row_count(), 2);
+        assert_eq!(form.get_note(), "tax");
+        let title = if rtl {
+            "إدارة الأسماء"
+        } else {
+            "Name Manager"
+        };
+        assert!(ElementHandle::find_by_accessible_label(&w, title)
+            .next()
+            .is_some());
+        press(&w, &[Key::Return.into()]);
+        form.set_title("سعر".into());
+        press(&w, &[Key::Return.into()]);
+        assert!(form.get_items().iter().any(|n| n.title == "سعر"));
+        press(&w, &[Key::Delete.into()]);
+        assert_eq!(form.get_items().row_count(), 1);
+        press(&w, &[Key::Escape.into()]);
+        assert_eq!(w.get_dialog(), "");
+        assert!(w.get_dirty());
+    }
+}
+
+#[test]
+fn manager_filters_error_values_and_scope() {
+    let mut s = EditSession::new_blank(false);
+    s.set_name(None, None, "Amount", "=2", "").unwrap();
+    s.set_name(Some(0), None, "Wrong", "=#REF!", "").unwrap();
+    let w = window(s, false);
+    w.invoke_run_command(165);
+    let form = w.global::<jadawel_slint::NameForm>();
+    for (filter, expected) in [(1, "Wrong"), (2, "Amount"), (3, "Wrong")] {
+        form.invoke_refresh(filter);
+        assert_eq!(form.get_items().row_count(), 1);
+        assert_eq!(form.get_items().row_data(0).unwrap().title, expected);
+    }
+}

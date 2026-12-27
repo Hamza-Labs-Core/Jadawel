@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Field, Label, DialogButton } from "widgets.slint";
+
+export struct NameItem {
+    title: string, value: string, formula: string, scope: int, place: string, note: string,
+}
+
+export global NameForm {
+    in property <[NameItem]> items;
+    in property <[string]> scopes;
+    in property <string> selection;
+    in-out property <string> original;
+    in-out property <string> title;
+    in-out property <string> formula;
+    in-out property <string> note;
+    in-out property <int> scope;
+    in-out property <bool> top-edge;
+    in-out property <bool> left-edge;
+    in-out property <bool> bottom-edge;
+    in-out property <bool> right-edge;
+    callback refresh(int);
+    callback apply(string) -> bool;
+}
+
+component InputLine inherits Rectangle {
+    in property <string> caption;
+    in-out property <string> value;
+    out property <bool> has-focus: input.has-focus;
+    forward-focus: input;
+    height: 34px;
+    Label { width: 112px; height: 100%; x: Tokens.rtl ? parent.width - self.width : 0px; text: root.caption; }
+    Rectangle {
+        x: Tokens.rtl ? 0px : 120px; width: parent.width - 120px; height: 100%;
+        background: Tokens.base; border-radius: 4px;
+        border-width: 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
+        input := Field { x: 8px; width: parent.width - 16px; height: 100%; text <=> root.value; accessible-label: root.caption; }
+    }
+}
+
+export component NameManager inherits Rectangle {
+    in property <bool> rtl;
+    callback close();
+    background: Tokens.scrim;
+    private property <int> filter-index;
+    private property <int> chosen;
+    private property <bool> creating;
+    private property <bool> failed;
+    private property <bool> selected: root.chosen >= 0 && root.chosen < NameForm.items.length;
+    private property <[string]> filters: root.rtl ? ["الكل","أسماء بها أخطاء","المصنف","أوراق العمل"] : ["All","Names with Errors","Workbook-scoped","Worksheet-scoped"];
+    private property <[string]> headings: root.rtl ? ["الاسم","القيمة الحالية","يشير إلى","النطاق","تعليق"] : ["Name","Current Value","Refers To","Scope","Comment"];
+    private property <string> create-label: root.rtl ? "إنشاء أسماء من التحديد" : "Create Names from Selection";
+    private property <string> title: root.rtl ? "إدارة الأسماء" : "Name Manager";
+    pure function pos(offset: length, size: length) -> length {
+        return root.rtl ? card.width - offset - size : offset;
+    }
+    function pick(index: int) {
+        root.failed = false;
+        root.chosen = index;
+        if index >= 0 && index < NameForm.items.length {
+            let item = NameForm.items[index];
+            NameForm.original = item.title;
+            NameForm.title = item.title;
+            NameForm.formula = item.formula;
+            NameForm.scope = item.scope;
+            NameForm.note = item.note;
+            list.content-y = min(0px, min(0px - (index - 4) * 30px, max(0px - index * 30px, list.content-y)));
+            list-keys.focus();
+        } else {
+            NameForm.original = "";
+            NameForm.title = "";
+            NameForm.formula = NameForm.selection;
+            NameForm.scope = 0;
+            NameForm.note = "";
+            name-input.focus();
+        }
+    }
+    function refresh-list() {
+        NameForm.refresh(root.filter-index);
+        list.content-y = 0px;
+        root.pick(NameForm.items.length > 0 ? 0 : -1);
+    }
+    public function start(create: bool) {
+        root.filter-index = 0;
+        root.creating = create;
+        NameForm.top-edge = true;
+        NameForm.bottom-edge = false;
+        NameForm.left-edge = false;
+        NameForm.right-edge = false;
+        root.refresh-list();
+        if create { top-option.focus(); }
+    }
+    function submit(action: string) {
+        if NameForm.apply(action) {
+            root.creating = false;
+            root.refresh-list();
+        } else { root.failed = true; }
+    }
+    public function handle(ev: KeyEvent) -> bool {
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            let back = ev.modifiers.shift || ev.text == Key.Backtab;
+            if !back && done.has-focus {
+                if root.creating { top-option.focus(); } else { filter-button.focus(); }
+                return true;
+            }
+            if back && ((root.creating && top-option.has-focus) || (!root.creating && filter-button.has-focus)) {
+                done.focus();
+                return true;
+            }
+            return false;
+        }
+        if root.creating { return false; }
+        if list-keys.has-focus {
+            if ev.text == Key.UpArrow || ev.text == Key.DownArrow {
+                if NameForm.items.length > 0 { root.pick(max(0,min(NameForm.items.length - 1,root.chosen + (ev.text == Key.DownArrow ? 1 : -1)))); }
+                return true;
+            }
+            if ev.text == Key.Delete && root.selected { if !ev.repeat { root.submit("delete"); } return true; }
+            if ev.text == Key.Return { name-input.focus(); return true; }
+        }
+        if ev.text == Key.Return && (name-input.has-focus || formula-input.has-focus || note-input.has-focus) {
+            if !ev.repeat { root.submit("save"); }
+            return true;
+        }
+        return false;
+    }
+
+    TouchArea { scroll-event(ev) => { accept } }
+    card := Rectangle {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: min(820px, parent.width - 20px); height: root.creating ? 258px : 512px;
+        background: Tokens.popover; border-radius: 10px;
+        accessible-role: groupbox; accessible-label: root.creating ? root.create-label : root.title;
+        Label {
+            x: 20px; y: 14px; width: parent.width - 40px; height: 30px;
+            text: root.creating ? root.create-label : root.title; font-weight: 600; font-size: 16px;
+        }
+        Rectangle {
+            width: 100%; height: 100%; visible: !root.creating;
+            filter-button := DialogButton {
+                x: root.pos(20px,174px); y: 52px; width: 174px; ghost: true;
+                label: (root.rtl ? "تصفية · " : "Filter · ") + root.filters[root.filter-index];
+                clicked => { root.filter-index = mod(root.filter-index + 1,4); root.refresh-list(); filter-button.focus(); }
+            }
+            DialogButton {
+                x: root.pos(202px,220px); y: 52px; width: 220px; ghost: true;
+                label: root.create-label; clicked => { root.start(true); }
+            }
+            DialogButton {
+                x: root.pos(parent.width - 196px,84px); y: 52px; width: 84px; ghost: true; available: root.selected;
+                label: root.rtl ? "تعديل" : "Edit"; clicked => { name-input.focus(); }
+            }
+            DialogButton {
+                x: root.pos(parent.width - 104px,84px); y: 52px; width: 84px; ghost: true;
+                label: root.rtl ? "إضافة" : "Add"; clicked => { root.pick(-1); }
+            }
+            for heading[k] in root.headings: Label {
+                width: (parent.width - 40px) / 5 - 8px; height: 30px; y: 88px;
+                x: root.pos(24px + k * (self.width + 8px), self.width);
+                text: heading; font-weight: 600;
+            }
+            list-keys := FocusScope {
+                x: 20px; y: 118px; width: parent.width - 40px; height: 150px;
+                accessible-role: list; accessible-label: root.title;
+                accessible-item-count: NameForm.items.length;
+                Rectangle { background: Tokens.base; border-width: 1px; border-color: list-keys.has-focus ? Tokens.focus : Tokens.border-control; }
+                list := Flickable {
+                    width: 100%; height: 100%; content-height: NameForm.items.length * 30px;
+                    for slot in 6: Rectangle {
+                        property <int> idx: slot + max(0, floor(-1 * list.content-y / 30px));
+                        property <bool> present: self.idx < NameForm.items.length;
+                        property <NameItem> data: self.present ? NameForm.items[self.idx]
+                            : { title: "", value: "", formula: "", place: "", scope: 0, note: "" };
+                        visible: self.present; y: self.idx * 30px; width: list.width; height: 30px;
+                        background: self.idx == root.chosen ? Tokens.control : transparent;
+                        accessible-role: list-item; accessible-item-index: self.idx;
+                        accessible-item-selected: self.idx == root.chosen;
+                        accessible-label: self.present ? self.data.title + " · " + self.data.value + " · " + self.data.formula + " · " + self.data.place + " · " + self.data.note : "";
+                        Label {
+                            width: parent.width / 5 - 8px; height: 100%;
+                            x: root.pos(24px + 0 * (self.width + 8px),self.width) - 20px;
+                            text: parent.data.title; accessible-role: none;
+                        }
+                        Label {
+                            width: parent.width / 5 - 8px; height: 100%;
+                            x: root.pos(24px + 1 * (self.width + 8px),self.width) - 20px;
+                            text: parent.data.value; accessible-role: none;
+                        }
+                        Label {
+                            width: parent.width / 5 - 8px; height: 100%;
+                            x: root.pos(24px + 2 * (self.width + 8px),self.width) - 20px;
+                            text: parent.data.formula; accessible-role: none;
+                        }
+                        Label {
+                            width: parent.width / 5 - 8px; height: 100%;
+                            x: root.pos(24px + 3 * (self.width + 8px),self.width) - 20px;
+                            text: parent.data.place; accessible-role: none;
+                        }
+                        Label {
+                            width: parent.width / 5 - 8px; height: 100%;
+                            x: root.pos(24px + 4 * (self.width + 8px),self.width) - 20px;
+                            text: parent.data.note; accessible-role: none;
+                        }
+                        TouchArea { clicked => { root.pick(parent.idx); } }
+                    }
+                }
+            }
+            name-input := InputLine {
+                x: root.pos(20px,parent.width - 256px); y: 282px; width: parent.width - 256px;
+                caption: root.headings[0]; value <=> NameForm.title;
+            }
+            DialogButton {
+                x: root.pos(parent.width - 228px,208px); y: 284px; width: 208px; ghost: true;
+                available: !root.selected;
+                label: root.headings[3] + " · " + (NameForm.scope < NameForm.scopes.length ? NameForm.scopes[NameForm.scope] : "");
+                clicked => { NameForm.scope = mod(NameForm.scope + 1,NameForm.scopes.length); }
+            }
+            formula-input := InputLine { x: 20px; y: 324px; width: parent.width - 40px; caption: root.headings[2]; value <=> NameForm.formula; }
+            note-input := InputLine { x: 20px; y: 366px; width: parent.width - 40px; caption: root.headings[4]; value <=> NameForm.note; }
+            DialogButton {
+                x: root.pos(20px,90px); y: 462px; width: 90px; available: root.selected; ghost: true;
+                label: root.rtl ? "حذف" : "Delete"; clicked => { root.submit("delete"); }
+            }
+            DialogButton {
+                x: root.pos(parent.width - 230px,102px); y: 462px; width: 102px; primary: true;
+                label: root.rtl ? "حفظ" : "Save"; clicked => { root.submit("save"); }
+            }
+        }
+        Rectangle {
+            visible: root.creating; width: 100%; height: 100%;
+            top-option := DialogButton {
+                width: (parent.width - 50px) / 2; x: root.pos(20px,self.width); y: 60px;
+                ghost: true; active: NameForm.top-edge;
+                label: (root.rtl ? "الصف العلوي" : "Top Row") + (NameForm.top-edge ? (root.rtl ? " · نعم" : " · Yes") : (root.rtl ? " · لا" : " · No"));
+                clicked => { NameForm.top-edge = !NameForm.top-edge; }
+            }
+            DialogButton {
+                width: (parent.width - 50px) / 2; x: root.pos(30px + self.width,self.width); y: 60px;
+                ghost: true; active: NameForm.left-edge;
+                label: (root.rtl ? "العمود الأيسر" : "Left Column") + (NameForm.left-edge ? (root.rtl ? " · نعم" : " · Yes") : (root.rtl ? " · لا" : " · No"));
+                clicked => { NameForm.left-edge = !NameForm.left-edge; }
+            }
+            DialogButton {
+                width: (parent.width - 50px) / 2; x: root.pos(20px,self.width); y: 100px;
+                ghost: true; active: NameForm.bottom-edge;
+                label: (root.rtl ? "الصف السفلي" : "Bottom Row") + (NameForm.bottom-edge ? (root.rtl ? " · نعم" : " · Yes") : (root.rtl ? " · لا" : " · No"));
+                clicked => { NameForm.bottom-edge = !NameForm.bottom-edge; }
+            }
+            DialogButton {
+                width: (parent.width - 50px) / 2; x: root.pos(30px + self.width,self.width); y: 100px;
+                ghost: true; active: NameForm.right-edge;
+                label: (root.rtl ? "العمود الأيمن" : "Right Column") + (NameForm.right-edge ? (root.rtl ? " · نعم" : " · Yes") : (root.rtl ? " · لا" : " · No"));
+                clicked => { NameForm.right-edge = !NameForm.right-edge; }
+            }
+            DialogButton {
+                x: root.pos(parent.width - 230px,102px); y: 208px; width: 102px; primary: true;
+                label: root.rtl ? "إنشاء" : "Create"; clicked => { root.submit("create"); }
+            }
+        }
+        Label {
+            x: 20px; y: parent.height - 104px; width: parent.width - 40px; height: 44px;
+            accessible-role: text; accessible-live-region: polite; accessible-label: self.text;
+            text: root.failed ? (root.rtl ? "تحقق من صحة الاسم والمرجع والعناوين وتجنب الأسماء المكررة." : "Check the name, reference and headings. Names must be unique within their scope.")
+                : root.creating ? (root.rtl ? "اختر حواف التحديد التي تحتوي على العناوين." : "Choose the edges of the selection that contain headings.")
+                : root.selected ? NameForm.original + " · " + NameForm.items[root.chosen].value
+                : (root.rtl ? "أدخل اسمًا ومرجعًا، ثم اختر حفظ." : "Enter a name and reference, then choose Save.");
+        }
+        done := DialogButton {
+            x: root.pos(parent.width - 120px,100px); y: parent.height - 50px; width: 100px; ghost: true;
+            label: root.rtl ? "إغلاق" : "Close"; clicked => { root.close(); }
+        }
+    }
+}
