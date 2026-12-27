@@ -321,7 +321,7 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         _ => read.number,
     };
     if read.kind == Kind::Time && number >= 1. && !needs_format {
-        let format = (wb.style(style_id).format_source == crate::model::FormatSource::Typed)
+        let format = (wb.style(style_id).format_source == crate::model::FormatSource::TypedClock)
             .then(|| longer_than_a_day(code, number))
             .flatten()
             .map(Into::into);
@@ -380,7 +380,7 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
 
 /// The format for `30:00` in a cell that has the format `code` for a time of the day, where it
 /// would look like 6:00. `None` if the cell counts hours or minutes already.
-fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
+pub(crate) fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
     // `[h]` and `[mm]`, but not `[Magenta]`.
     let counts = |inside: &str| {
         let is = |unit: char| inside.chars().all(|c| c.eq_ignore_ascii_case(&unit));
@@ -425,9 +425,11 @@ pub(crate) fn sum_format(
     let id = cell.style_id;
     let code = wb.format_code_for(id).unwrap_or("General");
     let mut seconds = match wb.style(id).format_source {
-        FormatSource::Chosen => return None,
+        FormatSource::ChosenGeneral => return None,
         _ if code.eq_ignore_ascii_case("General") => false,
-        FormatSource::Typed if !shows_days(code) => longer_than_a_day(code, total)? == "[h]:mm:ss",
+        FormatSource::TypedClock if !shows_days(code) => {
+            longer_than_a_day(code, total)? == "[h]:mm:ss"
+        }
         _ => return None,
     };
     let mut last_time_style = None;

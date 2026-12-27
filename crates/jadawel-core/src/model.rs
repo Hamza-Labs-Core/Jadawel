@@ -411,8 +411,19 @@ pub struct Alignment {
 pub enum FormatSource {
     #[default]
     Original,
-    Typed,
-    Chosen,
+    TypedClock,
+    ChosenGeneral,
+}
+
+impl FormatSource {
+    /// Only a clock inferred from input can turn into elapsed hours. Other
+    /// inferred formats can share the workbook's existing style records.
+    pub(crate) fn inferred(code: &str) -> Self {
+        match code {
+            "h:mm" | "h:mm:ss" | "h:mm AM/PM" | "h:mm:ss AM/PM" => Self::TypedClock,
+            _ => Self::Original,
+        }
+    }
 }
 
 /// Complete resolved cell style record.

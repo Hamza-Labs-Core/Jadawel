@@ -173,6 +173,9 @@ fn a_replaced_number_shows_what_was_asked_for() {
         ("[$-1170000]yyyy-mm-dd", "45881", "02", "03", "1447-02-18"),
         // A time is typed as it is shown, so 16:00 becomes the time that was asked for.
         ("h:mm", "0.6666666666666666", "6", "7", "17:00"),
+        // The clock hides 15 seconds. Replacing 12 with 30 would give
+        // 30:00:15, which is not the requested 30:00.
+        ("h:mm", "12:00:15", "12", "30", "12:00"),
         ("#,##0.00", "1234.5", "5", "6", "1,234.60"),
         ("yyyy-mm-dd", "45881", "2025", "2026", "2026-08-12"),
         ("0.0", "2.26", "2", "3", "2.3"),
@@ -198,6 +201,7 @@ fn a_replaced_number_shows_what_was_asked_for() {
 fn a_replaced_time_does_not_become_a_text() {
     for (code, value, query, with, wanted, number) in [
         ("h:mm", "0.4166666666666667", "10", "30", "6:00", 1.25),
+        ("h:mm:ss", "0.5", "12", "30", "6:00:00", 1.25),
         ("h:mm", "0.5", "12:00", "50%", "50%", 0.5),
         ("0%", "0.5", "50%", "10:30", "10:30", 0.4375),
         ("yyyy-mm-dd", "46022", "2025-12-31", "12:00", "12:00", 0.5),

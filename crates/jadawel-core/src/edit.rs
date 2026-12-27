@@ -220,14 +220,25 @@ impl StylePatch {
         if let Some(ro) = self.reading_order {
             style.alignment.reading_order = ro.min(2);
         }
-        if self.num_fmt_id.is_some() || self.num_fmt_code.is_some() {
-            style.format_source = crate::model::FormatSource::Chosen;
-        }
         if let Some(id) = self.num_fmt_id {
             style.num_fmt_id = id;
         }
         if let Some(ref code) = self.num_fmt_code {
             style.num_fmt_code = code.clone();
+        }
+        if self.num_fmt_id.is_some() || self.num_fmt_code.is_some() {
+            // An explicit non-General format already behaves like an imported one.
+            let general = style
+                .num_fmt_code
+                .as_deref()
+                .map_or(style.num_fmt_id == 0, |code| {
+                    code.eq_ignore_ascii_case("General")
+                });
+            style.format_source = if general {
+                crate::model::FormatSource::ChosenGeneral
+            } else {
+                crate::model::FormatSource::Original
+            };
         }
     }
 }
@@ -4832,7 +4843,7 @@ fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usi
 /// This style with another format for numbers.
 pub(crate) fn with_format(wb: &mut Workbook, style_id: usize, format: &str) -> usize {
     let mut style = wb.style(style_id).clone();
-    style.format_source = crate::model::FormatSource::Typed;
+    style.format_source = crate::model::FormatSource::inferred(format);
     style.num_fmt_code = Some(format.into());
     intern_style_in(wb, style)
 }
