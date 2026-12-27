@@ -64,7 +64,7 @@ export component NameManager inherits Rectangle {
             NameForm.formula = item.formula;
             NameForm.scope = item.scope;
             NameForm.note = item.note;
-            list.content-y = min(0px, min(0px - (index - 4) * 30px, max(0px - index * 30px, list.content-y)));
+            names-list.content-y = min(0px, min(0px - (index - 4) * 30px, max(0px - index * 30px, names-list.content-y)));
             list-keys.focus();
         } else {
             NameForm.original = "";
@@ -77,7 +77,7 @@ export component NameManager inherits Rectangle {
     }
     function refresh-list() {
         NameForm.refresh(root.filter-index);
-        list.content-y = 0px;
+        names-list.content-y = 0px;
         root.pick(NameForm.items.length > 0 ? 0 : -1);
     }
     public function start(create: bool) {
@@ -161,17 +161,17 @@ export component NameManager inherits Rectangle {
             }
             list-keys := FocusScope {
                 x: 20px; y: 118px; width: parent.width - 40px; height: 150px;
-                accessible-role: list; accessible-label: root.title;
+                accessible-role: AccessibleRole.list; accessible-label: root.title;
                 accessible-item-count: NameForm.items.length;
                 Rectangle { background: Tokens.base; border-width: 1px; border-color: list-keys.has-focus ? Tokens.focus : Tokens.border-control; }
-                list := Flickable {
+                names-list := Flickable {
                     width: 100%; height: 100%; content-height: NameForm.items.length * 30px;
                     for slot in 6: Rectangle {
-                        property <int> idx: slot + max(0, floor(-1 * list.content-y / 30px));
+                        property <int> idx: slot + max(0, floor(-1 * names-list.content-y / 30px));
                         property <bool> present: self.idx < NameForm.items.length;
                         property <NameItem> data: self.present ? NameForm.items[self.idx]
                             : { title: "", value: "", formula: "", place: "", scope: 0, note: "" };
-                        visible: self.present; y: self.idx * 30px; width: list.width; height: 30px;
+                        visible: self.present; y: self.idx * 30px; width: names-list.width; height: 30px;
                         background: self.idx == root.chosen ? Tokens.control : transparent;
                         accessible-role: list-item; accessible-item-index: self.idx;
                         accessible-item-selected: self.idx == root.chosen;
