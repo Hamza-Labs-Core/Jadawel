@@ -779,6 +779,8 @@ pub struct ImagePlaceholder {
     pub name: String,
     pub description: Option<String>,
     pub target_part: Option<String>,
+    /// The OpenDocument frame, including alternate representations and local namespaces.
+    pub ods_frame: Option<Arc<str>>,
     pub anchor: DrawingAnchor,
     /// Without it, a frame shows where the image is.
     pub picture: Option<crate::picture::Picture>,
@@ -1002,6 +1004,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -1092,6 +1095,72 @@ pub struct Sheet {
 /// Matching cells and the next search cursor.
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct PivotOrigin {
+    pub table: String,
+    pub cache: String,
+    pub protected: MergedRange,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PivotSummary {
+    pub origin: Option<PivotOrigin>,
+    pub filters: BTreeMap<u32, Vec<String>>,
+    pub source: String,
+    pub range: MergedRange,
+    pub output: MergedRange,
+    pub rows: Vec<u32>,
+    pub columns: Vec<u32>,
+    pub measures: Vec<(u32, String, String)>,
+}
+
+impl PivotSummary {
+    pub(crate) fn command(&self) -> String {
+        let number = |c: &u32| (c - self.range.start_col + 1).to_string();
+        let fields = |cs: &[u32]| cs.iter().map(number).collect::<Vec<_>>().join(",");
+        let mut words = vec![format!(
+            "rows={}",
+            if self.rows.is_empty() {
+                "-".into()
+            } else {
+                fields(&self.rows)
+            }
+        )];
+        if !self.columns.is_empty() {
+            words.push(format!("columns={}", fields(&self.columns)));
+        }
+        let values = self
+            .measures
+            .iter()
+            .map(|(c, op, _)| {
+                format!(
+                    "{}:{}",
+                    number(c),
+                    if op == "countNums" { "numbers" } else { op }
+                )
+            })
+            .collect::<Vec<_>>();
+        words.push(format!("values={}", values.join(",")));
+        for (c, items) in &self.filters {
+            if items.is_empty() {
+                words.push(format!("filter={}:*", number(c)));
+                continue;
+            }
+            let items = items
+                .iter()
+                .map(|s| {
+                    s.replace('%', "%25")
+                        .replace(' ', "%20")
+                        .replace('|', "%7C")
+                })
+                .collect::<Vec<_>>();
+            words.push(format!("filter={}:{}", number(c), items.join("|")));
+        }
+        words.join(" ")
+    }
+}
+
 impl Sheet {
     pub(crate) fn shift_comments(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
         if self.comments.is_empty() {
@@ -1141,6 +1210,7 @@ impl Sheet {
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
@@ -1206,7 +1276,36 @@ impl Sheet {
 
     /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
     pub fn keeps_pictures(&self) -> bool {
-        self.drawing_parts.is_some()
+        if self.images.is_empty() {
+            return self.drawing_parts.is_some();
+        }
+        self.images.iter().all(|img| {
+            if img.ods_frame.is_some() {
+                crate::chart_edit::worksheet_pictures::media(img).is_some()
+            } else {
+                self.drawing_parts.is_some()
+            }
+        })
+    }
+
+    /// ODS retains native frames and embedded media. Other drawings and Excel effects
+    /// need an omission warning even when all of the picture files were copied.
+    pub fn loses_ods_drawings(&self) -> bool {
+        self.lost_drawings
+            || !self.shapes().is_empty()
+            || self.has_undrawn()
+            || self.images.iter().any(|i| {
+                i.ods_frame.is_none()
+                    && (crate::chart_edit::worksheet_pictures::media(i).is_none()
+                        || i.is_hidden
+                        || i.picture.as_ref().is_some_and(|p| {
+                            p.turn != 0.
+                                || p.crop != [0.; 4]
+                                || p.flip != (false, false)
+                                || p.opacity != 1.
+                                || p.svg.is_some()
+                        }))
+            })
     }
 
     /// Whether the file has pictures, charts or shapes that could not be read,

@@ -261,6 +261,7 @@ impl StylePatch {
 
 #[derive(Debug, Clone)]
 enum UndoState {
+    AppendPivot(Option<Box<Sheet>>),
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
     Cells(Box<cell_change::CellChange>),
@@ -758,6 +759,13 @@ impl EditSession {
         };
         self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
         match &mut entry.state {
+            UndoState::AppendPivot(sheet) => {
+                if let Some(out) = sheet.take() {
+                    self.wb.sheets.push(*out);
+                } else {
+                    *sheet = self.wb.sheets.pop().map(Box::new);
+                }
+            }
             UndoState::Full(wb) => {
                 entry.approx_bytes = approx_workbook_bytes(&self.wb);
                 std::mem::swap(&mut self.wb, wb);
@@ -824,7 +832,7 @@ impl EditSession {
         let workbooks = steps.filter_map(|entry| match &entry.state {
             UndoState::Full(wb) => Some(wb.as_ref()),
             UndoState::Cells(change) => Some(&change.shell),
-            UndoState::Rows(_) => None,
+            UndoState::Rows(_) | UndoState::AppendPivot(_) => None,
         });
         self.retained_parts(workbooks)
     }
@@ -4849,14 +4857,23 @@ pub(crate) fn drawings_too_large() -> JadawelError {
 
 /// Add the drawing parts of `wb` that are not in `seen` yet, and return their size.
 ///
-/// Pictures are left out. No edit adds or changes one, so however many steps refer
-/// to them, there is a single copy: the one read from the opened file.
+/// Picture bytes shared with the current workbook cost nothing here. Undoing an insertion
+/// can leave its media owned only by the redo stack.
 fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
     let mut total = 0usize;
     for sheet in &wb.sheets {
         for part in &sheet.chart_parts {
             if seen.insert(part.as_ptr()) {
                 total += part.len();
+            }
+        }
+        for frame in sheet
+            .images
+            .iter()
+            .filter_map(|image| image.ods_frame.as_ref())
+        {
+            if seen.insert(frame.as_ptr()) {
+                total += frame.len();
             }
         }
         let Some(drawing) = &sheet.drawing_parts else {
@@ -4868,9 +4885,10 @@ fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
         }
         let names = drawing.files.keys().chain(drawing.types.keys());
         total += names.map(|name| name.len() + 64).sum::<usize>();
-        let files = drawing.files.iter();
-        let files = files.filter(|(path, _)| crate::chart_parts::is_rewritten(drawing, path));
-        let parts = files.map(|(_, bytes)| (bytes.as_ptr(), bytes.len()));
+        let parts = drawing
+            .files
+            .values()
+            .map(|bytes| (bytes.as_ptr(), bytes.len()));
         let own = [&drawing.xml, &drawing.rels].map(|part| (part.as_ptr(), part.len()));
         for (address, len) in parts.chain(own) {
             if seen.insert(address) {

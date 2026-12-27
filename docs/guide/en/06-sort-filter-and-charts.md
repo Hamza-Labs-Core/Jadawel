@@ -247,7 +247,14 @@ Jadawel shows the pictures of a workbook where the file puts them, over the cell
 - For a picture in a cell, the formula field shows the word “Picture” and its description.
 - A large picture can take a moment to appear. You can go on working.
 
-You cannot insert, move, resize or edit pictures. The file you save keeps the original ones.
+To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
+
+- Click the picture or run **Next picture**. Drag the middle to move it or a handle to resize it.
+- Use the arrow keys to move. Hold <kbd>Shift</kbd> to resize or add <kbd>Ctrl</kbd> for one-pixel steps. On a right-to-left sheet, <kbd>Shift+←</kbd> makes the picture wider.
+- Press <kbd>F2</kbd> or choose **Edit Picture Alt Text**. Describe what the picture conveys and press <kbd>Enter</kbd>. A screen reader announces this description when you select the picture.
+- Press <kbd>Esc</kbd> to return to the cells or <kbd>Delete</kbd> to remove the picture. Use <kbd>Ctrl+Z</kbd> to undo and <kbd>Ctrl+Y</kbd> to redo.
+
+Jadawel saves embedded worksheet pictures in XLSX and ODS files and includes them in print and PDF output. Keep the original file format to preserve picture effects.
 
 Some pictures have a frame in their place, with their name:
 
@@ -307,3 +314,14 @@ Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
 Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel text connection. Refresh folders and workbook imports in Jadawel. Check the paths before sharing a workbook.
+
+## Summarize records by field
+
+Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
+
+For Region, Product and Sales, enter `rows=1,2 values=3:sum,3:average`. Swap the row numbers to group by product first. Try `rows=1 columns=2 values=3:sum filter=1:East at=F1` for one region on the same sheet. Omit `at=F1` for a new sheet. Separate filter items with a vertical bar. Use `count` for nonempty records, `numbers` for numeric records, or `min` and `max` for extremes.
+
+Select the first cell marked Pivot/2 and reopen the command. Type `refresh` after source edits or `edit rows=2 values=3:max` to replace the layout. Keep the marker, sheet order and source coordinates unchanged. Undo reverses one report change. If the destination is occupied, choose another area.
+Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose a heading. Press <kbd>Ctrl+1</kbd> for Rows, <kbd>Ctrl+2</kbd> for Columns, <kbd>Ctrl+3</kbd> for Values or <kbd>Ctrl+4</kbd> for Filters. Assign a field again to move it to the end. Enter filter items after the colon, using `%20` for spaces or `*` for all items.
+
+Excel saves report filters and selected items in the pivot definition for new workbooks. Select a result in a supported imported worksheet pivot and open **Create pivot table** to edit its current layout or type `refresh`. External data sources and unsupported calculations remain read-only. ODS keeps the displayed cells and refresh instructions.
