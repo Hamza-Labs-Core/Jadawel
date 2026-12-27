@@ -266,6 +266,22 @@ fn another_workbook_and_several_sheets_have_a_reason() {
     assert_eq!(cells(&s), [(0, 3)]);
 }
 
+#[test]
+fn an_unsupported_formula_only_goes_stale_at_the_shifted_input() {
+    let mut wb = opened(&[(4, 3, 7., "MYSTERY(NextValue)")])
+        .workbook()
+        .clone();
+    wb.defined_names.insert("NextValue".into(), "One!B2".into());
+    wb.sheets[0].set_cell(5, 4, cell(8., None));
+    let mut s = EditSession::from_workbook(wb);
+    set(&mut s, 1, 1, "4");
+    assert!(old(&s).is_empty());
+    set(&mut s, 5, 4, "9");
+    assert_eq!(old(&s), [((4, 3), function("MYSTERY"))]);
+    assert!(s.undo());
+    assert!(old(&s).is_empty());
+}
+
 /// The cell that it reads keeps its number, but this number is out of date.
 #[test]
 fn a_sum_over_sheets_that_reads_an_old_result_is_old() {

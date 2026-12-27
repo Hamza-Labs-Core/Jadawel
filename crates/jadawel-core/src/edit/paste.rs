@@ -927,23 +927,31 @@ fn moved_formula(
         i64::from(col) - i64::from(f.col),
     );
     let mut text = if transpose {
-        remap_formula(&f.text, down, right, |a| {
-            let r = if a.abs_row {
-                a.row
-            } else {
-                u32::try_from(i64::from(row) + i64::from(a.col) - i64::from(f.col)).ok()?
-            };
-            let c = if a.abs_col {
-                a.col
-            } else {
-                u32::try_from(i64::from(col) + i64::from(a.row) - i64::from(f.row)).ok()?
-            };
-            (r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS).then_some(ParsedA1 {
-                row: r,
-                col: c,
-                ..a
-            })
-        })
+        remap_formula(
+            &f.text,
+            ReferenceShift {
+                rows: down,
+                cols: right,
+                wrap: false,
+            },
+            |a| {
+                let r = if a.abs_row {
+                    a.row
+                } else {
+                    u32::try_from(i64::from(row) + i64::from(a.col) - i64::from(f.col)).ok()?
+                };
+                let c = if a.abs_col {
+                    a.col
+                } else {
+                    u32::try_from(i64::from(col) + i64::from(a.row) - i64::from(f.row)).ok()?
+                };
+                (r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS).then_some(ParsedA1 {
+                    row: r,
+                    col: c,
+                    ..a
+                })
+            },
+        )
     } else {
         shift_formula_relative(&f.text, down, right)
     };

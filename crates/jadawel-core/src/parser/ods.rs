@@ -396,6 +396,12 @@ pub fn parse_ods_from_zip(
         ));
     }
 
+    read_names(
+        content_doc.root_element(),
+        &mut wb,
+        &mut total_bytes,
+        limits,
+    )?;
     read_pictures(zip, &mut wb, limits);
 
     parse_ods_database_ranges(
@@ -406,6 +412,81 @@ pub fn parse_ods_from_zip(
     )?;
 
     Ok(wb)
+}
+
+/// OpenDocument stores each name as seen from its own base cell. Keep the
+/// same A1-based text as XLSX in memory, including for negative offsets.
+fn read_names(
+    root: Node<'_, '_>,
+    wb: &mut Workbook,
+    bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let mut local = 0;
+    for group in root
+        .descendants()
+        .filter(|n| n.tag_name().name() == "named-expressions")
+    {
+        let Some(parent) = group.parent_element() else {
+            continue;
+        };
+        let owner = match parent.tag_name().name() {
+            "spreadsheet" => None,
+            "table" => {
+                let Some(index) =
+                    attr_local(parent, "name").and_then(|name| wb.sheet_index_by_name(name))
+                else {
+                    continue;
+                };
+                Some(index)
+            }
+            _ => continue,
+        };
+        for node in group.children().filter(Node::is_element) {
+            let Some(name) = attr_local(node, "name") else {
+                continue;
+            };
+            let base = match attr_local(node, "base-cell-address") {
+                Some(address) => {
+                    let Some(base) = parse_ods_cell_address(address)
+                        .or_else(|| parse_cell_ref(address).map(|at| (String::new(), at)))
+                    else {
+                        warn!(scope = ?owner, "skipping ODS name with invalid base cell");
+                        continue;
+                    };
+                    base
+                }
+                None => (String::new(), (0, 0)),
+            };
+            let (sheet, (row, col)) = base;
+            // An implicit sheet in an expression belongs to the base cell.
+            let qualify =
+                !sheet.is_empty() && wb.sheet_index_by_name(&sheet) != Some(owner.unwrap_or(0));
+            let prefix = qualify.then(|| crate::edit::format_sheet_qualifier(&sheet));
+            let formula = match node.tag_name().name() {
+                "named-range" => attr_local(node, "cell-range-address")
+                    .map(|address| convert_ods_ref_bracket(address, prefix.as_deref())),
+                "named-expression" => attr_local(node, "expression")
+                    .map(|text| convert_expression(text, prefix.as_deref())),
+                _ => None,
+            };
+            let Some(formula) = formula else { continue };
+            let text = crate::edit::shift_defined_name(&formula, -i64::from(row), -i64::from(col));
+            account_bytes(bytes, name.len() + text.len(), limits)?;
+            if let Some(index) = owner {
+                local += 1;
+                wb.sheets[index].local_names.insert(name.into(), text);
+            } else {
+                wb.defined_names.insert(name.into(), text);
+            }
+        }
+    }
+    debug!(
+        local,
+        global = wb.defined_names.len(),
+        "read ODS defined names"
+    );
+    Ok(())
 }
 
 /// Put the files of the pictures with them. One that is damaged or too large stays a frame.
@@ -1151,6 +1232,10 @@ fn parse_ods_cell_value(
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)
 /// into standard A1 formula syntax (`SUM(A1:A5)` or `SUM(Sheet2!A1:B2)`).
 pub fn convert_ods_formula(raw: &str) -> String {
+    convert_expression(raw, None)
+}
+
+fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
     let stripped = raw
         .trim()
         .strip_prefix("of:=")
@@ -1174,7 +1259,7 @@ pub fn convert_ods_formula(raw: &str) -> String {
         if !in_quotes && ch == '[' {
             if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                out.push_str(&convert_ods_ref_bracket(&inner));
+                out.push_str(&convert_ods_ref_bracket(&inner, prefix));
                 i += end_rel + 2;
                 continue;
             }
@@ -1189,25 +1274,39 @@ pub fn convert_ods_formula(raw: &str) -> String {
     out
 }
 
-fn convert_ods_ref_bracket(inner: &str) -> String {
-    if let Some((a, b)) = inner.split_once(':') {
-        let left = convert_ods_single_ref(a);
-        let right = convert_ods_single_ref(b);
-        format!("{left}:{right}")
-    } else {
-        convert_ods_single_ref(inner)
+fn convert_ods_ref_bracket(inner: &str, prefix: Option<&str>) -> String {
+    let (first, last) = inner
+        .split_once(':')
+        .map_or((inner, None), |(a, b)| (a, Some(b)));
+    let (sheet, first) = ods_endpoint(first);
+    let mut qualifier = sheet.map_or_else(
+        || prefix.unwrap_or_default().to_owned(),
+        |s| format!("{s}!"),
+    );
+    let Some(last) = last else {
+        return format!("{qualifier}{first}");
+    };
+    let (end, last) = ods_endpoint(last);
+    // Both endpoints can explicitly repeat the same sheet.
+    if let (Some(start), Some(end)) = (sheet, end) {
+        if start != end {
+            let bare = |s: &str| s.trim_matches('\'').replace("''", "'");
+            let names = format!("{}:{}", bare(start), bare(end));
+            qualifier = crate::edit::format_sheet_qualifier(&names);
+            if first == last {
+                return format!("{qualifier}{first}");
+            }
+        }
     }
+    format!("{qualifier}{first}:{last}")
 }
 
-fn convert_ods_single_ref(token: &str) -> String {
-    let t = token.trim();
-    if let Some(rest) = t.strip_prefix('.') {
-        rest.to_string()
-    } else if let Some((sheet, cell)) = t.rsplit_once('.') {
-        let clean_sheet = sheet.trim_start_matches('$');
-        format!("{clean_sheet}!{cell}")
-    } else {
-        t.to_string()
+fn ods_endpoint(text: &str) -> (Option<&str>, &str) {
+    let text = text.trim();
+    match text.rsplit_once('.') {
+        Some(("", cell)) => (None, cell),
+        Some((sheet, cell)) => (Some(sheet.trim_start_matches('$')), cell),
+        None => (None, text),
     }
 }
 

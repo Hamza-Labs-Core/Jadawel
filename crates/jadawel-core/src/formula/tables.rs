@@ -101,6 +101,45 @@ fn range(wb: &Workbook, at: CellCoord, name: &str, spec: &str) -> Option<Expr> {
     })
 }
 
+/// Limit chains, including circular names.
+pub(crate) const MAX_NAMES: usize = 8;
+
+/// A name keeps its sheet scope, but its relative axes always count from the
+/// original caller, including through aliases. Follow aliases before a function
+/// decides whether its argument is a reference (possibly to several sheets).
+pub(super) fn parse_name(
+    wb: &Workbook,
+    at: CellCoord,
+    name: &str,
+    depth: usize,
+) -> Option<(usize, Expr)> {
+    let (mut scope, mut text) = wb.resolve_name(at.0, name)?;
+    for _ in 0..MAX_NAMES {
+        let shifted = crate::edit::shift_defined_name(text, at.1.into(), at.2.into());
+        let expr = wb.parse_formula(&shifted, depth).ok()?;
+        if let Expr::Name(alias) = &expr {
+            if let Some(next) = wb.resolve_name(scope, alias) {
+                (scope, text) = next;
+                continue;
+            }
+        }
+        return Some((scope, expr));
+    }
+    None
+}
+
+/// Resolve the references in a name just as in a formula at the same position.
+pub(super) fn definition(
+    wb: &Workbook,
+    at: CellCoord,
+    name: &str,
+    depth: usize,
+) -> Option<(usize, Expr)> {
+    let (scope, mut expr) = parse_name(wb, at, name, depth)?;
+    resolve(wb, (scope, at.1, at.2), &mut expr);
+    Some((scope, expr))
+}
+
 /// Put ranges in the place of table references and of those to several sheets. One that means
 /// nothing stays, so the cell keeps the result it was saved with.
 pub(super) fn resolve(wb: &Workbook, at: CellCoord, expr: &mut Expr) {
@@ -193,9 +232,7 @@ fn resolve_beside(
             }
             match wb.resolve_name(at.0, name) {
                 Some((scope, def)) => {
-                    let is_known = !over_sheets::is_relative(def)
-                        && allowance.has_room_for(wb, scope, name, def);
-                    if !is_known {
+                    if !allowance.has_room_for(wb, (scope, at.1, at.2), name, def) {
                         *expr = Expr::StructuredRef(NOT_KNOWN.into());
                     }
                 }
@@ -239,7 +276,7 @@ fn resolve_beside(
             own.truncate(known);
             if over_sheets::takes_sheets(name) {
                 let is_own = |name: &str| own.iter().any(|n| same(n, plain(name)));
-                over_sheets::spread(wb, at.0, name, args, is_own, allowance);
+                over_sheets::spread(wb, at, name, args, is_own, allowance);
             }
         }
         _ => {}
