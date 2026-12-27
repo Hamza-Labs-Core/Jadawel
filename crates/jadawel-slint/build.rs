@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/cell-size.slint");
     println!("cargo:rerun-if-changed=ui/find-card.slint");
     println!("cargo:rerun-if-changed=ui/table-dialog.slint");
+    println!("cargo:rerun-if-changed=ui/page-dialog.slint");
     println!("cargo:rerun-if-changed=ui/rules-pane.slint");
     println!("cargo:rerun-if-changed=ui/formula-help.slint");
     println!("cargo:rerun-if-changed=ui/validation-pane.slint");

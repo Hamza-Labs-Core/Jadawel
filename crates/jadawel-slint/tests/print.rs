@@ -1055,6 +1055,118 @@ fn wait(ui: &JadawelEditor, ready: impl Fn(&PrintState<'_>) -> bool) {
 }
 
 #[test]
+fn page_setup_keyboard_cancel_validation_and_undo() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    let desktop = Desktop {
+        printers: || Arc::new(Notebook),
+    };
+    let session = EditSession::from_workbook(ledger(8, 5, false));
+    bind_editor_with_desktop(&ui, session, None, Arc::new(NoClipboard), desktop).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.show().unwrap();
+    let f = ui.global::<jadawel_slint::PageForm>();
+    let press = |key: Key| {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    };
+    for (ar, title, button) in [
+        (false, "Page setup", "Apply"),
+        (true, "إعداد الصفحة", "تطبيق"),
+    ] {
+        ui.set_ui_rtl(ar);
+        ui.invoke_focus_grid();
+        ui.invoke_run_command(206);
+        assert_eq!(ui.get_dialog(), "page");
+        for label in [title, button] {
+            assert!(
+                ElementHandle::find_by_accessible_label(&ui, label)
+                    .next()
+                    .is_some(),
+                "{label}"
+            );
+        }
+        f.set_percent("81".into());
+        press(Key::Tab);
+        press(Key::Escape);
+        assert!(ui.get_dialog().is_empty() && !ui.get_dirty());
+        ui.invoke_run_command(206);
+        assert_eq!(f.get_percent(), "100");
+        f.set_area("A0".into());
+        assert!(!f.invoke_apply());
+        assert!(!f.get_error().is_empty() && !ui.get_dirty());
+        f.set_area("A1:D4".into());
+        f.set_hl("&A".into());
+        f.invoke_switch_variant(2);
+        f.set_hl("&F".into());
+        f.invoke_switch_variant(0);
+        assert_eq!(f.get_hl(), "&A");
+        press(Key::Backtab);
+        press(Key::Return);
+        assert!(ui.get_dialog().is_empty() && ui.get_dirty());
+        assert_eq!(
+            ui.get_notice(),
+            if ar {
+                "تم تطبيق إعداد الصفحة."
+            } else {
+                "Page setup applied."
+            }
+        );
+        assert!(ui.invoke_action(EditAction::Undo, 0));
+        assert!(!ui.get_dirty());
+    }
+}
+
+#[test]
+fn saved_page_setup_drives_pagination_and_logo() {
+    let mut logo = tiny_skia::Pixmap::new(40, 20).unwrap();
+    logo.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let png = logo.encode_png().unwrap();
+    for rtl in [true, false] {
+        let bytes = write_xlsx(&ledger(8, 5, rtl)).unwrap();
+        let mut session =
+            EditSession::open(&bytes, Some("ledger.xlsx"), &Default::default()).unwrap();
+        let mut p = session.workbook().sheets[0].page_settings();
+        p.area = "A1:E8".into();
+        p.row_breaks = vec![4];
+        p.col_breaks = vec![2];
+        p.rows = "1:1".into();
+        p.columns = "A:A".into();
+        p.texts[0] = "&L&G&C&P / &N".into();
+        p.eastern = rtl;
+        p.set_png(0, 0, png.clone()).unwrap();
+        session.set_page_settings(0, &p).unwrap();
+        let bytes = write_xlsx(session.workbook()).unwrap();
+        let book =
+            jadawel_core::parse_bytes(&bytes, Some("ledger.xlsx"), &Default::default()).unwrap();
+        let sheet = &book.sheets[0];
+        assert_eq!(
+            sheet
+                .page_picture(1, false, 0)
+                .unwrap()
+                .picture
+                .bytes
+                .as_ref(),
+            png.as_slice()
+        );
+        let paper = Paper::new(book, 0, vec![], "Ledger");
+        let job = build(&paper, &first(&paper));
+        assert_eq!(job.sheets.len(), 4);
+        assert!(!paper.notes().header_pictures);
+        let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+        let page = pdf.page(0, 1., &Cancel::default()).unwrap();
+        assert!(page
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 220 && p[1] < 60 && p[2] < 60));
+    }
+}
+
+#[test]
 fn ctrl_p_prints_and_saves() {
     i_slint_backend_testing::init_no_event_loop();
     files::stand_in_save(|save| {
@@ -1232,7 +1344,7 @@ fn the_sheet_rests_behind_the_print_window() {
     assert!(!format.invoke_apply("bold".into(), "".into()));
     assert_eq!(kept(), before);
     // Save, save as, find, a table, bold, and what gives the keyboard back.
-    for id in [0, 101, 40, 78, 2, 110] {
+    for id in [0, 101, 40, 78, 2, 110, 206] {
         ui.invoke_run_command(id);
         ui.invoke_focus_grid();
         assert_eq!(ui.get_dialog(), "", "{id}");

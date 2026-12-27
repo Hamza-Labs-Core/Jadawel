@@ -14,6 +14,7 @@ mod go_to;
 mod missing;
 mod old_results;
 pub(crate) mod over;
+mod page;
 mod pictures;
 mod point;
 mod point_sheets;
@@ -499,6 +500,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     spelling::bind(win, &editor);
     table::bind(win, &editor);
+    page::bind(win, &editor);
     filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
