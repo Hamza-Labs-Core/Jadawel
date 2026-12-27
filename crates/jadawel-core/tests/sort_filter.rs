@@ -302,3 +302,133 @@ fn inherited_filter_namespaces_sort_and_extensions_follow_structural_edits() {
     session.clear_filter(0).unwrap();
     assert!(!session.workbook().sheets[0].is_row_hidden(1));
 }
+
+use jadawel_core::edit::{SortLevel, SortOn, SortOptions};
+use jadawel_core::model::Color;
+fn level(key: u32, on: SortOn) -> SortLevel {
+    SortLevel {
+        key,
+        on,
+        descending: false,
+    }
+}
+fn value(s: &EditSession, r: u32, c: u32) -> String {
+    s.workbook().sheets[0]
+        .get_cell(r, c)
+        .unwrap()
+        .value
+        .to_plain_string()
+}
+#[test]
+fn custom_levels_and_state_follow_history() {
+    let mut s = EditSession::new_blank(true);
+    for (r, a, b) in [
+        (0, "Group", "Name"),
+        (1, "A", "الزيتون"),
+        (2, "B", "علي"),
+        (3, "A", "باب"),
+    ] {
+        s.set_cell_input(0, r, 0, a).unwrap();
+        s.set_cell_input(0, r, 1, b).unwrap();
+    }
+    let options = SortOptions {
+        headers: true,
+        ignore_al: true,
+        ..Default::default()
+    };
+    s.custom_sort(
+        0,
+        MergedRange::clamped(0, 0, 3, 1),
+        options,
+        &[
+            level(0, SortOn::List(vec!["B".into(), "A".into()])),
+            level(1, SortOn::Values),
+        ],
+    )
+    .unwrap();
+    assert_eq!(value(&s, 0, 1), "Name");
+    assert_eq!(value(&s, 1, 1), "علي");
+    assert_eq!(value(&s, 2, 1), "باب");
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let again = EditSession::open(&bytes, Some("sort.xlsx"), &SecurityLimits::default()).unwrap();
+    let xml = worksheet(&write_xlsx(again.workbook()).unwrap());
+    assert!(xml.contains("customList=\"B,A\""));
+    assert_eq!(xml.matches("<sortCondition").count(), 2);
+    assert!(s.undo());
+    assert_eq!(value(&s, 1, 1), "الزيتون");
+    assert!(!worksheet(&write_xlsx(s.workbook()).unwrap()).contains("sortState"));
+    assert!(s.redo());
+    assert_eq!(value(&s, 1, 1), "علي");
+}
+#[test]
+fn sort_columns_by_display_color() {
+    for font in [false, true] {
+        let mut s = EditSession::new_blank(false);
+        for (i, v) in ["left", "right"].iter().enumerate() {
+            s.set_cell_input(0, 0, i as u32, v).unwrap();
+        }
+        let red = Color::rgb(255, 0, 0);
+        let mut patch = StylePatch::default();
+        if font {
+            patch.text_color = Some(Some(red))
+        } else {
+            patch.fill_color = Some(Some(red))
+        }
+        s.set_range_style(0, 0, 1, 0, 1, &patch).unwrap();
+        s.custom_sort(
+            0,
+            MergedRange::clamped(0, 0, 0, 1),
+            SortOptions {
+                horizontal: true,
+                ..Default::default()
+            },
+            &[level(0, SortOn::Color { color: red, font })],
+        )
+        .unwrap();
+        assert_eq!(value(&s, 0, 0), "right");
+        let xml = worksheet(&write_xlsx(s.workbook()).unwrap());
+        assert!(xml.contains("dxfId="));
+        assert!(s.undo());
+        assert_eq!(value(&s, 0, 0), "left");
+        assert!(s.redo());
+        assert_eq!(value(&s, 0, 0), "right");
+    }
+}
+
+#[test]
+fn attached_notes_links_and_outside_cells() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in [(0, "z"), (1, "a")] {
+        s.set_cell_input(0, r, 0, v).unwrap();
+    }
+    s.set_cell_input(0, 0, 1, "fixed").unwrap();
+    let mut wb = s.workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.comments.insert((0, 0), "note".into());
+    sh.cells.get_mut(&(0, 0)).unwrap().hyperlink =
+        Some(std::sync::Arc::new(jadawel_core::model::Hyperlink {
+            target: "Sheet1!A1".into(),
+            display: None,
+            tooltip: None,
+            is_external: false,
+        }));
+    let mut s = EditSession::from_workbook(wb);
+    s.custom_sort(
+        0,
+        MergedRange::clamped(0, 0, 1, 0),
+        Default::default(),
+        &[level(0, SortOn::Values)],
+    )
+    .unwrap();
+    let check = |s: &EditSession, r| {
+        let sh = &s.workbook().sheets[0];
+        assert_eq!(sh.comments[&(r, 0)].as_ref(), "note");
+        assert!(sh.get_cell(r, 0).unwrap().hyperlink.is_some());
+        assert_eq!(value(s, 0, 1), "fixed");
+    };
+    check(&s, 1);
+    assert!(s.undo());
+    check(&s, 0);
+    assert!(s.redo());
+    check(&s, 1);
+}

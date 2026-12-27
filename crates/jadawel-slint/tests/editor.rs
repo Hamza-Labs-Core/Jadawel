@@ -2455,6 +2455,15 @@ fn toolbar_preserves_quick_commands() {
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
         (158, "Check accessibility"),
+        (220, "Trace Precedents"),
+        (221, "Trace Dependents"),
+        (222, "Remove Arrows"),
+        (223, "Evaluate Formula"),
+        (224, "Error Checking"),
+        (225, "Circular References"),
+        (226, "Watch Window"),
+        (227, "Add Watch"),
+        (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2489,6 +2498,7 @@ fn toolbar_preserves_quick_commands() {
         (140, "Shape outline"),
         (141, "Shape text color"),
         (142, "Delete shape"),
+        (143, "Custom sort"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -2517,6 +2527,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2535,6 +2550,16 @@ fn every_command_has_an_id_of_its_own() {
         if let Some(other) = names.insert(command.id, command.en.clone()) {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
+    }
+    // These commands also have direct callers that depend on the numeric ID.
+    for (id, label) in [
+        (143, "Custom sort"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
+        (220, "Trace Precedents"),
+        (228, "Show Formulas"),
+    ] {
+        assert_eq!(names[&id].as_str(), label);
     }
 }
 
@@ -3217,5 +3242,29 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
         w.window()
             .dispatch_event(WindowEvent::KeyReleased { text: shift });
         assert!(w.get_calculation_note().is_empty());
+    }
+}
+
+#[test]
+fn custom_sort_keyboard_and_levels() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, v).unwrap();
+    }
+    let w = editor(s);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(143);
+        assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_desc(true);
+        act(&w, A::CustomSort, 2);
+        assert_eq!(w.get_sort_count(), 2);
+        assert!(w.get_sort_desc());
+        act(&w, A::CustomSort, 4);
+        assert_eq!(w.get_sort_index(), 0);
+        act(&w, A::CustomSort, 3);
+        assert_eq!(w.get_sort_count(), 1);
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
     }
 }

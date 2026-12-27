@@ -2693,3 +2693,45 @@ fn names_keep_attributes_on_rename_and_comment_only_edits() {
     assert_eq!(named("سعر").attribute("description"), Some("rate"));
     assert_eq!(named("سعر").attribute("comment"), Some("صافي"));
 }
+
+#[test]
+fn custom_sort_maps_cell_rules_and_links() {
+    use jadawel_core::edit::{SortLevel, SortOn};
+    let package=Package::new().after(ARABIC,"</sheetData>",r#"<conditionalFormatting sqref="B3"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="whole" sqref="B3"><formula1>5</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="B3" location="Sales!A1"/></hyperlinks>"#);
+    let mut s = open(&package);
+    s.set_cell_input(1, 2, 0, "2").unwrap();
+    s.set_cell_input(1, 3, 0, "1").unwrap();
+    s.custom_sort(
+        1,
+        jadawel_core::model::MergedRange::clamped(2, 0, 3, 1),
+        Default::default(),
+        &[SortLevel {
+            key: 0,
+            descending: false,
+            on: SortOn::Values,
+        }],
+    )
+    .unwrap();
+    // Rebuilt hyperlinks may declare the worksheet namespace before ref.
+    let check = |saved: Package, address: &str| {
+        let sheet = roxmltree::Document::parse(saved.text(ARABIC)).unwrap();
+        for (name, attribute) in [
+            ("conditionalFormatting", "sqref"),
+            ("dataValidation", "sqref"),
+            ("hyperlink", "ref"),
+        ] {
+            let mut nodes = sheet.descendants().filter(|node| node.has_tag_name(name));
+            let node = nodes.next().unwrap();
+            assert_eq!(node.attribute(attribute), Some(address), "{name}");
+            assert!(nodes.next().is_none(), "duplicate {name}");
+            if name == "hyperlink" {
+                assert_eq!(node.attribute("location"), Some("Sales!A1"));
+            }
+        }
+    };
+    check(save("custom-sort", &package, &s), "B4");
+    assert!(s.undo());
+    check(save("custom-undo", &package, &s), "B3");
+    assert!(s.redo());
+    check(save("custom-redo", &package, &s), "B4");
+}

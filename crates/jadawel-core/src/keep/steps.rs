@@ -45,6 +45,7 @@ pub(crate) enum Step {
         sheet: String,
         first: u32,
         order: Vec<u32>,
+        bounds: Option<(MergedRange, bool)>,
     },
     Rename {
         old: String,
@@ -336,11 +337,20 @@ impl Step {
                 sheet,
                 first,
                 order,
+                bounds,
             } if same_name(sheet, home) => {
-                let to = row
+                if bounds.is_some_and(|(b, _)| !b.contains(row, col)) {
+                    return Place::Here(row, col);
+                }
+                let horizontal = matches!(bounds, Some((_, true)));
+                let to = (if horizontal { col } else { row })
                     .checked_sub(*first)
                     .and_then(|i| order.get(i as usize).copied());
-                Place::Here(to.unwrap_or(row), col)
+                if horizontal {
+                    Place::Here(row, to.unwrap_or(col))
+                } else {
+                    Place::Here(to.unwrap_or(row), col)
+                }
             }
             _ => Place::Here(row, col),
         }
@@ -394,6 +404,70 @@ impl Step {
                 }
                 left.extend(whole.into_iter().filter_map(|r| step.room_in(r)));
                 left
+            }
+            Self::Sort {
+                bounds: Some((b, h)),
+                first,
+                order,
+                ..
+            } => {
+                let mut result = Vec::new();
+                for &area in areas {
+                    let (lo, hi) = if *h {
+                        (area.start_col, area.end_col)
+                    } else {
+                        (area.start_row, area.end_row)
+                    };
+                    let last = *first + order.len() as u32 - 1;
+                    if !ranges_intersect(area, *b) || (lo <= *first && hi >= last) {
+                        result.push(area);
+                        continue;
+                    }
+                    if lo == hi
+                        && b.contains(area.start_row, area.start_col)
+                        && b.contains(area.end_row, area.end_col)
+                    {
+                        let mut a = area;
+                        let to = order[(lo - *first) as usize];
+                        if *h {
+                            a.start_col = to;
+                            a.end_col = to;
+                        } else {
+                            a.start_row = to;
+                            a.end_row = to;
+                        }
+                        result.push(a);
+                    } else {
+                        result.extend(super::rules::all_without(&[area], &[*b]));
+                        let mut lines = order
+                            [(lo.max(*first) - *first) as usize..=(hi.min(last) - *first) as usize]
+                            .to_vec();
+                        lines.sort_unstable();
+                        let mut start = 0;
+                        while start < lines.len() {
+                            let mut end = start;
+                            while end + 1 < lines.len() && lines[end + 1] == lines[end] + 1 {
+                                end += 1;
+                            }
+                            let mut a = MergedRange::clamped(
+                                area.start_row.max(b.start_row),
+                                area.start_col.max(b.start_col),
+                                area.end_row.min(b.end_row),
+                                area.end_col.min(b.end_col),
+                            );
+                            if *h {
+                                a.start_col = lines[start];
+                                a.end_col = lines[end];
+                            } else {
+                                a.start_row = lines[start];
+                                a.end_row = lines[end];
+                            }
+                            result.push(a);
+                            start = end + 1;
+                        }
+                    }
+                }
+                result
             }
             Self::Sort { first, order, .. } => {
                 let sorted = MergedRange {
@@ -492,6 +566,13 @@ impl Step {
             Fate::Lost => return Fate::Lost,
         };
         if matches!(self, Self::Sort { .. }) {
+            let mut rule = rule;
+            if let (Some((r, c)), Some((nr, nc))) = (anchor(&rule.areas), anchor(&areas)) {
+                for f in &mut rule.formulas {
+                    *f = relative(f, (r, c), (nr, nc));
+                }
+            }
+            rule.areas = areas;
             return Fate::Stays(rule);
         }
         let mut formulas = Vec::new();
@@ -1317,6 +1398,7 @@ mod tests {
                 sheet: "S".into(),
                 first: 1,
                 order: vec![3, 2, 1],
+                bounds: None,
             }]
         };
         assert_eq!(rule(sort(), "A2:A4", "A2>5"), "A2:A4 A2>5");
