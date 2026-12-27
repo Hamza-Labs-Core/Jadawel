@@ -2390,6 +2390,12 @@ fn toolbar_preserves_quick_commands() {
         (7, "Align center"),
         (8, "Align right"),
         (9, "Number format"),
+        (260, "Insert cells"),
+        (261, "Delete cells"),
+        (262, "Clear all"),
+        (263, "Clear formats"),
+        (264, "Clear comments and notes"),
+        (265, "Clear hyperlinks"),
         (10, "Insert row"),
         (11, "Delete row"),
         (12, "Insert column"),
@@ -2590,6 +2596,7 @@ fn every_command_has_an_id_of_its_own() {
     for arabic in [false, true] {
         w.set_ui_rtl(arabic);
         let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
+        assert!(files > 265);
         let mut names = std::collections::BTreeMap::new();
         for command in w.get_commands().iter() {
             assert!((0..files).contains(&command.id), "{}", command.en);
@@ -2606,6 +2613,12 @@ fn every_command_has_an_id_of_its_own() {
             (250, "Paste Special"),
             (220, "Trace Precedents"),
             (228, "Show Formulas"),
+            (260, "Insert cells"),
+            (261, "Delete cells"),
+            (262, "Clear all"),
+            (263, "Clear formats"),
+            (264, "Clear comments and notes"),
+            (265, "Clear hyperlinks"),
         ] {
             assert_eq!(names[&id].as_str(), name);
         }
@@ -3382,5 +3395,54 @@ fn pivot_keyboard_uses_logical_field_order_and_announces_the_zones() {
         ctrl(&w, "2");
         assert_eq!(w.get_parameter(), "rows=3 columns=1 values=2:sum");
         press(&w, Key::Escape);
+    }
+}
+
+#[test]
+fn cell_dialog_follows_sheet_direction_and_traps_focus() {
+    for rtl in [false, true] {
+        let w = editor(EditSession::new_blank(rtl));
+        w.set_ui_rtl(rtl);
+        input(&w, "42");
+        ctrl(&w, "+");
+        assert_eq!(w.get_dialog(), "insert-cells");
+        assert_eq!(
+            w.get_sideways_label(),
+            if rtl {
+                "إزاحة الخلايا لليسار"
+            } else {
+                "Shift cells right"
+            }
+        );
+        press(&w, Key::Backtab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        assert_eq!(w.get_draft(), "42");
+        w.invoke_run_command(260);
+        press(&w, Key::Tab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_draft(), "");
+        assert!(w.invoke_navigate(0, 1, false));
+        assert_eq!(w.get_draft(), "42");
+        assert!(w.invoke_navigate(0, -1, false));
+        ctrl(&w, "-");
+        assert_eq!(w.get_dialog(), "delete-cells");
+        assert_eq!(
+            w.get_sideways_label(),
+            if rtl {
+                "إزاحة الخلايا لليمين"
+            } else {
+                "Shift cells left"
+            }
+        );
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!(w.get_draft(), "42");
+        w.invoke_run_command(262);
+        assert_eq!(w.get_draft(), "");
+        act(&w, A::Undo, 0);
+        assert_eq!(w.get_draft(), "42");
+        act(&w, A::Redo, 0);
+        assert_eq!(w.get_draft(), "");
     }
 }
