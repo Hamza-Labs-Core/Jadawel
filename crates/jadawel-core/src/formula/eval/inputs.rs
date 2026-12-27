@@ -46,6 +46,8 @@ pub(super) struct Reads {
     sees_hidden: bool,
     /// The names that `LET` and `LAMBDA` around this part give to their values.
     given: Vec<String>,
+    // Follow references in each named function once, even for recursive calls.
+    functions: std::collections::HashSet<(usize, String)>,
 }
 
 /// The name without what a file puts before one of `LET` or `LAMBDA`, and whether that was
@@ -149,6 +151,21 @@ impl Reads {
             }
             Expr::Call { name, args } => {
                 self.function(name);
+                if names < MAX_NAMES
+                    && (!wb.defined_names.is_empty()
+                        || wb
+                            .sheets
+                            .get(at.0)
+                            .is_some_and(|s| !s.local_names.is_empty()))
+                    && !self.functions.contains(&(at.0, name.clone()))
+                {
+                    if let Some((_, def)) = super::arrays::named_lambda(wb, at.0, name) {
+                        self.functions.insert((at.0, name.clone()));
+                        let given = std::mem::take(&mut self.given);
+                        self.walk(wb, at, &def, names + 1);
+                        self.given = given;
+                    }
+                }
                 let outside = self.given.len();
                 let last = args.len().saturating_sub(1);
                 let step = match &**name {
@@ -500,7 +517,16 @@ pub(super) fn loose(
     read: Option<&Expr>,
 ) -> Vec<RangeKey> {
     let reads = match read {
-        Some(expr) if !may_span_sheets(expr) => return Vec::new(),
+        Some(expr)
+            if wb.defined_names.is_empty()
+                && wb
+                    .sheets
+                    .get(at.0)
+                    .is_none_or(|sheet| sheet.local_names.is_empty())
+                && !may_span_sheets(expr) =>
+        {
+            return Vec::new()
+        }
         Some(expr) => {
             let mut reads = Reads::default();
             reads.parsed(wb, at, expr.clone(), 0);
@@ -509,7 +535,7 @@ pub(super) fn loose(
         None => Reads::of(wb, at, formula),
     };
     let mut ranges = reads.ranges;
-    if read.is_some() {
+    if read.is_some() && reads.functions.is_empty() {
         let mut sheets: Vec<usize> = ranges.iter().map(|range| range.0).collect();
         sheets.sort_unstable();
         sheets.dedup();
