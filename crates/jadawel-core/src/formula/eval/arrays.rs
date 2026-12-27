@@ -12,6 +12,7 @@ pub(super) use lambda::named_lambda;
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
 const SPILLING: &[&str] = &[
+    "GROWTH",
     "FILTER",
     "RANDARRAY",
     "REGEXEXTRACT",
@@ -53,6 +54,7 @@ const SPILLING: &[&str] = &[
 
 /// Those that older versions of Excel have, for formulas with a fixed block of cells.
 const OLDER: &[&str] = &[
+    "GROWTH",
     "FREQUENCY",
     "LINEST",
     "LOGEST",
@@ -68,6 +70,7 @@ const OLDER: &[&str] = &[
 /// among their other arguments are in here too.
 fn takes_each(name: &str) -> bool {
     EACH.contains(&name)
+        || statistics::elementwise(name)
         || (engineering::FUNCTIONS.contains(&name) && !matches!(name, "IMSUM" | "IMPRODUCT"))
 }
 
@@ -225,6 +228,17 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "GROWTH",
+    "LINEST",
+    "LOGEST",
+    "BETA.DIST",
+    "BETADIST",
+    "BETAINV",
+    "BETA.INV",
+    "FORECAST.ETS",
+    "FORECAST.ETS.STAT",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
     "ADDRESS",
     "CHOOSE",
     "DCOUNT",
@@ -900,6 +914,7 @@ impl EvalCtx<'_, '_> {
             "FREQUENCY" => self.frequency(wb, at, args),
             "MODE.MULT" => self.modes(wb, at, args),
             "TREND" => self.trend(wb, at, args),
+            "GROWTH" | "LINEST" | "LOGEST" => self.regression(wb, at, name, args),
             "TEXTSPLIT" => self.text_split(wb, at, args),
             "REGEXEXTRACT" if args.len() == 3 || args.len() == 4 => {
                 match self.setting(wb, at, args, 2, 0.) {

@@ -21,7 +21,6 @@ logging = ["dep:tracing-appender", "dep:tracing-subscriber"]
 complete-tables = ["regex/default"]
 
 [dependencies]
-libm = "0.2"
 # Without `complete-tables` the rules of Arabic go to `icu_collator` through an interface
 # that can change with every 2.x.
 icu_collator = "~2.4"
@@ -41,6 +40,8 @@ roxmltree.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zip.workspace = true
+statrs = { version = "0.18", default-features = false }
+libm = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { workspace = true, features = ["clock"] }

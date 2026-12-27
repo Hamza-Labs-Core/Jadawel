@@ -659,6 +659,20 @@ mod tests {
     #[test]
     fn statistics_keep_distinct_legacy_and_modern_names() {
         for name in [
+            "BETA.DIST",
+            "BINOM.DIST.RANGE",
+            "CHISQ.TEST",
+            "CONFIDENCE.T",
+            "FORECAST.ETS",
+            "FORECAST.ETS.CONFINT",
+            "FORECAST.ETS.SEASONALITY",
+            "FORECAST.ETS.STAT",
+            "F.INV.RT",
+            "GAMMA",
+            "NORM.S.DIST",
+            "T.TEST",
+            "WEIBULL.DIST",
+            "Z.TEST",
             "COVARIANCE.P",
             "COVARIANCE.S",
             "FORECAST.LINEAR",
@@ -684,6 +698,14 @@ mod tests {
             assert_eq!(to_shown(&file), plain);
         }
         for name in [
+            "BETADIST",
+            "CHITEST",
+            "GROWTH",
+            "LINEST",
+            "LOGEST",
+            "NORMDIST",
+            "NORMSDIST",
+            "TTEST",
             "COVAR",
             "FORECAST",
             "FREQUENCY",
