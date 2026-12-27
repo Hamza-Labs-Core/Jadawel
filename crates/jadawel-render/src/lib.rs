@@ -768,13 +768,17 @@ impl Renderer {
         scale: f32,
     ) {
         // Full plots need room for category labels and a numeric scale.
-        let full_plot = matches!(
-            chart.kind,
-            ChartKind::Pie | ChartKind::Area | ChartKind::Line
-        ) || (chart.kind == ChartKind::Column
-            && (rect.h >= 180. * zoom
-                || chart.series.len() > 1
-                || (chart.look.legend != LegendPlace::Auto && rect.h >= 120. * zoom)));
+        let full_plot = !matches!(chart.kind, ChartKind::Column | ChartKind::Unknown)
+            || chart.look.flat
+            || chart.look.data_table
+            || chart
+                .series
+                .iter()
+                .any(|s| s.trend.is_some() || s.errors.is_some())
+            || (chart.kind == ChartKind::Column
+                && (rect.h >= 180. * zoom
+                    || chart.series.len() > 1
+                    || (chart.look.legend != LegendPlace::Auto && rect.h >= 120. * zoom)));
         if full_plot {
             self.plot(
                 target,

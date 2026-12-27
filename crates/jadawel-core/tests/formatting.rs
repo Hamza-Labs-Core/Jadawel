@@ -363,6 +363,11 @@ fn a_workbook_gets_no_more_formats_than_excel_can_keep() {
         ..StylePatch::default()
     };
     s.set_range_style(0, 0, 0, 0, 0, &first).unwrap();
+    assert_eq!(s.workbook().styles.len(), 64_000);
+    assert_eq!(
+        s.workbook().sheets[0].get_cell(0, 0).unwrap().style_id,
+        1000
+    );
 }
 
 #[test]
@@ -389,4 +394,121 @@ fn months_are_dates_and_minutes_are_not() {
     ] {
         assert!(!is_calendar_date(code), "{code}");
     }
+}
+
+#[test]
+fn merge_across_is_atomic_even_when_the_last_row_overlaps() {
+    let mut s = EditSession::new_blank(true);
+    for r in 0..3 {
+        s.set_cell_input(0, r, 0, "عنوان").unwrap();
+    }
+    let area = range(0, 0, 2, 3);
+    s.merge_cells(0, 2, 2, 2, 4).unwrap();
+    assert!(s.merge_across(0, area).is_err());
+    assert_eq!(s.workbook().sheets[0].merged_cells.len(), 1);
+    assert!(s.undo());
+    s.as_one_step(|edit| {
+        edit.merge_across(0, area)?;
+        edit.set_range_style(
+            0,
+            0,
+            0,
+            2,
+            3,
+            &StylePatch {
+                vertical_align: Some(VerticalAlign::Top),
+                reading_order: Some(2),
+                text_rotation: Some(-45),
+                indent: Some(2),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let book = reopen(s.workbook());
+    assert_eq!(
+        book.sheets[0].merged_cells,
+        [range(0, 0, 0, 3), range(1, 0, 1, 3), range(2, 0, 2, 3)]
+    );
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].merged_cells.is_empty());
+    assert_eq!(style(&s, 0, 0).alignment.text_rotation, 0);
+    assert!(s.redo());
+    assert_eq!(style(&s, 2, 0).alignment.text_rotation, -45);
+    assert_eq!(s.workbook().sheets[0].merged_cells.len(), 3);
+}
+
+#[test]
+fn cell_reading_order_and_angles_survive_export_independently_of_the_sheet() {
+    let mut s = EditSession::new_blank(false);
+    for (r, angle) in [0, 45, -45, 90, -90, 255, 23].into_iter().enumerate() {
+        let r = r as u32;
+        s.set_cell_input(0, r, 0, "تقرير ABC").unwrap();
+        s.set_range_style(
+            0,
+            r,
+            0,
+            r,
+            1,
+            &StylePatch {
+                horizontal_align: Some(HorizontalAlign::CenterContinuous),
+                vertical_align: Some(VerticalAlign::Center),
+                text_rotation: Some(angle),
+                shrink_to_fit: Some(true),
+                reading_order: Some((r % 3) as u8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let book = reopen(s.workbook());
+    let bytes = jadawel_core::write_ods(s.workbook()).unwrap();
+    let ods = parse_bytes(&bytes, Some("copy.ods"), &SecurityLimits::default()).unwrap();
+    assert!(!ods.sheets[0].right_to_left);
+    assert!(book.sheets[0].merged_cells.is_empty());
+    for r in 0..7 {
+        let a = style(&s, r, 0).alignment;
+        let cell = book.sheets[0].get_cell(r, 0).unwrap();
+        assert_eq!(book.style(cell.style_id).alignment, a);
+        let cell = ods.sheets[0].get_cell(r, 0).unwrap();
+        assert_eq!(
+            ods.style(cell.style_id).alignment.reading_order,
+            a.reading_order
+        );
+    }
+}
+
+#[test]
+fn indent_follows_each_cell_even_with_a_shared_initial_style() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "تقرير").unwrap();
+    s.set_cell_input(0, 0, 1, "Total").unwrap();
+    s.set_range_style(
+        0,
+        0,
+        0,
+        0,
+        1,
+        &StylePatch {
+            indent: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(style(&s, 0, 0).alignment.horizontal, HorizontalAlign::Right);
+    assert_eq!(style(&s, 0, 1).alignment.horizontal, HorizontalAlign::Left);
+    s.set_range_style(
+        0,
+        0,
+        0,
+        0,
+        1,
+        &StylePatch {
+            indent: Some(3),
+            reading_order: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(style(&s, 0, 0).alignment.horizontal, HorizontalAlign::Left);
 }

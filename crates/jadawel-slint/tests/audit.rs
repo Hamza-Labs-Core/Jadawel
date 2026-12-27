@@ -65,9 +65,11 @@ fn toggle_steps_trace_and_watch_in_both_languages() {
         let chord = [Key::Control.into(), "`".into()];
         press(&w, &chord);
         assert!(pane.get_showing());
+        assert_eq!(w.get_view_flags().row_data(3), Some(true));
         assert_eq!(w.get_original(), "=Costs!B2+2*3");
         press(&w, &chord);
         assert!(!pane.get_showing());
+        assert_eq!(w.get_view_flags().row_data(3), Some(false));
         w.invoke_run_command(223);
         assert_eq!(pane.get_count(), 3);
         assert_eq!(pane.get_start(), 0);

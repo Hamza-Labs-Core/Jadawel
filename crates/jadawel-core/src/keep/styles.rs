@@ -242,7 +242,20 @@ fn alignment(old: Node<'_, '_>, was: &Alignment, now: &Alignment, new: Node<'_, 
         _ => false,
     };
     let kept = old.attributes().filter(|a| !changed(a.name()));
-    for attribute in kept.chain(new.attributes().filter(|a| changed(a.name()))) {
+    let mut attributes: Vec<_> = kept
+        .chain(new.attributes().filter(|a| changed(a.name())))
+        .collect();
+    attributes.sort_by_key(|a| match a.name() {
+        "horizontal" => 0,
+        "vertical" => 1,
+        "textRotation" => 2,
+        "wrapText" => 3,
+        "indent" => 4,
+        "shrinkToFit" => 5,
+        "readingOrder" => 6,
+        _ => 7,
+    });
+    for attribute in attributes {
         if attribute.namespace().is_none() {
             tag += &format!(" {}=\"{}\"", attribute.name(), escape(attribute.value()));
         }

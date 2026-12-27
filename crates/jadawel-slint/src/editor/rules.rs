@@ -963,7 +963,20 @@ impl Editor {
                 *negative = color;
                 *is_older = false;
             }
-            ("bar", RuleTest::Bar { color: old, .. }) => *old = color,
+            (
+                "bar",
+                RuleTest::Bar {
+                    color: old,
+                    negative,
+                    is_older,
+                    ..
+                },
+            ) => {
+                if *is_older && *negative == *old {
+                    *negative = color;
+                }
+                *old = color;
+            }
             (point, RuleTest::Scale(points)) => {
                 let point = point.parse().ok().and_then(|at: usize| points.get_mut(at));
                 if let Some((_, old)) = point {

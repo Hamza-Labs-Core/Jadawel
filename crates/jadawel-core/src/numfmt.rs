@@ -331,6 +331,7 @@ fn parse_condition(inner: &str) -> Option<SectionCond> {
 
 #[derive(Debug, Default)]
 struct LocaleHints {
+    elapsed_minutes: bool,
     hijri: Option<HijriCalendar>,
     arabic_digits: bool,
     arabic_lang: bool,
@@ -371,6 +372,9 @@ fn extract_brackets(
                 let lower = inner.to_ascii_lowercase();
                 if lower == "h" || lower == "hh" {
                     is_elapsed_hour = true;
+                    out.push_str(&inner);
+                } else if matches!(lower.as_str(), "m" | "mm") {
+                    hints.elapsed_minutes = true;
                     out.push_str(&inner);
                 } else if lower == "~hijri" || lower == "hijri" {
                     hints.hijri = Some(HijriCalendar::UmmAlQura);
@@ -896,7 +900,10 @@ fn format_date_time(
                     prev_was_hour = false;
                 }
                 'm' => {
-                    if prev_was_hour || next_is_sec {
+                    if hints.elapsed_minutes {
+                        let total = serial.floor() as u64 * 1440 + u64::from(total_secs / 60);
+                        out.push_str(&format!("{total:0count$}"));
+                    } else if prev_was_hour || next_is_sec {
                         if count == 1 {
                             out.push_str(&minutes.to_string());
                         } else {
@@ -1325,7 +1332,7 @@ fn is_digit_placeholder(c: char) -> bool {
 fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Option<String> {
     if pattern
         .chars()
-        .any(|c| matches!(c, '"' | '\\' | '%' | '.' | 'E' | 'e' | '_' | '*' | '@'))
+        .any(|c| matches!(c, '%' | '.' | 'E' | 'e' | '_' | '*' | '@'))
     {
         return None;
     }
@@ -1367,21 +1374,39 @@ fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Opti
         return None;
     }
     let before_num = &left[..left.len() - num_len];
-    let before_trimmed = before_num.trim_end_matches(' ');
-    let int_len = before_trimmed
-        .chars()
-        .rev()
-        .take_while(|c| is_digit_placeholder(*c) || *c == ',')
-        .count();
-    let has_int = int_len > 0 && before_trimmed.len() < before_num.len();
-    let prefix = if has_int {
-        &before_trimmed[..before_trimmed.len() - int_len]
-    } else {
-        before_num
-    };
-    if prefix.chars().any(is_digit_placeholder) || suffix.chars().any(is_digit_placeholder) {
+    // Decode only the gap. An escaped placeholder elsewhere must not become a digit.
+    let int_start = before_num
+        .find(is_digit_placeholder)
+        .unwrap_or(before_num.len());
+    let (prefix, integer_and_gap) = before_num.split_at(int_start);
+    if prefix.contains(['\\', '"'])
+        || suffix.contains(['\\', '"'])
+        || suffix.chars().any(is_digit_placeholder)
+    {
         return None;
     }
+    let gap_code = integer_and_gap.trim_start_matches(|c| is_digit_placeholder(c) || c == ',');
+    let has_int = !integer_and_gap.is_empty();
+    let mut gap = String::new();
+    let mut chars = gap_code.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' => gap.push(ch),
+            '\\' => gap.push(chars.next()?),
+            '"' => loop {
+                let literal = chars.next()?;
+                if literal == '"' {
+                    break;
+                }
+                gap.push(literal);
+            },
+            _ => return None,
+        }
+    }
+    if has_int && gap.is_empty() {
+        return None;
+    }
+    let show_zero = integer_and_gap[..integer_and_gap.len() - gap_code.len()].contains('0');
 
     let mag = decimal::to_15_digits(mag);
     let mut whole = if has_int { mag.floor() } else { 0.0 };
@@ -1415,10 +1440,10 @@ fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Opti
     let body = if has_int {
         if numerator == 0 {
             format!("{whole:.0}")
-        } else if whole == 0.0 {
+        } else if whole == 0.0 && !show_zero {
             format!("{numerator}/{denominator}")
         } else {
-            format!("{whole:.0} {numerator}/{denominator}")
+            format!("{whole:.0}{gap}{numerator}/{denominator}")
         }
     } else {
         format!("{numerator}/{denominator}")

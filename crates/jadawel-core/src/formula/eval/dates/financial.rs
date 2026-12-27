@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Securities use the same serial dates and day conventions as YEARFRAC.
+mod loans;
 use super::*;
 use CellError::{Div0, Num};
 
@@ -12,7 +13,18 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
     ) -> CellValue {
         let (min, max) = match name {
-            "DOLLARDE" | "DOLLARFR" => (2, 2),
+            "PMT" | "PV" | "FV" | "NPER" => (3, 5),
+            "IPMT" | "PPMT" => (4, 6),
+            "CUMIPMT" | "CUMPRINC" => (6, 6),
+            "RATE" => (3, 6),
+            "NPV" => (2, 255),
+            "IRR" => (1, 2),
+            "XIRR" => (2, 3),
+            "MIRR" | "XNPV" | "RRI" | "PDURATION" | "SLN" => (3, 3),
+            "SYD" => (4, 4),
+            "DB" | "DDB" => (4, 5),
+            "VDB" => (5, 7),
+            "EFFECT" | "NOMINAL" | "FVSCHEDULE" | "DOLLARDE" | "DOLLARFR" => (2, 2),
             "ISPMT" => (4, 4),
             "TBILLPRICE" | "TBILLYIELD" | "TBILLEQ" => (3, 3),
             "ACCRINT" => (6, 8),
@@ -27,8 +39,33 @@ impl EvalCtx<'_, '_> {
         if !(min..=max).contains(&args.len()) {
             return CellValue::Error(CellError::Value);
         }
+        let result = self.financial_result(wb, at, name, args);
+        match result {
+            Ok(n) if n.is_finite() => CellValue::Number(n),
+            Ok(_) => CellValue::Error(Num),
+            Err(e) => {
+                tracing::trace!(function = name, "Invalid financial terms");
+                CellValue::Error(e)
+            }
+        }
+    }
+
+    fn financial_result(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        args: &[Expr],
+    ) -> Attempt<f64> {
         let mut a = [0.; 9];
         match name {
+            "NPV" | "IRR" | "MIRR" | "XNPV" | "XIRR" | "FVSCHEDULE" => {
+                return self.cash_flows(wb, at, name, args)
+            }
+            "RATE" => a[5] = 0.1,
+            "DB" => a[4] = 12.,
+            "DDB" => a[4] = 2.,
+            "VDB" => a[5] = 2.,
             "ACCRINT" => {
                 a[4] = 1000.;
                 a[7] = 1.;
@@ -42,18 +79,15 @@ impl EvalCtx<'_, '_> {
             }
             match self.date_number(wb, at, arg) {
                 Ok(n) if n.is_finite() => a[i] = n,
-                Ok(_) => return CellValue::Error(Num),
-                Err(e) => return CellValue::Error(e),
+                Ok(_) => return Err(Num),
+                Err(e) => return Err(e),
             }
         }
-        let result = calculate(self, name, a, wb.date_1904);
-        match result {
-            Ok(n) if n.is_finite() => CellValue::Number(n),
-            Ok(_) => CellValue::Error(Num),
-            Err(e) => {
-                tracing::trace!(function = name, "Invalid financial terms");
-                CellValue::Error(e)
-            }
+        match name {
+            "PMT" | "IPMT" | "PPMT" | "PV" | "FV" | "NPER" | "RATE" | "CUMIPMT" | "CUMPRINC"
+            | "NOMINAL" | "EFFECT" | "RRI" | "PDURATION" => loans::annuity(name, a),
+            "SLN" | "SYD" | "DB" | "DDB" | "VDB" => loans::asset(self, name, a),
+            _ => calculate(self, name, a, wb.date_1904),
         }
     }
 }
