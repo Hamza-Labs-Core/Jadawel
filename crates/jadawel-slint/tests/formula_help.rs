@@ -269,6 +269,22 @@ fn the_formula_bar_has_the_help_too() {
     // Nothing is shown for a cell that nobody changes.
     assert_eq!(arguments(&w), "");
     assert!(offers(&w).is_empty());
+
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        go(&w, 6, 3);
+        w.invoke_focus_formula();
+        write(&w, "=pm");
+        assert_eq!(offers(&w)[0], "PMT");
+        key(&w, Key::Tab);
+        assert_eq!(w.get_draft(), "=PMT(");
+        let rate = w.global::<FormulaHelp>().get_argument();
+        assert!(rate.contains(if rtl { "المعدل" } else { "rate" }));
+        assert!(says(&w, &format!("PMT: {rate}")));
+        write(&w, "0,2,100,0,");
+        assert_eq!(offers(&w), ["0", "1"]);
+        key(&w, Key::Escape);
+    }
 }
 
 #[test]
