@@ -40,10 +40,14 @@ fn answer<M: DataMarker>(payload: DataPayload<M>) -> Result<DataResponse<M>, Dat
 }
 
 impl DataProvider<CollationMetadataV1> for OnlyArabic {
-    fn load(&self, _: DataRequest) -> Result<DataResponse<CollationMetadataV1>, DataError> {
-        answer(DataPayload::from_static_ref(
-            Baked::COLLATION_METADATA_V1_AR,
-        ))
+    fn load(&self, request: DataRequest) -> Result<DataResponse<CollationMetadataV1>, DataError> {
+        // English uses the root order, with no tailoring or script reordering.
+        let data = if request.id.locale.language == icu_locale_core::langid!("ar").language {
+            Baked::COLLATION_METADATA_V1_AR
+        } else {
+            Baked::COLLATION_METADATA_V1_UND
+        };
+        answer(DataPayload::from_static_ref(data))
     }
 }
 

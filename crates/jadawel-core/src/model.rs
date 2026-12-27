@@ -1384,11 +1384,15 @@ impl Sheet {
             .any(|&(s, e)| row >= s && row <= e)
     }
 
+    /// Whether the filter dialog can clear or reapply saved criteria.
+    pub fn has_filter(&self) -> bool {
+        self.auto_filter.is_some() || self.table_filter_active
+    }
+
     /// Normal rectangular selections include manually hidden rows. With an
     /// active filter only visible records participate in selection commands.
     pub fn filtered_out(&self, row: u32) -> bool {
-        let visible_only = self.auto_filter.is_some() || self.table_filter_active;
-        self.skip_row(row, visible_only)
+        self.skip_row(row, self.has_filter())
     }
 
     /// Both selection commands and SUBTOTAL exclude rows hidden by criteria.

@@ -118,7 +118,7 @@ impl EditSession {
         let page = &mut trial.wb.sheets[index];
         set_value(page, first, V::Empty);
         table.attach(page.cells.get_mut(&first).ok_or_else(invalid)?);
-        let report = trial.calculate_now()?;
+        let report = trial.calculate_now(None)?;
         if report.timed_out
             || table
                 .positions()
@@ -179,7 +179,7 @@ impl EditSession {
                 break;
             }
             set_value(&mut trial.wb.sheets[index], changing, V::Number(x));
-            let report = trial.calculate_now()?;
+            let report = trial.calculate_now(None)?;
             trial.eval_limits.max_steps = trial
                 .eval_limits
                 .max_steps
@@ -439,7 +439,7 @@ impl EditSession {
                     bold,
                 );
             }
-            let report = trial.calculate_now()?;
+            let report = trial.calculate_now(None)?;
             steps = steps.saturating_sub(report.steps_used.max(1));
             if report.timed_out {
                 return Err(invalid());
@@ -567,7 +567,7 @@ impl EditSession {
         }
         let dest = staged.wb.sheets.len();
         staged.wb.sheets.push(out);
-        let report = staged.calculate_now()?;
+        let report = staged.calculate_now(None)?;
         let sheet = &staged.wb.sheets[dest];
         let complete = (n as u32 + 1..=last).all(|r| {
             (2..=4).all(|c| matches!(sheet.cells[&(r, c)].value, V::Number(v) if v.is_finite()))
