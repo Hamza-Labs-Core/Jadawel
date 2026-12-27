@@ -50,6 +50,9 @@ const LEAST_SIZE: f64 = 32.;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChartChange {
     Kind(ChartKind),
+    Trendline(usize, Option<Trend>, bool, bool),
+    ErrorBars(usize, Option<Errors>),
+    DataTable(bool),
     /// `None` for no title.
     Title(Option<String>),
     Legend(LegendPlace),
@@ -510,7 +513,7 @@ fn block_of(book: &Workbook, sheet: &Sheet, chart: &ChartModel) -> Option<(Strin
     let first = chart.series.first()?;
     let last = chart.series.last()?;
     let (of, names) = at(&first.categories_formula)?;
-    let (_, end) = at(&last.values_formula)?;
+    let (_, end) = at(&last.size_formula).or_else(|| at(&last.values_formula))?;
     let (_, start) = at(&first.name_formula)?;
     let (top, left) = (
         names.start_row.min(start.start_row),
@@ -518,9 +521,10 @@ fn block_of(book: &Workbook, sheet: &Sheet, chart: &ChartModel) -> Option<(Strin
     );
     let block = MergedRange::clamped(top, left, end.end_row, end.end_col);
     let is_same = |in_rows: &bool| {
-        let Some(series) = series_of(book, of, block, ChartKind::Column, *in_rows) else {
+        let Some(mut series) = series_of(book, of, block, ChartKind::Column, *in_rows) else {
             return false;
         };
+        crate::chart::configure(chart.kind, &mut series);
         let same = |a: &Option<String>, b: &Option<String>| match (at(a), at(b)) {
             (Some((one, a)), Some((two, b))) => std::ptr::eq(one, two) && a == b,
             _ => false,
@@ -825,7 +829,16 @@ impl EditSession {
             // It was made here.
             None => Changeable {
                 data: !model.series.is_empty(),
-                axes: !model.series.is_empty() && model.kind != ChartKind::Pie,
+                axes: !model.series.is_empty()
+                    && !matches!(
+                        model.kind,
+                        ChartKind::Pie
+                            | ChartKind::Doughnut
+                            | ChartKind::Combo
+                            | ChartKind::StockVolumeHlc
+                            | ChartKind::StockVolumeOhlc
+                    )
+                    && !model.kind.xy(),
             },
         };
         let (range, in_rows) = block_of(book, sheet, model).unzip();
@@ -971,7 +984,59 @@ fn change_part(
             .ok_or_else(|| refused(message))
     };
     let has_numbers = |series: &ChartSeries| series.missing.len() < series.cached_values.len();
+    let ordinary = |k| {
+        matches!(
+            k,
+            ChartKind::Pie | ChartKind::Line | ChartKind::Column | ChartKind::Area
+        )
+    };
+    let replace = |part: &mut String, kind: ChartKind, mut series: Vec<ChartSeries>| {
+        if !kind.accepts(series.len()) {
+            return Err(refused(CHART_RANGE_MESSAGE));
+        }
+        crate::chart::configure(kind, &mut series);
+        let series = with_values(book, sheet, model, series);
+        let new = chart_parts::advanced_plot(
+            kind,
+            &series,
+            model.look.from_right.unwrap_or(sheet.right_to_left),
+            format,
+            model.look.data_table,
+        )?;
+        xml::replace_plot(part, &new)
+    };
+    let analysis = |at: usize| {
+        model
+            .series
+            .get(at)
+            .filter(|s| s.group.supports_analysis())
+            .ok_or_else(|| refused(CHART_FIXED_MESSAGE))
+    };
     match change {
+        C::DataTable(on) => xml::analysis(part, 0, "dTable", on.then_some(chart_parts::TABLE)),
+        C::Trendline(at, t, eq, r2) => {
+            analysis(*at)?;
+            let new = t.map(|t| chart_parts::trend_xml(t, *eq, *r2));
+            xml::analysis(part, *at, "trendline", new.as_deref())
+        }
+        C::ErrorBars(at, e) => {
+            let series = analysis(*at)?;
+            let valid = |v: &f64| v.is_finite() && *v >= 0.;
+            let ok = match e {
+                Some(Errors::Custom { plus, minus }) => {
+                    !plus.is_empty() && !minus.is_empty() && plus.iter().chain(minus).all(valid)
+                }
+                Some(Errors::Fixed(v) | Errors::Deviation(v) | Errors::Percentage(v)) => valid(v),
+                _ => true,
+            };
+            if !ok {
+                return Err(refused(CHART_CELLS_MESSAGE));
+            }
+            let new = e
+                .as_ref()
+                .map(|e| chart_parts::errors_xml(e, series.group.base() == ChartKind::Bar, 0));
+            xml::analysis(part, *at, "errBars", new.as_deref())
+        }
         C::Title(title) => xml::set_title(part, text(title).as_deref()),
         C::Legend(place) => xml::set_legend(part, *place),
         C::Labels(shows) => xml::set_labels(part, *shows, model.look.format.as_deref()),
@@ -999,14 +1064,15 @@ fn change_part(
             xml::set_scale(part, *min, *max, *step)
         }
         C::Kind(kind) => {
-            let drawn = [
-                ChartKind::Column,
-                ChartKind::Line,
-                ChartKind::Area,
-                ChartKind::Pie,
-            ];
-            if !drawn.contains(kind) {
+            if matches!(kind, ChartKind::Unknown | ChartKind::Surface) {
                 return Err(refused(CHART_FIXED_MESSAGE));
+            }
+            if model.kind == ChartKind::Bar && *kind == ChartKind::Column && !model.look.flat {
+                return xml::set_kind(part, *kind, &model.series, sheet.right_to_left);
+            }
+            if !ordinary(*kind) || !ordinary(model.kind) || model.look.flat {
+                check_pie(*kind, &model.resolved(book, sheet).series)?;
+                return replace(part, *kind, model.series.clone());
             }
             let series = with_values(book, sheet, model, model.series.clone());
             check_pie(*kind, &series)?;
@@ -1030,6 +1096,9 @@ fn change_part(
             let series = series.ok_or_else(|| refused(CHART_RANGE_MESSAGE))?;
             let series = with_values(book, sheet, model, series);
             check_pie(model.kind, &series)?;
+            if !ordinary(model.kind) || model.look.flat {
+                return replace(part, model.kind, series);
+            }
             xml::set_all_series(part, &series, format)
         }
         C::SeriesName(at, typed) => {
@@ -1085,6 +1154,8 @@ fn change_part(
                 values_formula: Some(line(values, CHART_CELLS_MESSAGE)?.0),
                 cached_values: Vec::new(),
                 missing: Default::default(),
+                trend: None,
+                errors: None,
                 ..first
             };
             let series = with_values(book, sheet, model, vec![series]);
@@ -1092,13 +1163,33 @@ fn change_part(
                 return Err(refused(CHART_CELLS_MESSAGE));
             }
             check_pie(model.kind, &series)?;
+            if !ordinary(model.kind) {
+                let mut all = model.series.clone();
+                all.extend(series);
+                return replace(part, model.kind, all);
+            }
             xml::add_series(part, &series[0], format)
         }
         C::RemoveSeries(at) => {
             if model.series.len() < 2 {
                 return Err(refused(CHART_LAST_SERIES_MESSAGE));
             }
+            if !ordinary(model.kind) && *at < model.series.len() {
+                let mut all = model.series.clone();
+                all.remove(*at);
+                return replace(part, model.kind, all);
+            }
             xml::remove_series(part, *at)
+        }
+        C::SwapSeries(at)
+            if model.kind == ChartKind::Combo || model.kind.base() == ChartKind::StockOhlc =>
+        {
+            let mut all = model.series.clone();
+            if *at >= all.len().saturating_sub(1) {
+                return Err(gone());
+            }
+            all.swap(*at, *at + 1);
+            replace(part, model.kind, all)
         }
         C::SwapSeries(at) => xml::swap_series(part, *at),
     }

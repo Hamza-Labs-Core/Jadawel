@@ -176,7 +176,7 @@ With the keyboard: <kbd>Tab</kbd> moves through the pane. In the list, use the a
 
 1. Select a header row, a column of labels, and one or more columns of numbers. For example, a column of months and a column of sales, with a heading above each.
 2. Press <kbd>Alt+F1</kbd>, choose **Insert chart** on the toolbar, or run **Insert chart** from the command field.
-3. Choose **Column**, **Line**, **Pie** or **Area**.
+3. Choose **Column**, **Line**, **Pie** or **Area**. For more types, use **Next** and **Prev**, then activate the middle insert button with <kbd>Enter</kbd>. Use <kbd>Tab</kbd> to move between buttons.
 4. Choose **Cancel** to close without a chart.
 
 A pie chart takes one column of numbers, and none of them may be negative.
@@ -222,8 +222,18 @@ The name of a series is a text or a cell. For a cell, start with an equal sign: 
 
 ### Good to know
 
-- Jadawel changes only the settings that you change. Others that the file has, such as trend lines or rounded corners, stay in it, even if Jadawel does not draw them. When you change the type of a chart, the colors and the values at the points stay, and so do the width and dashes of lines in line and area charts. Settings that the new type does not have go away, and so do shadows and other effects of the series. In a line or area chart, the colors of single points go away, too.
-- In a chart of another type, such as a doughnut or points, you can change the title and the legend, but not the data or the type. The same is true of a chart with two types in one, and of a pivot chart.
+- A pivot chart gets its data from its table. Change the table to change the chart.
+- A bilingual label marks a 3D chart drawn flat on the sheet and in print. Saving without changing its type keeps the original 3D definition. Switching types can replace formatting specific to the old plot.
+
+### More chart types and analysis
+
+Use **Type** to switch charts. Bars grow leftward on a right-to-left sheet. Choose stacked bars, columns, lines or areas to compare contributions, or 100% stacked to compare shares. A doughnut shows shares in rings. Radar compares categories around a circle.
+
+For scatter, put numeric X first and Y next. Choose markers, straight lines or smooth lines. For bubbles, add a third column for size. For a combination, select two or more value columns. The last becomes a line with its own second axis.
+
+For stock, start with dates, then high, low and close in order. For OHLC, insert open before high. For either volume variant, put volume immediately after dates.
+
+Select a series and choose **Trend line**. Try linear, exponential, logarithmic, polynomial, power or moving average. For fitted curves you can show the equation and R². Under **Error bars**, choose fixed, percentage, standard deviation, standard error or custom. Enter custom plus and minus amounts in point order, for example `2 3 / 1 2`. Choose **None** to remove a line or bars. Toggle **Chart data table** to show values below the plot.
 - A chart that two sheets of a file share can be moved, but not changed. Copy it, and change the copy.
 
 ## Pictures
