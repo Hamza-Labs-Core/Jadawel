@@ -1988,8 +1988,6 @@ fn parse_worksheet(
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
-    let links = rels.values().map(|r| r.rel_type.as_str());
-    sheet.unkept.sheet(root, links, lost_content);
     let mut kept = crate::keep::Kept::new(part_path, root);
     // Pivot tables are linked directly by the sheet, without a worksheet element.
     let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -2501,6 +2499,9 @@ fn parse_worksheet(
         }
     }
     sheet.special = Arc::new(special);
+    // Only a successfully attached table survives a save without the source.
+    let links = rels.values().map(|r| r.rel_type.as_str());
+    sheet.unkept = Unkept::sheet(root, links, lost_content, &sheet);
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
     for rid in drawing_rids {

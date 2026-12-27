@@ -389,7 +389,7 @@ pub(super) fn write(
         changes.set("sheetProtection", rebuilt_part("sheetProtection"));
     }
     let mut replaced = Vec::new();
-    if old.scenarios != sheet.scenarios {
+    if own.rebuild_scenarios {
         if let Some(node) = child(root, "scenarios") {
             replaced.push(node.range());
         }

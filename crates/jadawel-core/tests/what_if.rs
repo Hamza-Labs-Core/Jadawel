@@ -97,6 +97,15 @@ fn native_two_input_table_survives_both_writers_and_updates_dependents() {
     assert_eq!(xml.matches(r#"t="dataTable""#).count(), 1);
     assert!(xml.contains(r#"<f t="dataTable" ref="D2:E3" dt2D="1" dtr="1" r1="A1" r2="A2"/>"#));
     assert!(!xml.contains("TABLE("));
+    // A rebuild has no original XML to copy, but still writes this native table.
+    let mut rebuilt =
+        jadawel_core::parse_bytes(&bytes, Some("table.xlsx"), &Default::default()).unwrap();
+    rebuilt.forget_source();
+    assert!(jadawel_core::losses::losses_on_save(&rebuilt).is_empty());
+    let rebuilt = Package::read_all(&write_xlsx(&rebuilt).unwrap());
+    assert!(rebuilt
+        .text(SALES)
+        .contains(r#"<f t="dataTable" ref="D2:E3" dt2D="1" dtr="1" r1="A1" r2="A2"/>"#));
     let ods = write_ods(e.workbook()).unwrap();
     assert_eq!(
         Package::read_all(&ods)

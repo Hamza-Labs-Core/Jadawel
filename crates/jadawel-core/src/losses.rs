@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use roxmltree::Node;
 
 use crate::excel_kind::ExcelKind;
-use crate::model::{SourceFormat, Workbook, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
+use crate::model::{Sheet, SourceFormat, Workbook, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
 
 macro_rules! kinds {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -145,6 +145,9 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         lost.add(sheet.unkept.kinds);
         lost.add(sheet.unkept.extensions);
         lost.add(sheet.unkept.rows);
+        if !sheet.scenarios.is_empty() {
+            lost.insert(LossKind::Scenarios);
+        }
         if !sheet.sparklines.is_empty() {
             lost.insert(LossKind::Sparklines);
         }
@@ -292,7 +295,8 @@ const SHEET: Known = Known {
         ("sheetCalcPr", Child::Known(&SHEET_CALC)),
         ("sheetProtection", Fine),
         ("protectedRanges", Fine),
-        ("scenarios", Lost(K::Scenarios)),
+        // Checked against the scenarios that were actually imported.
+        ("scenarios", Fine),
         ("autoFilter", Fine),
         ("sortState", Fine),
         ("dataConsolidate", Lost(K::Consolidation)),
@@ -1111,20 +1115,26 @@ impl Unkept {
 
     /// Go through a sheet and the types of its relationships.
     pub(crate) fn sheet<'t>(
-        &mut self,
         root: Node<'_, '_>,
         links: impl Iterator<Item = &'t str>,
         cells: &CellContent,
-    ) {
+        sheet: &Sheet,
+    ) -> Self {
+        let mut unkept = Self::default();
         for link in links {
-            self.kinds.add(relationship(link));
+            unkept.kinds.add(relationship(link));
         }
-        let found = &mut self.kinds;
+        let found = &mut unkept.kinds;
         if root.tag_name().name() != "worksheet" {
             found.insert(K::OtherSheets);
-            return;
+            return unkept;
         }
         walk(root, &SHEET, found);
+        for list in elements(root).filter(|n| n.has_tag_name("scenarios")) {
+            if loses_scenarios(list, sheet.scenarios.len()) {
+                found.insert(K::Scenarios);
+            }
+        }
         let mut views = child(root, "sheetViews").into_iter().flat_map(elements);
         if views.nth(1).is_some() {
             found.insert(K::View);
@@ -1134,21 +1144,23 @@ impl Unkept {
         }
         for row in child(root, "sheetData").into_iter().flat_map(elements) {
             walk(row, &ROW, found);
-            walk(row, &ROW, &mut self.rows);
+            walk(row, &ROW, &mut unkept.rows);
             cells.style(row.attribute("s"), found);
             for cell in elements(row) {
                 // `keep::SpecialCell` holds the rest.
                 let mut lost = KindSet::default();
                 walk(cell, &CELL, &mut lost);
                 if lost.contains(K::Other) {
-                    self.rows.insert(K::Other);
+                    unkept.rows.insert(K::Other);
                 }
-                cells.cell(cell, found);
+                cells.cell(cell, sheet, &mut lost);
+                found.add(lost);
             }
         }
         if let Some(list) = child(root, "extLst") {
-            extensions(list, &mut self.extensions);
+            extensions(list, &mut unkept.extensions);
         }
+        unkept
     }
 
     /// Whether the extensions of the sheet can be written as they are. Those with a link
@@ -1161,6 +1173,29 @@ impl Unkept {
             })
         })
     }
+}
+
+/// A rebuild writes the names, comments and input values. The original package
+/// can also carry display settings, author names and input number formats.
+fn loses_scenarios(list: Node<'_, '_>, imported: usize) -> bool {
+    let extra = |node: Node<'_, '_>, known: &[&str]| {
+        !is_main(node)
+            || node
+                .attributes()
+                .any(|a| a.namespace().is_some() || !known.contains(&a.name()))
+    };
+    imported == 0
+        || extra(list, &[])
+        || elements(list).count() != imported
+        || elements(list).any(|s| {
+            !s.has_tag_name("scenario")
+                || extra(s, &["name", "count", "comment"])
+                || elements(s).any(|input| {
+                    !input.has_tag_name("inputCells")
+                        || extra(input, &["r", "val"])
+                        || elements(input).next().is_some()
+                })
+        })
 }
 
 impl CellContent {
@@ -1214,8 +1249,7 @@ impl CellContent {
         }
     }
 
-    fn cell(&self, cell: Node<'_, '_>, found: &mut KindSet) {
-        walk(cell, &CELL, found);
+    fn cell(&self, cell: Node<'_, '_>, sheet: &Sheet, found: &mut KindSet) {
         let is_array = |f: Node<'_, '_>| f.attribute("t") == Some("array");
         let kept = self.spills(cell) && child(cell, "f").is_some_and(is_array);
         if !kept && cell.attribute("cm").is_some_and(|cm| cm != "0") {
@@ -1225,7 +1259,21 @@ impl CellContent {
         let shared = cell.attribute("t") == Some("s") && !self.strings.is_empty();
         for part in elements(cell) {
             match part.tag_name().name() {
-                "f" if part.attribute("t") == Some("dataTable") => found.insert(K::WhatIfTables),
+                "f" if part.attribute("t") == Some("dataTable") => {
+                    use crate::what_if::DataTable;
+                    let modeled = cell
+                        .attribute("r")
+                        .and_then(crate::model::parse_cell_ref)
+                        .is_some_and(|at| {
+                            let table = sheet.cells.get(&at).and_then(DataTable::of);
+                            table.is_some() && table == DataTable::read(part, at)
+                        });
+                    if modeled {
+                        found.remove(K::WhatIfTables);
+                    } else {
+                        found.insert(K::WhatIfTables);
+                    }
+                }
                 "is" => found.add(string(part)),
                 "v" if shared => {
                     let index = part.text().and_then(|v| v.trim().parse::<usize>().ok());
@@ -1398,6 +1446,7 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
             // Ordinary saves keep these permissions. A sort can drop a range
             // that covers only some of the rows being rearranged.
             _ if name == "protectedRanges" => found.insert(K::ProtectedRanges),
+            _ if name == "scenarios" => found.insert(K::Scenarios),
             // They are written back, unless they no longer have a place.
             _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}

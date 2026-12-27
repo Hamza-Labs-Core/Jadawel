@@ -233,17 +233,30 @@ pub struct Scenario {
 
 impl Scenario {
     pub(crate) fn read(node: Node<'_, '_>) -> Option<Self> {
-        let inputs = node
-            .children()
-            .filter(|n| n.has_tag_name("inputCells"))
-            .map(|n| {
-                let at = parse_cell_ref(n.attribute("r")?)?;
-                let val = n.attribute("val").unwrap_or_default();
-                Some((at, val.to_owned()))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        // A partially read scenario could silently apply a different set of inputs.
+        // Leave unsupported definitions in the original XML for the preserving writer.
+        let name = node.attribute("name")?;
+        let mut inputs = Vec::new();
+        for input in node.children().filter(|n| n.has_tag_name("inputCells")) {
+            let at = parse_cell_ref(input.attribute("r")?)?;
+            if inputs.len() == 32
+                || matches!(input.attribute("deleted"), Some("1" | "true"))
+                || inputs.iter().any(|(p, _)| *p == at)
+            {
+                return None;
+            }
+            inputs.push((at, input.attribute("val")?.to_owned()));
+        }
+        if name.trim().is_empty()
+            || inputs.is_empty()
+            || node
+                .attribute("count")
+                .is_some_and(|n| n.parse().ok() != Some(inputs.len()))
+        {
+            return None;
+        }
         Some(Self {
-            name: node.attribute("name")?.to_owned(),
+            name: name.to_owned(),
             comment: node.attribute("comment").unwrap_or_default().to_owned(),
             inputs,
         })
