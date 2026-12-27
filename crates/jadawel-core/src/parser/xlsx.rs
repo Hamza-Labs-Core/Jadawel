@@ -344,6 +344,7 @@ pub fn parse_xlsx_from_zip(
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
     let mut hidden_names = HashMap::new();
+    let mut attributes = HashMap::<usize, std::collections::BTreeMap<_, _>>::new();
     let mut sheet_index = 0;
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
@@ -364,11 +365,25 @@ pub fn parse_xlsx_from_zip(
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
                         let is_hidden = is_xml_true(node.attribute("hidden"));
+                        let attrs: std::collections::BTreeMap<String, String> = node
+                            .attributes()
+                            .filter(|a| {
+                                a.namespace().is_none()
+                                    && !matches!(a.name(), "name" | "localSheetId" | "hidden")
+                            })
+                            .map(|a| (a.name().to_owned(), a.value().to_owned()))
+                            .collect();
                         if let Some(scope) = node.attribute("localSheetId") {
                             let Ok(index) = scope.parse::<usize>() else {
                                 wb.omitted_names = true;
                                 continue;
                             };
+                            if !attrs.is_empty() {
+                                attributes
+                                    .entry(index)
+                                    .or_default()
+                                    .insert(name.to_owned(), attrs);
+                            }
                             local_names
                                 .entry(index)
                                 .or_default()
@@ -382,6 +397,9 @@ pub fn parse_xlsx_from_zip(
                         }
                         if is_hidden {
                             wb.hidden_names.insert(name.to_lowercase());
+                        }
+                        if !attrs.is_empty() {
+                            wb.name_attributes.insert(name.to_owned(), attrs);
                         }
                         wb.defined_names
                             .insert(name.to_string(), text.trim().to_string());
@@ -485,6 +503,7 @@ pub fn parse_xlsx_from_zip(
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
+            sheet.name_attributes = attributes.remove(&index).unwrap_or_default();
             (sheet.local_names, sheet.hidden_names) = (names, hidden);
             sheet.is_unread = true;
             sheet.unkept.missing(&sheet_path);
@@ -524,6 +543,7 @@ pub fn parse_xlsx_from_zip(
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open, &mut filters)
             .apply(&mut sheet);
         sheet.visibility = visibility;
+        sheet.name_attributes = attributes.remove(&index).unwrap_or_default();
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         query_destinations(zip, &sheet_path, &sheet_rels, &sheet, &mut wb, limits);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {

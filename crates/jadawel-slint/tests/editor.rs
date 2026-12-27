@@ -2395,10 +2395,10 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
-        (230, "Goal Seek"),
-        (231, "Scenario Manager"),
-        (232, "Data Table"),
-        (233, "Forecast Sheet"),
+        (290, "Goal Seek"),
+        (291, "Scenario Manager"),
+        (292, "Data Table"),
+        (293, "Forecast Sheet"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -2492,6 +2492,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2539,6 +2541,16 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    18 => assert_eq!(command.ar.as_str(), "تجميد الأجزاء أو إلغاء تجميدها"),
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    290 => assert_eq!(command.ar.as_str(), "البحث عن الهدف"),
+                    291 => assert_eq!(command.ar.as_str(), "إدارة السيناريوهات"),
+                    292 => assert_eq!(command.ar.as_str(), "جدول البيانات"),
+                    293 => assert_eq!(command.ar.as_str(), "ورقة التنبؤ"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2558,7 +2570,21 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
-    assert_eq!(names[&216], "Format Cells");
+    // These commands also have direct callers that depend on the numeric ID.
+    for (id, label) in [
+        (143, "Custom sort"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
+        (216, "Format Cells"),
+        (220, "Trace Precedents"),
+        (228, "Show Formulas"),
+        (290, "Goal Seek"),
+        (291, "Scenario Manager"),
+        (292, "Data Table"),
+        (293, "Forecast Sheet"),
+    ] {
+        assert_eq!(names[&id].as_str(), label);
+    }
 }
 
 #[test]
@@ -3299,15 +3325,15 @@ fn what_if_dialogs_are_keyboard_accessible_and_goal_cancel_is_inert() {
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         for (command, kind) in [
-            (230, "goal-seek"),
-            (231, "scenarios"),
-            (232, "data-table"),
-            (233, "forecast"),
+            (290, "goal-seek"),
+            (291, "scenarios"),
+            (292, "data-table"),
+            (293, "forecast"),
         ] {
             w.invoke_run_command(command);
             assert_eq!(w.get_dialog(), kind);
             press(&w, Key::Tab);
-            if command == 230 {
+            if command == 290 {
                 let form = w.global::<WhatIf>();
                 form.set_set_cell("B1".into());
                 form.set_target("١٢".into());

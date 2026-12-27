@@ -2854,6 +2854,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 w.charge_nodes(2)?;
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
+                if let Some(attrs) = wb.name_attributes.get(name) {
+                    for (key, value) in attrs {
+                        w.push_str("\" ")?;
+                        w.push_str(key)?;
+                        w.push_str("=\"")?;
+                        w.write_escaped_attr(value)?;
+                    }
+                }
                 w.push_str(end_of_name(&wb.hidden_names, name))?;
                 w.write_escaped_text(&encode_formula(expr, &table_names, None, &wb.own_functions))?;
                 w.push_str("</definedName>")?;
@@ -2864,6 +2872,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     w.charge_nodes(2)?;
                     w.push_str(&format!("<definedName localSheetId=\"{index}\" name=\""))?;
                     w.write_escaped_attr(name)?;
+                    if let Some(attrs) = sheet.name_attributes.get(name) {
+                        for (key, value) in attrs {
+                            w.push_str("\" ")?;
+                            w.push_str(key)?;
+                            w.push_str("=\"")?;
+                            w.write_escaped_attr(value)?;
+                        }
+                    }
                     w.push_str(end_of_name(&sheet.hidden_names, name))?;
                     if renames.is_empty() {
                         w.write_escaped_text(&encode_formula(
