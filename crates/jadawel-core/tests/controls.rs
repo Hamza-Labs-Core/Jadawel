@@ -23,6 +23,8 @@ fn boolean_style_and_history_survive_both_save_paths() {
         assert!(edit.undo());
         assert!(edit.workbook().sheets[0].get_cell(0, 2).is_none());
         assert!(edit.redo());
+        let input = edit.style_patch("Input").unwrap();
+        edit.set_range_style(0, 0, 2, 0, 2, &input).unwrap();
         edit.activate_control(0, 0, 2, false).unwrap();
         let bytes = write_xlsx(edit.workbook()).unwrap();
         let package = Package::read_all(&bytes);

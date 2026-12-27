@@ -278,7 +278,11 @@ pub(super) fn extend(
         name.is_some_and(|name| !known.contains(name))
     });
     looks.new = missing.map(|n| raw(*n).to_owned()).collect();
-    if wb.styles.len() <= source.formats && dxfs.new.is_empty() && looks.new.is_empty() {
+    if !wb.names_changed
+        && wb.styles.len() <= source.formats
+        && dxfs.new.is_empty()
+        && looks.new.is_empty()
+    {
         return Some(None);
     }
 
@@ -310,7 +314,14 @@ pub(super) fn extend(
         .iter()
         .filter_map(|n| Some((n.attribute("numFmtId")?, n.attribute("formatCode")?)))
         .collect();
-    let has_named_styles = child(root, "cellStyleXfs").is_some_and(|n| named(n, "xf").count() > 0);
+    let mut edits = Edits::new(xml);
+    let definitions = List::new(new_root, "cellStyleXfs", "xf");
+    let original_names: HashMap<_, _> = List::new(root, "cellStyles", "cellStyle")
+        .items
+        .into_iter()
+        .filter_map(|n| Some((n.attribute("name")?, n.attribute("xfId")?)))
+        .collect();
+    let mut parents = String::new();
 
     // Excel has its own use for the first two fills.
     for fill in new_fills.iter().take(2).skip(fills.items.len()) {
@@ -321,8 +332,32 @@ pub(super) fn extend(
         0 => 0,
         _ => source.formats,
     };
-    for (index, style) in wb.styles.iter().enumerate().skip(first) {
-        let new = *new_formats.get(index)?;
+    let cells = wb.styles.iter().enumerate().map(|(i, s)| (i, s, false));
+    let templates = wb
+        .named_styles
+        .iter()
+        .enumerate()
+        .filter(|_| wb.names_changed)
+        .map(|(i, n)| (i, &n.style, true));
+    for (index, style, template) in cells.chain(templates) {
+        let new = if template {
+            *definitions.items.get(index)?
+        } else {
+            *new_formats.get(index)?
+        };
+        if !template && index < first {
+            if !wb.names_changed {
+                continue;
+            }
+            if style.origin.index(source).is_some() {
+                let old = *formats.items.get(index)?;
+                let id = new.attribute("xfId");
+                if old.attribute("xfId") != id {
+                    edits.attribute(old, "xfId", id);
+                }
+                continue;
+            }
+        }
         let base = style
             .origin
             .index(source)
@@ -398,7 +433,7 @@ pub(super) fn extend(
                 let written = ids
                     .iter()
                     .any(|(id, apply, _)| [*id, *apply].contains(&name));
-                if !written && !matches!(name, "applyAlignment" | "quotePrefix") {
+                if !written && !matches!(name, "applyAlignment" | "quotePrefix" | "xfId") {
                     format += &format!(" {name}=\"{}\"", escape(attribute.value()));
                 }
             }
@@ -436,14 +471,9 @@ pub(super) fn extend(
                 }
                 content += raw(other);
             }
-        } else {
-            if has_named_styles {
-                format += " xfId=\"0\"";
-            }
-            if let Some(protection) = child(new, "protection") {
-                format += " applyProtection=\"1\"";
-                content += &adopt(raw(protection), root);
-            }
+        } else if let Some(protection) = child(new, "protection") {
+            format += " applyProtection=\"1\"";
+            content += &adopt(raw(protection), root);
         }
         if style.checkbox && !base.is_some_and(|(node, _)| child(node, "extLst").is_some()) {
             content += &adopt(crate::controls::EXT, root);
@@ -451,22 +481,61 @@ pub(super) fn extend(
         if style.quote_prefix {
             format += " quotePrefix=\"1\"";
         }
-        formats
-            .new
-            .push(format!("{format} applyAlignment=\"1\">{content}</{name}>"));
+        // Untouched workbooks can have gaps or a different order in cellStyleXfs.
+        let parent = if wb.names_changed || template {
+            new.attribute("xfId")
+        } else {
+            style
+                .named
+                .as_deref()
+                .and_then(|name| original_names.get(name).copied())
+                .or_else(|| base.and_then(|(node, _)| node.attribute("xfId")))
+                .or_else(|| child(root, "cellStyleXfs").map(|_| "0"))
+        };
+        if let Some(id) = parent {
+            format += &format!(r#" xfId="{}""#, escape(id));
+        }
+        let xf = format!("{format} applyAlignment=\"1\">{content}</{name}>");
+        if template {
+            parents += &xf;
+        } else if index < first {
+            edits.replace(formats.items[index].range(), adopt(&xf, root));
+        } else {
+            formats.new.push(xf);
+        }
     }
 
-    let mut edits = Edits::new(xml);
     for (name, list) in [
         ("numFmts", &numbers),
         ("fonts", &fonts),
         ("fills", &fills),
         ("borders", &borders),
+        ("cellStyleXfs", &definitions),
         ("cellXfs", &formats),
+        ("cellStyles", &definitions),
         ("dxfs", &dxfs),
         ("tableStyles", &looks),
     ] {
-        list.finish(name, root, &mut edits);
+        if matches!(name, "cellStyleXfs" | "cellStyles") {
+            if wb.names_changed {
+                let body = if name == "cellStyleXfs" {
+                    format!(
+                        r#"<cellStyleXfs count="{}">{parents}</cellStyleXfs>"#,
+                        wb.named_styles.len()
+                    )
+                } else {
+                    child(new_root, name)
+                        .map(raw)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let at = place(root, &ORDER, name);
+                let range = child(root, name).map_or(at..at, |n| n.range());
+                edits.replace(range, adopt(&body, root));
+            }
+        } else {
+            list.finish(name, root, &mut edits);
+        }
     }
     Some(Some(edits.finish()))
 }

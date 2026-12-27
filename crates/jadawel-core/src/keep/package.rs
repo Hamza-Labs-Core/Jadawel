@@ -428,10 +428,14 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
 
     // Formats and strings first, because the cells need them.
     let new_styles = rebuilt.text(STYLES)?;
+    let theme = crate::styles::THEME;
+    let update_theme = wb.theme_changed || (wb.names_changed && !plan.archive.has(theme));
     let styles = match plan.archive.has(STYLES) {
         true => styles::extend(wb, plan.source, &plan.archive.text(STYLES)?, &new_styles)?,
         false => {
-            let needed = wb.styles.len() > plan.source.formats || new_styles.contains("<dxf>");
+            let needed = wb.names_changed
+                || wb.styles.len() > plan.source.formats
+                || new_styles.contains("<dxf>");
             needed.then_some(new_styles)
         }
     };
@@ -690,6 +694,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         }
     }
     for (path, kind, there) in [
+        (theme, "theme", update_theme),
         (STYLES, "styles", styles.is_some()),
         (STRINGS, "sharedStrings", strings.is_some()),
         (&*metadata_path, "sheetMetadata", new_metadata.is_some()),
@@ -726,6 +731,14 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     if add_boxes {
         package.add(PATH, Body::New(BAG.as_bytes().to_vec()));
         package.types.insert(PATH.to_ascii_lowercase(), MIME.into());
+    }
+    if update_theme {
+        let bytes = package.rebuilt.bytes(theme)?;
+        package.put(theme, bytes);
+        package
+            .types
+            .insert(theme.to_owned(), crate::styles::MIME.to_owned());
+        package.follow_known(theme);
     }
     for (path, xml) in [(STYLES, styles), (STRINGS, strings)] {
         if let Some(xml) = xml {

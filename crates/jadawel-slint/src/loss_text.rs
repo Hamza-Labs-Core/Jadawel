@@ -3,6 +3,84 @@
 use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
 use jadawel_core::{ExcelKind, Workbook};
 
+/// Content that the ODS sheet writer cannot reproduce.
+pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> String {
+    let mut items = Vec::new();
+    let mut add = |en: &'static str, ar: &'static str| items.push(if arabic { ar } else { en });
+    let sheets = &book.sheets;
+    if sheets.iter().any(|s| {
+        !s.columns.is_empty()
+            || !s.rows.is_empty()
+            || !s.merged_cells.is_empty()
+            || !s.hidden_row_ranges.is_empty()
+            || !s.is_visible()
+            || s.cells.values().any(|c| {
+                c.style_id != 0
+                    && !book
+                        .format_code_for(c.style_id)
+                        .is_some_and(jadawel_core::numfmt::is_calendar_date)
+                    || matches!(c.value, jadawel_core::model::CellValue::RichText(_))
+            })
+    }) {
+        add(
+            "Cell formatting, merged cells, hidden sheets and row or column layout",
+            "تنسيق الخلايا ودمجها والأوراق المخفية وتخطيط الصفوف والأعمدة",
+        );
+    }
+    if sheets.iter().any(|s| {
+        !s.images.is_empty()
+            || !s.charts.is_empty()
+            || s.has_comments
+            || s.cells
+                .values()
+                .any(|c| c.hyperlink.is_some() || c.picture.is_some())
+    }) {
+        add(
+            "Pictures, charts, comments and links in cells",
+            "الصور والمخططات والتعليقات والروابط في الخلايا",
+        );
+    }
+    if !book.defined_names.is_empty()
+        || !book.external_references.is_empty()
+        || sheets
+            .iter()
+            .any(|s| !s.tables.is_empty() || s.auto_filter.is_some() || s.protected)
+    {
+        add(
+            "Names, tables, filters, protection, rules and external references",
+            "الأسماء والجداول وعوامل التصفية والحماية والقواعد والمراجع الخارجية",
+        );
+    }
+    if sheets.iter().any(|s| {
+        s.cells.values().any(|c| {
+            c.array_range.is_some()
+                || c.spill.is_some()
+                || c.formula
+                    .as_deref()
+                    .is_some_and(|f| f.contains("_xlfn.") || f.contains('['))
+        })
+    }) {
+        add(
+            "Excel-only functions and array formulas may give different results",
+            "قد تختلف نتائج دوال Excel الخاصة وصيغ الصفائف",
+        );
+    }
+    let mut features = jadawel_core::losses::ods_omissions(book);
+    features.extend_from_slice(missing);
+    features.sort_unstable();
+    features.dedup();
+    items.extend(names(&features, arabic));
+    if items.is_empty() {
+        return String::new();
+    }
+    let title = if arabic {
+        "قد تفقد ما يلي عند الحفظ بصيغة \u{2066}ODS\u{2069}"
+    } else {
+        "Saving as ODS may lose the following"
+    };
+    format!("{title}\n• {}", items.join("\n• "))
+}
+
 /// Sheets named one by one. The others are counted.
 const NAMED_SHEETS: usize = 3;
 
