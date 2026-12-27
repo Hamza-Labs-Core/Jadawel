@@ -557,8 +557,16 @@ fn settings_of_the_workbook_are_named() {
         (after(&names(r#"hidden="1""#, "Total")), None, "hidden name"),
         (
             after(&names(r#"comment="Net""#, "Total")),
-            Some(K::Names),
+            None,
             "name with a note",
+        ),
+        (
+            after(&names(
+                r#"description="Total sales" help="details" customMenu="Menu" statusBar="Ready" publishToServer="1" workbookParameter="1""#,
+                "Total",
+            )),
+            None,
+            "preserved name attributes",
         ),
         (after("<invented/>"), Some(K::Other), "unknown"),
     ] {

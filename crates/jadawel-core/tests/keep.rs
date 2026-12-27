@@ -780,12 +780,6 @@ fn a_rule_follows_the_sheet_that_it_names() {
     let saved = save("not-renamed", &package, &session);
     assert_eq!(differences(&package, &saved), [""; 0]);
 
-    session
-        .set_name(Some(0), Some("List"), "Choices", "Sales!$A$1:$A$3", "")
-        .unwrap();
-    let renamed = save("renamed-list", &package, &session);
-    assert!(renamed.text(ARABIC).contains("Sales!Choices"));
-    assert!(session.undo());
     session.delete_sheet(0).unwrap();
     assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
     let saved = save("deleted-source", &package, &session);

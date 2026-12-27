@@ -703,6 +703,8 @@ impl<'a> Plan<'a> {
         }
         // Rules in the newer form that belong to those in the older one.
         let is_rule = |node: Node<'_, '_>| Family::Formats.has(node);
+        // A rule may use a renamed definition even if no cells or sheets moved.
+        let renamed_definition = track.is_some_and(|track| track.renamed_definition());
         let mut lost_rules = false;
         let mut rules = Vec::new();
         let by_id = by_id(&links);
@@ -753,7 +755,11 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let mut outcome = Outcome::default();
-            if points_to_cells(node) && (sheet.moved || elsewhere.in_text(raw(node))) {
+            let check_names =
+                renamed_definition && (Family::Entries.has(node) || Family::Formats.has(node));
+            if check_names
+                || (points_to_cells(node) && (sheet.moved || elsewhere.in_text(raw(node))))
+            {
                 outcome = track.map_or_else(Outcome::lost, |track| adjust::element(track, node));
             }
             if outcome.lost {

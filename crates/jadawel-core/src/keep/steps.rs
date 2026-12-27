@@ -805,6 +805,11 @@ impl Track<'_> {
         self.before.is_empty() && self.steps.is_empty()
     }
 
+    pub fn renamed_definition(&self) -> bool {
+        self.all()
+            .any(|step| matches!(**step, Step::Defined { .. }))
+    }
+
     /// Go through all steps, with the name that the sheet has at each of them.
     fn follow<T>(&self, start: T, mut next: impl FnMut(&Step, &str, T) -> Fate<T>) -> Fate<T> {
         let mut home = self.home.to_owned();
