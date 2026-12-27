@@ -139,7 +139,8 @@ impl Reads {
             Expr::Name(name) if self.is_given(name) => {}
             Expr::Name(name) => match wb.resolve_name(at.0, name) {
                 Some((scope, def)) if names < MAX_NAMES => {
-                    self.text(wb, (scope, at.1, at.2), def, names + 1);
+                    let shifted = crate::edit::shift_defined_name(def, at.1.into(), at.2.into());
+                    self.text(wb, (scope, at.1, at.2), &shifted, names + 1);
                 }
                 _ => self.has_gap = true,
             },
@@ -161,7 +162,7 @@ impl Reads {
                             .is_some_and(|s| !s.local_names.is_empty()))
                     && !self.functions.contains(&(at.0, name.clone()))
                 {
-                    if let Some((_, def)) = super::arrays::named_lambda(wb, at.0, name) {
+                    if let Some((_, def)) = super::arrays::named_lambda(wb, at, name) {
                         self.functions.insert((at.0, name.clone()));
                         let given = std::mem::take(&mut self.given);
                         self.walk(wb, at, &def, names + 1);

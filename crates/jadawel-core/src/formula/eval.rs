@@ -1115,7 +1115,7 @@ pub(super) fn evaluate_with_steps(
     };
     tables::resolve(wb, (sheet_idx, row, col), &mut expr);
     let at = (sheet_idx, row, col);
-    let written = moving::moves(wb, sheet_idx, &expr, true).then(|| expr.clone());
+    let written = moving::moves(wb, at, &expr, true).then(|| expr.clone());
     settle_lines(wb, at, &mut expr, None);
     let Ok(mut deadline) = MonotonicDeadline::start(&SystemClock, limits.max_duration) else {
         return CellValue::Error(CellError::Limit);
@@ -1183,7 +1183,7 @@ pub fn evaluate_formula_str_with_clock(
     };
     tables::resolve(wb, (sheet_idx, row, col), &mut expr);
     let at = (sheet_idx, row, col);
-    let written = moving::moves(wb, sheet_idx, &expr, true).then(|| expr.clone());
+    let written = moving::moves(wb, at, &expr, true).then(|| expr.clone());
     settle_lines(wb, at, &mut expr, None);
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
@@ -1575,17 +1575,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 })
             }
             Expr::Name(name) => {
-                if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
-                    match wb.parse_formula(def, self.limits.max_depth) {
-                        Ok(mut sub) => {
-                            tables::resolve(wb, (scope, cur_row, cur_col), &mut sub);
-                            self.eval_expr(wb, scope, cur_row, cur_col, &sub)
-                        }
-                        Err(_) => {
-                            self.unsupported = true;
-                            CellValue::Error(CellError::Name)
-                        }
-                    }
+                let at = (sheet_idx, cur_row, cur_col);
+                if let Some((scope, def)) = tables::definition(wb, at, name, self.limits.max_depth)
+                {
+                    self.eval_expr(wb, scope, cur_row, cur_col, &def)
+                } else if wb.resolve_name(sheet_idx, name).is_some() {
+                    self.unsupported = true;
+                    CellValue::Error(CellError::Name)
                 } else {
                     self.lacks_name(name);
                     CellValue::Error(CellError::Name)
@@ -1663,7 +1659,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 lv
             }
             Expr::Call { name, .. }
-                if has_blocks(expr) || arrays::named_lambda(wb, sheet_idx, name).is_some() =>
+                if has_blocks(expr)
+                    || arrays::named_lambda(wb, (sheet_idx, cur_row, cur_col), name).is_some() =>
             {
                 self.one_of(wb, (sheet_idx, cur_row, cur_col), expr)
             }
@@ -1727,25 +1724,17 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 true,
             ),
             Expr::Name(name) => {
-                let (scope, def) = wb.resolve_name(sheet_idx, name).unzip();
-                let scope = scope.unwrap_or(0);
-                let target = def
-                    .and_then(|def| wb.parse_formula(def, self.limits.max_depth).ok())
-                    .map(|mut sub| {
-                        tables::resolve(wb, (scope, cur_row, cur_col), &mut sub);
-                        sub
-                    })
-                    .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
-                match target {
-                    Some(sub @ Expr::RangeRef { .. }) => (
+                let at = (sheet_idx, cur_row, cur_col);
+                match tables::definition(wb, at, name, self.limits.max_depth) {
+                    Some((scope, sub @ Expr::RangeRef { .. })) => (
                         self.collect_range_values(wb, scope, &sub, include_empty),
                         true,
                     ),
-                    Some(sub) => (
+                    Some((scope, sub @ Expr::CellRef { .. })) => (
                         vec![self.eval_expr(wb, scope, cur_row, cur_col, &sub)],
                         true,
                     ),
-                    None => (
+                    _ => (
                         vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
                         false,
                     ),
@@ -1870,18 +1859,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
     /// The totals of a function with one range for its argument, or with the same cells of
     /// several sheets.
-    fn range_totals(
-        &mut self,
-        wb: &Workbook,
-        sheet_idx: usize,
-        args: &[Expr],
-    ) -> Option<RangeTotals> {
+    fn range_totals(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Option<RangeTotals> {
         match args {
-            [arg @ Expr::RangeRef { .. }] => self.totals_of(wb, sheet_idx, arg),
+            [arg @ Expr::RangeRef { .. }] => self.totals_of(wb, at, arg),
             _ if is_one_block(args) => {
-                let mut all = self.totals_of(wb, sheet_idx, &args[0])?;
+                let mut all = self.totals_of(wb, at, &args[0])?;
                 for arg in &args[1..] {
-                    let one = self.totals_of(wb, sheet_idx, arg)?;
+                    let one = self.totals_of(wb, at, arg)?;
                     all.unsure |= one.unsure;
                     all.error = all.error.or(one.error);
                     all.sum += one.sum;
@@ -1896,15 +1880,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
-    fn totals_of(&mut self, wb: &Workbook, sheet_idx: usize, arg: &Expr) -> Option<RangeTotals> {
-        let key = self.resolve_range_bounds(wb, sheet_idx, arg)?;
+    fn totals_of(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Option<RangeTotals> {
+        let key = self.resolve_range_bounds(wb, at, arg)?;
         if let Some(totals) = self.totals.as_ref()?.get(&key) {
             let totals = *totals;
             self.unsupported |= totals.unsure;
             return Some(totals);
         }
         let before = std::mem::take(&mut self.unsupported);
-        let values = self.collect_range_values(wb, sheet_idx, arg, false);
+        let values = self.collect_range_values(wb, at.0, arg, false);
         let unsure = self.unsupported;
         self.unsupported |= before;
         let numbers: Vec<f64> = values
@@ -1948,7 +1932,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     fn resolve_range_bounds(
         &mut self,
         wb: &Workbook,
-        sheet_idx: usize,
+        at: CellCoord,
         expr: &Expr,
     ) -> Option<(usize, u32, u32, u32, u32)> {
         match expr {
@@ -1961,19 +1945,19 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             } => {
                 let s = match sheet {
                     Some(name) => self.sheet_named(wb, name)?,
-                    None => sheet_idx,
+                    None => at.0,
                 };
                 Some((s, *start_row, *start_col, *end_row, *end_col))
             }
             Expr::CellRef { sheet, row, col } => {
                 let s = match sheet {
                     Some(name) => self.sheet_named(wb, name)?,
-                    None => sheet_idx,
+                    None => at.0,
                 };
                 Some((s, *row, *col, *row, *col))
             }
             Expr::Spilled(cell) => {
-                let (s, row, col, _, _) = self.resolve_range_bounds(wb, sheet_idx, cell)?;
+                let (s, row, col, _, _) = self.resolve_range_bounds(wb, at, cell)?;
                 self.reads((s, row, col));
                 let cell = wb.sheets.get(s)?.get_cell(row, col)?;
                 cell.spill.as_ref()?;
@@ -1983,15 +1967,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 Some((s, row, col, end_row, end_col))
             }
             Expr::Name(name) => {
-                let (scope, def) = wb.resolve_name(sheet_idx, name)?;
-                let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
-                tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
+                let (scope, def) = tables::definition(wb, at, name, self.limits.max_depth)?;
                 match def {
                     def @ (Expr::RangeRef { .. }
                     | Expr::CellRef { .. }
                     | Expr::Spilled(_)
                     | Expr::StructuredRef(_)
-                    | Expr::ExternalInert(_)) => self.resolve_range_bounds(wb, scope, &def),
+                    | Expr::ExternalInert(_)) => {
+                        self.resolve_range_bounds(wb, (scope, at.1, at.2), &def)
+                    }
                     _ => None,
                 }
             }
@@ -2035,8 +2019,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         for arg in refs {
             let bounds = match arg {
-                Expr::CellRef { .. } | Expr::RangeRef { .. } => {
-                    self.resolve_range_bounds(wb, index, arg)
+                Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Name(_) => {
+                    self.resolve_range_bounds(wb, (index, row, col), arg)
                 }
                 // Keep Excel's cached value for an unresolved structured source.
                 Expr::StructuredRef(_) => {
@@ -2162,8 +2146,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         name: &str,
         args: &[Expr],
     ) -> CellValue {
+        let at = (sheet_idx, cur_row, cur_col);
         if matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
-            if let Some(totals) = self.range_totals(wb, sheet_idx, args) {
+            if let Some(totals) = self.range_totals(wb, at, args) {
                 let number = match (name, totals.error) {
                     ("COUNT", _) => totals.numbers as f64,
                     ("COUNTA", _) => totals.filled as f64,
@@ -2240,7 +2225,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if args.len() != 1 {
                     return CellValue::Error(CellError::Value);
                 }
-                let Some((s, r1, c1, r2, c2)) = self.range_arg(wb, sheet_idx, &args[0]) else {
+                let Some((s, r1, c1, r2, c2)) = self.range_arg(wb, at, &args[0]) else {
                     return CellValue::Error(CellError::Value);
                 };
                 let total = (r2.saturating_sub(r1).saturating_add(1)) as u64
@@ -2297,7 +2282,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     Ok(hit) => hit,
                     Err(e) => return CellValue::Error(e),
                 };
-                if let Some((s, r1, c1, r2, c2)) = self.range_arg(wb, sheet_idx, &args[0]) {
+                if let Some((s, r1, c1, r2, c2)) = self.range_arg(wb, at, &args[0]) {
                     if self.totals.is_some()
                         && !empty_matches
                         && matches!(crit.target, CriteriaTarget::Number(_))
@@ -2382,11 +2367,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     Ok(crit) => crit,
                     Err(e) => return CellValue::Error(e),
                 };
-                let Some((cs, cr1, cc1, cr2, cc2)) = self.range_arg(wb, sheet_idx, &args[0]) else {
+                let Some((cs, cr1, cc1, cr2, cc2)) = self.range_arg(wb, at, &args[0]) else {
                     return CellValue::Error(CellError::Value);
                 };
                 let (ss, sr1, sc1) = if args.len() == 3 {
-                    match self.range_arg(wb, sheet_idx, &args[2]) {
+                    match self.range_arg(wb, at, &args[2]) {
                         Some((s, r1, c1, _, _)) => (s, r1, c1),
                         None => return CellValue::Error(CellError::Value),
                     }
@@ -2816,7 +2801,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if args.len() < 3 {
                     return CellValue::Error(CellError::Value);
                 }
-                let at = (sheet_idx, cur_row, cur_col);
                 let told = self.value(wb, at, &args[0]).and_then(|delim| {
                     self.unsupported |= unknown(&delim);
                     let ignore_empty = coerce_bool(&self.value(wb, at, &args[1])?)?;
@@ -2863,7 +2847,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === Lookup & Reference ===
             "VLOOKUP" | "HLOOKUP" | "LOOKUP" | "INDEX" | "MATCH" => {
-                let at = (sheet_idx, cur_row, cur_col);
                 let result = match name {
                     "VLOOKUP" => self.table_lookup(wb, at, args, true),
                     "HLOOKUP" => self.table_lookup(wb, at, args, false),
@@ -2878,10 +2861,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             "SINGLE" => match args {
                 [arg @ (Expr::RangeRef { .. } | Expr::Spilled(_) | Expr::Name(_))]
-                    if self.resolve_range_bounds(wb, sheet_idx, arg).is_some() =>
+                    if self.resolve_range_bounds(wb, at, arg).is_some() =>
                 {
-                    let Some((s, r1, c1, r2, c2)) = self.resolve_range_bounds(wb, sheet_idx, arg)
-                    else {
+                    let Some((s, r1, c1, r2, c2)) = self.resolve_range_bounds(wb, at, arg) else {
                         return CellValue::Error(CellError::Ref);
                     };
                     let row = if r1 == r2 { r1 } else { cur_row };
@@ -2918,7 +2900,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "ROW" => {
                 if args.is_empty() {
                     CellValue::Number((cur_row + 1) as f64)
-                } else if let Some((_, r1, _, _, _)) = self.range_arg(wb, sheet_idx, &args[0]) {
+                } else if let Some((_, r1, _, _, _)) = self.range_arg(wb, at, &args[0]) {
                     CellValue::Number((r1 + 1) as f64)
                 } else {
                     CellValue::Error(CellError::Ref)
@@ -2927,7 +2909,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "COLUMN" => {
                 if args.is_empty() {
                     CellValue::Number((cur_col + 1) as f64)
-                } else if let Some((_, _, c1, _, _)) = self.range_arg(wb, sheet_idx, &args[0]) {
+                } else if let Some((_, _, c1, _, _)) = self.range_arg(wb, at, &args[0]) {
                     CellValue::Number((c1 + 1) as f64)
                 } else {
                     CellValue::Error(CellError::Ref)
@@ -2935,7 +2917,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             "ROWS" => {
                 if let Some((_, r1, _, r2, _)) =
-                    args.first().and_then(|a| self.range_arg(wb, sheet_idx, a))
+                    args.first().and_then(|a| self.range_arg(wb, at, a))
                 {
                     CellValue::Number((r2.saturating_sub(r1).saturating_add(1)) as f64)
                 } else {
@@ -2944,7 +2926,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             "COLUMNS" => {
                 if let Some((_, _, c1, _, c2)) =
-                    args.first().and_then(|a| self.range_arg(wb, sheet_idx, a))
+                    args.first().and_then(|a| self.range_arg(wb, at, a))
                 {
                     CellValue::Number((c2.saturating_sub(c1).saturating_add(1)) as f64)
                 } else {

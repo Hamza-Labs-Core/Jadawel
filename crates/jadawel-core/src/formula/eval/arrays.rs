@@ -419,7 +419,7 @@ fn names_cells(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     let Expr::Name(name) = expr else {
         return false;
     };
-    lines::definition(wb, at.0, name).is_some_and(|(_, def)| is_reference(&def))
+    lines::definition(wb, at, name).is_some_and(|(_, def)| is_reference(&def))
 }
 
 /// A row or column of `INDEX` that means all of them.
@@ -429,12 +429,18 @@ pub(super) fn is_all(arg: &Expr) -> bool {
 
 /// Whether an argument has to be worked out as a block even where one value is expected.
 pub(super) fn has_blocks(expr: &Expr) -> bool {
+    needs_grid(expr, false)
+}
+
+/// A legacy multi-cell formula resolves names once at its top-left cell.
+/// Projecting it separately at each follower would shift a name again.
+pub(super) fn needs_grid(expr: &Expr, legacy_array: bool) -> bool {
+    let needs = |arg: &Expr| needs_grid(arg, legacy_array);
     match expr {
+        Expr::Name(_) => legacy_array,
         Expr::Array(_) | Expr::Spilled(_) => true,
-        Expr::Unary { expr, .. } => has_blocks(expr),
-        Expr::Binary { left, rest } => {
-            has_blocks(left) || rest.iter().any(|(_, right)| has_blocks(right))
-        }
+        Expr::Unary { expr, .. } => needs(expr),
+        Expr::Binary { left, rest } => needs(left) || rest.iter().any(|(_, right)| needs(right)),
         Expr::Call { name, args } => {
             matches!(
                 name.as_str(),
@@ -450,7 +456,7 @@ pub(super) fn has_blocks(expr: &Expr) -> bool {
                     | "SUMPRODUCT"
             ) || is_spilling(name)
                 || (name == "INDEX" && args.iter().skip(1).any(is_all))
-                || args.iter().any(has_blocks)
+                || args.iter().any(needs)
         }
         _ => false,
     }
@@ -494,7 +500,7 @@ fn block(
             if let Some((_, block)) = names.iter().rev().find(|(n, _)| same_name(n, name)) {
                 return *block;
             }
-            lines::definition(wb, at.0, name)
+            lines::definition(wb, at, name)
                 .filter(|_| depth < 8)
                 .is_some_and(|(scope, def)| {
                     let at = (scope, at.1, at.2);
@@ -552,7 +558,7 @@ fn block(
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
             "INDEX" if args.iter().skip(1).any(is_all) => true,
             "@APPLY" => true,
-            name if is_spilling(name) || named_lambda(wb, at.0, name).is_some() => true,
+            name if is_spilling(name) || named_lambda(wb, at, name).is_some() => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
                 // `SUM(A1:A3)` is one value and no work for this, `SUM(A1:A3*2)` is.
                 let plain = is_reference(arg)
@@ -841,16 +847,16 @@ impl EvalCtx<'_, '_> {
         match expr {
             Expr::Array(grid) => (**grid).clone(),
             Expr::CellRef { .. } => Grid {
-                place: self.resolve_range_bounds(wb, at.0, expr),
+                place: self.resolve_range_bounds(wb, at, expr),
                 ..Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr))
             },
             Expr::RangeRef { .. } | Expr::Spilled(_) => {
-                match self.resolve_range_bounds(wb, at.0, expr) {
+                match self.resolve_range_bounds(wb, at, expr) {
                     Some(range) => self.cells(wb, range),
                     None => Grid::error(CellError::Ref),
                 }
             }
-            Expr::Name(name) => match lines::definition(wb, at.0, name) {
+            Expr::Name(name) => match lines::definition(wb, at, name) {
                 Some((scope, def)) => self.grid(wb, (scope, at.1, at.2), &def),
                 None => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
             },
@@ -1058,7 +1064,7 @@ impl EvalCtx<'_, '_> {
                 }
             }
             "ROWS" | "COLUMNS" if args.len() == 1 => {
-                let range = self.resolve_range_bounds(wb, at.0, &args[0]);
+                let range = self.resolve_range_bounds(wb, at, &args[0]);
                 let (rows, cols) = match range {
                     Some(range) => Source::Cells(range).size(),
                     None => {
@@ -1091,7 +1097,7 @@ impl EvalCtx<'_, '_> {
 
     /// The number of each row, or of each column, of some cells.
     fn numbers(&mut self, wb: &Workbook, at: CellCoord, down: bool, arg: &Expr) -> Attempt<Grid> {
-        let range = match self.resolve_range_bounds(wb, at.0, arg) {
+        let range = match self.resolve_range_bounds(wb, at, arg) {
             Some(range) => range,
             None => {
                 let grid = self.grid(wb, at, arg);
@@ -1201,7 +1207,7 @@ impl EvalCtx<'_, '_> {
         if is_reference(arg) || names_cells(wb, at, arg) {
             if name == "TEXTJOIN" && !skips_blanks {
                 let (_, r1, c1, r2, c2) = self
-                    .resolve_range_bounds(wb, at.0, arg)
+                    .resolve_range_bounds(wb, at, arg)
                     .unwrap_or((at.0, 0, 0, 0, 0));
                 // A text for each of a million blank cells is not one that is wanted.
                 self.unsupported |= r2 - r1 + 1 == MAX_EXCEL_ROWS || c2 - c1 + 1 == MAX_EXCEL_COLS;
@@ -1632,7 +1638,7 @@ impl EvalCtx<'_, '_> {
 
     /// An argument that a function looks into.
     pub(super) fn source(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
-        if let Some(range) = self.resolve_range_bounds(wb, at.0, expr) {
+        if let Some(range) = self.resolve_range_bounds(wb, at, expr) {
             return Source::Cells(range);
         }
         let grid = self.grid(wb, at, expr);

@@ -224,7 +224,7 @@ impl<'a> Checks<'a> {
             circular: &self.none,
             seed: random_seed(),
         };
-        if moving::moves(wb, at.0, &expr, true) {
+        if moving::moves(wb, at, &expr, true) {
             expr = ctx.place(wb, at, &expr, false).0;
         }
         let result = run(&mut ctx, wb, expr);

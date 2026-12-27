@@ -100,6 +100,37 @@ fn an_address_leads_to_the_cell() {
 }
 
 #[test]
+fn go_to_a_relative_name_starts_over_at_each_selection() {
+    for rtl in [false, true] {
+        let mut wb = book(rtl).workbook().clone();
+        wb.defined_names.insert("NextValue".into(), "B2".into());
+        wb.defined_names
+            .insert("Previous".into(), "XFD1048576".into());
+        let w = window(EditSession::from_workbook(wb), rtl);
+        go(&w, "D5");
+        press(
+            &w,
+            &[
+                Key::Control.into(),
+                if rtl { "ل".into() } else { "g".into() },
+            ],
+        );
+        write(&w, "NextValue");
+        press(&w, &[Key::Return.into()]);
+        assert_eq!(w.get_address(), "E6");
+        assert_eq!(w.get_place_name(), "");
+        go(&w, "NextValue");
+        assert_eq!(w.get_address(), "F7");
+        go(&w, "Previous");
+        assert_eq!(w.get_address(), "E6");
+        go(&w, "Rates");
+        assert_eq!(w.get_address(), "B3");
+        go(&w, "Items");
+        assert_eq!(w.get_place_name(), "Items");
+    }
+}
+
+#[test]
 fn names_tables_and_sheets_work_too() {
     let w = window(book(false), false);
     press(&w, &[Key::F5.into()]);

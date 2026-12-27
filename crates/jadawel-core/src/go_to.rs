@@ -31,12 +31,23 @@ pub enum NoPlace {
 /// or several areas such as `A1:A5,C3`. `sheet` is the one that is shown. Capitals make no
 /// difference, and Arabic digits work too, but a name that is written exactly like that comes
 /// first. All places are on one sheet, and there is at least one.
+/// This uses A1 as the origin. Use [`find_places_at`] for a live selection.
 pub fn find_places(wb: &Workbook, sheet: usize, typed: &str) -> Result<Vec<Place>, NoPlace> {
+    find_places_at(wb, sheet, (0, 0), typed)
+}
+
+/// Look up a destination from the active cell. Only references inside a name move.
+pub fn find_places_at(
+    wb: &Workbook,
+    sheet: usize,
+    active: (u32, u32),
+    typed: &str,
+) -> Result<Vec<Place>, NoPlace> {
     let text = unmarked(typed);
     let text = text.trim();
     let text = text.strip_prefix('=').unwrap_or(text).trim_start();
-    let find = |sheet, text: &str| match in_book(wb, sheet, text, &unmarked) {
-        Err(NoPlace::Unknown) => in_book(wb, sheet, text, &plain),
+    let find = |sheet, text: &str| match in_book(wb, sheet, active, text, &unmarked) {
+        Err(NoPlace::Unknown) => in_book(wb, sheet, active, text, &plain),
         found => found,
     };
     let mut places = find(sheet, text);
@@ -94,8 +105,17 @@ pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Names {
 }
 
 /// The names that lead to cells, the tables and the sheets, with where they lead. Only those
-/// that can be shown.
+/// that can be shown. Uses A1 as the origin, as [`find_places`] does.
 pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Vec<Place>)> {
+    named_places_at(wb, sheet, (0, 0))
+}
+
+/// The destinations of the names offered in the name box at this selection.
+pub fn named_places_at(
+    wb: &Workbook,
+    sheet: usize,
+    active: (u32, u32),
+) -> Vec<(String, Vec<Place>)> {
     let mut sheets = HashMap::new();
     for (index, other) in wb.sheets.iter().enumerate() {
         sheets.entry(key(&other.name)).or_insert(index);
@@ -106,7 +126,7 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Vec<Place>)> {
     if let Some(on) = wb.sheets.get(sheet) {
         for (name, value) in on.local_names() {
             let is_hidden = on.hidden_names.contains(&name.to_lowercase());
-            let place = named_cells(sheet, value, find).ok();
+            let place = named_cells(wb, sheet, active, value, find).ok();
             all.push((name, place.filter(|_| !is_hidden)));
         }
     }
@@ -114,7 +134,7 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Vec<Place>)> {
     global.sort();
     for (name, value) in global {
         let is_hidden = wb.hidden_names.contains(&name.to_lowercase());
-        let place = named_cells(0, value, find).ok();
+        let place = named_cells(wb, 0, active, value, find).ok();
         all.push((name, place.filter(|_| !is_hidden)));
     }
     for (index, other) in wb.sheets.iter().enumerate() {
@@ -239,7 +259,13 @@ fn sheet_named(wb: &Workbook, name: &str, read: Read) -> Option<usize> {
     sheets.position(|sheet| is_same(&sheet.name, name, read))
 }
 
-fn in_book(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Place>, NoPlace> {
+fn in_book(
+    wb: &Workbook,
+    sheet: usize,
+    active: (u32, u32),
+    text: &str,
+    read: Read,
+) -> Result<Vec<Place>, NoPlace> {
     if let Some((name, rest)) = qualified(text) {
         let exact = sheet_named(wb, &name, &unmarked);
         let sheet = exact.or_else(|| sheet_named(wb, &name, read));
@@ -247,9 +273,9 @@ fn in_book(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Pl
         if rest.trim().is_empty() {
             return Ok(vec![Place { sheet, cells: None }]);
         }
-        return on_sheet(wb, sheet, rest.trim(), read);
+        return on_sheet(wb, sheet, active, rest.trim(), read);
     }
-    match on_sheet(wb, sheet, text, read) {
+    match on_sheet(wb, sheet, active, text, read) {
         Err(NoPlace::Unknown) => {
             let sheet = sheet_named(wb, text, read).ok_or(NoPlace::Unknown)?;
             Ok(vec![Place { sheet, cells: None }])
@@ -258,7 +284,13 @@ fn in_book(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Pl
     }
 }
 
-fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Place>, NoPlace> {
+fn on_sheet(
+    wb: &Workbook,
+    sheet: usize,
+    active: (u32, u32),
+    text: &str,
+    read: Read,
+) -> Result<Vec<Place>, NoPlace> {
     if let Some(cells) = cells(text) {
         let cells = Some(cells);
         return Ok(vec![Place { sheet, cells }]);
@@ -273,7 +305,9 @@ fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<P
         name.map(|name| (0, name))
     });
     if let Some((owner, (_, value))) = found {
-        return named_cells(owner, value, |name| sheet_named(wb, name, &unmarked));
+        return named_cells(wb, owner, active, value, |name| {
+            sheet_named(wb, name, &unmarked)
+        });
     }
     for (sheet, on) in wb.sheets.iter().enumerate() {
         let mut tables = on.tables.iter();
@@ -286,20 +320,40 @@ fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<P
 }
 
 /// The cells that the value of a name stands for.
-fn named_cells(
-    owner: usize,
-    value: &str,
+fn named_cells<'a>(
+    wb: &'a Workbook,
+    mut owner: usize,
+    active: (u32, u32),
+    mut value: &'a str,
     sheet_named: impl Fn(&str) -> Option<usize>,
 ) -> Result<Vec<Place>, NoPlace> {
-    let value = value.trim();
-    let value = value.strip_prefix('=').unwrap_or(value);
+    // An alias changes the scope but never the cell we are jumping from.
+    for _ in 0..crate::formula::tables::MAX_NAMES {
+        value = value.trim().trim_start_matches('=').trim_start();
+        let next = if let Some((sheet, local)) = qualified(value) {
+            if local.contains(['$', ':']) || parse_cell_ref(local).is_some() {
+                break;
+            }
+            let index = sheet_named(&sheet).ok_or(NoPlace::NotCells)?;
+            wb.sheets[index]
+                .local_names()
+                .get(local)
+                .map(|s| (index, s.as_str()))
+        } else {
+            wb.resolve_name(owner, value)
+        };
+        let Some(next) = next else { break };
+        (owner, value) = next;
+    }
     let mut places = Vec::new();
     for part in split_areas(value) {
         let (sheet, rest) = match qualified(part.trim()) {
             Some((name, rest)) => (sheet_named(&name), rest),
             None => (Some(owner), part),
         };
-        let place = sheet.zip(cells(rest.trim()));
+        let shifted =
+            crate::edit::shift_defined_name(&plain(rest), active.0.into(), active.1.into());
+        let place = sheet.zip(cells(&shifted));
         let (sheet, cells) = place.ok_or(NoPlace::NotCells)?;
         let cells = Some(cells);
         places.push(Place { sheet, cells });
@@ -545,6 +599,41 @@ mod tests {
         wb.sheets[2].visibility = Some("hidden".into());
         assert_eq!(find_places(&wb, 0, "'Q1'!A1"), Err(NoPlace::Hidden));
         assert!(!listed(&wb, 0).contains(&"'Q1'!".to_owned()));
+    }
+
+    #[test]
+    fn named_destinations_follow_the_active_cell_but_typed_addresses_do_not() {
+        let mut wb = book();
+        for (name, value) in [
+            ("Next", "Data!B2"),
+            ("Alias", "Next"),
+            ("Mixed", "'Bob''s'!$B2:C$9"),
+            ("Previous", "Data!XFD1048576"),
+            ("Columns", "Data!$B:C"),
+            ("Together", "Data!B2,Data!$D3"),
+        ] {
+            wb.defined_names.insert(name.into(), value.into());
+        }
+        wb.sheets[1].local_names.insert("Next".into(), "B$2".into());
+        let from = |name: &str| find_places_at(&wb, 1, (4, 3), name);
+        assert_eq!(from("Next"), at(1, 1, 4, 1, 4));
+        assert_eq!(from("Alias"), at(0, 5, 4, 5, 4));
+        assert_eq!(from("Data!Next"), at(0, 5, 4, 5, 4));
+        assert_eq!(from("Mixed"), at(2, 5, 1, 8, 5));
+        assert_eq!(from("Previous"), at(0, 3, 2, 3, 2));
+        assert_eq!(from("Columns"), at(0, 0, 1, MAX_EXCEL_ROWS - 1, 5));
+        assert_eq!(
+            from("Together"),
+            Ok(vec![place(0, 5, 4, 5, 4), place(0, 6, 3, 6, 3)])
+        );
+        assert_eq!(from("Rates"), at(1, 1, 1, 4, 2));
+        assert_eq!(from("Tax"), Err(NoPlace::NotCells));
+        assert_eq!(from("B2"), at(1, 1, 1, 1, 1));
+        let last = (MAX_EXCEL_ROWS - 1, MAX_EXCEL_COLS - 1);
+        assert_eq!(find_places_at(&wb, 0, last, "Next"), at(0, 0, 0, 0, 0));
+        for (name, places) in named_places_at(&wb, 1, (4, 3)) {
+            assert_eq!(from(&name), Ok(places), "{name}");
+        }
     }
 
     #[test]

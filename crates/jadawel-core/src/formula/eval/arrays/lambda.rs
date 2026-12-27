@@ -10,9 +10,10 @@ pub(super) fn plain(name: &str) -> &str {
 
 pub(in crate::formula::eval) fn named_lambda(
     wb: &Workbook,
-    sheet: usize,
+    at: CellCoord,
     name: &str,
 ) -> Option<(usize, Expr)> {
+    let sheet = at.0;
     let name = name.strip_prefix("_XLUDF.").unwrap_or(name);
     if wb.defined_names.is_empty() && wb.sheets.get(sheet)?.local_names.is_empty() {
         return None;
@@ -30,7 +31,7 @@ pub(in crate::formula::eval) fn named_lambda(
             .chain(wb.defined_names.keys())
             .find(|key| same_name(key, name))?
     };
-    let (scope, def) = lines::definition(wb, sheet, key)?;
+    let (scope, def) = lines::definition(wb, at, key)?;
     matches!(&def, Expr::Call { name, .. } if name == "LAMBDA").then_some((scope, def))
 }
 
@@ -61,7 +62,7 @@ impl EvalCtx<'_, '_> {
             }
             ("PERCENTOF" | "ISOMITTED", _) => Err(CellError::Value),
             _ => {
-                let (_, function) = named_lambda(wb, at.0, name)?;
+                let (_, function) = named_lambda(wb, at, name)?;
                 self.invoke(wb, at, &function, args)
             }
         })
@@ -101,7 +102,7 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<Grid> {
         if let Expr::Name(name) = function {
             let name = name.strip_prefix("_xleta.").unwrap_or(name);
-            if let Some((_, def)) = named_lambda(wb, at.0, name) {
+            if let Some((_, def)) = named_lambda(wb, at, name) {
                 return self.apply_lambda(wb, at, &def, args);
             }
             return Ok(self.call(wb, at, &name.to_ascii_uppercase(), args));

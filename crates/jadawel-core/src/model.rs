@@ -1644,6 +1644,13 @@ impl Workbook {
 
     // Unqualified references in a local name resolve on its owning sheet.
     pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
+        if let Some((owner, local)) = name.rsplit_once('!') {
+            let scope = self.sheet_index_by_name(owner)?;
+            return self.sheets[scope]
+                .local_names
+                .get(local)
+                .map(|s| (scope, s.as_str()));
+        }
         self.sheets
             .get(sheet)
             .and_then(|s| s.local_names.get(name))

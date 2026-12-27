@@ -437,9 +437,15 @@ impl Parser {
                 "expected cell reference after '!'".into(),
             ));
         };
-        let (r1, c1) = parse_cell_ref(&first).ok_or_else(|| {
-            JadawelError::FormulaParse(format!("invalid cell reference '{first}'"))
-        })?;
+        let Some((r1, c1)) = parse_cell_ref(&first) else {
+            // A sheet-qualified local name, including one used by a workbook name.
+            if let Some(owner) = sheet.filter(|s| !s.contains(':') && !first.contains('$')) {
+                return Ok(Expr::Name(format!("{owner}!{first}")));
+            }
+            return Err(JadawelError::FormulaParse(format!(
+                "invalid cell reference '{first}'"
+            )));
+        };
         if matches!(self.peek(), Token::Colon) {
             self.advance();
             let Token::Ident(second) = self.advance() else {
