@@ -44,6 +44,7 @@ enum ParsedOdsCellItem {
         hyperlink: Option<Arc<Hyperlink>>,
         span_cols: u32,
         span_rows: u32,
+        note: Option<Arc<str>>,
         frames: Vec<ParsedOdsFrame>,
     },
 }
@@ -604,6 +605,24 @@ fn parse_ods_row(
         };
         let (value, hyperlink) = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
+        let note = cell_node
+            .children()
+            .find(|n| n.has_tag_name("annotation"))
+            .map(|n| {
+                n.children()
+                    .filter(|p| p.has_tag_name("p"))
+                    .map(|p| {
+                        p.descendants()
+                            .filter(|t| t.is_text())
+                            .filter_map(|t| t.text())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        if let Some(text) = &note {
+            account_bytes(total_bytes, text.len(), limits)?;
+        }
         let mut frames = Vec::new();
         for frame in cell_node
             .descendants()
@@ -649,6 +668,7 @@ fn parse_ods_row(
         if !value.is_empty()
             || formula.is_some()
             || hyperlink.is_some()
+            || note.is_some()
             || !frames.is_empty()
             || span_cols > 1
             || span_rows > 1
@@ -660,6 +680,7 @@ fn parse_ods_row(
 
         parsed_items.push(ParsedOdsCellItem::Cell {
             repeat: repeat_cols,
+            note: note.map(Arc::from),
             style_id,
             value,
             formula,
@@ -764,6 +785,7 @@ fn parse_ods_row(
             value,
             formula: None,
             hyperlink: None,
+            note:None,
             style_id: 0,
             span_cols: 1,
             span_rows: 1,
@@ -819,6 +841,7 @@ fn parse_ods_row(
                     hyperlink,
                     span_cols,
                     span_rows,
+                    note,
                     frames,
                 } => {
                     for f in frames {
@@ -868,7 +891,10 @@ fn parse_ods_row(
                         }
                     }
 
-                    let empty_cell = value.is_empty() && formula.is_none() && hyperlink.is_none();
+                    let empty_cell = value.is_empty()
+                        && formula.is_none()
+                        && hyperlink.is_none()
+                        && note.is_none();
                     if empty_cell && *style_id == 0 {
                         c_cursor = c_cursor.saturating_add(*repeat);
                         continue;
@@ -914,6 +940,10 @@ fn parse_ods_row(
                                     limits.max_materialized_cells
                                 )));
                             }
+                        }
+                        if let Some(text) = note {
+                            sheet.comments.insert((r, c), text.clone());
+                            sheet.has_comments = true;
                         }
                         // Cloning `value`, `formula`, `hyperlink` is O(1) via `Arc`!
                         sheet.set_cell(

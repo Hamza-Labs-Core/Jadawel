@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+mod snapshot;
 use super::copy_rules::Landing;
 use super::*;
 use crate::clipboard::{
@@ -37,6 +38,109 @@ pub enum PasteMode {
     All,
     /// Values only. Formulas become their results, and the cells keep their formats.
     Values,
+    Formulas,
+    Formats,
+    Notes,
+    Rules,
+    ColumnWidths,
+    FormulasAndNumberFormats,
+    ValuesAndNumberFormats,
+    Link,
+    Picture,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PasteOperation {
+    #[default]
+    None,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteOptions {
+    pub mode: PasteMode,
+    pub operation: PasteOperation,
+    pub skip_blanks: bool,
+    pub transpose: bool,
+}
+impl Default for PasteOptions {
+    fn default() -> Self {
+        Self {
+            mode: PasteMode::All,
+            operation: PasteOperation::None,
+            skip_blanks: false,
+            transpose: false,
+        }
+    }
+}
+
+pub(super) fn transpose_range(m: &mut MergedRange) {
+    std::mem::swap(&mut m.start_row, &mut m.start_col);
+    std::mem::swap(&mut m.end_row, &mut m.end_col);
+}
+
+fn transposed(source: &Clip) -> Clip {
+    let mut clip = source.clone();
+    std::mem::swap(&mut clip.rows, &mut clip.cols);
+    clip.cells = clip
+        .cells
+        .into_iter()
+        .map(|((r, c), mut cell)| {
+            cell.array = cell.array.map(|(h, w)| (w, h));
+            ((c, r), cell)
+        })
+        .collect();
+    clip.notes = clip
+        .notes
+        .into_iter()
+        .map(|((r, c), v)| ((c, r), v))
+        .collect();
+    for m in &mut clip.merges {
+        transpose_range(m);
+    }
+    if let Some(rules) = &mut clip.rules {
+        rules.transpose();
+    }
+    clip.entries.transpose();
+    clip
+}
+
+fn combine(old: Option<&Cell>, new: &mut Cell, op: PasteOperation) {
+    let left = old.map_or(&CellValue::Empty, |cell| &cell.value);
+    let number = |v: &CellValue| match v {
+        CellValue::Number(n) => Some(*n),
+        CellValue::Empty => Some(0.),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (number(left), number(&new.value)) else {
+        return;
+    };
+    let (symbol, result) = match op {
+        PasteOperation::None => return,
+        PasteOperation::Add => ("+", a + b),
+        PasteOperation::Subtract => ("-", a - b),
+        PasteOperation::Multiply => ("*", a * b),
+        PasteOperation::Divide => ("/", a / b),
+    };
+    let lhs = old.and_then(|c| c.formula.as_deref());
+    if lhs.is_some() || new.formula.is_some() {
+        let x = lhs.map_or_else(|| a.to_string(), str::to_owned);
+        let y = new
+            .formula
+            .as_deref()
+            .map_or_else(|| b.to_string(), str::to_owned);
+        new.formula = Some(format!("({x}){symbol}({y})").into());
+    }
+    new.value = if op == PasteOperation::Divide && b == 0. {
+        CellValue::Error(CellError::Div0)
+    } else if result.is_finite() {
+        CellValue::Number(result)
+    } else {
+        CellValue::Error(CellError::Num)
+    };
 }
 
 /// What a paste did.
@@ -62,6 +166,7 @@ pub struct PasteReport {
 enum Format {
     /// One of the copied formats.
     Copied(usize),
+    Number(usize, usize),
     /// The format that the cell had, perhaps with a number format that the text calls for.
     Kept {
         style: usize,
@@ -160,11 +265,59 @@ impl EditSession {
         clip: &Clip,
         mode: PasteMode,
     ) -> Result<PasteReport> {
+        self.paste_special(
+            sheet_idx,
+            selection,
+            clip,
+            PasteOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Plan all changes before committing one undo step. In RTL sheets increasing
+    /// column indices move left from the selection's logical start.
+    pub fn paste_special(
+        &mut self,
+        sheet_idx: usize,
+        selection: MergedRange,
+        clip: &Clip,
+        options: PasteOptions,
+    ) -> Result<PasteReport> {
         self.ensure_editable()?;
-        self.check_coords(sheet_idx, selection.end_row, selection.end_col)?;
+        let PasteOptions {
+            mode,
+            operation,
+            skip_blanks,
+            transpose,
+        } = options;
+        let formulas = matches!(
+            mode,
+            PasteMode::All | PasteMode::Formulas | PasteMode::FormulasAndNumberFormats
+        );
+        let numbers = matches!(
+            mode,
+            PasteMode::FormulasAndNumberFormats | PasteMode::ValuesAndNumberFormats
+        );
         if clip.too_large {
             return too_large();
         }
+        if skip_blanks && u64::from(clip.rows) * u64::from(clip.cols) > MAX_RANGE_EDIT_CELLS as u64
+        {
+            let smaller = clip.trimmed();
+            if (smaller.rows, smaller.cols) != (clip.rows, clip.cols) {
+                return self.paste_special(sheet_idx, selection, &smaller, options);
+            }
+        }
+        let rotated;
+        let clip = if transpose {
+            rotated = transposed(clip);
+            &rotated
+        } else {
+            clip
+        };
+        self.check_coords(sheet_idx, selection.end_row, selection.end_col)?;
         // Whole rows and columns are mostly empty. What was copied but not filled only
         // clears the cells that it lands on.
         let trimmed;
@@ -183,12 +336,60 @@ impl EditSession {
             end_row: rows[rows.len() - 1],
             end_col: cols.end - 1,
         };
+        let report = PasteReport {
+            range: target,
+            formulas_as_values: 0,
+            arrays_as_values: 0,
+            rules_left: 0,
+            entries_left: 0,
+            rules_kept: false,
+        };
+        if mode == PasteMode::ColumnWidths {
+            self.check_cols(sheet_idx, &(cols.start..=target.end_col))?;
+            if clip.widths.is_empty() || transpose {
+                return refuse("Copy columns in this workbook first.");
+            }
+            self.push_undo_checkpoint();
+            for (i, col) in cols.enumerate() {
+                let spec = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
+                spec.width_px = Some(clip.widths[i % clip.widths.len()]);
+                spec.excel_width = None;
+                spec.hidden = false;
+                spec.fitted = false;
+            }
+            return Ok(report);
+        }
+        if matches!(mode, PasteMode::Picture | PasteMode::Notes) {
+            self.check_permission(sheet_idx, SheetPermission::Objects)?;
+        }
+        if mode == PasteMode::Picture {
+            self.paste_snapshot(sheet_idx, target, clip)?;
+            return Ok(report);
+        }
+        if mode == PasteMode::Formats || numbers || mode == PasteMode::Rules {
+            self.check_permission(sheet_idx, SheetPermission::FormatCells)?;
+        }
         self.check_content_edit(sheet_idx, target)?;
+        let arithmetic = operation != PasteOperation::None
+            && (formulas || matches!(mode, PasteMode::Values | PasteMode::ValuesAndNumberFormats));
+        let notes = mode == PasteMode::Notes
+            || (mode == PasteMode::All && !sheet.protected && clip.source.is_some() && !arithmetic);
+        let mut note_changes = Vec::new();
+        if (mode == PasteMode::Link || arithmetic)
+            && (filled_rows, filled_cols) != (clip.rows, clip.cols)
+        {
+            return too_large();
+        }
+        let metadata = matches!(mode, PasteMode::Notes | PasteMode::Rules);
+        let mut skipped: Vec<MergedRange> = Vec::new();
 
         // A single cell pasted on a merged one takes its place and leaves it merged.
         let on_merge = (clip.rows, clip.cols, rows.len(), cols.len()) == (1, 1, 1, 1);
-        let formatted = clip.formatted && mode == PasteMode::All && !sheet.protected;
-        let merges = if formatted && !on_merge {
+        let formatted = clip.formatted
+            && matches!(mode, PasteMode::All | PasteMode::Formats)
+            && !sheet.protected
+            && !arithmetic;
+        let merges = if formatted && !on_merge && (!skip_blanks || !clip.merges.is_empty()) {
             Some(plan_merges(sheet, clip, &rows, &cols, target)?)
         } else {
             None
@@ -215,19 +416,43 @@ impl EditSession {
                     continue;
                 }
                 let copied = clip.cells.get(&key);
+                if skip_blanks && copied.is_none_or(ClipCell::is_blank) {
+                    match skipped.last_mut() {
+                        Some(last) if last.end_row == row && last.end_col + 1 == col => {
+                            last.end_col = col
+                        }
+                        _ => skipped.push(MergedRange::clamped(row, col, row, col)),
+                    }
+                    continue;
+                }
+                if notes
+                    && (clip.notes.contains_key(&key) || sheet.comments.contains_key(&(row, col)))
+                {
+                    note_changes.push(((row, col), clip.notes.get(&key).cloned()));
+                }
+                if metadata {
+                    continue;
+                }
+                let old = sheet.get_cell(row, col);
+                let had = old
+                    .map(|c| c.style_id)
+                    .or_else(|| sheet.empty_style(row, col))
+                    .unwrap_or(0);
+                let src = copied.map_or(0, |c| c.style);
                 let as_header = copied.filter(|_| headers.contain(row, col)).map(|copied| {
-                    if copied.formula.is_some() && mode == PasteMode::All {
+                    if copied.formula.is_some() && formulas {
                         as_values += 1;
                     }
                     header_text(copied, &clip.styles[copied.style], &self.wb)
                 });
                 let copied = as_header.as_ref().or(copied);
-                let filled_again = copied
-                    .filter(|copied| copied.spilled && mode == PasteMode::All)
-                    .map(|copied| ClipCell {
-                        content: ClipContent::Value(CellValue::Empty),
-                        ..copied.clone()
-                    });
+                let filled_again =
+                    copied
+                        .filter(|copied| copied.spilled && formulas)
+                        .map(|copied| ClipCell {
+                            content: ClipContent::Value(CellValue::Empty),
+                            ..copied.clone()
+                        });
                 let copied = filled_again.as_ref().or(copied);
                 let blank = copied.is_none_or(ClipCell::is_blank);
                 if covered.contains(&(row, col)) {
@@ -236,33 +461,59 @@ impl EditSession {
                     }
                     continue;
                 }
-                let old = sheet.get_cell(row, col);
-                let next = match copied {
+                let mut next = match copied {
+                    _ if mode == PasteMode::Formats => {
+                        Some((old.cloned().unwrap_or_default(), Format::Copied(src)))
+                    }
+                    _ if mode == PasteMode::Link => {
+                        let (r, c) = if transpose { (key.1, key.0) } else { key };
+                        let source = clip.source.as_deref().filter(|name| {
+                            !clip.foreign && self.wb.sheets.iter().any(|s| s.name == *name)
+                        });
+                        let (Some(name), Some(r), Some(c)) = (
+                            source,
+                            clip.source_rows.original(r),
+                            clip.source_cols.original(c),
+                        ) else {
+                            return refuse("Copy cells in this workbook first.");
+                        };
+                        let name = name.replace(char::from(39), "''");
+                        let col_name = crate::model::col_index_to_name(c);
+                        let formula = format!("'{name}'!${col_name}${}", r + 1);
+                        Some((
+                            Cell {
+                                formula: Some(formula.into()),
+                                ..Default::default()
+                            },
+                            Format::Kept {
+                                style: had,
+                                content: true,
+                                code: None,
+                            },
+                        ))
+                    }
                     // A short line of text says nothing about the cells after it.
                     None if !clip.formatted => continue,
                     None if formatted => None,
                     None => kept_format(old),
                     Some(copied) => {
-                        if mode == PasteMode::All {
+                        if formulas {
                             as_values += usize::from(copied.lost == Some(Lost::Formula));
                             arrays_as_values += usize::from(copied.lost == Some(Lost::Array));
                         }
                         let formula = match &copied.formula {
-                            Some(f) if mode == PasteMode::All => {
+                            Some(f) if formulas => {
                                 let ok = !clip.foreign
                                     || *usable.entry(f.text.clone()).or_insert_with(|| {
                                         self.understands_formula(sheet_idx, &f.text)
                                     });
                                 as_values += usize::from(!ok);
-                                ok.then(|| moved_formula(sheet, f, row, col)).transpose()?
+                                ok.then(|| moved_formula(sheet, f, row, col, transpose))
+                                    .transpose()?
                             }
                             _ => None,
                         };
                         // An empty cell has the format of its row or column.
-                        let had = old
-                            .map(|cell| cell.style_id)
-                            .or_else(|| sheet.empty_style(row, col))
-                            .unwrap_or(0);
                         let code = self.wb.format_code_for(had);
                         let own_format = formatted.then_some(copied.style);
                         let pasted = Pasted::new(copied, formula, clip.foreign);
@@ -291,6 +542,31 @@ impl EditSession {
                         next
                     }
                 };
+                if numbers || arithmetic {
+                    let (cell, format) = next.get_or_insert_with(|| {
+                        (
+                            Cell::default(),
+                            Format::Kept {
+                                style: had,
+                                content: true,
+                                code: None,
+                            },
+                        )
+                    });
+                    if numbers {
+                        *format = Format::Number(had, src);
+                    }
+                    if arithmetic && !headers.contain(row, col) {
+                        if matches!(
+                            old.map(|c| &c.value),
+                            Some(CellValue::Text(_) | CellValue::RichText(_) | CellValue::Error(_))
+                        ) && matches!(cell.value, CellValue::Empty | CellValue::Number(_))
+                        {
+                            continue;
+                        }
+                        combine(old, cell, operation);
+                    }
+                }
                 if let Some((cell, _)) = &next {
                     check_length(cell)?;
                 }
@@ -302,7 +578,12 @@ impl EditSession {
                 planned.push(((row, col), next));
             }
         }
-        if (filled_rows, filled_cols) != (clip.rows, clip.cols) && clip.formatted {
+        if (filled_rows, filled_cols) != (clip.rows, clip.cols)
+            && clip.formatted
+            && !skip_blanks
+            && !metadata
+            && mode != PasteMode::Formats
+        {
             for (&(row, col), old) in sheet
                 .cells
                 .range((target.start_row, 0)..=(target.end_row, u32::MAX))
@@ -325,7 +606,7 @@ impl EditSession {
             }
             planned.sort_by_key(|(at, _)| *at);
         }
-        if mode == PasteMode::All {
+        if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
@@ -342,24 +623,33 @@ impl EditSession {
             .find(|m| on_merge && m.contains(target.start_row, target.start_col));
         let landing = match whole {
             Some(m) => Landing {
+                skipped: if skipped.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![*m]
+                },
                 rows: (0..).zip(m.start_row..=m.end_row).collect(),
                 cols: (0..).zip(m.start_col..=m.end_col).collect(),
                 height: 1,
                 width: 1,
             },
             None => Landing {
+                skipped: super::copy_rules::compact(skipped),
                 rows: (0..).zip(rows.iter().copied()).collect(),
                 cols: (0..).zip(cols.clone()).collect(),
                 height: clip.rows,
                 width: clip.cols,
             },
         };
-        let rules = clip.rules.as_ref().filter(|_| formatted);
+        let rules = clip
+            .rules
+            .as_ref()
+            .filter(|_| formatted || mode == PasteMode::Rules);
         let rules = rules.map(|rules| self.plan_rules(sheet_idx, rules, &landing));
         let rules_left = rules.as_ref().map_or(0, |rules| rules.left);
         let rules_kept = rules.as_ref().is_some_and(|rules| rules.kept);
-        let entries =
-            (mode == PasteMode::All).then(|| self.plan_entries(sheet_idx, &clip.entries, &landing));
+        let entries = (matches!(mode, PasteMode::All | PasteMode::Rules) && !arithmetic)
+            .then(|| self.plan_entries(sheet_idx, &clip.entries, &landing));
         let entries_left = entries.as_ref().map_or(0, |entries| entries.left);
         let projection = ArrayBudgetProjection::FillRange {
             sheet: sheet_idx,
@@ -371,16 +661,30 @@ impl EditSession {
         };
         self.run_recalc_transaction(projection, |wb| {
             wb.styles = all_styles;
+            if notes {
+                let sheet = &mut wb.sheets[sheet_idx];
+                for (at, note) in note_changes {
+                    if let Some(text) = note {
+                        sheet.comments.insert(at, text);
+                    } else {
+                        sheet.comments.remove(&at);
+                    }
+                }
+                sheet.has_comments = !sheet.comments.is_empty();
+            }
             let mut written = Vec::with_capacity(planned.len());
             let mut last_content = None;
             for (key, next) in planned {
-                written.push(key);
+                if mode != PasteMode::Formats {
+                    written.push(key);
+                }
                 let Some((mut cell, format)) = next else {
                     wb.sheets[sheet_idx].cells.remove(&key);
                     continue;
                 };
                 cell.style_id = styles[&format];
-                if !cell.value.is_empty() || cell.formula.is_some() {
+                if mode != PasteMode::Formats && (!cell.value.is_empty() || cell.formula.is_some())
+                {
                     last_content = Some(key.0);
                 }
                 wb.sheets[sheet_idx].set_cell(key.0, key.1, cell);
@@ -607,12 +911,38 @@ fn kept_format(old: Option<&Cell>) -> Option<(Cell, Format)> {
 }
 
 /// The formula as it reads in its new place.
-fn moved_formula(sheet: &Sheet, f: &ClipFormula, row: u32, col: u32) -> Result<Arc<str>> {
+fn moved_formula(
+    sheet: &Sheet,
+    f: &ClipFormula,
+    row: u32,
+    col: u32,
+    transpose: bool,
+) -> Result<Arc<str>> {
     let (down, right) = (
         i64::from(row) - i64::from(f.row),
         i64::from(col) - i64::from(f.col),
     );
-    let mut text = shift_formula_relative(&f.text, down, right);
+    let mut text = if transpose {
+        remap_formula(&f.text, down, right, |a| {
+            let r = if a.abs_row {
+                a.row
+            } else {
+                u32::try_from(i64::from(row) + i64::from(a.col) - i64::from(f.col)).ok()?
+            };
+            let c = if a.abs_col {
+                a.col
+            } else {
+                u32::try_from(i64::from(col) + i64::from(a.row) - i64::from(f.row)).ok()?
+            };
+            (r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS).then_some(ParsedA1 {
+                row: r,
+                col: c,
+                ..a
+            })
+        })
+    } else {
+        shift_formula_relative(&f.text, down, right)
+    };
     if let Some(name) = &f.table {
         let here = sheet.tables.iter().find(|t| t.range.contains(row, col));
         if here.is_none_or(|t| *t.display_name != **name) {
@@ -872,6 +1202,13 @@ fn format_style(
     format: &Format,
 ) -> usize {
     match *format {
+        Format::Number(had, src) => {
+            let mut style = wb.style(had).clone();
+            style.num_fmt_id = clip.styles[src].num_fmt_id;
+            style.num_fmt_code = clip.styles[src].num_fmt_code.clone();
+            style.quote_prefix = false;
+            known.intern(all, style)
+        }
         Format::Copied(style) => known.intern(all, clip.styles[style].clone()),
         Format::Kept {
             style,

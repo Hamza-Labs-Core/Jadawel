@@ -2420,6 +2420,7 @@ fn toolbar_preserves_quick_commands() {
         (41, "Copy selected cells"),
         (43, "Paste"),
         (44, "Paste values only"),
+        (216, "Paste Special"),
         (45, "Fill down"),
         (46, "Fill left"),
         (42, "About Jadawel"),

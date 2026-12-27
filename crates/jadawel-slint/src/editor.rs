@@ -1433,6 +1433,9 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
             r if rules::arabic(r).is_some() => rules::arabic(r).unwrap_or_default(),
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Copy columns in this workbook first." => "انسخ أعمدة من هذا المصنف أولاً.",
+            "Copy cells in this workbook first." => "انسخ خلايا من هذا المصنف أولاً.",
+            "Cannot add a picture to this drawing." => "تعذّر إضافة صورة إلى هذا الرسم.",
             "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
             "Could not paste. The clipboard is not available right now." => {
                 "تعذّر اللصق. الحافظة غير متاحة الآن."
@@ -2322,7 +2325,7 @@ impl Editor {
             Clear if self.has_chart() => return self.run_chart(w, "delete"),
             // The cells behind a chart are not what anybody means.
             Paste if self.has_chart() => return self.run_chart(w, "paste"),
-            Paste if arg != 1 && self.paste_chart()? => return Ok(()),
+            Paste if arg == 0 && self.paste_chart()? => return Ok(()),
             _ => {}
         }
         if self.viewport.selection.is_none()
@@ -2455,7 +2458,7 @@ impl Editor {
                 self.session.ensure_editable()?;
                 self.notice = self.copy(w.get_ui_rtl(), true);
             }
-            Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            Paste => self.paste(w, (r, c, r2, c2), arg)?,
             FillDown | FillRight => {
                 let direction = if action == FillDown {
                     FillDirection::Down
@@ -3029,7 +3032,9 @@ impl Editor {
     }
 
     /// Paste at the selection, then select what was pasted.
-    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), values: bool) -> Result<()> {
+    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), arg: i32) -> Result<()> {
+        use jadawel_core::{PasteOperation, PasteOptions};
+        let values = arg % 16 == 1;
         self.session.ensure_editable()?;
         let (r, c, r2, c2) = at;
         let arabic = w.get_ui_rtl();
@@ -3045,7 +3050,7 @@ impl Editor {
         let mut misfits = None;
         let range = match cut {
             Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
-            Some(Cut::Pending { .. }) if values => {
+            Some(Cut::Pending { .. }) if arg != 0 => {
                 return Err(invalid(
                     "Cut cells move with everything in them. Copy them to paste only their values.",
                 ))
@@ -3064,17 +3069,53 @@ impl Editor {
             _ if stale && !values => return Err(invalid(STALE_COPY_MESSAGE)),
             cut => {
                 left_in_place = matches!(cut, Some(Cut::Pending { .. }));
-                let mode = if values {
-                    PasteMode::Values
+                // The dialog encodes mode in bits 0–3, operation in 4–6 and the
+                // two modifiers in 7–8. Bit 9 distinguishes a special paste from Ctrl+V.
+                let options = PasteOptions {
+                    mode: match arg % 16 {
+                        1 => PasteMode::Values,
+                        2 => PasteMode::Formulas,
+                        3 => PasteMode::Formats,
+                        4 => PasteMode::Notes,
+                        5 => PasteMode::Rules,
+                        6 => PasteMode::ColumnWidths,
+                        7 => PasteMode::FormulasAndNumberFormats,
+                        8 => PasteMode::ValuesAndNumberFormats,
+                        9 => PasteMode::Link,
+                        10 => PasteMode::Picture,
+                        _ => PasteMode::All,
+                    },
+                    operation: match (arg / 16) % 8 {
+                        1 => PasteOperation::Add,
+                        2 => PasteOperation::Subtract,
+                        3 => PasteOperation::Multiply,
+                        4 => PasteOperation::Divide,
+                        _ => PasteOperation::None,
+                    },
+                    skip_blanks: arg & 128 != 0,
+                    transpose: arg & 256 != 0,
+                };
+                let clip = if options.mode == PasteMode::Picture {
+                    Rc::new(clip.render_snapshot(
+                        self.session.workbook().sheets[self.sheet].right_to_left,
+                        options.transpose,
+                        |wb, view| {
+                            self.renderer
+                                .render_sheet_png(wb, 0, view, &RenderTheme::light(), 1.)
+                                .map_err(|_| invalid("Cannot add a picture to this drawing."))
+                        },
+                    )?)
                 } else {
-                    PasteMode::All
+                    clip
                 };
                 let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
                 let sheet = self.sheet;
                 misfits = self.try_here(arabic, |session| {
-                    Ok(vec![session.paste(sheet, area, &clip, mode)?.range])
+                    Ok(vec![
+                        session.paste_special(sheet, area, &clip, options)?.range,
+                    ])
                 })?;
-                let report = self.session.paste(sheet, area, &clip, mode)?;
+                let report = self.session.paste_special(sheet, area, &clip, options)?;
                 if report.formulas_as_values > 0 {
                     let (en, ar) = FORMULAS_AS_RESULTS;
                     notices.push(say(en, ar));

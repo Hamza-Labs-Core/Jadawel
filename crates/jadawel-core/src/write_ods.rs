@@ -90,6 +90,10 @@ fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
 
 fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     out.push_str("<table:table-cell");
+    let is_date = matches!(&cell.value,CellValue::Number(n) if iso_date(wb,cell,*n).is_some());
+    if !is_date && cell.style_id > 0 && cell.style_id < wb.styles.len() {
+        write!(out, r#" table:style-name="cell{}""#, cell.style_id).unwrap();
+    }
     if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
     }
@@ -130,9 +134,16 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     }
 }
 
-fn content(wb: &Workbook) -> Result<String> {
+fn content(
+    wb: &Workbook,
+    pictures: &std::collections::BTreeMap<(usize, usize), String>,
+) -> Result<String> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
+xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+xmlns:xlink="http://www.w3.org/1999/xlink"
 xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
@@ -143,18 +154,122 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 <style:style style:name="ltr" style:family="table"><style:table-properties style:writing-mode="lr-tb"/></style:style>
 <number:date-style style:name="iso"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style>
 <style:style style:name="date" style:family="table-cell" style:data-style-name="iso"/>
-</office:automatic-styles><office:body><office:spreadsheet>"#
+"#
     );
+    for (id, style) in wb.styles.iter().enumerate().skip(1) {
+        let weight = if style.font.bold { "bold" } else { "normal" };
+        let slope = if style.font.italic {
+            "italic"
+        } else {
+            "normal"
+        };
+        write!(out,r#"<style:style style:name="cell{id}" style:family="table-cell"><style:text-properties fo:font-weight="{weight}" fo:font-style="{slope}" fo:font-size="{}pt""#,style.font.size_pt).unwrap();
+        if let Some(color) = style.font.color {
+            write!(out, r##" fo:color="#{}""##, crate::chart_parts::rgb(color)).unwrap();
+        }
+        out.push_str("/>");
+        if let Some(color) = style.fill.background {
+            write!(
+                out,
+                r##"<style:table-cell-properties fo:background-color="#{}"/>"##,
+                crate::chart_parts::rgb(color)
+            )
+            .unwrap();
+        }
+        out.push_str("</style:style>");
+    }
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        for (&col, spec) in sheet.columns.iter() {
+            if let Some(px) = spec.width_px {
+                write!(out,r#"<style:style style:name="col{index}_{col}" style:family="table-column"><style:table-column-properties style:column-width="{}in"/></style:style>"#,px/96.).unwrap();
+            }
+        }
+    }
+    out.push_str("</office:automatic-styles><office:body><office:spreadsheet>");
     let c = wb.calculation;
     write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
-    for sheet in &wb.sheets {
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        let mut extras = std::collections::BTreeMap::<(u32, u32), String>::new();
+        for (&at, text) in &sheet.comments {
+            extras.insert(
+                at,
+                format!(
+                    "<office:annotation><text:p>{}</text:p></office:annotation>",
+                    escape(text)
+                ),
+            );
+        }
+        for (i, image) in sheet.images.iter().enumerate() {
+            let Some(path) = pictures.get(&(index, i)) else {
+                continue;
+            };
+            let a = &image.anchor;
+            let (w, h) = (
+                a.width_px.unwrap_or(112.) / 96.,
+                a.height_px.unwrap_or(26.) / 96.,
+            );
+            write!(extras.entry((a.from_row,a.from_col)).or_default(),r#"<draw:frame draw:name="{}" svg:width="{w}in" svg:height="{h}in"><draw:image xlink:href="{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,escape(&image.name),escape(path)).unwrap();
+        }
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
-        let width = sheet.cells.keys().map(|&(_, c)| c + 1).max().unwrap_or(1);
-        write!(out,r#"<table:table table:name="{}" table:style-name="{direction}"><table:table-column table:number-columns-repeated="{width}"/>"#,escape(&sheet.name)).unwrap();
+        let width = sheet
+            .cells
+            .keys()
+            .chain(extras.keys())
+            .map(|&(_, c)| c + 1)
+            .max()
+            .unwrap_or(1);
+        write!(
+            out,
+            r#"<table:table table:name="{}" table:style-name="{direction}">"#,
+            escape(&sheet.name)
+        )
+        .unwrap();
+        let mut start = 0;
+        for (&col, spec) in sheet.columns.iter() {
+            if spec.width_px.is_none() {
+                continue;
+            }
+            if col > start {
+                write!(
+                    out,
+                    r#"<table:table-column table:number-columns-repeated="{}"/>"#,
+                    col - start
+                )
+                .unwrap();
+            }
+            write!(
+                out,
+                r#"<table:table-column table:style-name="col{index}_{col}"/>"#
+            )
+            .unwrap();
+            start = col + 1;
+        }
+        if width > start {
+            write!(
+                out,
+                r#"<table:table-column table:number-columns-repeated="{}"/>"#,
+                width - start
+            )
+            .unwrap();
+        }
         let mut next_row = 0;
         let mut next_col = 0;
-        for (&(row, col), cell) in &sheet.cells {
+        let empty = Cell::default();
+        let mut extra = extras.iter().peekable();
+        let mut cells = sheet.cells.iter().peekable();
+        while let Some(&(row, col)) = cells
+            .peek()
+            .map(|p| p.0)
+            .into_iter()
+            .chain(extra.peek().map(|p| p.0))
+            .min()
+        {
+            let cell = if cells.peek().is_some_and(|p| *p.0 == (row, col)) {
+                cells.next().unwrap().1
+            } else {
+                &empty
+            };
             if row >= next_row {
                 if next_row != 0 {
                     out.push_str("</table:table-row>");
@@ -175,6 +290,16 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 .unwrap();
             }
             cell_xml(&mut out, wb, cell);
+            if extra.peek().is_some_and(|p| *p.0 == (row, col)) {
+                if out.ends_with("/>") {
+                    out.truncate(out.len() - 2);
+                    out.push('>');
+                } else {
+                    out.truncate(out.len() - "</table:table-cell>".len());
+                }
+                out.push_str(extra.next().unwrap().1);
+                out.push_str("</table:table-cell>");
+            }
             next_col = col + 1;
             if out.len() as u64 > limit {
                 return Err(JadawelError::SecurityLimit("ODS content too large".into()));
@@ -243,6 +368,34 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
             zip.raw_copy_file(entry).map_err(failed)?;
         }
     }
+    let mut pictures = std::collections::BTreeMap::new();
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        for (i, image) in sheet.images.iter().enumerate() {
+            let Some(pic) = &image.picture else { continue };
+            let (ext, mime) = if pic.bytes.starts_with(b"<svg ") {
+                ("svg", "image/svg+xml")
+            } else if pic.bytes.starts_with(b"\x89PNG") {
+                ("png", "image/png")
+            } else {
+                continue;
+            };
+            let mut path = format!("Pictures/Jadawel-{index}-{i}.{ext}");
+            if let Some(existing) = image
+                .target_part
+                .as_ref()
+                .filter(|p| p.starts_with("Pictures/") && extra.contains_key(*p))
+            {
+                path = existing.clone();
+            } else {
+                while extra.contains_key(&path) {
+                    path.insert(9, '_');
+                }
+                crate::write::write_drawing_part(&mut zip, &path, &pic.bytes)?;
+                extra.insert(path.clone(), mime.into());
+            }
+            pictures.insert((index, i), path);
+        }
+    }
     for (path, media) in extra {
         write!(
             manifest,
@@ -264,7 +417,7 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
         .unwrap();
         if !present {
             let xml = if kind == "content" {
-                content(wb)?
+                content(wb, &pictures)?
             } else {
                 format!(
                     r#"<office:document-{kind} xmlns:office="{OFFICE}" office:version="1.3"><office:{kind}/></office:document-{kind}>"#

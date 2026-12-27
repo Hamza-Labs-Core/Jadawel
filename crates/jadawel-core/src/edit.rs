@@ -77,9 +77,9 @@ pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
 pub use paste::{
-    PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
-    PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
-    PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
+    PasteMode, PasteOperation, PasteOptions, PasteReport, ARRAY_IN_TABLE_MESSAGE,
+    PASTE_ARRAY_FILTER_MESSAGE, PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE,
+    PASTE_MERGE_MESSAGE, PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 use sheet_ranges::{Ends, SheetChange};
 
@@ -5871,6 +5871,17 @@ pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> S
     if d_row == 0 && d_col == 0 {
         return formula.to_string();
     }
+    remap_formula(formula, d_row, d_col, |a| {
+        shift_a1_relative(a, d_row, d_col)
+    })
+}
+
+fn remap_formula(
+    formula: &str,
+    d_row: i64,
+    d_col: i64,
+    shift: impl Fn(ParsedA1) -> Option<ParsedA1>,
+) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 8);
@@ -5909,10 +5920,10 @@ pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> S
                 let rest = &formula[i + prefix_len..];
                 if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(rest) {
                     let shifted = match b_opt {
-                        Some(b) => shift_a1_relative(a, d_row, d_col)
-                            .zip(shift_a1_relative(b, d_row, d_col))
+                        Some(b) => shift(a)
+                            .zip(shift(b))
                             .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
-                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
+                        None => shift(a).map(ParsedA1::format),
                     };
                     out.push_str(&formula[i..i + prefix_len]);
                     match shifted {
@@ -5937,10 +5948,10 @@ pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> S
             if bytes[i] == b'$' || bytes[i].is_ascii_alphabetic() {
                 if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(&formula[i..]) {
                     let shifted = match b_opt {
-                        Some(b) => shift_a1_relative(a, d_row, d_col)
-                            .zip(shift_a1_relative(b, d_row, d_col))
+                        Some(b) => shift(a)
+                            .zip(shift(b))
                             .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
-                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
+                        None => shift(a).map(ParsedA1::format),
                     };
                     match shifted {
                         Some(s) => out.push_str(&s),
@@ -6054,6 +6065,7 @@ impl FillMergePlan {
         let page = &wb.sheets[sheet];
         let rows = (target.start_row..=target.end_row).filter(|&row| !page.filtered_out(row));
         let landing = Landing {
+            skipped: Vec::new(),
             rows: rows.map(|row| (row - target.start_row, row)).collect(),
             cols: (target.start_col..=target.end_col)
                 .map(|col| (col - target.start_col, col))

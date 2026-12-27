@@ -28,7 +28,7 @@ import { ChartBox, ChartForm, ChartOutline, ChartPane } from "chart-pane.slint";
 import { Accessibility, AccessibilityPane } from "accessibility.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
-import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
+import { Card, ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
@@ -95,6 +95,10 @@ export component JadawelEditor inherits Window {
     if root.app-menu: MenuBar {
         Menu {
             title: root.ui-rtl ? "جداول" : "Jadawel";
+            MenuItem {
+                title: root.ui-rtl ? "لصق خاص" : "Paste Special";
+                activated => { root.run-command(216); }
+            }
             MenuItem {
                 title: KitText.settings;
                 activated => { MaktabSettings.open(); }
@@ -1366,6 +1370,7 @@ export component JadawelEditor inherits Window {
         { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
         { id: 43, ar: "لصق", en: "Paste", keys: "Ctrl+V" },
         { id: 44, ar: "لصق القيم فقط", en: "Paste values only", keys: "Ctrl+Shift+V" },
+        { id: 216, ar: "لصق خاص", en: "Paste Special", keys: "Ctrl+Alt+V" },
         { id: 45, ar: "تعبئة إلى الأسفل", en: "Fill down", keys: "Ctrl+D" },
         { id: 46, ar: root.fill-across-ar, en: root.fill-across-en, keys: "Ctrl+R" },
         { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
@@ -1514,6 +1519,18 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if id == 216 {
+            if root.read-only || root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
+            root.menu = 0;
+            root.formats-open = false;
+            special.what = 0;
+            special.operation = 0;
+            special.skip = false;
+            special.transpose = false;
+            root.dialog = "paste-special";
+            paste-kind.focus();
+            return;
+        }
         if (id >= 210 && id <= 215) {
             if root.read-only || root.update-installing || root.dialog != "" { return; }
             if id <= 211 { root.open-dialog(id == 210 ? "sheet-lock" : "book-lock",""); }
@@ -1913,6 +1930,21 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if root.dialog == "paste-special" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Return { if !ev.repeat { if paste-cancel.has-focus { root.dismiss(); } else { special.apply(); } } return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    let back = ev.modifiers.shift || ev.text == Key.Backtab;
+                    if back && paste-kind.has-focus { paste-cancel.focus(); return accept; }
+                    if !back && paste-cancel.has-focus { paste-kind.focus(); return accept; }
+                }
+                if ev.text == Key.DownArrow || ev.text == Key.UpArrow || ev.text == Key.LeftArrow || ev.text == Key.RightArrow {
+                    let step = ev.text == Key.DownArrow || ev.text == Key.RightArrow ? 1 : -1;
+                    if paste-kind.has-focus { special.what = mod(special.what + 11 + step,11); return accept; }
+                    if paste-math.has-focus { special.operation = mod(special.operation + 5 + step,5); return accept; }
+                }
+                return reject;
+            }
             if root.dialog == "calculation" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -1963,6 +1995,9 @@ export component JadawelEditor inherits Window {
                     return accept;
                 }
                 return reject;
+            }
+            if grid-keys.has-focus && ev.modifiers.alt && (ev.modifiers.control || ev.modifiers.meta) && Keyboard.is(ev.text,"v","ر") {
+                root.run-command(216); return accept;
             }
             if (chart-keys.has-focus && !ev.modifiers.alt
                 && root.chart-key(ev.text,ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift)) { return accept; }
@@ -2224,6 +2259,9 @@ export component JadawelEditor inherits Window {
                 if tools.width >= 1066px: IconButton { x: tools.start(852px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
+                if tools.width >= 1100px: IconButton { x: tools.start(886px,28px); y: 8px; icon: JadawelIcons.paste-values; enabled: !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "لصق خاص" : "Paste Special";
+                    clicked => { root.run-command(216); } }
                 // The page and the quick formats are at the opposite end.
                 if root.dark-theme: IconButton { x: tools.start(parent.width - 168px,28px); y: 8px; icon: root.page-dark ? AppIcons.white-page : AppIcons.dark-page; checked: root.page-dark; enabled: !root.update-installing;
                     text: root.page-dark ? (root.ui-rtl ? "صفحة بيضاء" : "White page") : (root.ui-rtl ? "صفحة داكنة" : "Dark page");
@@ -2369,15 +2407,15 @@ export component JadawelEditor inherits Window {
                         clicked => { if (mod(i, 4) == 0) { root.open-size(i == 0); } else { root.run-size(kind,""); } }
                     }
                     // Cut, copy, paste and paste values, then copy formatting, fill down and fill across.
-                    for id[i] in [47,41,43,44,82,45,46]: IconButton {
+                    for id[i] in [47,41,43,44,82,45,46,216]: IconButton {
                         private property <int> column: mod(i, 4);
                         x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
                         y: i < 4 ? 200px : 240px; size: 32px;
                         enabled: !root.update-installing && (id == 41 || !root.read-only);
                         icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.brush,JadawelIcons.fill-down,
-                            root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right][i];
-                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar][i]
-                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en][i];
+                            root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right,JadawelIcons.paste-values][i];
+                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar,"لصق خاص"][i]
+                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en,"Paste Special"][i];
                         checked: id == 82 && root.brush-cells != "";
                         clicked => { root.run-command(id); }
                     }
@@ -3185,6 +3223,52 @@ export component JadawelEditor inherits Window {
             apply(code) => { if (CellFormat.apply("number-format",code)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
+        special := Rectangle {
+            visible: root.dialog == "paste-special";
+            width: 100%; height: 100%; background: Tokens.scrim;
+            property <int> what;
+            property <int> operation;
+            property <bool> skip;
+            property <bool> transpose;
+            property <bool> numeric: self.what < 3 || self.what == 7 || self.what == 8;
+            function apply() {
+                let arg = special.what + (special.numeric ? 16 * special.operation : 0)
+                    + (special.skip ? 128 : 0) + (special.transpose && special.what != 6 ? 256 : 0) + 512;
+                root.dismiss();
+                root.run-action(EditAction.paste,arg);
+            }
+            TouchArea {}
+            Card {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 440px; height: 294px;
+                title: root.ui-rtl ? "لصق خاص" : "Paste Special";
+                paste-kind := DialogButton {
+                    x: 20px; y: 50px; width: 400px; ghost: true;
+                    label: root.ui-rtl ? "لصق • " + ["الكل","القيم","الصيغ","التنسيقات","التعليقات والملاحظات","التحقق والتنسيق الشرطي","عرض الأعمدة","الصيغ وتنسيقات الأرقام","القيم وتنسيقات الأرقام","لصق ارتباط","لصق كصورة"][special.what]
+                        : "Paste • " + ["All","Values","Formulas","Formats","Comments and notes","Validation and conditional rules","Column widths","Formulas and number formats","Values and number formats","Paste link","Paste as picture"][special.what];
+                    clicked => { special.what = mod(special.what + 1,11); }
+                }
+                paste-math := DialogButton {
+                    x: 20px; y: 88px; width: 400px; ghost: true; available: special.numeric;
+                    label: root.ui-rtl ? "العملية • " + ["بلا","جمع","طرح","ضرب","قسمة"][special.operation]
+                        : "Operation • " + ["None","Add","Subtract","Multiply","Divide"][special.operation];
+                    clicked => { special.operation = mod(special.operation + 1,5); }
+                }
+                Caption { x: 20px; y: 128px; width: 400px; text: root.ui-rtl ? "انقر أو استخدم الأسهم لتغيير الخيار" : "Click or use the arrow keys to change each choice"; }
+                DialogButton {
+                    x: root.ui-rtl ? 224px : 20px; y: 156px; width: 196px; ghost: true; active: special.skip;
+                    label: (root.ui-rtl ? "تخطي الفراغات" : "Skip blanks") + (special.skip ? " ✓" : "");
+                    clicked => { special.skip = !special.skip; }
+                }
+                DialogButton {
+                    x: root.ui-rtl ? 20px : 224px; y: 156px; width: 196px; ghost: true; active: special.transpose; available: special.what != 6;
+                    label: (root.ui-rtl ? "تبديل الصفوف والأعمدة" : "Transpose") + (special.transpose ? " ✓" : "");
+                    clicked => { special.transpose = !special.transpose; }
+                }
+                DialogButton { x: root.ui-rtl ? 20px : 304px; y: 238px; width: 116px; primary: true; label: root.ui-rtl ? "لصق" : "Paste"; clicked => { special.apply(); } }
+                paste-cancel := DialogButton { x: root.ui-rtl ? 144px : 180px; y: 238px; width: 116px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
+            }
+        }
         sizes := SizeDialog {
             visible: root.dialog == "size"; width: 100%; height: 100%;
             column: root.sizing-columns; message: root.message;
@@ -3238,7 +3322,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "paste-special" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

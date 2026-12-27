@@ -19,6 +19,13 @@ pub const MAX_MISFITS: usize = 5_000;
 pub(crate) struct CopiedEntries(Vec<Copied>);
 
 impl CopiedEntries {
+    pub(super) fn transpose(&mut self) {
+        for rule in &mut self.0 {
+            for part in &mut rule.parts {
+                super::paste::transpose_range(part);
+            }
+        }
+    }
     /// `place` gives the part of an area that is copied, where it is in the copy.
     pub fn placed(
         wb: &Workbook,
@@ -326,6 +333,7 @@ impl EditSession {
         let mut landed = Vec::new();
         for rule in &copied.0 {
             match landing.areas(&rule.parts) {
+                Some(areas) if areas.is_empty() => continue,
                 Some(areas) => landed.push((rule, areas)),
                 None => left += 1,
             }

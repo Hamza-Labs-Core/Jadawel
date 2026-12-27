@@ -729,3 +729,20 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
     buttons(&w, "Paste values only")[0].invoke_accessible_default_action();
     assert_eq!(cell(&w, 5, 1), "8");
 }
+
+#[test]
+fn paste_special_keyboard_changes_mode_and_cancels_in_arabic() {
+    let (w, _) = editor(session(&[(0, 0, "=2+3")]));
+    ctrl(&w, "c");
+    select(&w, (1, 0), (1, 0));
+    holding(&w, &[Key::Control, Key::Alt], |w| press(w, "v"));
+    assert_eq!(w.get_dialog(), "paste-special");
+    press(&w, Key::DownArrow);
+    press(&w, Key::Return);
+    assert_eq!(cell(&w, 1, 0), "5");
+    w.set_ui_rtl(true);
+    w.invoke_run_command(216);
+    assert_eq!(w.get_dialog(), "paste-special");
+    press(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
+}

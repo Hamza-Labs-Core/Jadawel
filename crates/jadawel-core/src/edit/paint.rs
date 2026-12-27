@@ -434,6 +434,7 @@ impl EditSession {
         }
         let target = look.target(sheet, selection, whole)?;
         let landing = Landing {
+            skipped: Vec::new(),
             rows: (0..).zip(target.rows.iter().copied()).collect(),
             cols: (0..).zip(target.cols.clone()).collect(),
             height: look.rows,
