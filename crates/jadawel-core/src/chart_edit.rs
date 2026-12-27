@@ -3,6 +3,8 @@
 //!
 //! All of this happens in the file of the chart, which is then read again. So what is on the
 //! screen is what is saved, and settings that nothing here knows stay in the file.
+#[path = "accessibility.rs"]
+pub mod accessibility;
 pub use crate::chart_xml::Changeable;
 use crate::{
     chart::{cells_text, series_of, source, MAX_TICKS},

@@ -1,5 +1,6 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod accessibility;
 mod areas;
 mod auto_sum;
 mod brush;
@@ -500,6 +501,7 @@ pub(crate) fn bind_editor_inner(
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
+    accessibility::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
     formula_help::bind(win, &editor);

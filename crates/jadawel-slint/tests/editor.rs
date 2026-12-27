@@ -2385,6 +2385,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
+        (158, "Check accessibility"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -2935,4 +2936,28 @@ fn protected_save_as_and_overwrite_keep_the_password() {
     w.set_parameter(folder.path().join("salary.csv").to_str().unwrap().into());
     assert!(!w.invoke_action(A::Export, 0));
     assert!(!folder.path().join("salary.csv").exists());
+}
+
+#[test]
+fn checker_navigates_in_both_languages_and_repairs_the_selected_sheet() {
+    use jadawel_slint::Accessibility;
+    let mut session = EditSession::new_blank(false);
+    session.add_sheet("المبيعات", false).unwrap();
+    let w = editor(session);
+    w.set_ui_rtl(false);
+    w.invoke_run_command(158);
+    let pane = w.global::<Accessibility>();
+    assert!(pane.get_open());
+    assert_eq!(pane.get_count(), 2);
+    assert!(pane.get_summary().contains("Sheet1"));
+    press(&w, Key::DownArrow);
+    assert!(pane.get_summary().contains("المبيعات"));
+    assert_eq!(w.get_sheet_name(), "المبيعات");
+    w.set_ui_rtl(true);
+    w.invoke_run_command(158);
+    assert!(pane.get_summary().contains("اسم الورقة"));
+    assert!(pane.invoke_visit(1, false, "".into()));
+    assert!(pane.invoke_visit(0, true, "".into()));
+    assert_eq!(pane.get_count(), 1);
+    assert!(w.get_can_undo());
 }

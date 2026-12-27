@@ -410,6 +410,36 @@ fn an_open_document_has_its_pictures() {
 }
 
 #[test]
+fn checker_describes_the_right_picture_and_keeps_the_description() {
+    use jadawel_core::chart_edit::accessibility::Problem;
+    let first = two_cells(&pic([""; 4]));
+    let second = first
+        .replace("A red boat", " ")
+        .replace(r#"id="2""#, r#"id="3""#);
+    let mut session = open(&with_drawing(ARABIC, &format!("{first}{second}")));
+    let finding = session
+        .workbook()
+        .accessibility_findings()
+        .into_iter()
+        .find(|f| f.problem == Problem::Picture(1))
+        .unwrap();
+    assert_eq!((finding.sheet, finding.row, finding.col), (1, 1, 1));
+    let text = "قارب & بحر";
+    session.fix_accessibility(finding, text).unwrap();
+    assert!(session.undo());
+    assert!(session
+        .workbook()
+        .accessibility_findings()
+        .contains(&finding));
+    assert!(session.redo());
+    let (_, again) = saved(&session);
+    let pictures = &again.sheets[1].images;
+    assert_eq!(pictures[0].description.as_deref(), Some("A red boat"));
+    assert_eq!(pictures[1].description.as_deref(), Some(text));
+    assert!(!again.accessibility_findings().contains(&finding));
+}
+
+#[test]
 fn arabic_shape_edits_are_one_history_step_each_and_survive_excel_xml() {
     use jadawel_core::{
         model::Color,
