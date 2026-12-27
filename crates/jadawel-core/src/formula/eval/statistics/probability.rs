@@ -658,7 +658,8 @@ impl EvalCtx<'_, '_> {
                     .sqrt())
             }
             ("LINEST" | "LOGEST" | "GROWTH", _) => {
-                coerce_number(&self.regression(wb, at, name, args)?.first())
+                let value = self.regression(wb, at, name, args)?.first();
+                self.coerce_number(wb, &value)
             }
             (s, _) if s.starts_with("FORECAST.ETS") => self.ets(wb, at, name, args),
             _ => {
