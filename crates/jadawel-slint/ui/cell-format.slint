@@ -21,6 +21,39 @@ export global CellFormat {
     /// 0 top, 1 middle, 2 bottom.
     in property <int> vertical;
     in property <int> indent;
+    in property <int> order;
+    in property <int> angle;
+    in property <bool> shrink;
+    in property <int> horizontal;
+    // A negative choice leaves mixed values in the selection alone.
+    in-out property <int> new-order: -1;
+    in-out property <int> new-horizontal: -1;
+    in-out property <int> new-vertical: -1;
+    in-out property <int> merge-mode;
+    in-out property <int> border-mode;
+    in-out property <bool> stacked;
+    in-out property <bool> toggle-wrap;
+    in-out property <bool> toggle-shrink;
+    in-out property <bool> toggle-bold;
+    in-out property <bool> toggle-italic;
+    in-out property <string> new-indent;
+    in-out property <string> new-angle;
+    in-out property <string> new-size;
+    in-out property <string> new-font;
+    in-out property <string> new-fill;
+    in-out property <string> new-ink;
+    public function reset-draft() {
+        self.new-order = -1; self.new-horizontal = -1; self.new-vertical = -1;
+        self.merge-mode = 0; self.border-mode = 0;
+        self.stacked = false; self.toggle-wrap = false; self.toggle-shrink = false;
+        self.toggle-bold = false; self.toggle-italic = false;
+        self.new-indent = ""; self.new-angle = ""; self.new-size = "";
+        self.new-font = ""; self.new-fill = ""; self.new-ink = "";
+    }
+    out property <bool> dirty: self.stacked || self.new-order >= 0 || self.new-horizontal >= 0 || self.new-vertical >= 0
+        || self.merge-mode != 0 || self.border-mode != 0 || self.toggle-wrap || self.toggle-shrink
+        || self.toggle-bold || self.toggle-italic || self.new-indent != "" || self.new-angle != ""
+        || self.new-size != "" || self.new-font != "" || self.new-fill != "" || self.new-ink != "";
     in property <bool> wrap;
     in property <color> fill;
     in property <color> ink;
