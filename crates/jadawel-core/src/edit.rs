@@ -13,6 +13,7 @@ mod format;
 mod paint;
 mod paste;
 mod pivot;
+pub mod queries;
 mod replace;
 mod rules;
 mod sheet_ranges;
