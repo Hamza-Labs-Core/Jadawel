@@ -1047,6 +1047,55 @@ fn damaged_table_xml_and_security_limits_are_handled_safely() {
 }
 
 #[test]
+fn ods_filter_rows_are_reversible_but_collapsed_rows_stay_hidden() {
+    let content = r#"<office:document-content
+      xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+      xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+      xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+      <office:body><office:spreadsheet>
+        <table:table table:name="Data">
+          <table:table-row><table:table-cell office:value-type="string"><text:p>Name</text:p></table:table-cell></table:table-row>
+          <table:table-row table:visibility="filter"><table:table-cell office:value-type="string"><text:p>و</text:p></table:table-cell></table:table-row>
+          <table:table-row table:visibility="collapse"><table:table-cell office:value-type="string"><text:p>ن</text:p></table:table-cell></table:table-row>
+          <table:table-row><table:table-cell office:value-type="string"><text:p>ب</text:p></table:table-cell></table:table-row>
+          <table:table-row table:visibility="filter" table:number-rows-repeated="3"/>
+        </table:table>
+        <table:database-ranges>
+          <table:database-range table:name="Names" table:target-range-address="Data.A1:Data.A6" table:display-filter-buttons="true">
+            <table:filter><table:filter-condition table:field-number="0" table:operator="&gt;" table:value="م"/></table:filter>
+          </table:database-range>
+        </table:database-ranges>
+      </office:spreadsheet></office:body>
+    </office:document-content>"#;
+    let bytes = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let mut s = EditSession::open(&bytes, Some("filter.ods"), &SecurityLimits::default()).unwrap();
+    let hidden = |s: &EditSession| {
+        (0..7)
+            .filter(|&r| s.workbook().sheets[0].is_row_hidden(r))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hidden(&s), [1, 2, 4, 5, 6]);
+    assert!(s.workbook().sheets[0].has_filter());
+    s.clear_filter(0).unwrap();
+    assert_eq!(hidden(&s), [2, 6]);
+    assert!(s.undo());
+    assert_eq!(hidden(&s), [1, 2, 4, 5, 6]);
+    s.reapply_filter(0).unwrap();
+    assert_eq!(hidden(&s), [2, 3, 4, 5, 6]);
+    s.clear_filter(0).unwrap();
+    assert_eq!(hidden(&s), [2, 6]);
+    assert!(!s.workbook().sheets[0].has_filter());
+    assert!(s.undo() && s.redo());
+    assert_eq!(hidden(&s), [2, 6]);
+}
+
+#[test]
 fn ods_parses_database_ranges_and_reports_ods_table_loss_warning() {
     let content = r##"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The order of texts by the rules of Arabic, which also has one for every other alphabet.
 //!
-//! `icu_collator` has the rules of about 90 languages in one table of 900 KB, of which only
-//! those of Arabic are ever used. Without the feature `complete-tables` they are the only
-//! ones in the program. The order is the same.
+//! The full ICU table covers about 90 languages. Only Arabic needs custom
+//! data here. English filters use the root order.
+//! Both orders are available with or without the `complete-tables` feature.
 #[cfg(any(test, not(feature = "complete-tables")))]
 mod provider;
 #[cfg(any(test, not(feature = "complete-tables")))]
@@ -29,6 +29,19 @@ impl ArabicOrder {
         let mut options = CollatorOptions::default();
         options.strength = strength;
         rules(options).map(Self)
+    }
+
+    /// Excel AutoFilter on an English installation puts Latin before Arabic.
+    /// Root collation also retains vowel marks at secondary strength.
+    pub(crate) fn for_filter() -> Option<Self> {
+        let mut options = CollatorOptions::default();
+        options.strength = Some(Strength::Secondary);
+        #[cfg(feature = "complete-tables")]
+        let rules = Collator::try_new(locale!("en").into(), options);
+        #[cfg(not(feature = "complete-tables"))]
+        let rules =
+            Collator::try_new_unstable(&provider::OnlyArabic, locale!("en").into(), options);
+        rules.ok().map(Self)
     }
 
     pub(crate) fn compare(&self, a: &str, b: &str) -> Ordering {

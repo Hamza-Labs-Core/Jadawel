@@ -381,6 +381,26 @@ fn matching_edits_do_not_become_manual_hides_on_reopen() {
 }
 
 #[test]
+fn clearing_the_worksheet_twice_leaves_the_table_list_until_selected() {
+    let mut s = open(include_bytes!("fixtures/both.xlsx"));
+    s.clear_filter(0).unwrap();
+    let revision = s.revision();
+    s.clear_filter(0).unwrap();
+    s.clear_filter_at(0, Some((0, 4))).unwrap(); // E1, the former worksheet header
+    assert_eq!(s.revision(), revision);
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    assert_eq!(number(&s, 0, 5), Some(90.));
+
+    s.clear_filter_at(0, Some((0, 0))).unwrap(); // A1, the table header
+    assert!(!s.workbook().sheets[0].has_filter());
+    assert_eq!(number(&s, 0, 5), Some(690.));
+    assert!(s.undo());
+    assert_eq!(number(&s, 0, 5), Some(90.));
+    assert!(s.undo());
+    assert_eq!(number(&s, 0, 5), Some(60.));
+}
+
+#[test]
 fn mixed_filter_edits_match_fresh_evaluation() {
     // Fixed seed makes any failing history reproducible. Evaluate from source
     // cell values, independently of the saved hidden flags and cached row sets.
