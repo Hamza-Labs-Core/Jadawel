@@ -20,6 +20,7 @@ mod replace;
 mod rules;
 mod sheets;
 mod size;
+mod sparklines;
 mod table;
 mod unsaved_copy;
 
@@ -461,6 +462,13 @@ pub(crate) fn bind_editor_inner(
     formula_help::bind(win, &editor);
     auto_sum::bind(win, &editor);
     charts::bind(win, &editor);
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_prepare_sparkline(move || {
+        if let Some(w) = weak.upgrade() {
+            model.borrow().sync_sparkline(&w);
+        }
+    });
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1165,6 +1173,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 }
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
+            "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "This cell is locked on a protected sheet." => "هذه الخلية مقفلة في ورقة محمية.",
             "The workbook structure is protected." => "بنية المصنف محمية.",
             r if r.contains("part of an array formula") => {
@@ -2036,7 +2045,8 @@ impl Editor {
         }
         if matches!(
             action,
-            InsertChart
+            Sparkline
+                | InsertChart
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
@@ -2067,6 +2077,7 @@ impl Editor {
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            Sparkline => self.apply_sparkline(w, arg)?,
             InsertChart => {
                 use jadawel_core::model::{ChartKind, MergedRange};
                 let kind = [
@@ -2326,6 +2337,7 @@ impl Editor {
                 | FontSize
                 | FontFamily
                 | Format
+                | Sparkline
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -3289,6 +3301,7 @@ impl Editor {
         let look = self.viewport.selection.and(self.layout.look(book, r, c));
         let icon = look.as_ref().and_then(|look| look.icon);
         let (place, count) = icon.map_or((0, 0), |icon| icon.place);
+        self.sync_sparkline(w);
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
         let bar = look.as_ref().and_then(|look| look.bar);

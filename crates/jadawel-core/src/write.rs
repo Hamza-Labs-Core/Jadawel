@@ -2095,7 +2095,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("</mergeCells>")?;
         }
-        let mut new_rules = String::new();
+        let mut new_rules = if sheet.filter_parts.extensions.is_none() || sheet.sparks_changed {
+            crate::sparkline::xml(sheet)
+        } else {
+            String::new()
+        };
         for family in [crate::keep::Family::Formats, crate::keep::Family::Entries] {
             if let Some(rules) = crate::keep::written(wb, idx, true, family) {
                 w.charge_nodes(rules.old.matches('<').count())?;

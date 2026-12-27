@@ -1761,6 +1761,9 @@ fn parse_worksheet(
 
     for section in root.children().filter(|n| n.is_element()) {
         sheet.page_parts.read(section);
+        if section.has_tag_name("extLst") {
+            sheet.sparklines = crate::sparkline::read(section, theme_colors, indexed_colors);
+        }
         match section.tag_name().name() {
             "sheetPr" => {
                 if let Some(outline) = section
