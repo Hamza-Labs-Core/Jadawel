@@ -31,8 +31,8 @@ import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
-export struct OtherPane { index: int, left: length, top: length, wide: length, high: length, frame: image, pages: [PageEdge] }
 export struct PageEdge { left: length, top: length, wide: length, high: length, caption: string }
+export struct OtherPane { index: int, left: length, top: length, wide: length, high: length, frame: image, pages: [PageEdge] }
 
 component PageBoundaries inherits Rectangle {
     in property <[PageEdge]> pages;
