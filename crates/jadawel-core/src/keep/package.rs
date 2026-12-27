@@ -2,6 +2,7 @@
 //! The opened package and the one that is saved.
 pub(crate) mod connections;
 mod notes;
+mod pivots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 
@@ -426,6 +427,7 @@ fn extension(path: &str) -> &str {
 pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let mut rebuilt = Archive::open(rebuilt)?;
     let wb = plan.wb;
+    pivots::update(&mut plan)?;
     let old_book = plan.archive.links(BOOK);
 
     // Formats and strings first, because the cells need them.
@@ -602,6 +604,10 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
             if !used.insert(link.id.to_ascii_lowercase()) {
                 link.id = new_id(&mut used);
             }
+            if link.is("pivotTable") {
+                links.push(link);
+                continue;
+            }
             if link.is("vmlDrawing") {
                 ids.page_images = Some(link.id.clone());
                 links.push(link);
@@ -729,7 +735,39 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let old_xml = plan.archive.text(BOOK)?;
     let new_xml = rebuilt.text(BOOK)?;
     let sheet_ids: Vec<&str> = sheets.iter().map(|sheet| &*sheet.link.id).collect();
-    let book = workbook::write(&plan, &old_xml, &new_xml, &sheet_ids, &gone, changed)?;
+    let mut book = workbook::write(&plan, &old_xml, &new_xml, &sheet_ids, &gone, changed)?;
+    let mut added = String::new();
+    for mut link in rebuilt
+        .links(BOOK)
+        .into_iter()
+        .filter(|link| link.is("pivotCacheDefinition"))
+    {
+        let cache_id = link.id.strip_prefix("cache")?.parse::<usize>().ok()?;
+        if !book_ids.insert(link.id.to_ascii_lowercase()) {
+            link.id = new_id(&mut book_ids);
+        }
+        added.push_str(&format!(
+            r#"<pivotCache xmlns="{MAIN}" xmlns:r="{R}" cacheId="{cache_id}" r:id="{}"/>"#,
+            escape(&link.id)
+        ));
+        book_links.push(link);
+    }
+    if !added.is_empty() {
+        let xml = book.as_deref().unwrap_or(&old_xml);
+        let doc = Document::parse(xml).ok()?;
+        let root = doc.root_element();
+        let mut edits = Edits::new(xml);
+        if let Some(caches) = child(root, "pivotCaches") {
+            edits.append(caches, &added);
+        } else {
+            let at = super::xml::place(root, &workbook::ORDER, "pivotCaches");
+            edits.replace(
+                at..at,
+                format!(r#"<pivotCaches xmlns="{MAIN}">{added}</pivotCaches>"#),
+            );
+        }
+        book = Some(edits.finish());
+    }
     if book.is_some() || changed {
         // Excel makes the order of calculation anew.
         book_links.retain(|link| !link.is("calcChain"));

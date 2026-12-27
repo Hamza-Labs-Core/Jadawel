@@ -131,6 +131,7 @@ fn works_without_arguments(before: &str) -> bool {
         "NOW",
         "PI",
         "RAND",
+        "RANDARRAY",
         "ROW",
         "SHEET",
         "SHEETS",

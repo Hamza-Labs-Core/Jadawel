@@ -611,7 +611,7 @@ fn cached_workbook() -> Workbook {
         1,
         Cell {
             value: CellValue::Number(120.),
-            formula: Some("FACT(A1)".into()),
+            formula: Some("CUBEVALUE(\"Sales\",A1)".into()),
             ..Default::default()
         },
     );
@@ -1048,8 +1048,8 @@ fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
 
 #[test]
 fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
-    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, FACT(5), 0) cached as 0.
-    // Changing A2 from 0 to 1 activates the unsupported FACT() branch in pass 2.
+    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, CUBEVALUE("Sales",5), 0) cached as 0.
+    // Changing A2 from 0 to 1 activates the unsupported CUBEVALUE branch in pass 2.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1082,7 +1082,7 @@ fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
         2,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("IF(B2,FACT(5),0)".into()),
+            formula: Some("IF(B2,CUBEVALUE(\"Sales\",5),0)".into()),
             ..Default::default()
         },
     );
@@ -1783,9 +1783,9 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
 }
 
 fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
-    // Uncached ordinary formula C1 = IF(B2,IFERROR(FACT(5),-1),0) and uncached array
-    // formula C1:C2 = IF(B2,IFERROR(FACT(5),-1),0) must both report unsupported_formulas
-    // when Pass 2 activates FACT(5) after replacing provisional 0 with -1.
+    // Uncached ordinary formula C1 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) and uncached array
+    // formula C1:C2 = IF(B2,IFERROR(CUBEVALUE("Sales",5),-1),0) must both report unsupported_formulas
+    // when Pass 2 activates CUBEVALUE("Sales",5) after replacing provisional 0 with -1.
     let mut wb = EditSession::new_blank(false).workbook().clone();
     wb.sheets[0].set_cell(
         0,
@@ -1818,7 +1818,7 @@ fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
         2,
         Cell {
             value: CellValue::Empty,
-            formula: Some("IF(B2,IFERROR(FACT(5),-1),0)".into()),
+            formula: Some("IF(B2,IFERROR(CUBEVALUE(\"Sales\",5),-1),0)".into()),
             array_range: is_array.then(|| MergedRange::clamped(0, 2, 1, 2)),
             ..Default::default()
         },
@@ -2310,7 +2310,7 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(155);
-        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert_eq!(w.get_parameter(), "rows=1 values=2:sum");
         assert!(!w.invoke_pivot("1 2".into()));
         assert!(!w.get_message().is_empty());
         w.invoke_dismiss();
@@ -2478,8 +2478,8 @@ fn toolbar_preserves_quick_commands() {
         (225, "Circular References"),
         (226, "Watch Window"),
         (227, "Add Watch"),
-        (229, "Cell hyperlink"),
-        (230, "Cell comment or note"),
+        (235, "Cell hyperlink"),
+        (236, "Cell comment or note"),
         (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
@@ -2576,8 +2576,8 @@ fn every_command_has_an_id_of_its_own() {
         (216, "Format Cells"),
         (220, "Trace Precedents"),
         (228, "Show Formulas"),
-        (229, "Cell hyperlink"),
-        (230, "Cell comment or note"),
+        (235, "Cell hyperlink"),
+        (236, "Cell comment or note"),
     ] {
         assert_eq!(names[&id].as_str(), label);
     }
@@ -3326,7 +3326,7 @@ fn keyboard_cell_details_are_accessible_and_return_to_grid() {
     w.set_detail_label("رابط".into());
     press(&w, Key::Return);
     assert_eq!(w.get_dialog(), "");
-    w.invoke_run_command(229);
+    w.invoke_run_command(235);
     assert_eq!(w.get_detail_text(), "https://example.org");
     press(&w, Key::Escape);
     let text: SharedString = Key::Shift.into();
@@ -3344,7 +3344,7 @@ fn keyboard_cell_details_are_accessible_and_return_to_grid() {
     press(&w, Key::Tab);
     press(&w, Key::Return);
     assert_eq!(w.get_discussion(), "ملاحظة");
-    w.invoke_run_command(230);
+    w.invoke_run_command(236);
     assert_eq!(w.get_detail_text(), "ملاحظة");
     press(&w, Key::Escape);
     ctrl(&w, "z");
@@ -3358,7 +3358,7 @@ fn opening_links_confirms_only_external_addresses() {
     let w = editor(EditSession::new_blank(false));
     w.set_ui_rtl(false);
     let open = |address: &str| {
-        w.invoke_run_command(229);
+        w.invoke_run_command(235);
         w.set_detail_text(address.into());
         for _ in 0..3 {
             press(&w, Key::Tab);
@@ -3375,4 +3375,50 @@ fn opening_links_confirms_only_external_addresses() {
     open("Sheet1!B3");
     assert_eq!(w.get_dialog(), "");
     assert_eq!(w.get_address(), "B3");
+}
+
+#[test]
+fn pivot_keyboard_uses_logical_field_order_and_announces_the_zones() {
+    for rtl in [false, true] {
+        let mut e = EditSession::new_blank(rtl);
+        for (c, name) in ["Region", "Sales", "Product"].into_iter().enumerate() {
+            e.set_cell_input(0, 0, c as u32, name).unwrap();
+        }
+        let w = editor(e);
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(1, 2, true));
+        w.invoke_run_command(155);
+        let labels = if rtl {
+            ["الصفوف", "الأعمدة", "القيم", "عوامل التصفية"]
+        } else {
+            ["Rows", "Columns", "Values", "Filters"]
+        };
+        let positions = labels.map(|label| {
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, label)
+                .find(|e| e.size().width > 0.)
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .absolute_position()
+                .x
+        });
+        assert_eq!(positions[0] > positions[3], rtl);
+        let input = if rtl {
+            "حقل الصفوف والقيمة والخيارات"
+        } else {
+            "Row field, measure and options"
+        };
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, input)
+                .next()
+                .is_some()
+        );
+        press(&w, Key::UpArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=1,3 values=2:sum");
+        press(&w, Key::DownArrow);
+        ctrl(&w, "1");
+        assert_eq!(w.get_parameter(), "rows=3,1 values=2:sum");
+        ctrl(&w, "2");
+        assert_eq!(w.get_parameter(), "rows=3 columns=1 values=2:sum");
+        press(&w, Key::Escape);
+    }
 }
