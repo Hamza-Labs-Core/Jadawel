@@ -222,6 +222,8 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "ACCRINT",
+    "ACCRINTM",
     "GROWTH",
     "LINEST",
     "LOGEST",

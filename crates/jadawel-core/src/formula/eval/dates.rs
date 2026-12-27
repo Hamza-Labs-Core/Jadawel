@@ -2,6 +2,7 @@
 //! Functions for dates, times and working days. A day is counted as Excel does from 1900,
 //! where 60 is 29 February 1900, a day that never was, and 1 is a Sunday. Books that count
 //! from 1904 are moved to it and back.
+mod financial;
 use super::lookup::Attempt;
 use super::*;
 use chrono::{Datelike, NaiveDate};
