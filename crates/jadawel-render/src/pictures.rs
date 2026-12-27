@@ -517,6 +517,42 @@ fn reader(bytes: &[u8]) -> Option<Reader<'_>> {
     is_known.then_some(reader)
 }
 
+/// Decode before inserting anything. Excel readers expect PNG or JPEG, so keep those
+/// files byte for byte and encode the displayed WebP frame as a lossless PNG.
+pub fn prepare_picture(bytes: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
+    if bytes.len() > jadawel_core::picture::MAX_INSERT_BYTES {
+        return None;
+    }
+    let source = reader(&bytes)?;
+    let format = source.format()?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let decoder = source.into_decoder().ok()?;
+    let size = decoder.dimensions();
+    let limits = PictureLimits {
+        max_read_bytes: 128 * 1024 * 1024,
+        ..Default::default()
+    };
+    if size.0 == 0 || size.1 == 0 || limits.is_above(&decoder) {
+        return None;
+    }
+    let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if format == ImageFormat::WebP {
+        let mut png = Cursor::new(Vec::new());
+        decoded.write_to(&mut png, ImageFormat::Png).ok()?;
+        if png.get_ref().len() > jadawel_core::picture::MAX_INSERT_BYTES {
+            return None;
+        }
+        Some((png.into_inner(), size))
+    } else {
+        Some((bytes, size))
+    }
+}
+
 /// Knows the size of a picture before its pixels are read.
 fn decoder(bytes: &[u8]) -> Option<impl ImageDecoder + '_> {
     reader(bytes)?.into_decoder().ok()
@@ -595,6 +631,24 @@ pub(crate) fn turned(rect: Rect, picture: &Picture) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_webp_becomes_png_and_jpeg_and_png_keep_their_bytes() {
+        let image = image::DynamicImage::new_rgb8(12, 6);
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+            let mut original = Cursor::new(Vec::new());
+            image.write_to(&mut original, format).unwrap();
+            let original = original.into_inner();
+            let (data, size) = prepare_picture(original.clone()).unwrap();
+            assert_eq!(size, (12, 6));
+            if format == ImageFormat::WebP {
+                assert_eq!(image::guess_format(&data).unwrap(), ImageFormat::Png);
+            } else {
+                assert_eq!(data, original);
+            }
+        }
+        assert!(prepare_picture(b"\\x89PNG".to_vec()).is_none());
+    }
 
     fn picture(w: u32, h: u32) -> Picture {
         let mut bytes = Vec::new();

@@ -263,7 +263,14 @@ Jadawel shows the pictures of a workbook where the file puts them, over the cell
 - For a picture in a cell, the formula field shows the word “Picture” and its description.
 - A large picture can take a moment to appear. You can go on working.
 
-You cannot insert, move, resize or edit pictures. The file you save keeps the original ones.
+To add a picture over the cells, select its starting cell. Choose **Insert Picture** on the toolbar or find it with <kbd>Ctrl+K</kbd>. Choose a PNG, JPEG or WebP file up to 12 MiB. Jadawel saves WebP as PNG for Excel. The converted file must also fit the limit. The cell keeps its value.
+
+- Click the picture or run **Next picture**. Drag the middle to move it or a handle to resize it.
+- Use the arrow keys to move. Hold <kbd>Shift</kbd> to resize or add <kbd>Ctrl</kbd> for one-pixel steps. On a right-to-left sheet, <kbd>Shift+←</kbd> makes the picture wider.
+- Press <kbd>F2</kbd> or choose **Edit Picture Alt Text**. Describe what the picture conveys and press <kbd>Enter</kbd>. A screen reader announces this description when you select the picture.
+- Press <kbd>Esc</kbd> to return to the cells or <kbd>Delete</kbd> to remove the picture. Use <kbd>Ctrl+Z</kbd> to undo and <kbd>Ctrl+Y</kbd> to redo.
+
+Jadawel saves embedded worksheet pictures in XLSX and ODS files and includes them in print and PDF output. Keep the original file format to preserve picture effects.
 
 Some pictures have a frame in their place, with their name:
 

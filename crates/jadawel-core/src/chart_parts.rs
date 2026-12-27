@@ -26,10 +26,10 @@ fn new_chart_bytes(chart: &ChartModel) -> usize {
 }
 
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
-const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
-const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(crate) const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const X: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub(crate) const X: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 
 pub(crate) fn escape(text: &str) -> String {
     text.chars()

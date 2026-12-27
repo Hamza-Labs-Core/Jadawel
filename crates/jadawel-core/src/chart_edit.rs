@@ -5,6 +5,8 @@
 //! screen is what is saved, and settings that nothing here knows stay in the file.
 #[path = "accessibility.rs"]
 pub mod accessibility;
+#[path = "worksheet_pictures.rs"]
+pub(crate) mod worksheet_pictures;
 pub use crate::chart_xml::Changeable;
 use crate::{
     chart::{cells_text, series_of, source, MAX_TICKS},
@@ -351,11 +353,11 @@ impl Charts {
     }
 
     fn place(&mut self, sheet: &Sheet, at: usize, place: [f64; 4]) -> Result<()> {
-        let anchor = anchor_at(sheet, place);
+        let anchor = anchor_at(sheet, place, LEAST_SIZE);
         let edits = self.with_anchor(at, |_, node| {
             // Both know their size, and one of them its cell.
             let mut edits = anchor_edits(node, &anchor);
-            edits.extend(sized_edits(node, place));
+            edits.extend(sized_edits(node, place, LEAST_SIZE));
             edits
         })?;
         let drawing = Arc::make_mut(self.drawing.as_mut().ok_or_else(gone)?);
@@ -390,7 +392,7 @@ impl Charts {
 }
 
 /// The cells at a place in pixels at 100%, from the start of the sheet.
-fn anchor_at(sheet: &Sheet, [x, y, w, h]: [f64; 4]) -> [Edge; 4] {
+fn anchor_at(sheet: &Sheet, [x, y, w, h]: [f64; 4], minimum: f64) -> [Edge; 4] {
     let edges = |rows: bool, start: f64, size: f64| {
         let axis = Axis::new(sheet, rows);
         let last = if rows { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS } - 1;
@@ -400,7 +402,7 @@ fn anchor_at(sheet: &Sheet, [x, y, w, h]: [f64; 4]) -> [Edge; 4] {
             offset: 0,
         });
         let emu = |px: f64| (px.max(0.) * EMU_PER_PX).round() as i64;
-        let size = emu(size.max(LEAST_SIZE)).min(end);
+        let size = emu(size.max(minimum)).min(end);
         let start = emu(start).min(end - size);
         [axis.edge(start), axis.edge(start + size)]
     };
@@ -436,8 +438,8 @@ fn anchor_edits(node: Node<'_, '_>, [left, top, right, bottom]: &[Edge; 4]) -> E
 }
 
 /// For an anchor that has a size of its own, or no cells at all.
-fn sized_edits(node: Node<'_, '_>, [x, y, w, h]: [f64; 4]) -> Edits {
-    let (w, h) = (w.max(LEAST_SIZE), h.max(LEAST_SIZE));
+fn sized_edits(node: Node<'_, '_>, [x, y, w, h]: [f64; 4], minimum: f64) -> Edits {
+    let (w, h) = (w.max(minimum), h.max(minimum));
     let emu = |px: f64| (px.max(0.) * EMU_PER_PX).round() as i64;
     let mut edits = Edits::new();
     let mut set = |of: &str, name: &str, value: i64| {
@@ -448,6 +450,8 @@ fn sized_edits(node: Node<'_, '_>, [x, y, w, h]: [f64; 4]) -> Edits {
     set("ext", "cy", emu(h));
     set("pos", "x", emu(x));
     set("pos", "y", emu(y));
+    set("off", "x", emu(x));
+    set("off", "y", emu(y));
     edits
 }
 
@@ -768,7 +772,7 @@ impl EditSession {
             }
 
             let (w, h) = copy.size;
-            let [left, top, right, bottom] = anchor_at(sheet, [at.0, at.1, w, h]);
+            let [left, top, right, bottom] = anchor_at(sheet, [at.0, at.1, w, h], LEAST_SIZE);
             let anchor = DrawingAnchor {
                 from_row: top.index,
                 from_col: left.index,

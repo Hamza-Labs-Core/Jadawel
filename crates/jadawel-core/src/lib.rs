@@ -61,6 +61,7 @@ pub mod styles;
 pub mod table;
 pub mod table_looks;
 pub mod table_xml;
+pub mod templates;
 pub mod text;
 pub mod typing;
 pub mod validation;

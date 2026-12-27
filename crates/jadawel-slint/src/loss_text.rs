@@ -28,16 +28,15 @@ pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> St
         );
     }
     if sheets.iter().any(|s| {
-        !s.images.is_empty()
-            || !s.charts.is_empty()
+        !s.charts.is_empty()
             || s.has_comments
             || s.cells
                 .values()
                 .any(|c| c.hyperlink.is_some() || c.picture.is_some())
     }) {
         add(
-            "Pictures, charts, comments and links in cells",
-            "الصور والمخططات والتعليقات والروابط في الخلايا",
+            "Charts, comments, pictures in cells and links",
+            "المخططات والتعليقات والصور داخل الخلايا والروابط",
         );
     }
     if !book.defined_names.is_empty()
