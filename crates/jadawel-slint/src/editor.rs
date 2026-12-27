@@ -30,6 +30,7 @@ mod sparklines;
 mod spelling;
 mod table;
 mod unsaved_copy;
+mod views;
 
 use areas::Go;
 pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
@@ -323,6 +324,7 @@ pub(crate) fn bind_editor_inner(
         mark,
         protected_install_dirs,
         sheet: first,
+        views: views::State::default(),
         viewport: Viewport::default(),
         renderer: pictures::renderer(win),
         told_picture: None,
@@ -482,6 +484,7 @@ pub(crate) fn bind_editor_inner(
         e.finish(&w, result)
     });
     format::bind(win, &editor);
+    views::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
     areas::bind(win, &editor);
@@ -1652,6 +1655,7 @@ struct Editor {
     protected_install_dirs: Vec<PathBuf>,
     sheet: usize,
     layout: GridLayout,
+    views: views::State,
     viewport: Viewport,
     renderer: Renderer,
     category_hints: Vec<jadawel_render::CategoryHint>,
@@ -2724,6 +2728,7 @@ impl Editor {
     }
 
     fn apply_opening_view(&mut self) {
+        self.views.loaded = None;
         let (zoom, leading, active) = self.current().opening_view();
         if let Some(percent) = zoom {
             self.viewport.zoom = (f32::from(percent) / 100.).clamp(0.5, 2.);
@@ -3530,8 +3535,24 @@ impl Editor {
     fn grid_size(&self) -> (f64, f64) {
         let v = &self.viewport;
         (
-            f64::from(v.width / v.zoom - self.layout.header_col_width()).max(1.),
-            f64::from(v.height / v.zoom - self.layout.header_row_height()).max(1.),
+            f64::from(
+                v.width / v.zoom
+                    - if v.show_headers {
+                        self.layout.header_col_width()
+                    } else {
+                        0.
+                    },
+            )
+            .max(1.),
+            f64::from(
+                v.height / v.zoom
+                    - if v.show_headers {
+                        self.layout.header_row_height()
+                    } else {
+                        0.
+                    },
+            )
+            .max(1.),
         )
     }
 
@@ -3882,8 +3903,7 @@ impl Editor {
         let (top, bottom) = self.active_rows();
         let (old, at) = (self.grid_size().1, self.viewport.scroll_y);
         let was_seen = bottom > at && top < at + old;
-        self.viewport.width = w.get_grid_width().clamp(1., 8192.);
-        self.viewport.height = w.get_grid_height().clamp(1., 8192.);
+        self.size_panes(w);
         let (width, height) = self.grid_size();
         // A message under the grid makes it lower. The active cell stays on the screen.
         if was_seen && height < old && top >= self.layout.frozen_height() {
@@ -3894,7 +3914,6 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         let old = &self.session.recalc_report().old_results;
         self.layout.set_old_results(self.sheet, old);
-        self.layout.show_formulas = self.audit.shows(self.current());
         let preview = self.chart_preview();
         let l = &self.layout;
         let v = &mut self.viewport;
@@ -3933,21 +3952,27 @@ impl Editor {
                     sheet.row_height_px(s.focus_row),
                 )
             };
-        let x = (l.header_col_width()
-            + (raw_x
-                - if raw_x < l.frozen_width() {
-                    0.
-                } else {
-                    v.scroll_x
-                }) as f32)
+        let x = (if v.show_headers {
+            l.header_col_width()
+        } else {
+            0.
+        } + (raw_x
+            - if raw_x < l.frozen_width() {
+                0.
+            } else {
+                v.scroll_x
+            }) as f32)
             * v.zoom;
-        let y = (l.header_row_height()
-            + (raw_y
-                - if raw_y < l.frozen_height() {
-                    0.
-                } else {
-                    v.scroll_y
-                }) as f32)
+        let y = (if v.show_headers {
+            l.header_row_height()
+        } else {
+            0.
+        } + (raw_y
+            - if raw_y < l.frozen_height() {
+                0.
+            } else {
+                v.scroll_y
+            }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
         w.set_cell_width(cell_width);
@@ -3984,6 +4009,7 @@ impl Editor {
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());
         w.set_grid_image(Image::from_rgba8_premultiplied(buffer));
         w.set_frame_truncated(dl.cells_truncated || l.merges_truncated());
+        self.paint_views(w);
     }
 }
 

@@ -506,7 +506,7 @@ Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
 - **Add Watch** tracks the active cell. Add cells on other sheets and reopen **Watch Window** to compare names, values and formulas as you edit. Press <kbd>Delete</kbd> on a watch to remove it.
 - **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl+Backtick</kbd> (the grave accent key) to switch back.
 
-Watches, arrows and the formula display setting last only in this session. Saving does not add them to the workbook.
+Watches and arrows last only in this session. Saving an Excel or ODS workbook keeps the Show Formulas setting for each sheet.
 
 ## Calculation options
 

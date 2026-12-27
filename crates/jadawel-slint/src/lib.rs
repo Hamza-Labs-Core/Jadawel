@@ -406,6 +406,7 @@ impl ViewerState {
             .map(|s| s.right_to_left)
             .unwrap_or(false);
         let layout = sheet_layout(&workbook, 0);
+        let show_headers = workbook.sheets[0].show_headings();
 
         Self {
             workbook: Arc::new(workbook),
@@ -417,7 +418,7 @@ impl ViewerState {
                 scroll_x: 0.0,
                 scroll_y: 0.0,
                 zoom: 1.0,
-                show_headers: true,
+                show_headers,
                 selection: Some(SelectionRange::single(0, 0)),
                 more: Vec::new(),
                 exact: Default::default(),
@@ -464,6 +465,7 @@ impl ViewerState {
             return;
         }
         self.active_sheet = idx;
+        self.viewport.show_headers = self.workbook.sheets[idx].show_headings();
         self.layout = Arc::new(sheet_layout(&self.workbook, idx));
         self.viewport.scroll_x = 0.0;
         self.viewport.scroll_y = 0.0;
