@@ -2650,3 +2650,30 @@ fn legacy_structure_only_change_survives_preserving_save() {
     assert!(!out.text(BOOK).contains("workbookPassword"));
     assert!(!open(&out).structure_protected());
 }
+
+#[test]
+fn custom_sort_maps_cell_rules_and_links() {
+    use jadawel_core::edit::{SortLevel, SortOn};
+    let package=Package::new().after(ARABIC,"</sheetData>",r#"<conditionalFormatting sqref="B3"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="whole" sqref="B3"><formula1>5</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="B3" location="Sales!A1"/></hyperlinks>"#);
+    let mut s = open(&package);
+    s.set_cell_input(1, 2, 0, "2").unwrap();
+    s.set_cell_input(1, 3, 0, "1").unwrap();
+    s.custom_sort(
+        1,
+        jadawel_core::model::MergedRange::clamped(2, 0, 3, 1),
+        Default::default(),
+        &[SortLevel {
+            key: 0,
+            descending: false,
+            on: SortOn::Values,
+        }],
+    )
+    .unwrap();
+    let saved = save("custom-sort", &package, &s);
+    let xml = saved.text(ARABIC);
+    assert_eq!(xml.matches(r#"sqref="B4""#).count(), 2);
+    assert!(xml.contains(r#"<hyperlink ref="B4""#));
+    assert!(s.undo());
+    let saved = save("custom-undo", &package, &s);
+    assert_eq!(saved.text(ARABIC).matches(r#"sqref="B3""#).count(), 2);
+}

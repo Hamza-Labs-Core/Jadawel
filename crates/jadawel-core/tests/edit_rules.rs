@@ -942,3 +942,27 @@ fn arabic_text_survives_duplication_and_row_insertion() {
     assert!(told(&read).iter().all(|(rule, cells)| cells == "A3:A5"
         && rule.test == RuleTest::Text(TextTest::Contains, "عاجل".into())));
 }
+
+#[test]
+fn custom_sort_uses_displayed_rule_colour() {
+    use jadawel_core::edit::{SortLevel, SortOn};
+    let mut s = book();
+    add(&mut s, "A1:A10", greater("7"));
+    let color = red().fill_color.unwrap();
+    s.custom_sort(
+        0,
+        areas("A1:B10")[0],
+        Default::default(),
+        &[SortLevel {
+            key: 0,
+            descending: false,
+            on: SortOn::Color { color, font: false },
+        }],
+    )
+    .unwrap();
+    assert_eq!(filled(&mut s, 0), [1, 2, 3]);
+    assert!(s.undo());
+    assert_eq!(filled(&mut s, 0), [8, 9, 10]);
+    assert!(s.redo());
+    assert_eq!(filled(&mut s, 0), [1, 2, 3]);
+}

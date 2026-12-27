@@ -28,7 +28,7 @@ import { ChartBox, ChartForm, ChartOutline, ChartPane } from "chart-pane.slint";
 import { Accessibility, AccessibilityPane } from "accessibility.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
-import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
+import { Card, Entry, ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
@@ -37,7 +37,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart, sparkline, checkboxes, activate-control,
+    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, custom-sort, insert-chart, sparkline, checkboxes, activate-control,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
@@ -447,6 +447,29 @@ export component JadawelEditor inherits Window {
         root.prepare-sparkline();
         root.dialog = "chart";
         columns-chart.focus();
+    }
+    in-out property <int> sort-index;
+    in-out property <int> sort-count;
+    in-out property <int> sort-kind;
+    in-out property <string> sort-field;
+    in-out property <string> sort-detail;
+    in-out property <bool> sort-desc;
+    in-out property <bool> sort-horizontal;
+    in-out property <bool> sort-headers: true;
+    in-out property <bool> sort-case;
+    in-out property <bool> sort-article;
+    public function show-custom-sort() {
+        if root.read-only || root.update-installing || root.update-asking { return; }
+        if root.action(EditAction.custom-sort,0) {
+            root.dialog = "custom-sort";
+            sort-key.start();
+        }
+    }
+    function sort-step(op: int) {
+        if root.action(EditAction.custom-sort, op) && op == 9 {
+            root.dismiss();
+            root.info = root.ui-rtl ? "تم فرز الخلايا" : "Cells sorted";
+        }
     }
     function show-filter(offset: int) {
         if root.update-asking { return; }
@@ -1426,6 +1449,7 @@ export component JadawelEditor inherits Window {
         { id: 140, ar: "حدود الشكل", en: "Shape outline", keys: "" },
         { id: 141, ar: "لون نص الشكل", en: "Shape text color", keys: "" },
         { id: 142, ar: "حذف الشكل", en: "Delete shape", keys: "" },
+        { id: 143, ar: "فرز مخصص", en: "Custom sort", keys: "" },
     ];
     /// Where the caret is in the formula that is typed. -1 if none is, and -2 if a part of it
     /// is selected.
@@ -1550,6 +1574,7 @@ export component JadawelEditor inherits Window {
             return;
         }
         if id == 35 { root.show-chart(); return; }
+        if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
         if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
@@ -1838,6 +1863,16 @@ export component JadawelEditor inherits Window {
             // On a Mac, Option with this key is an ellipsis.
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
+            if root.dialog == "custom-sort" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Return && ev.modifiers.control { root.sort-step(9); return accept; }
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    if ev.modifiers.shift || ev.text == Key.Backtab {
+                        if sort-key.has-focus { sort-cancel.focus(); return accept; }
+                    } else if sort-cancel.has-focus { sort-key.start(); return accept; }
+                }
+                return reject;
+            }
             if root.dialog == "filter" {
                 if ev.text == Key.Escape { if (!filters.step-back()) { root.dismiss(); } return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -3150,12 +3185,84 @@ export component JadawelEditor inherits Window {
                 cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 392px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
+        Rectangle {
+            visible: root.dialog == "custom-sort"; width: 100%; height: 100%; background: Tokens.scrim;
+            TouchArea { scroll-event(ev) => { accept } }
+            sort-card := Card {
+                width: 604px; height: 478px;
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                title: root.ui-rtl ? "فرز مخصص" : "Custom sort";
+                pure function edge(offset: length, span: length) -> length {
+                    return root.ui-rtl ? self.width - offset - span : offset;
+                }
+                Label { x: 18px; y: 42px; width: 568px; height: 26px;
+                    text: (root.ui-rtl ? "المستوى " : "Level ") + (root.sort-index + 1) + " / " + root.sort-count;
+                    accessible-live-region: polite;
+                }
+                Label { x: sort-card.edge(18px,268px); y: 118px; width: 268px; height: 30px;
+                    text: root.sort-horizontal ? (root.ui-rtl ? "رقم الصف في التحديد" : "Row number in selection")
+                        : (root.ui-rtl ? "رقم العمود في التحديد" : "Column number in selection"); }
+                sort-key := Entry { x: sort-card.edge(290px,72px); y: 118px; width: 72px;
+                    name: root.sort-horizontal ? (root.ui-rtl ? "رقم الصف" : "Row number") : (root.ui-rtl ? "رقم العمود" : "Column number");
+                    text <=> root.sort-field; accepted => { root.sort-step(9); } }
+                DialogButton { x: sort-card.edge(18px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "السابق" : "Previous"; clicked => { root.sort-step(6); } }
+                DialogButton { x: sort-card.edge(100px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "التالي" : "Next"; clicked => { root.sort-step(7); } }
+                DialogButton { x: sort-card.edge(182px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "إضافة" : "Add"; clicked => { root.sort-step(1); } }
+                DialogButton { x: sort-card.edge(264px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "نسخ" : "Copy"; clicked => { root.sort-step(2); } }
+                DialogButton { x: sort-card.edge(346px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "حذف" : "Delete"; clicked => { root.sort-step(3); } }
+                DialogButton { x: sort-card.edge(428px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "أعلى" : "Up"; clicked => { root.sort-step(4); } }
+                DialogButton { x: sort-card.edge(510px,76px); y: 74px; width: 76px; ghost: true;
+                    label: root.ui-rtl ? "أسفل" : "Down"; clicked => { root.sort-step(5); } }
+                DialogButton { x: sort-card.edge(374px,212px); y: 118px; width: 212px; ghost: true;
+                    label: root.sort-kind >= 1 && root.sort-kind <= 3
+                        ? (root.sort-desc ? (root.ui-rtl ? "المطابق أخيرًا" : "Matches last") : (root.ui-rtl ? "المطابق أولًا" : "Matches first"))
+                        : (root.sort-desc ? (root.ui-rtl ? "تنازلي" : "Descending") : (root.ui-rtl ? "تصاعدي" : "Ascending"));
+                    clicked => { root.sort-desc = !root.sort-desc; } }
+                for mode-name[mode-index] in (root.ui-rtl
+                    ? ["قيم الخلايا","لون التعبئة","لون الخط","أيقونة القاعدة","أيام بالإنجليزية","أيام بالعربية","أشهر بالإنجليزية","أشهر بالعربية","قائمة مخصصة"]
+                    : ["Cell values","Fill colour","Font colour","Rule icon","English days","Arabic days","English months","Arabic months","Custom list"]): DialogButton {
+                    x: sort-card.edge(18px + mod(mode-index,3) * 192px,184px);
+                    y: 160px + floor(mode-index / 3) * 36px; width: 184px;
+                    ghost: root.sort-kind != mode-index;
+                    label: mode-name; description: mode-name + (root.sort-kind == mode-index ? (root.ui-rtl ? "، محدد" : ", selected") : "");
+                    clicked => { root.sort-kind = mode-index; }
+                }
+                if root.sort-kind == 8 || (root.sort-kind >= 1 && root.sort-kind <= 3): Entry {
+                    x: 18px; y: 270px; width: 568px; text <=> root.sort-detail; words: root.sort-kind == 8; hint: true;
+                    name: root.sort-kind == 8 ? (root.ui-rtl ? "قيم مفصولة بفواصل" : "Comma-separated values")
+                        : root.sort-kind == 3 ? (root.ui-rtl ? "مجموعة ورقم مثل 3Arrows:0" : "Icon set and index, e.g. 3Arrows:0")
+                        : (root.ui-rtl ? "رمز اللون مثل #FF0000" : "Colour code, e.g. #FF0000");
+                    accepted => { root.sort-step(9); }
+                }
+                Check { x: sort-card.edge(18px,278px); y: 308px; width: 278px;
+                    text: root.ui-rtl ? "بياناتي لها عناوين" : "My data has headers"; checked: root.sort-headers; toggled => { root.sort-headers = !root.sort-headers; } }
+                Check { x: sort-card.edge(308px,278px); y: 308px; width: 278px;
+                    text: root.ui-rtl ? "فرز من اليسار إلى اليمين" : "Sort left to right"; checked: root.sort-horizontal; toggled => { root.sort-horizontal = !root.sort-horizontal; } }
+                Check { x: sort-card.edge(18px,278px); y: 340px; width: 278px;
+                    text: root.ui-rtl ? "مراعاة حالة الأحرف" : "Case-sensitive"; checked: root.sort-case; toggled => { root.sort-case = !root.sort-case; } }
+                Check { x: sort-card.edge(308px,278px); y: 340px; width: 278px;
+                    text: root.ui-rtl ? "تجاهل أل التعريف" : "Ignore leading ال"; checked: root.sort-article; toggled => { root.sort-article = !root.sort-article; } }
+                Label { x: 18px; y: 372px; width: 568px; height: 48px; wrap: word-wrap;
+                    text: root.message; color: Tokens.err-ink; accessible-live-region: polite; }
+                DialogButton { x: sort-card.edge(342px,116px); y: 428px; width: 116px;
+                    label: root.ui-rtl ? "فرز" : "Sort"; clicked => { root.sort-step(9); } }
+                sort-cancel := DialogButton { x: sort-card.edge(470px,116px); y: 428px; width: 116px; ghost: true;
+                    label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
+            }
+        }
         filters := FilterDialog {
             visible: root.dialog == "filter"; width: 100%; height: 100%;
             message <=> root.message; heading: root.filter-heading;
             active: root.filter-active; preserved: root.filter-preserved;
             previous: root.previous-column; next: root.next-column;
             move(offset) => { root.show-filter(offset); }
+            custom-sort => { root.show-custom-sort(); }
             sort(way) => { root.apply-data(EditAction.sort-rows,way); }
             apply => {
                 if (FilterForm.part == 5) { root.apply-data(EditAction.copy-matching,0); }
@@ -3238,7 +3345,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

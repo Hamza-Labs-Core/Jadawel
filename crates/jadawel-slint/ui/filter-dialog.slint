@@ -186,6 +186,7 @@ export component FilterDialog inherits Rectangle {
     /// Go to the column before or after this one.
     callback move(int);
     callback sort(int);
+    callback custom-sort();
     callback apply();
     callback clear();
     callback reapply();
@@ -407,6 +408,11 @@ export component FilterDialog inherits Rectangle {
                 color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
                 text: root.message != "" ? root.message : root.hints[FilterForm.part];
             }
+        }
+        if !root.active && !root.preserved: DialogButton {
+            x: root.start(0px, 160px) + 18px; y: parent.height - 46px; width: 160px; ghost: true;
+            label: Tokens.rtl ? "فرز مخصص" : "Custom sort";
+            clicked => { root.custom-sort(); }
         }
         clear-filter := DialogButton {
             x: root.start(0px, 124px) + 18px; y: parent.height - 46px; width: 124px; ghost: true;
