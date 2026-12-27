@@ -2313,7 +2313,7 @@ fn pivot_command_offers_a_keyboard_example_in_both_languages() {
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(155);
-        assert_eq!(w.get_parameter(), "1 2 month grand");
+        assert_eq!(w.get_parameter(), "rows=1 values=2:sum");
         assert!(!w.invoke_pivot("1 2".into()));
         assert!(!w.get_message().is_empty());
         w.invoke_dismiss();

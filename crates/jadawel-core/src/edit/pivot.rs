@@ -249,7 +249,7 @@ impl EditSession {
     ) -> Result<usize> {
         self.check_permission(index, crate::edit::SheetPermission::PivotTables)?;
         if command.starts_with("rows=") || command == "refresh" || command.starts_with("edit ") {
-            return self.pivot_summary(index,a,command,rtl);
+            return self.pivot_summary(index, a, command, rtl);
         }
         let mut out = self.report_sheet(if rtl { "محور" } else { "Pivot" }, rtl)?;
         if a.start_row >= a.end_row

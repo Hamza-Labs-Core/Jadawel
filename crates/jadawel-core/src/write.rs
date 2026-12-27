@@ -1656,6 +1656,151 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     }
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
+    // Imported packages retain their own pivot IDs, relationships and opaque extensions.
+    let mut pivots = Vec::new();
+    if wb.source.is_none() {
+        for (index, target) in wb.sheets.iter().enumerate() {
+            for pivot in target.summaries.values() {
+                let Some(source) = wb.sheets.iter().find(|s| s.name == pivot.source) else {
+                    continue;
+                };
+                let id = pivots.len() + 1;
+                pivots.push((index, id));
+                let a = pivot.range;
+                let width = a.end_col - a.start_col + 1;
+                let count = a.end_row - a.start_row;
+                let rect = |a: crate::model::MergedRange| {
+                    format!(
+                        "{}:{}",
+                        cell_ref_a1(a.start_row, a.start_col),
+                        cell_ref_a1(a.end_row, a.end_col)
+                    )
+                };
+                let start = |zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: String| {
+                    zip.start_file(path, opts)
+                        .map_err(|e| JadawelError::MalformedArchive(e.to_string()))
+                };
+                for (path, kind, destination) in [
+                    (
+                        format!("xl/pivotCache/_rels/pivotCacheDefinition{id}.xml.rels"),
+                        "pivotCacheRecords",
+                        format!("pivotCacheRecords{id}.xml"),
+                    ),
+                    (
+                        format!("xl/pivotTables/_rels/pivotTable{id}.xml.rels"),
+                        "pivotCacheDefinition",
+                        format!("../pivotCache/pivotCacheDefinition{id}.xml"),
+                    ),
+                ] {
+                    start(&mut zip, path)?;
+                    BudgetZipWriter::new(&mut zip,&mut total_uncompressed).push_str(&format!(r#"<Relationships xmlns="{REL_NS}"><Relationship Id="rId1" Type="{R_NS}/{kind}" Target="{destination}"/></Relationships>"#))?;
+                }
+                start(
+                    &mut zip,
+                    format!("xl/pivotCache/pivotCacheDefinition{id}.xml"),
+                )?;
+                let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+                w.charge_nodes(4 + width as usize)?;
+                w.push_str(&format!(r#"<pivotCacheDefinition xmlns="{SS_NS}" xmlns:r="{R_NS}" r:id="rId1" recordCount="{count}" refreshOnLoad="1"><cacheSource type="worksheet"><worksheetSource ref="{}" sheet=""#,rect(a)))?;
+                w.write_escaped_attr(&source.name)?;
+                w.push_str(&format!(
+                    r#""/></cacheSource><cacheFields count="{width}">"#
+                ))?;
+                for c in a.start_col..=a.end_col {
+                    w.push_str(r#"<cacheField name=""#)?;
+                    w.write_escaped_attr(
+                        &source
+                            .get_cell(a.start_row, c)
+                            .map(|cell| cell.value.to_plain_string())
+                            .unwrap_or_default(),
+                    )?;
+                    w.push_str(r#""/>"#)?;
+                }
+                w.push_str("</cacheFields></pivotCacheDefinition>")?;
+                start(&mut zip, format!("xl/pivotCache/pivotCacheRecords{id}.xml"))?;
+                let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+                w.charge_nodes(1 + count as usize * (width as usize + 1))?;
+                w.push_str(&format!(
+                    r#"<pivotCacheRecords xmlns="{SS_NS}" count="{count}">"#
+                ))?;
+                for r in a.start_row + 1..=a.end_row {
+                    w.push_str("<r>")?;
+                    for c in a.start_col..=a.end_col {
+                        match source.get_cell(r, c).map(|cell| &cell.value) {
+                            None | Some(CellValue::Empty) => w.push_str("<m/>")?,
+                            Some(CellValue::Number(n)) => {
+                                w.push_str(&format!(r#"<n v="{}"/>"#, number(*n)))?
+                            }
+                            Some(CellValue::Bool(b)) => {
+                                w.push_str(if *b { r#"<b v="1"/>"# } else { r#"<b v="0"/>"# })?
+                            }
+                            Some(CellValue::Error(e)) => {
+                                w.push_str(&format!(r#"<e v="{}"/>"#, saved_error(*e)))?
+                            }
+                            Some(v) => {
+                                w.push_str(r#"<s v=""#)?;
+                                w.write_escaped_attr(&crate::xml_text::to_file(
+                                    &v.to_plain_string(),
+                                ))?;
+                                w.push_str(r#""/>"#)?;
+                            }
+                        }
+                    }
+                    w.push_str("</r>")?;
+                }
+                w.push_str("</pivotCacheRecords>")?;
+                start(&mut zip, format!("xl/pivotTables/pivotTable{id}.xml"))?;
+                let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+                w.charge_nodes(
+                    width as usize
+                        + 8
+                        + pivot.rows.len()
+                        + pivot.columns.len()
+                        + pivot.measures.len(),
+                )?;
+                w.push_str(&format!(r#"<pivotTableDefinition xmlns="{SS_NS}" name="JadawelPivot{id}" cacheId="{id}" dataCaption="Values"><location ref="{}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="{width}">"#,rect(pivot.output)))?;
+                for c in a.start_col..=a.end_col {
+                    w.push_str("<pivotField")?;
+                    if pivot.rows.contains(&c) {
+                        w.push_str(r#" axis="axisRow""#)?;
+                    } else if pivot.columns.contains(&c) {
+                        w.push_str(r#" axis="axisCol""#)?;
+                    }
+                    if pivot.measures.iter().any(|m| m.0 == c) {
+                        w.push_str(r#" dataField="1""#)?;
+                    }
+                    w.push_str("/>")?;
+                }
+                w.push_str("</pivotFields>")?;
+                for (tag, fields, values) in [
+                    ("rowFields", &pivot.rows, false),
+                    ("colFields", &pivot.columns, pivot.measures.len() > 1),
+                ] {
+                    let len = fields.len() + usize::from(values);
+                    if len > 0 {
+                        w.push_str(&format!(r#"<{tag} count="{len}">"#))?;
+                        for c in fields {
+                            w.push_str(&format!(r#"<field x="{}"/>"#, c - a.start_col))?;
+                        }
+                        if values {
+                            w.push_str(r#"<field x="-2"/>"#)?;
+                        }
+                        w.push_str(&format!("</{tag}>"))?;
+                    }
+                }
+                w.push_str(&format!(r#"<dataFields count="{}">"#, pivot.measures.len()))?;
+                for (c, op, name) in &pivot.measures {
+                    w.push_str(&format!(
+                        r#"<dataField fld="{}" subtotal="{op}" name=""#,
+                        c - a.start_col
+                    ))?;
+                    w.write_escaped_attr(name)?;
+                    w.push_str(r#""/>"#)?;
+                }
+                w.push_str("</dataFields></pivotTableDefinition>")?;
+            }
+        }
+    }
     for (idx, sheet) in wb.sheets.iter().enumerate() {
         let binary = matches!(
             wb.source_format,
@@ -2343,7 +2488,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 BudgetZipWriter::new(&mut zip, &mut total_uncompressed).push_str(&xml)?;
             }
         }
-        if notes
+        if pivots.iter().any(|&(sheet_index, _)| sheet_index == idx)
+            || notes
             || margin_images
             || links
             || total_sheet_table_parts > 0
@@ -2399,6 +2545,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
                 rw.charge_nodes(1)?;
                 rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/{}"/>"#, drawing_names[idx]))?;
+            }
+            for &(_, id) in pivots.iter().filter(|p| p.0 == idx) {
+                rw.push_str(&format!(r#"<Relationship Id="pivot{id}" Type="{R_NS}/pivotTable" Target="../pivotTables/pivotTable{id}.xml"/>"#))?;
             }
             rw.push_str("</Relationships>")?;
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
@@ -2871,6 +3020,13 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         // Excel works out what Jadawel could not.
         w.charge_nodes(1)?;
         w.push_str(&wb.calculation.xml())?;
+        if !pivots.is_empty() {
+            w.push_str("<pivotCaches>")?;
+            for &(_, id) in &pivots {
+                w.push_str(&format!(r#"<pivotCache cacheId="{id}" r:id="cache{id}"/>"#))?;
+            }
+            w.push_str("</pivotCaches>")?;
+        }
         w.push_str("</workbook>")?;
     }
     {
@@ -2912,6 +3068,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str(&format!(
                 "<Relationship Id=\"rId{rid}\" Type=\"{METADATA_REL_TYPE}\" Target=\"metadata.xml\"/>"
             ))?;
+        }
+        for &(_, id) in &pivots {
+            w.push_str(&format!(r#"<Relationship Id="cache{id}" Type="{R_NS}/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition{id}.xml"/>"#))?;
         }
         w.push_str("</Relationships>")?;
     }
@@ -2981,6 +3140,15 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("\"/>")?;
         }
         w.push_str(&property_types)?;
+        for &(_, id) in &pivots {
+            for (dir, part) in [
+                ("pivotTables", "pivotTable"),
+                ("pivotCache", "pivotCacheDefinition"),
+                ("pivotCache", "pivotCacheRecords"),
+            ] {
+                w.push_str(&format!(r#"<Override PartName="/xl/{dir}/{part}{id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.{part}+xml"/>"#))?;
+            }
+        }
         w.push_str("</Types>")?;
     }
     {

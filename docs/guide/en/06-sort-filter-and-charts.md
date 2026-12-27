@@ -295,3 +295,13 @@ Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
 Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel text connection. Refresh folders and workbook imports in Jadawel. Check the paths before sharing a workbook.
+
+## Summarize records by field
+
+Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+K</kbd> and choose **Create pivot table**. Drag a heading to Rows, Columns, Values or Filters to put it last. You can also edit the field numbers directly. Number the selected columns from 1, starting at the right on a right-to-left sheet.
+
+For Region, Product and Sales, enter `rows=1,2 values=3:sum,3:average`. Swap the row numbers to group by product first. Try `rows=1 columns=2 values=3:sum filter=1:East at=F1` for one region on the same sheet. Omit `at=F1` for a new sheet. Separate filter items with a vertical bar. Use `count` for nonempty records, `numbers` for numeric records, or `min` and `max` for extremes.
+
+Select the first cell marked Pivot/2 and reopen the command. Type `refresh` after source edits or `edit rows=2 values=3:max` to replace the layout. Keep the marker, sheet order and source coordinates unchanged. Undo reverses one report change. If the destination is occupied, choose another area.
+
+ODS keeps the displayed cells and the refresh instructions. Filtered reports also use this form in Excel. Unfiltered summaries in new workbooks include Excel pivot parts. After opening an Excel file, native pivot results are protected. Create a fresh report to change those results.

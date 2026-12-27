@@ -873,6 +873,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -961,6 +962,16 @@ pub struct Sheet {
 /// Matching cells and the next search cursor.
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct PivotSummary {
+    pub source: String,
+    pub range: MergedRange,
+    pub output: MergedRange,
+    pub rows: Vec<u32>,
+    pub columns: Vec<u32>,
+    pub measures: Vec<(u32, String, String)>,
+}
+
 impl Sheet {
     pub(crate) fn shift_comments(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
         if self.comments.is_empty() {
@@ -1009,6 +1020,7 @@ impl Sheet {
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
