@@ -2395,6 +2395,10 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (230, "Goal Seek"),
+        (231, "Scenario Manager"),
+        (232, "Data Table"),
+        (233, "Forecast Sheet"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -3281,5 +3285,42 @@ fn custom_sort_keyboard_and_levels() {
         assert_eq!(w.get_sort_count(), 1);
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn what_if_dialogs_are_keyboard_accessible_and_goal_cancel_is_inert() {
+    use jadawel_slint::WhatIf;
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input(0, 0, 0, "2").unwrap();
+    session.set_cell_input(0, 0, 1, "=A1*3").unwrap();
+    let w = editor(session);
+    let original = w.get_original();
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for (command, kind) in [
+            (230, "goal-seek"),
+            (231, "scenarios"),
+            (232, "data-table"),
+            (233, "forecast"),
+        ] {
+            w.invoke_run_command(command);
+            assert_eq!(w.get_dialog(), kind);
+            press(&w, Key::Tab);
+            if command == 230 {
+                let form = w.global::<WhatIf>();
+                form.set_set_cell("B1".into());
+                form.set_target("١٢".into());
+                form.set_changing("A1".into());
+                assert!(!form.invoke_run("seek".into()));
+                assert!(form.get_solved());
+                assert!(form
+                    .get_status()
+                    .contains(if rtl { "المقترحة" } else { "Input" }));
+            }
+            press(&w, Key::Escape);
+            assert_eq!(w.get_dialog(), "");
+            assert_eq!(w.get_original(), original);
+        }
     }
 }

@@ -428,6 +428,14 @@ impl SpecialCell {
         (!special.kinds.is_empty()).then_some(special)
     }
 
+    /// The model now writes this table. Keep unrelated cell attributes.
+    pub(crate) fn take_table(&mut self, cell: &Cell) -> bool {
+        self.table = None;
+        self.kinds.remove(LossKind::WhatIfTables);
+        self.formula = cell.formula.clone();
+        self.kinds.is_empty()
+    }
+
     /// Whether this still belongs to `cell`. A formula may have another result by now.
     fn fits(&self, cell: &Cell) -> bool {
         let result_matters = self.formula.is_none() || self.attributes.contains(" vm=");

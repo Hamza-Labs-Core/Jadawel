@@ -61,6 +61,7 @@ pub mod table_xml;
 pub mod text;
 pub mod typing;
 pub mod validation;
+pub mod what_if;
 pub mod write;
 mod write_ods;
 mod xml_text;

@@ -275,6 +275,7 @@ pub fn parse_ods_from_zip(
             merged = sheet.merged_cells.len(),
             "parsed ODS worksheet"
         );
+        crate::what_if::read_operations(&mut sheet);
         wb.sheets.push(sheet);
     }
 

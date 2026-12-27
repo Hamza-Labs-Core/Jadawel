@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MPL-2.0
+mod package;
+use jadawel_core::{
+    calculation::{Calculation, Mode},
+    edit::Forecast,
+    model::{parse_cell_ref, parse_range_ref, ChartKind},
+    what_if::Scenario,
+    write_ods, write_xlsx, CellValue, EditSession, EvalLimits,
+};
+use package::{Package, SALES};
+
+fn book(cells: &[(&str, &str)]) -> EditSession {
+    let mut e = EditSession::new_blank(false);
+    for (at, text) in cells {
+        let (r, c) = parse_cell_ref(at).unwrap();
+        e.set_cell_input(0, r, c, text).unwrap();
+    }
+    e
+}
+fn number(e: &EditSession, s: usize, at: &str) -> f64 {
+    e.workbook().sheets[s].cells[&parse_cell_ref(at).unwrap()]
+        .value
+        .as_f64()
+        .unwrap()
+}
+fn open(bytes: &[u8], name: &str) -> EditSession {
+    EditSession::open(bytes, Some(name), &Default::default()).unwrap()
+}
+
+#[test]
+fn both_one_input_orientations_and_multiple_outputs() {
+    let mut e = book(&[
+        ("A1", "2"),
+        ("C1", "=A1*3"),
+        ("D1", "=A1+10"),
+        ("B2", "4"),
+        ("B3", "5"),
+    ]);
+    let area = parse_range_ref("B1:D3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    assert_eq!(number(&e, 0, "C2"), 12.);
+    assert_eq!(number(&e, 0, "D3"), 15.);
+    assert_eq!(number(&e, 0, "A1"), 2.);
+    assert!(e.set_cell_input(0, 2, 3, "99").is_err());
+    let bytes = write_xlsx(e.workbook()).unwrap();
+    assert!(Package::read_all(&bytes)
+        .text(SALES)
+        .contains(r#"t="dataTable" ref="C2:D3" dt2D="0" dtr="0" r1="A1""#));
+    let mut e = open(&bytes, "column.xlsx");
+    e.set_cell_input(0, 1, 1, "9").unwrap();
+    assert_eq!(number(&e, 0, "C2"), 27.);
+    let mut e = book(&[
+        ("A1", "2"),
+        ("B2", "=A1*3"),
+        ("B3", "=A1+10"),
+        ("C1", "4"),
+        ("D1", "5"),
+    ]);
+    e.create_data_table(0, area, Some((0, 0)), None).unwrap();
+    assert_eq!(number(&e, 0, "D2"), 15.);
+    assert_eq!(number(&e, 0, "C3"), 14.);
+    let bytes = write_xlsx(e.workbook()).unwrap();
+    assert!(Package::read_all(&bytes)
+        .text(SALES)
+        .contains(r#"dt2D="0" dtr="1" r1="A1""#));
+}
+
+fn two() -> EditSession {
+    let mut e = book(&[
+        ("A1", "2"),
+        ("A2", "3"),
+        ("A3", "=A1*10"),
+        ("C1", "=A3+A2"),
+        ("D1", "4"),
+        ("E1", "5"),
+        ("C2", "1"),
+        ("C3", "7"),
+        ("F1", "=SUM(D2:E3)"),
+    ]);
+    e.create_data_table(
+        0,
+        parse_range_ref("C1:E3").unwrap(),
+        Some((0, 0)),
+        Some((1, 0)),
+    )
+    .unwrap();
+    e
+}
+
+#[test]
+fn native_two_input_table_survives_both_writers_and_updates_dependents() {
+    let e = two();
+    assert_eq!(number(&e, 0, "F1"), 196.);
+    let bytes = write_xlsx(e.workbook()).unwrap();
+    let xml = Package::read_all(&bytes);
+    let xml = xml.text(SALES);
+    assert_eq!(xml.matches(r#"t="dataTable""#).count(), 1);
+    assert!(xml.contains(r#"<f t="dataTable" ref="D2:E3" dt2D="1" dtr="1" r1="A1" r2="A2"/>"#));
+    assert!(!xml.contains("TABLE("));
+    let ods = write_ods(e.workbook()).unwrap();
+    assert_eq!(
+        Package::read_all(&ods)
+            .text("content.xml")
+            .matches("MULTIPLE.OPERATIONS(")
+            .count(),
+        4
+    );
+    for mut reopened in [open(&bytes, "table.xlsx"), open(&ods, "table.ods")] {
+        reopened.set_cell_input(0, 0, 3, "8").unwrap();
+        assert_eq!(number(&reopened, 0, "D2"), 81.);
+        assert_eq!(number(&reopened, 0, "E3"), 57.);
+        assert_eq!(number(&reopened, 0, "F1"), 276.);
+        assert_eq!(number(&reopened, 0, "C1"), 23.);
+        let saved = write_xlsx(reopened.workbook()).unwrap();
+        assert_eq!(
+            Package::read_all(&saved)
+                .text(SALES)
+                .matches(r#"t="dataTable""#)
+                .count(),
+            1
+        );
+        assert!(reopened.undo());
+        assert_eq!(number(&reopened, 0, "F1"), 196.);
+    }
+}
+
+#[test]
+fn manual_refresh_timeout_and_bad_inputs_do_not_corrupt_tables() {
+    let mut e = two();
+    e.set_calculation(Calculation {
+        mode: Mode::AutoNoTable,
+        ..Default::default()
+    })
+    .unwrap();
+    e.set_cell_input(0, 0, 3, "8").unwrap();
+    assert_eq!(number(&e, 0, "D2"), 41.);
+    e.recalculate_with_date(None).unwrap();
+    assert_eq!(number(&e, 0, "D2"), 81.);
+    e.set_eval_limits(EvalLimits {
+        max_steps: 2,
+        ..Default::default()
+    });
+    assert!(e.recalculate_with_date(None).unwrap().timed_out);
+    assert_eq!(number(&e, 0, "D2"), 81.);
+    let revision = e.revision();
+    assert!(e
+        .create_data_table(0, parse_range_ref("C1:E3").unwrap(), None, None)
+        .is_err());
+    assert_eq!(e.revision(), revision);
+}
+
+#[test]
+fn goal_preview_cancel_failure_and_acceptance_preserve_history() {
+    let mut e = book(&[("A1", "0"), ("B1", "=A1^2"), ("C1", "=B1+1"), ("D1", "42")]);
+    assert!(e.undo());
+    let revision = e.revision();
+    let preview = e.goal_seek(0, (0, 2), 26., (0, 0)).unwrap().unwrap();
+    assert!((preview.input.abs() - 5.).abs() < 1e-7);
+    assert_eq!(number(&e, 0, "A1"), 0.);
+    assert!(e.goal_seek(0, (0, 1), -1., (0, 0)).unwrap().is_none());
+    assert_eq!(e.revision(), revision);
+    assert!(e.can_redo());
+    e.accept_goal(preview).unwrap();
+    assert!((number(&e, 0, "C1") - 26.).abs() < 1e-7);
+    assert!(e.accept_goal(preview).is_err());
+    assert!(e.undo());
+    assert_eq!(number(&e, 0, "A1"), 0.);
+    assert!(e.redo());
+    assert!((number(&e, 0, "C1") - 26.).abs() < 1e-7);
+}
+
+#[test]
+fn scenario_edit_apply_summary_and_delete_round_trip() {
+    let mut e = book(&[("A1", "2"), ("A2", "3"), ("B1", "=A1*A2")]);
+    let plan = |name: &str, n: &str| Scenario {
+        name: name.into(),
+        comment: "Plan & \"عرض\"".into(),
+        inputs: vec![((0, 0), n.into()), ((1, 0), "4".into())],
+    };
+    e.save_scenario(0, None, plan("A", "5")).unwrap();
+    assert!(e.save_scenario(0, None, plan("a", "7")).is_err());
+    e.save_scenario(0, None, plan("B", "9")).unwrap();
+    let mut e = open(&write_xlsx(e.workbook()).unwrap(), "plans.xlsx");
+    assert_eq!(e.workbook().sheets[0].scenarios[0], plan("A", "5"));
+    e.save_scenario(0, Some(1), plan("عرض", "6")).unwrap();
+    let mut e = open(&write_xlsx(e.workbook()).unwrap(), "plans.xlsx");
+    assert_eq!(e.workbook().sheets[0].scenarios[1], plan("عرض", "6"));
+    let summary = e.scenario_summary(0, &[(0, 1)], true).unwrap();
+    assert!(e.workbook().sheets[summary].right_to_left);
+    assert_eq!(number(&e, summary, "B7"), 6.);
+    assert_eq!(number(&e, summary, "C7"), 20.);
+    assert_eq!(number(&e, summary, "D7"), 24.);
+    assert_eq!(number(&e, 0, "B1"), 6.);
+    assert!(e.undo());
+    e.apply_scenario(0, 1).unwrap();
+    assert_eq!(number(&e, 0, "B1"), 24.);
+    assert!(e.undo());
+    assert_eq!(number(&e, 0, "B1"), 6.);
+    e.delete_scenario(0, 1).unwrap();
+    e.delete_scenario(0, 0).unwrap();
+    assert!(!Package::read_all(&write_xlsx(e.workbook()).unwrap())
+        .text(SALES)
+        .contains("<scenarios"));
+}
+#[test]
+fn forecast_creates_live_bounds_and_line_chart_in_one_edit() {
+    for seasonality in [Some(2), None] {
+        let mut e = book(&[
+            ("A1", "1"),
+            ("B1", "2"),
+            ("A2", "2"),
+            ("B2", "5"),
+            ("A3", "3"),
+            ("B3", "2"),
+            ("A4", "4"),
+            ("B4", "5"),
+            ("A5", "5"),
+            ("B5", "2"),
+            ("A6", "6"),
+            ("B6", "5"),
+        ]);
+        let spec = Forecast {
+            timeline: parse_range_ref("A1:A6").unwrap(),
+            values: parse_range_ref("B1:B6").unwrap(),
+            end: 8.,
+            confidence: 0.95,
+            seasonality,
+        };
+        assert!(e
+            .forecast_sheet(
+                0,
+                Forecast {
+                    confidence: 1.,
+                    ..spec
+                },
+                true
+            )
+            .is_err());
+        let dest = e.forecast_sheet(0, spec, true).unwrap();
+        assert_eq!(number(&e, dest, "A9"), 8.);
+        let predicted = number(&e, dest, "C8");
+        if seasonality.is_some() {
+            assert!((predicted - 2.).abs() < 1e-6);
+        }
+        assert!(number(&e, dest, "D8") <= predicted && number(&e, dest, "E8") >= predicted);
+        let reopened = open(&write_xlsx(e.workbook()).unwrap(), "forecast.xlsx");
+        let sheet = &reopened.workbook().sheets[dest];
+        assert!(sheet.right_to_left);
+        assert_eq!(sheet.charts[0].kind, ChartKind::Line);
+        assert_eq!(sheet.charts[0].series.len(), 4);
+        assert!(sheet.cells[&(7, 2)]
+            .formula
+            .as_deref()
+            .unwrap()
+            .contains("FORECAST."));
+        e.set_cell_input(0, 0, 1, "11").unwrap();
+        assert_eq!(number(&e, dest, "B2"), 11.);
+        assert!(e.undo());
+        assert!(e.undo());
+        assert_eq!(e.workbook().sheets.len(), 1);
+    }
+}

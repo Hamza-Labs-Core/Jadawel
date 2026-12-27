@@ -19,6 +19,7 @@ import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
+import { WhatIf, GoalSeekDialog, ScenarioManagerDialog, DataTableDialog, ForecastSheetDialog } from "what-if.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
 import { FilterForm, FilterDialog } from "filter-dialog.slint";
@@ -400,6 +401,7 @@ export component JadawelEditor inherits Window {
         : root.entering ? (root.ui-rtl ? "إدخال" : "Enter") : (root.ui-rtl ? "تحرير" : "Edit");
     in-out property <string> parameter;
     in-out property <string> dialog;
+    private property <bool> what-if-open: root.dialog == "goal-seek" || root.dialog == "scenarios" || root.dialog == "data-table" || root.dialog == "forecast";
     in-out property <string> message;
     /// What the user asked for, in the place of a message but without the look of a warning.
     in-out property <string> info;
@@ -1439,6 +1441,10 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 230, ar: "البحث عن الهدف", en: "Goal Seek", keys: "" },
+        { id: 231, ar: "إدارة السيناريوهات", en: "Scenario Manager", keys: "" },
+        { id: 232, ar: "جدول البيانات", en: "Data Table", keys: "" },
+        { id: 233, ar: "ورقة التنبؤ", en: "Forecast Sheet", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
         { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
@@ -1696,6 +1702,13 @@ export component JadawelEditor inherits Window {
         if id == 35 { root.show-chart(); return; }
         if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id >= 230 && id <= 233 {
+            if root.read-only || root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
+            let kind = ["goal-seek", "scenarios", "data-table", "forecast"][id - 230];
+            WhatIf.prepare(kind);
+            root.dialog = kind;
+            return;
+        }
         if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
         if id == 170 { root.open-dialog("get-data", ""); return; }
@@ -1987,6 +2000,10 @@ export component JadawelEditor inherits Window {
                 return accept;
             }
             if (root.dialog == "large-edit") { return reject; }
+            if root.what-if-open {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                return reject;
+            }
             if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "" && !PrintState.open {
                 if ev.text == Key.F11 || (root.full-view && ev.text == Key.Escape && !root.inline-edit && !root.find-open) { root.run-command(189); return accept; }
@@ -3540,6 +3557,18 @@ export component JadawelEditor inherits Window {
             apply(kind,value) => { if (CellSize.apply(kind,value)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
+        if root.dialog == "goal-seek": GoalSeekDialog {
+            width: 100%; height: 100%; done => { root.dismiss(); }
+        }
+        if root.dialog == "scenarios": ScenarioManagerDialog {
+            width: 100%; height: 100%; done => { root.dismiss(); }
+        }
+        if root.dialog == "data-table": DataTableDialog {
+            width: 100%; height: 100%; done => { root.dismiss(); }
+        }
+        if root.dialog == "forecast": ForecastSheetDialog {
+            width: 100%; height: 100%; done => { root.dismiss(); }
+        }
         pages := PageDialog {
             visible: root.dialog == "page"; width: 100%; height: 100%;
             done => { root.dismiss(); }
@@ -3594,7 +3623,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && !root.what-if-open && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

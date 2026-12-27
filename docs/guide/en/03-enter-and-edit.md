@@ -510,7 +510,7 @@ Watches and arrows last only in this session. Saving an Excel or ODS workbook ke
 
 ## Calculation options
 
-Press <kbd>Ctrl+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. Excel what-if data tables retain their cached results in Jadawel.
+Press <kbd>Ctrl+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. What-if data tables update after edits in Automatic mode. Press <kbd>F9</kbd> to refresh them in either of the other modes.
 
 In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</kbd> to update this sheet using cached values from other sheets. Press <kbd>F9</kbd> to update the workbook. On a linked picture, use **Calculate workbook** from the command list because <kbd>F9</kbd> reviews its link.
 

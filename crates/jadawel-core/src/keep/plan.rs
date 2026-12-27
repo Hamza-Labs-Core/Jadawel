@@ -295,6 +295,7 @@ fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
         && old.page_parts == sheet.page_parts
         && old.merged_cells == sheet.merged_cells
         && old.columns == sheet.columns
+        && old.scenarios == sheet.scenarios
         && old.auto_filter == sheet.auto_filter
         && old.filter_parts == sheet.filter_parts
         && old.default_col_width_px == sheet.default_col_width_px

@@ -388,6 +388,13 @@ pub(super) fn write(
     if old.protection != sheet.protection || old.protected != sheet.protected {
         changes.set("sheetProtection", rebuilt_part("sheetProtection"));
     }
+    let mut replaced = Vec::new();
+    if old.scenarios != sheet.scenarios {
+        if let Some(node) = child(root, "scenarios") {
+            replaced.push(node.range());
+        }
+        changes.set("scenarios", rebuilt_part("scenarios"));
+    }
     if old.auto_filter != sheet.auto_filter || old.filter_parts != sheet.filter_parts {
         changes.set("autoFilter", rebuilt_part("autoFilter"));
         changes.set("sortState", rebuilt_part("sortState"));
@@ -415,7 +422,7 @@ pub(super) fn write(
     }
     // Preserve unrelated XML (including legacyDrawingHF) and avoid
     // applying structural edits twice to replaced break lists.
-    let mut replaced = Vec::new();
+
     for name in sheet.page_parts.changed_elements(&old.page_parts) {
         if let Some(node) = child(root, name) {
             replaced.push(node.range());

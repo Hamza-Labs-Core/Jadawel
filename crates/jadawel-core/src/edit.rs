@@ -24,6 +24,8 @@ mod size;
 mod sort_filter;
 mod tables;
 mod totals;
+mod what_if;
+pub use what_if::{Forecast, GoalSolution};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -462,7 +464,9 @@ impl EditSession {
             }
         }
         std::mem::swap(&mut self.wb, &mut view);
+        self.force_calculation = true;
         let result = self.calculate_now();
+        self.force_calculation = false;
         std::mem::swap(&mut self.wb, &mut view);
         let mut report = result?;
         let old = Arc::make_mut(&mut report.old_results);
@@ -506,6 +510,17 @@ impl EditSession {
         self.calculate_now()
     }
     fn calculate_now(&mut self) -> Result<RecalcReport> {
+        // F9 and explicit analyses also refresh tables in automatic-except-tables mode.
+        let mode = self.wb.calculation.mode;
+        if self.force_calculation && mode == crate::calculation::Mode::AutoNoTable {
+            self.wb.calculation.mode = crate::calculation::Mode::Automatic;
+        }
+        let result = self.calculate_filtered();
+        self.wb.calculation.mode = mode;
+        result
+    }
+
+    fn calculate_filtered(&mut self) -> Result<RecalcReport> {
         let report = self.calculate_values()?;
         // Filter keys can depend on cells anywhere in the workbook. Check the
         // evaluated results, then refresh visibility-dependent subtotals once.
@@ -1986,6 +2001,7 @@ impl EditSession {
                     sort_filter::shift_filter(sheet, at_row, count, true, false);
                     sheet.page_parts.shift(at_row, count, true, false);
                     sheet.shift_comments(at_row, count, true, false);
+                    sheet.shift_scenarios(at_row, count, true, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2175,6 +2191,7 @@ impl EditSession {
                     sort_filter::shift_filter(sheet, at_row, count, true, true);
                     sheet.page_parts.shift(at_row, count, true, true);
                     sheet.shift_comments(at_row, count, true, true);
+                    sheet.shift_scenarios(at_row, count, true, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -2367,6 +2384,7 @@ impl EditSession {
                     sort_filter::shift_filter(sheet, at_col, count, false, false);
                     sheet.page_parts.shift(at_col, count, false, false);
                     sheet.shift_comments(at_col, count, false, false);
+                    sheet.shift_scenarios(at_col, count, false, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2552,6 +2570,7 @@ impl EditSession {
                     sort_filter::shift_filter(sheet, at_col, count, false, true);
                     sheet.page_parts.shift(at_col, count, false, true);
                     sheet.shift_comments(at_col, count, false, true);
+                    sheet.shift_scenarios(at_col, count, false, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -4880,6 +4899,12 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
     }
     for sheet in &wb.sheets {
+        for scenario in &sheet.scenarios {
+            total = total.saturating_add(scenario.name.len() + scenario.comment.len() + 96);
+            for (_, value) in &scenario.inputs {
+                total = total.saturating_add(value.len() + 32);
+            }
+        }
         for rules in [&sheet.rules, &sheet.entry_rules].into_iter().flatten() {
             total = total.saturating_add(rules.len());
         }

@@ -2012,49 +2012,56 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         CellValue::Error(_) => " t=\"e\"",
                         CellValue::Number(_) | CellValue::Empty => "",
                     };
-                    let f_attrs = if let Some(ar) = cell.array_range {
-                        let a = cell_ref_a1(ar.start_row, ar.start_col);
-                        let b = cell_ref_a1(ar.end_row, ar.end_col);
-                        format!(" t=\"array\" ref=\"{a}:{b}\"")
-                    } else if cell.spill.is_some() {
-                        format!(" t=\"array\" ref=\"{aref}\"")
-                    } else {
-                        String::new()
-                    };
-                    let cm = if cell.spill.is_some() {
-                        " cm=\"1\""
-                    } else {
-                        ""
-                    };
-                    w.push_str(&format!(
-                        "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
-                    ))?;
-                    if sheet_renames.is_empty() {
-                        w.write_escaped_text(&encode_formula(
-                            formula,
-                            &table_names,
-                            Some(sheet),
-                            &wb.own_functions,
+                    if let Some(table) = crate::what_if::DataTable::of(cell) {
+                        w.push_str(&format!(
+                            r#"<c r="{aref}"{style_attr}{t_attr}>{}"#,
+                            table.xml()
                         ))?;
                     } else {
-                        let mut rewritten = formula.to_string();
-                        for (old_t, new_t) in sheet_renames {
-                            rewritten = rewrite_structured_refs_in_formula(
+                        let f_attrs = if let Some(ar) = cell.array_range {
+                            let a = cell_ref_a1(ar.start_row, ar.start_col);
+                            let b = cell_ref_a1(ar.end_row, ar.end_col);
+                            format!(" t=\"array\" ref=\"{a}:{b}\"")
+                        } else if cell.spill.is_some() {
+                            format!(" t=\"array\" ref=\"{aref}\"")
+                        } else {
+                            String::new()
+                        };
+                        let cm = if cell.spill.is_some() {
+                            " cm=\"1\""
+                        } else {
+                            ""
+                        };
+                        w.push_str(&format!(
+                            "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
+                        ))?;
+                        if sheet_renames.is_empty() {
+                            w.write_escaped_text(&encode_formula(
+                                formula,
+                                &table_names,
+                                Some(sheet),
+                                &wb.own_functions,
+                            ))?;
+                        } else {
+                            let mut rewritten = formula.to_string();
+                            for (old_t, new_t) in sheet_renames {
+                                rewritten = rewrite_structured_refs_in_formula(
+                                    &rewritten,
+                                    &StructuredRefRewrite::RenameTable {
+                                        old_table: old_t,
+                                        new_table: new_t,
+                                    },
+                                );
+                            }
+                            w.write_escaped_text(&encode_formula(
                                 &rewritten,
-                                &StructuredRefRewrite::RenameTable {
-                                    old_table: old_t,
-                                    new_table: new_t,
-                                },
-                            );
+                                &table_names,
+                                Some(sheet),
+                                &wb.own_functions,
+                            ))?;
                         }
-                        w.write_escaped_text(&encode_formula(
-                            &rewritten,
-                            &table_names,
-                            Some(sheet),
-                            &wb.own_functions,
-                        ))?;
+                        w.push_str("</f>")?;
                     }
-                    w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
                             w.push_str(&format!("<v>{}</v>", number(*n)))?;
@@ -2140,6 +2147,25 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         if let Some(raw) = &sheet.protected_ranges {
             w.charge_nodes(raw.matches('<').count())?;
             w.push_str(raw)?;
+        }
+        if !sheet.scenarios.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str("<scenarios>")?;
+            for scenario in &sheet.scenarios {
+                w.charge_nodes(1 + scenario.inputs.len())?;
+                w.push_str(r#"<scenario name=""#)?;
+                w.write_escaped_attr(&scenario.name)?;
+                w.push_str(&format!(r#"" count="{}" comment=""#, scenario.inputs.len()))?;
+                w.write_escaped_attr(&scenario.comment)?;
+                w.push_str(r#"">"#)?;
+                for &((r, c), ref val) in &scenario.inputs {
+                    w.push_str(&format!(r#"<inputCells r="{}" val=""#, cell_ref_a1(r, c)))?;
+                    w.write_escaped_attr(val)?;
+                    w.push_str(r#""/>"#)?;
+                }
+                w.push_str("</scenario>")?;
+            }
+            w.push_str("</scenarios>")?;
         }
         if let Some(raw) = &sheet.filter_parts.filter {
             w.charge_nodes(raw.matches('<').count())?;

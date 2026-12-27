@@ -88,9 +88,11 @@ fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
     ))
 }
 
-fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
+fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell, operation: Option<&str>) {
     out.push_str("<table:table-cell");
-    if let Some(f) = &cell.formula {
+    if let Some(operation) = operation {
+        write!(out, r#" table:formula="{operation}""#).unwrap();
+    } else if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
     }
     let direction = match wb.style(cell.style_id).alignment.reading_order {
@@ -175,6 +177,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
         let width = sheet.cells.keys().map(|&(_, c)| c + 1).max().unwrap_or(1);
         write!(out,r#"<table:table table:name="{}" table:style-name="{direction}"><table:table-column table:number-columns-repeated="{width}"/>"#,escape(&sheet.name)).unwrap();
+        let operations = crate::what_if::operations(sheet);
         let mut next_row = 0;
         let mut next_col = 0;
         for (&(row, col), cell) in &sheet.cells {
@@ -197,7 +200,12 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 )
                 .unwrap();
             }
-            cell_xml(&mut out, wb, cell);
+            cell_xml(
+                &mut out,
+                wb,
+                cell,
+                operations.get(&(row, col)).map(String::as_str),
+            );
             next_col = col + 1;
             if out.len() as u64 > limit {
                 return Err(JadawelError::SecurityLimit("ODS content too large".into()));

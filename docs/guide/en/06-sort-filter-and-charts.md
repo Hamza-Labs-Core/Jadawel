@@ -305,3 +305,35 @@ Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
 Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel text connection. Refresh folders and workbook imports in Jadawel. Check the paths before sharing a workbook.
+
+## Find a price with Goal Seek
+
+Suppose A1 holds the selling price, A2 holds the cost per item and A3 holds the quantity. Put `=(A1-A2)*A3` in B1 to calculate profit.
+
+Press <kbd>Ctrl+K</kbd> and choose **Goal Seek**. Enter B1 as the formula cell, 500 as the target and A1 as the changing cell. Choose **Seek**. Review the proposed price and resulting profit, then choose **Apply**. Press <kbd>Esc</kbd> to leave the original price in place. If no solution converges, check the formula, try another starting price or change the target.
+
+Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between fields and buttons in these dialogs. Press <kbd>Enter</kbd> to activate a button. Use <kbd>Ctrl+Z</kbd> to undo an applied change.
+
+## Compare prices with a data table
+
+Keep the profit example above. Leave the result cells empty. Select the complete rectangle, including headings, press <kbd>Ctrl+K</kbd> and choose **Data Table**. Use one of these layouts.
+
+- To try prices down a column, put `=B1` in E1 and prices in D2:D5. Select D1:E5 and enter A1 as the column input. Leave the row input empty.
+- To try prices across a row, put `=B1` in D2 and prices in E1:H1. Select D1:H2 and enter A1 as the row input. Leave the column input empty.
+- To vary both price and quantity, put `=B1` in D1, prices in E1:H1 and quantities in D2:D5. Select D1:H5. The row input is A1 and the column input is A3.
+
+Choose **Create**. The original inputs stay in place. Change a heading to refresh results in Automatic mode. A table can have up to 4,096 results within the calculation budget. To remove it, clear the entire results rectangle together. Save as XLSX for an Excel data table or ODS for multiple operations.
+
+## Save and compare scenarios
+
+Press <kbd>Ctrl+K</kbd> and choose **Scenario Manager**. Choose **New**, enter a name such as Weekend and enter `A1=12;A3=50` for the changing cells. To capture current values, enter just the addresses, as in `A1;A3`. Add a comment and choose **Add**. Each scenario holds up to 32 input cells on the current sheet.
+
+Use **Previous** and **Next** to review saved scenarios. Choose **Save changes** after editing, **Show** to apply saved values or **Delete** and **Confirm delete** to remove a scenario. Save as XLSX to keep the scenarios.
+
+Enter B1 under **Summary result cells** or separate several addresses with commas. Choose **Scenario Summary** for a new sheet comparing current values with each saved scenario. The summary is a snapshot. Generate it again after changes.
+
+## Forecast a series
+
+Select two columns of numeric data without headings, for example A2:B13. Use at least three observations at equal increasing time intervals. Press <kbd>Ctrl+K</kbd> and choose **Forecast Sheet**. Check the timeline and values ranges. Enter a later number or an end date such as `2027-06-30` and a confidence percentage such as 95.
+
+For seasonality, enter 1 for automatic detection, 0 for nonseasonal smoothing, or a cycle length such as 4 for quarterly observations with a yearly cycle. Include at least two full cycles. Enter `linear` for a straight trend. Choose **Create** for a linked worksheet with forecasts, lower and upper bounds and a line chart below the data. The final point is the last whole time step through the end you chose.

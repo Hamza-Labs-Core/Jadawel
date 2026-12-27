@@ -1002,6 +1002,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub scenarios: Vec<crate::what_if::Scenario>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -1138,6 +1139,7 @@ impl Sheet {
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            scenarios: Vec::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
