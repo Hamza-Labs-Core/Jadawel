@@ -930,6 +930,11 @@ pub(crate) fn generate(
             .unwrap_or(stored);
         return original(raw, &chart, original_chart);
     }
+    // A model supplied without a DrawingML part may have only series references.
+    // Keep the original column fallback here, after imported parts have been handled.
+    if matches!(chart.kind, ChartKind::Unknown | ChartKind::Surface) {
+        chart.kind = ChartKind::Column;
+    }
     let fmt = chart.number_format(book, sheet).unwrap_or("General");
     let (tag, options) = match chart.kind {
         ChartKind::Line => ("lineChart", r#"<c:grouping val="standard"/>"#),

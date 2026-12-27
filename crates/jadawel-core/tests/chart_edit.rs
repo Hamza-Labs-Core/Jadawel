@@ -1205,6 +1205,29 @@ fn more_charts_round_trip_through_excel_parts() {
 }
 
 #[test]
+fn an_unrecognized_group_keeps_its_xml_and_follows_its_source() {
+    let bytes = with(CHART, |xml| xml.replace("barChart", "futureChart"));
+    let mut session = open(&bytes);
+    assert_eq!(info(&session).kind, ChartKind::Unknown);
+    let saved = write_xlsx(session.workbook()).unwrap();
+    assert_eq!(unpack(&bytes)[CHART], unpack(&saved)[CHART]);
+
+    session.rename_sheet(0, "New sales").unwrap();
+    session.insert_cols(0, 0, 1).unwrap();
+    let saved = write_xlsx(session.workbook()).unwrap();
+    let xml = text(&unpack(&saved), CHART);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let group = doc
+        .descendants()
+        .find(|n| n.has_tag_name("futureChart"))
+        .unwrap();
+    assert!(group
+        .descendants()
+        .any(|n| n.has_tag_name("f") && n.text() == Some("'New sales'!$C$2:$C$4")));
+    assert_eq!(info(&open(&saved)).kind, ChartKind::Unknown);
+}
+
+#[test]
 fn imported_depth_is_explicit_and_the_original_part_survives() {
     let bytes = with(CHART, |xml| xml.replace("barChart", "bar3DChart"));
     let book = open(&bytes);
