@@ -30,6 +30,11 @@ export global RuleForm {
     in-out property <bool> open;
     /// The form is there instead of the list.
     in property <bool> editing;
+    in property <bool> selection-only;
+    in property <bool> underline;
+    in property <bool> strike;
+    in property <string> number-name;
+    in property <[string]> numbers;
     in property <bool> is-new;
     in property <string> message;
 
@@ -115,6 +120,9 @@ export component RulesPane inherits VerticalLayout {
     private property <bool> kinds-open;
     private property <int> open-point: -1;
     private property <int> selected;
+    private property <int> row-count: RuleForm.rows.length;
+    changed row-count => { root.selected = clamp(root.selected, 0, max(0, root.row-count - 1)); }
+    private property <string> announcement;
     private property <bool> has-row: root.selected >= 0 && root.selected < RuleForm.rows.length;
     private property <bool> is-rtl: Tokens.rtl;
     changed is-rtl => { root.refresh(); }
@@ -126,6 +134,7 @@ export component RulesPane inherits VerticalLayout {
     pure function start(place: length, width: length) -> length { return Tokens.rtl ? 216px - place - width : place; }
     public function focus-first() { kind-button.focus(); }
     public function enter() {
+        root.announcement = "";
         root.selected = 0;
         RuleForm.run("show", 0, "");
         root.kinds-open = !RuleForm.editing && RuleForm.rows.length == 0;
@@ -135,6 +144,7 @@ export component RulesPane inherits VerticalLayout {
     function turn(kind: string, index: int) {
         // The field that is typed in keeps the keyboard when something is wrong.
         if (RuleForm.run(kind, index, "")) {
+            root.announcement = kind == "apply" ? (Tokens.rtl ? "طُبّقت القاعدة" : "Rule applied") : "";
             CellFormat.typing = false;
             root.open-point = -1;
             root.kinds-open = false;
@@ -149,7 +159,10 @@ export component RulesPane inherits VerticalLayout {
     }
     function act(kind: string) {
         if (root.has-row && RuleForm.run(kind, RuleForm.rows[root.selected].id, "")) {
-            root.select(root.selected + (kind == "up" ? -1 : kind == "down" ? 1 : 0));
+            root.select(kind == "duplicate" ? 0 : root.selected + (kind == "up" ? -1 : kind == "down" ? 1 : 0));
+            root.announcement = kind == "duplicate" ? (Tokens.rtl ? "نُسخت القاعدة" : "Rule duplicated")
+                : kind == "delete" ? (Tokens.rtl ? "حُذفت القاعدة" : "Rule deleted")
+                : (Tokens.rtl ? "نُقلت القاعدة إلى " : "Rule moved to ") + (root.selected + 1);
             // The list and its buttons are gone, and the keyboard has to be somewhere.
             if (RuleForm.rows.length == 0 && root.keys) { root.focus-first(); }
         }
@@ -193,7 +206,16 @@ export component RulesPane inherits VerticalLayout {
 
     if !RuleForm.editing: VerticalLayout {
         padding: 14px; spacing: 6px;
-        Caption { height: 18px; text: Tokens.rtl ? "قواعد هذه الورقة" : "Rules in this sheet"; }
+        Check {
+            text: Tokens.rtl ? "قواعد التحديد فقط" : "Selection only";
+            checked: RuleForm.selection-only; available: root.enabled;
+            toggled => { root.selected = 0; root.announcement = ""; RuleForm.run("scope", 0, ""); }
+        }
+        Caption { height: 18px; text: RuleForm.selection-only ? (Tokens.rtl ? "قواعد التحديد" : "Rules in selection") : (Tokens.rtl ? "قواعد هذه الورقة" : "Rules in this sheet"); }
+        Label {
+            height: 18px; color: Tokens.ink-body; accessible-live-region: polite;
+            text: (root.announcement == "" ? "" : root.announcement + " · ") + (Tokens.rtl ? "القواعد " : "Rules ") + RuleForm.rows.length;
+        }
         if RuleForm.rows.length == 0: Label {
             height: 24px; color: Tokens.ink-body; text: Tokens.rtl ? "لا توجد قواعد بعد." : "There are no rules yet.";
         }
@@ -211,6 +233,9 @@ export component RulesPane inherits VerticalLayout {
             IconButton { x: root.start(96px, 28px); y: 0px; icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-delete;
                 clicked => { root.act("delete"); } }
+            IconButton { x: root.start(128px, 28px); y: 0px; icon: EditIcons.copy; text: Tokens.rtl ? "نسخ القاعدة" : "Duplicate rule";
+                enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-edit;
+                clicked => { root.act("duplicate"); } }
         }
     }
     rule-list := FocusScope {
@@ -259,7 +284,7 @@ export component RulesPane inherits VerticalLayout {
             width: 216px; ghost: true; available: root.enabled; label: Tokens.rtl ? "مسح القواعد من الخلايا المحددة" : "Clear rules from selected cells";
             clicked => { root.turn("clear-cells", 0); }
         }
-        if RuleForm.rows.length > 0: DialogButton {
+        if RuleForm.rows.length > 0 && !RuleForm.selection-only: DialogButton {
             width: 216px; ghost: true; available: root.enabled; label: Tokens.rtl ? "مسح قواعد الورقة كلها" : "Clear all rules in the sheet";
             clicked => { root.turn("clear-sheet", 0); }
         }
@@ -380,6 +405,24 @@ export component RulesPane inherits VerticalLayout {
                 clicked => { RuleForm.run("italic", 0, ""); } }
             IconButton { x: root.start(64px, 28px); y: 0px; icon: JadawelIcons.borders-outside; checked: RuleForm.border; enabled: root.enabled; text: Tokens.rtl ? "حدود في القاعدة" : "Border in the rule";
                 clicked => { RuleForm.run("border", 0, ""); } }
+            IconButton { x: root.start(96px, 28px); y: 0px; icon: FormatIcons.underline; checked: RuleForm.underline; enabled: root.enabled; text: Tokens.rtl ? "تسطير في القاعدة" : "Underline in the rule";
+                clicked => { RuleForm.run("underline", 0, ""); } }
+            IconButton { x: root.start(128px, 28px); y: 0px; icon: FormatIcons.strikethrough; checked: RuleForm.strike; enabled: root.enabled; text: Tokens.rtl ? "شطب في القاعدة" : "Strikethrough in the rule";
+                clicked => { RuleForm.run("strike", 0, ""); } }
+        }
+        if RuleForm.has-format: VerticalLayout {
+            private property <bool> picking;
+            number-button := DialogButton {
+                width: 216px; ghost: true; available: root.enabled;
+                label: (Tokens.rtl ? "تنسيق الرقم " : "Number format ") + RuleForm.number-name + "  ⌄";
+                clicked => { picking = !picking; }
+            }
+            if picking: VerticalLayout {
+                for code[i] in RuleForm.numbers: DialogButton {
+                    width: 216px; list-item: true; label: code; available: root.enabled;
+                    clicked => { RuleForm.run("number", i, ""); if (root.keys) { number-button.focus(); } picking = false; }
+                }
+            }
         }
         if RuleForm.has-format: ColourCaption {
             title: Tokens.rtl ? "التعبئة" : "Fill"; button: Tokens.rtl ? "لون تعبئة آخر للقاعدة" : "More fill colors for the rule"; enabled: root.enabled;
