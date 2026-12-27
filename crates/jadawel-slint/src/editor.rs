@@ -2415,6 +2415,7 @@ impl Editor {
                     ChartKind::Area,
                 ]
                 .get(arg as usize)
+                .or_else(|| charts::KINDS.get(arg as usize))
                 .copied()
                 .ok_or_else(|| invalid("Invalid chart type"))?;
                 self.session

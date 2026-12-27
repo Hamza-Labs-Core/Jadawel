@@ -8,7 +8,7 @@ use jadawel_core::chart_edit::*;
 use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
 use jadawel_core::layout::{ChartPreview, Rect};
-use jadawel_core::model::ChartKind;
+use jadawel_core::model::{ChartKind, Errors, Trend};
 use jadawel_core::rules::typed_number;
 use jadawel_core::Workbook;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,11 +20,40 @@ const STALE_CHART_MESSAGE: &str =
     "The sheet changed after this chart was copied, so it would show other cells. Copy it again.";
 
 /// The kinds that can be drawn and changed, in the order of the list.
-const KINDS: [ChartKind; 4] = [
+pub(super) const KINDS: [ChartKind; 24] = [
     ChartKind::Column,
     ChartKind::Line,
     ChartKind::Area,
     ChartKind::Pie,
+    ChartKind::Bar,
+    ChartKind::BarStacked,
+    ChartKind::BarPercent,
+    ChartKind::ColumnStacked,
+    ChartKind::ColumnPercent,
+    ChartKind::LineStacked,
+    ChartKind::LinePercent,
+    ChartKind::AreaStacked,
+    ChartKind::AreaPercent,
+    ChartKind::Scatter,
+    ChartKind::ScatterStraight,
+    ChartKind::ScatterSmooth,
+    ChartKind::Doughnut,
+    ChartKind::Radar,
+    ChartKind::Bubble,
+    ChartKind::StockHlc,
+    ChartKind::StockOhlc,
+    ChartKind::StockVolumeHlc,
+    ChartKind::StockVolumeOhlc,
+    ChartKind::Combo,
+];
+const TRENDS: [Option<Trend>; 7] = [
+    None,
+    Some(Trend::Linear),
+    Some(Trend::Exponential),
+    Some(Trend::Logarithmic),
+    Some(Trend::Polynomial(2)),
+    Some(Trend::Power),
+    Some(Trend::MovingAverage(2)),
 ];
 const LEGENDS: [LegendPlace; 5] = [
     LegendPlace::Hidden,
@@ -182,6 +211,27 @@ pub(super) fn kind_name(kind: ChartKind, ar: bool) -> &'static str {
         ChartKind::Pie => "مخطط دائري",
         ChartKind::Column => "مخطط أعمدة",
         ChartKind::Area => "مخطط مساحي",
+        ChartKind::Bar => "مخطط شريطي",
+        ChartKind::BarStacked => "مخطط شريطي مكدس",
+        ChartKind::BarPercent => "مخطط شريطي مكدس ١٠٠٪",
+        ChartKind::ColumnStacked => "مخطط أعمدة مكدسة",
+        ChartKind::ColumnPercent => "مخطط أعمدة مكدسة ١٠٠٪",
+        ChartKind::LineStacked => "مخطط خطي مكدس",
+        ChartKind::LinePercent => "مخطط خطي مكدس ١٠٠٪",
+        ChartKind::AreaStacked => "مخطط مساحي مكدس",
+        ChartKind::AreaPercent => "مخطط مساحي مكدس ١٠٠٪",
+        ChartKind::Scatter => "مخطط مبعثر بنقاط",
+        ChartKind::ScatterStraight => "مخطط مبعثر بخطوط مستقيمة",
+        ChartKind::ScatterSmooth => "مخطط مبعثر بخطوط منحنية",
+        ChartKind::Doughnut => "مخطط حلقي",
+        ChartKind::Radar => "مخطط راداري",
+        ChartKind::Bubble => "مخطط فقاعي",
+        ChartKind::StockHlc => "مخطط أعلى وأدنى وإغلاق",
+        ChartKind::StockOhlc => "مخطط افتتاح وأعلى وأدنى وإغلاق",
+        ChartKind::StockVolumeHlc => "مخطط حجم وأعلى وأدنى وإغلاق",
+        ChartKind::StockVolumeOhlc => "مخطط حجم وافتتاح وأعلى وأدنى وإغلاق",
+        ChartKind::Combo => "مخطط أعمدة وخط بمحور ثانٍ",
+        ChartKind::Surface => "مخطط سطحي",
         _ => "مخطط",
     }
 }
@@ -651,6 +701,38 @@ impl Editor {
         let (min, max, step) = (look.min, look.max, look.step);
         let series = info.series.get(index);
         Ok(match field {
+            "error-values" => {
+                let current = self.current().charts[chart]
+                    .series
+                    .get(index)
+                    .and_then(|s| s.errors.as_ref());
+                let value = || numeric()?.ok_or_else(|| invalid(NUMBER_MESSAGE));
+                let updated = match current {
+                    Some(Errors::Fixed(_)) => Errors::Fixed(value()?),
+                    Some(Errors::Percentage(_)) => Errors::Percentage(value()?),
+                    Some(Errors::Deviation(_)) => Errors::Deviation(value()?),
+                    Some(Errors::Custom { .. }) => {
+                        let (plus, minus) = text
+                            .split_once('/')
+                            .ok_or_else(|| invalid(NUMBER_MESSAGE))?;
+                        let list = |input: &str| {
+                            input
+                                .split_whitespace()
+                                .map(|x| {
+                                    typed_number(x, crate::region::region())
+                                        .ok_or_else(|| invalid(NUMBER_MESSAGE))
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        };
+                        Errors::Custom {
+                            plus: list(plus)?,
+                            minus: list(minus)?,
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                (current != Some(&updated)).then_some(C::ErrorBars(index, Some(updated)))
+            }
             "title" => (own() != info.title).then(|| C::Title(own())),
             "across-title" => (own() != look.across.title).then(|| C::AxisTitle(false, own())),
             "up-title" => (own() != look.up.title).then(|| C::AxisTitle(true, own())),
@@ -889,7 +971,40 @@ impl Editor {
         let look = &info.look;
         let count = info.series.len();
         let mut next_row = row;
+        let selected = self.current().charts[chart].series.get(row);
         let change = match kind {
+            "data-table" => C::DataTable(!look.data_table),
+            "trend" | "equation" | "r-squared" => {
+                let s = selected.ok_or_else(|| invalid(CHART_GONE_MESSAGE))?;
+                let t = if kind == "trend" {
+                    TRENDS.get(at).copied().flatten()
+                } else {
+                    s.trend
+                };
+                C::Trendline(
+                    row,
+                    t,
+                    s.equation ^ (kind == "equation"),
+                    s.r_squared ^ (kind == "r-squared"),
+                )
+            }
+            "errors" => {
+                let e = match at {
+                    1 => Some(Errors::Fixed(1.)),
+                    2 => Some(Errors::Percentage(5.)),
+                    3 => Some(Errors::Deviation(1.)),
+                    4 => Some(Errors::Standard),
+                    5 => {
+                        let n = self.points(&info).max(1);
+                        Some(Errors::Custom {
+                            plus: vec![1.; n],
+                            minus: vec![1.; n],
+                        })
+                    }
+                    _ => None,
+                };
+                C::ErrorBars(row, e)
+            }
             "row" => {
                 self.charts.row = at;
                 return Ok(());
@@ -1056,6 +1171,34 @@ impl Editor {
             true => format!("{kind}{title}، {at} من {all}"),
             false => format!("{kind}{title}, {at} of {all}"),
         };
+        for (visible, en, arabic) in [
+            (
+                chart.look.flat,
+                "3D shown flat",
+                "عرض مسطح لمخطط ثلاثي الأبعاد",
+            ),
+            (chart.look.data_table, "Data table", "جدول البيانات"),
+            (
+                chart.series.iter().any(|s| s.secondary),
+                "Second axis",
+                "محور ثانٍ",
+            ),
+            (
+                chart.series.iter().any(|s| s.trend.is_some()),
+                "Trend line",
+                "خط اتجاه",
+            ),
+            (
+                chart.series.iter().any(|s| s.errors.is_some()),
+                "Error bars",
+                "أشرطة الخطأ",
+            ),
+        ] {
+            if visible {
+                name.push_str(" · ");
+                name.push_str(if ar { arabic } else { en });
+            }
+        }
         if let Some(Some(description)) =
             jadawel_core::chart_edit::accessibility::chart_descriptions(sheet).get(at - 1)
         {
@@ -1108,8 +1251,58 @@ impl Editor {
         let ar = w.get_ui_rtl();
         let say = |en: &'static str, arabic: &'static str| if ar { arabic } else { en };
         form.set_kinds(match ar {
-            true => names(&["أعمدة", "خطي", "مساحي", "دائري"]),
-            false => names(&["Column", "Line", "Area", "Pie"]),
+            true => names(&[
+                "أعمدة",
+                "خطي",
+                "مساحي",
+                "دائري",
+                "شريطي",
+                "شريطي مكدس",
+                "شريطي مكدس ١٠٠٪",
+                "أعمدة مكدسة",
+                "أعمدة مكدسة ١٠٠٪",
+                "خطي مكدس",
+                "خطي مكدس ١٠٠٪",
+                "مساحي مكدس",
+                "مساحي مكدس ١٠٠٪",
+                "مبعثر بنقاط",
+                "مبعثر بخطوط مستقيمة",
+                "مبعثر بخطوط منحنية",
+                "حلقي",
+                "راداري",
+                "فقاعي",
+                "أعلى وأدنى وإغلاق",
+                "افتتاح وأعلى وأدنى وإغلاق",
+                "حجم وأعلى وأدنى وإغلاق",
+                "حجم وافتتاح وأعلى وأدنى وإغلاق",
+                "أعمدة وخط بمحور ثانٍ",
+            ]),
+            false => names(&[
+                "Column",
+                "Line",
+                "Area",
+                "Pie",
+                "Bar",
+                "Stacked bar",
+                "100% stacked bar",
+                "Stacked column",
+                "100% stacked column",
+                "Stacked line",
+                "100% stacked line",
+                "Stacked area",
+                "100% stacked area",
+                "Scatter markers",
+                "Straight scatter",
+                "Smooth scatter",
+                "Doughnut",
+                "Radar",
+                "Bubble",
+                "High-low-close",
+                "Open-high-low-close",
+                "Volume and HLC",
+                "Volume and OHLC",
+                "Column and line, second axis",
+            ]),
         });
         let kind = KINDS.iter().position(|kind| *kind == info.kind);
         form.set_kind(kind.map_or(-1, |at| at as i32));
@@ -1153,6 +1346,49 @@ impl Editor {
         };
         self.charts.row = self.charts.row.min(rows.len().saturating_sub(1));
         let row = self.charts.row;
+        form.set_data_table(info.look.data_table);
+        let s = self
+            .charts
+            .shown
+            .and_then(|at| self.current().charts.get(at))
+            .and_then(|ch| ch.series.get(row));
+        form.set_analysis(s.is_some_and(|s| s.group.supports_analysis()));
+        let t = s.and_then(|s| s.trend);
+        form.set_trend(match t {
+            Some(Trend::Polynomial(_)) => 4,
+            Some(Trend::MovingAverage(_)) => 6,
+            _ => TRENDS.iter().position(|v| *v == t).unwrap_or(0) as i32,
+        });
+        form.set_equation(s.is_some_and(|s| s.equation));
+        form.set_r_squared(s.is_some_and(|s| s.r_squared));
+        let errors = s.and_then(|s| s.errors.as_ref());
+        form.set_errors(match errors {
+            None => 0,
+            Some(Errors::Fixed(_)) => 1,
+            Some(Errors::Percentage(_)) => 2,
+            Some(Errors::Deviation(_)) => 3,
+            Some(Errors::Standard) => 4,
+            Some(Errors::Custom { .. }) => 5,
+        });
+        form.set_error_values(
+            match errors {
+                Some(Errors::Fixed(v) | Errors::Percentage(v) | Errors::Deviation(v)) => {
+                    v.to_string()
+                }
+                Some(Errors::Custom { plus, minus }) => {
+                    let list = |values: &[f64]| {
+                        values
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    format!("{} / {}", list(plus), list(minus))
+                }
+                _ => String::new(),
+            }
+            .into(),
+        );
         form.set_row(row as i32);
         form.set_rows(model(rows));
         form.set_series_count(info.series.len() as i32);
