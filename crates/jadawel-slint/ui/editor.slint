@@ -2467,17 +2467,17 @@ export component JadawelEditor inherits Window {
                 x: root.ui-rtl ? panel.width : rail.width;
                 y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room - comment-panel.height;
                 background: Tokens.canvas; clip: true;
-                for pane in root.other-panes: Rectangle {
-                    x: pane.left; y: pane.top; width: pane.wide; height: pane.high;
-                    Image { source: pane.frame; width: 100%; height: 100%; image-fit: ImageFit.fill; }
-                    PageBoundaries { width: 100%; height: 100%; pages: pane.pages; layout-mode: root.layout-mode; }
+                for split-pane in root.other-panes: Rectangle {
+                    x: split-pane.left; y: split-pane.top; width: split-pane.wide; height: split-pane.high;
+                    Image { source: split-pane.frame; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+                    PageBoundaries { width: 100%; height: 100%; pages: split-pane.pages; layout-mode: root.layout-mode; }
                     accessible-role: button;
-                    accessible-label: (root.ui-rtl ? "الجزء " : "Pane ") + (pane.index + 1);
-                    accessible-action-default => { root.view-command(190 + pane.index,0); }
+                    accessible-label: (root.ui-rtl ? "الجزء " : "Pane ") + (split-pane.index + 1);
+                    accessible-action-default => { root.view-command(190 + split-pane.index,0); }
                     TouchArea {
-                        clicked => { root.view-command(190 + pane.index,0); root.focus-grid(); }
+                        clicked => { root.view-command(190 + split-pane.index,0); root.focus-grid(); }
                         scroll-event(ev) => {
-                            root.view-command(190 + pane.index,0);
+                            root.view-command(190 + split-pane.index,0);
                             root.redraw((root.sheet-rtl ? -1 : 1) * ev.delta-x / 1px,ev.delta-y / 1px);
                             accept
                         }
