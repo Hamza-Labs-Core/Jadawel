@@ -2669,11 +2669,26 @@ fn custom_sort_maps_cell_rules_and_links() {
         }],
     )
     .unwrap();
-    let saved = save("custom-sort", &package, &s);
-    let xml = saved.text(ARABIC);
-    assert_eq!(xml.matches(r#"sqref="B4""#).count(), 2);
-    assert!(xml.contains(r#"<hyperlink ref="B4""#));
+    // Rebuilt hyperlinks may declare the worksheet namespace before ref.
+    let check = |saved: Package, address: &str| {
+        let sheet = roxmltree::Document::parse(saved.text(ARABIC)).unwrap();
+        for (name, attribute) in [
+            ("conditionalFormatting", "sqref"),
+            ("dataValidation", "sqref"),
+            ("hyperlink", "ref"),
+        ] {
+            let mut nodes = sheet.descendants().filter(|node| node.has_tag_name(name));
+            let node = nodes.next().unwrap();
+            assert_eq!(node.attribute(attribute), Some(address), "{name}");
+            assert!(nodes.next().is_none(), "duplicate {name}");
+            if name == "hyperlink" {
+                assert_eq!(node.attribute("location"), Some("Sales!A1"));
+            }
+        }
+    };
+    check(save("custom-sort", &package, &s), "B4");
     assert!(s.undo());
-    let saved = save("custom-undo", &package, &s);
-    assert_eq!(saved.text(ARABIC).matches(r#"sqref="B3""#).count(), 2);
+    check(save("custom-undo", &package, &s), "B3");
+    assert!(s.redo());
+    check(save("custom-redo", &package, &s), "B4");
 }
