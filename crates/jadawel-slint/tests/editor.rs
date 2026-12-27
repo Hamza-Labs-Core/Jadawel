@@ -8,8 +8,13 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
 
+fn init_platform() {
+    thread_local! { static INIT: std::sync::Once = const {std::sync::Once::new()}; }
+    INIT.with(|init| init.call_once(i_slint_backend_testing::init_no_event_loop));
+}
+
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -2189,7 +2194,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2365,6 +2370,12 @@ fn toolbar_preserves_quick_commands() {
         (7, "Align center"),
         (8, "Align right"),
         (9, "Number format"),
+        (216, "Insert cells"),
+        (217, "Delete cells"),
+        (218, "Clear all"),
+        (219, "Clear formats"),
+        (220, "Clear comments and notes"),
+        (221, "Clear hyperlinks"),
         (10, "Insert row"),
         (11, "Delete row"),
         (12, "Insert column"),
@@ -2528,6 +2539,7 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
+    assert!(files > 221);
     let mut names = std::collections::BTreeMap::new();
     for command in w.get_commands().iter() {
         assert!((0..files).contains(&command.id), "{}", command.en);
@@ -2539,7 +2551,7 @@ fn every_command_has_an_id_of_its_own() {
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2556,7 +2568,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2594,7 +2606,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    i_slint_backend_testing::init_no_event_loop();
+    init_platform();
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -3240,5 +3252,54 @@ fn custom_sort_keyboard_and_levels() {
         assert_eq!(w.get_sort_count(), 1);
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn cell_dialog_follows_sheet_direction_and_traps_focus() {
+    for rtl in [false, true] {
+        let w = editor(EditSession::new_blank(rtl));
+        w.set_ui_rtl(rtl);
+        input(&w, "42");
+        ctrl(&w, "+");
+        assert_eq!(w.get_dialog(), "insert-cells");
+        assert_eq!(
+            w.get_sideways_label(),
+            if rtl {
+                "إزاحة الخلايا لليسار"
+            } else {
+                "Shift cells right"
+            }
+        );
+        press(&w, Key::Backtab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        assert_eq!(w.get_draft(), "42");
+        w.invoke_run_command(216);
+        press(&w, Key::Tab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_draft(), "");
+        assert!(w.invoke_navigate(0, 1, false));
+        assert_eq!(w.get_draft(), "42");
+        assert!(w.invoke_navigate(0, 0, false));
+        ctrl(&w, "-");
+        assert_eq!(w.get_dialog(), "delete-cells");
+        assert_eq!(
+            w.get_sideways_label(),
+            if rtl {
+                "إزاحة الخلايا لليمين"
+            } else {
+                "Shift cells left"
+            }
+        );
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!(w.get_draft(), "42");
+        w.invoke_run_command(218);
+        assert_eq!(w.get_draft(), "");
+        act(&w, A::Undo, 0);
+        assert_eq!(w.get_draft(), "42");
+        act(&w, A::Redo, 0);
+        assert_eq!(w.get_draft(), "");
     }
 }

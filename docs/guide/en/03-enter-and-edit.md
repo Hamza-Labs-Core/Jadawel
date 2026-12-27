@@ -494,3 +494,13 @@ In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</k
 A circular reference such as `A1 -> B1 -> A1` appears in the status bar and is announced. Correct one of the formulas, or enable **Iterative calculation** for an intentional loop. Calculation stops when no change exceeds **Maximum change** (default `0.001`) or after **Maximum iterations** (default `100`). Reaching the limit does not guarantee convergence.
 
 **Precision as displayed** rounds numbers to the displayed decimal places before dependent formulas use them. Save a copy first. Hidden digits can be lost permanently. XLSX keeps all these options. ODS stores iteration and precision settings.
+
+## Insert, delete or clear cells
+
+Select a cell or rectangle. Press <kbd>Ctrl++</kbd> or <kbd>Ctrl+Shift+=</kbd> to insert, or <kbd>Ctrl+-</kbd> to delete. You can also open the structure pane or press <kbd>Ctrl+K</kbd> and choose **Insert cells** or **Delete cells**.
+
+Use <kbd>Tab</kbd> to choose a direction, **Entire row** or **Entire column**. Press <kbd>Enter</kbd> to apply or <kbd>Esc</kbd> to cancel. Inserting shifts cells down or toward later columns. On a right-to-left sheet, B moves left to C. Deleting pulls cells up or toward earlier columns. A reference to a deleted cell becomes `#REF!`.
+
+If a shift would split a merge, table or array, select the whole block or use entire rows or columns. Unprotect the sheet first and make sure there is room at the edge.
+
+To leave cells in place, press <kbd>Delete</kbd> for **Clear contents**. The command list also offers **Clear formats**, **Clear comments and notes**, **Clear hyperlinks** and **Clear all**. Clearing formats removes conditional formatting too. Clearing all also removes validation. Press <kbd>Ctrl+Z</kbd> to undo the selection in one step.

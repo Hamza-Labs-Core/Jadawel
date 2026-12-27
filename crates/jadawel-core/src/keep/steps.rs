@@ -32,6 +32,16 @@ pub(crate) enum Step {
         delta: i64,
         rows: bool,
     },
+    Cells {
+        sheet: String,
+        area: MergedRange,
+        rows: bool,
+        delete: bool,
+    },
+    ClearNotes {
+        sheet: String,
+        areas: Vec<MergedRange>,
+    },
     Move {
         from: String,
         to: String,
@@ -213,15 +223,42 @@ pub(crate) fn relative(formula: &str, from: (u32, u32), to: (u32, u32)) -> Strin
     shift_formula_relative(formula, distance(from.0, to.0), distance(from.1, to.1))
 }
 
+// A formula follows only when its full width (or height) belongs to the band.
+fn cell_band(area: MergedRange, rows: bool, delete: bool) -> (MergedRange, u32, i64) {
+    let (band, at, last) = if rows {
+        (
+            MergedRange {
+                start_row: 0,
+                end_row: MAX_EXCEL_ROWS - 1,
+                ..area
+            },
+            area.start_row,
+            area.end_row,
+        )
+    } else {
+        (
+            MergedRange {
+                start_col: 0,
+                end_col: MAX_EXCEL_COLS - 1,
+                ..area
+            },
+            area.start_col,
+            area.end_col,
+        )
+    };
+    let count = i64::from(last - at + 1);
+    (band, at, if delete { -count } else { count })
+}
+
 impl Step {
     /// Whether cells of this sheet change their places.
     fn moves(&self, sheet: &str) -> bool {
         match self {
-            Self::Shift { sheet: name, .. } | Self::Sort { sheet: name, .. } => {
-                same_name(name, sheet)
-            }
+            Self::Cells { sheet: name, .. }
+            | Self::Shift { sheet: name, .. }
+            | Self::Sort { sheet: name, .. } => same_name(name, sheet),
             Self::Move { from, to, .. } => same_name(from, sheet) || same_name(to, sheet),
-            Self::Rename { .. } | Self::Delete(_) => false,
+            Self::ClearNotes { .. } | Self::Rename { .. } | Self::Delete(_) => false,
         }
     }
 
@@ -235,8 +272,21 @@ impl Step {
     }
 
     /// Where a reference to cells of a sheet points now.
-    fn reference(&self, sheet: &str, range: MergedRange) -> Moved {
+    pub(crate) fn reference(&self, sheet: &str, range: MergedRange) -> Moved {
         match self {
+            Self::Cells {
+                sheet: name,
+                area,
+                rows,
+                delete,
+            } if same_name(name, sheet) => {
+                let (band, at, delta) = cell_band(*area, *rows, *delete);
+                if holds(band, range) {
+                    shift_range(range, at, delta, *rows).map_or(Moved::Lost, Moved::Stays)
+                } else {
+                    Moved::Stays(range)
+                }
+            }
             Self::Shift {
                 sheet: name,
                 at,
@@ -277,8 +327,10 @@ impl Step {
                 }
                 formula.to_owned()
             }
-            Self::Sort { .. } => formula.to_owned(),
-            Self::Shift { sheet: to, .. } | Self::Move { to, .. } => {
+            Self::ClearNotes { .. } | Self::Sort { .. } => formula.to_owned(),
+            Self::Cells { sheet: to, .. }
+            | Self::Shift { sheet: to, .. }
+            | Self::Move { to, .. } => {
                 map_references(formula, [home, home], to, &|sheet, range| {
                     self.reference(sheet, range)
                 })
@@ -289,6 +341,10 @@ impl Step {
 
     fn cell(&self, home: &str, row: u32, col: u32) -> Place {
         match self {
+            Self::Cells { .. } => match self.reference(home, cell(row, col)) {
+                Moved::Stays(r) => Place::Here(r.start_row, r.start_col),
+                _ => Place::Gone,
+            },
             Self::Shift {
                 sheet,
                 at,
@@ -347,6 +403,21 @@ impl Step {
             return Fate::Stays(areas.to_vec());
         }
         let mut new: Vec<MergedRange> = match self {
+            Self::Cells {
+                area, rows, delete, ..
+            } => {
+                let (band, at, delta) = cell_band(*area, *rows, *delete);
+                areas
+                    .iter()
+                    .flat_map(|&r| {
+                        let mut left = without(r, band);
+                        left.extend(
+                            common(r, band).and_then(|part| shift_range(part, at, delta, *rows)),
+                        );
+                        left
+                    })
+                    .collect()
+            }
             Self::Shift {
                 at, delta, rows, ..
             } => areas
@@ -471,7 +542,7 @@ impl Step {
                 }
                 areas.to_vec()
             }
-            Self::Rename { .. } | Self::Delete(_) => areas.to_vec(),
+            Self::ClearNotes { .. } | Self::Rename { .. } | Self::Delete(_) => areas.to_vec(),
         };
         if new.is_empty() {
             return Fate::Gone;
@@ -495,6 +566,10 @@ impl Step {
                     false => (Vec::new(), edges),
                 }
             }
+            Self::Cells { area, .. } => (
+                vec![area.start_row, area.end_row + 1],
+                vec![area.start_col, area.end_col + 1],
+            ),
             Self::Move { source, target, .. } => (
                 [source, target]
                     .iter()
@@ -979,6 +1054,32 @@ impl Track<'_> {
         }
     }
 
+    pub fn cleared_notes(&self) -> bool {
+        matches!(
+            self.follow((), |step, home, ()| {
+                if matches!(step,Step::ClearNotes{sheet,..} if same_name(sheet,home)) {
+                    Fate::Gone
+                } else {
+                    Fate::Stays(())
+                }
+            }),
+            Fate::Gone
+        )
+    }
+    pub fn note(&self, row: u32, col: u32) -> Fate<(u32, u32)> {
+        self.follow((row, col), |step, home, (row, col)| {
+            if let Step::ClearNotes { sheet, areas } = step {
+                if same_name(sheet, home) && areas.iter().any(|a| a.contains(row, col)) {
+                    return Fate::Gone;
+                }
+            }
+            match step.cell(home, row, col) {
+                Place::Here(r, c) => Fate::Stays((r, c)),
+                Place::Gone => Fate::Gone,
+                Place::OtherSheet => Fate::Lost,
+            }
+        })
+    }
     pub fn cell(&self, row: u32, col: u32) -> Fate<(u32, u32)> {
         self.follow((row, col), |step, home, (row, col)| {
             match step.cell(home, row, col) {

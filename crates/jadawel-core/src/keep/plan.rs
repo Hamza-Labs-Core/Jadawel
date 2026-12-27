@@ -694,7 +694,10 @@ impl<'a> Plan<'a> {
                 }
             }
             undrawn |= drawing.is_some() && own.notes.is_empty();
-        } else if sheet.moved || kept.comments.bodies.iter().any(|b| b.changed) {
+        } else if sheet.moved
+            || track.is_some_and(|t| t.cleared_notes())
+            || kept.comments.bodies.iter().any(|b| b.changed)
+        {
             let notes = track.filter(|_| !undrawn);
             match notes.and_then(|track| self.notes(&kept.comments, track, &links, drawing)) {
                 Some(edited) => self.edited.extend(edited),

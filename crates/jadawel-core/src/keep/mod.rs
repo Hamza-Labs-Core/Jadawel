@@ -243,7 +243,7 @@ impl Workbook {
         if comments.text.is_empty() {
             return None;
         }
-        if !sheet.moved || (self.steps.is_empty() && sheet.copied.is_none()) {
+        if self.steps.is_empty() && sheet.copied.is_none() {
             return comments.text.get(&(row, col)).cloned();
         }
         let track = steps::track_of(self, sheet)?;
@@ -258,7 +258,7 @@ impl Workbook {
         {
             cache.originals.clear();
             for &(r, c) in comments.text.keys() {
-                if let steps::Fate::Stays(place) = track.cell(r, c) {
+                if let steps::Fate::Stays(place) = track.note(r, c) {
                     cache.originals.insert(place, (r, c));
                 }
             }
@@ -598,7 +598,7 @@ pub(crate) fn comment_cells(
             let Some((r, c)) = node.attribute("ref").and_then(crate::model::parse_cell_ref) else {
                 continue;
             };
-            if let steps::Fate::Stays((r, c)) = track.cell(r, c) {
+            if let steps::Fate::Stays((r, c)) = track.note(r, c) {
                 cells.push(crate::model::MergedRange::clamped(r, c, r, c));
             }
         }

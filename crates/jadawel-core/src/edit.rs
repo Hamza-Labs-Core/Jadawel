@@ -5,6 +5,8 @@
 mod advanced_filter;
 mod auto_sum;
 mod axis;
+mod cells;
+pub use cells::ClearKind;
 mod cell_change;
 pub(crate) mod copy_rules;
 mod cut;
@@ -1773,7 +1775,7 @@ impl EditSession {
                     }
                     let inherits = sheet.empty_style(key.0, key.1).is_some();
                     if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 && !inherits {
+                        if cell.style_id == 0 && !inherits && cell.hyperlink.is_none() {
                             sheet.cells.remove(&key);
                         } else {
                             cell.value = CellValue::Empty;
@@ -4761,7 +4763,7 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
         }
         let inherits = sheet.empty_style(key.0, key.1).is_some();
         if let Some(cell) = sheet.cells.get_mut(&key) {
-            if cell.style_id == 0 && !inherits {
+            if cell.style_id == 0 && !inherits && cell.hyperlink.is_none() {
                 sheet.cells.remove(&key);
             } else {
                 cell.value = CellValue::Empty;
