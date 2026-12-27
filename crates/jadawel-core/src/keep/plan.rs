@@ -1045,7 +1045,12 @@ fn hyperlinks(
     })
 }
 
-fn hyperlink(row: u32, col: u32, link: &Hyperlink, id: &mut dyn FnMut(&str) -> String) -> String {
+pub(crate) fn hyperlink(
+    row: u32,
+    col: u32,
+    link: &Hyperlink,
+    id: &mut dyn FnMut(&str) -> String,
+) -> String {
     use super::xml::escape;
     let cell = crate::write::cell_ref_a1(row, col);
     let mut xml = format!(r#"<hyperlink xmlns="{}" ref="{cell}""#, super::MAIN);
