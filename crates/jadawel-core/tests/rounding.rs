@@ -317,6 +317,7 @@ fn seconds_are_rounded_and_minutes_are_not() {
 #[test]
 fn functions_round_the_same_way() {
     let mut wb = Workbook::new("Rounding", SourceFormat::Xlsx);
+    wb.region.has_decimal_comma = Some(false);
     wb.sheets.push(Sheet::new("Sheet1"));
     let evaluate =
         |formula: &str| evaluate_formula_str(&wb, 0, 50, 50, formula, &EvalLimits::default());

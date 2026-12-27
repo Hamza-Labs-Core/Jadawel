@@ -108,40 +108,41 @@ impl EvalCtx<'_, '_> {
             return total.finish();
         }
         let a = &values[0];
-        let second = || values.get(1).map_or(Ok(0.), coerce_number);
+        let second = |ctx: &mut Self| values.get(1).map_or(Ok(0.), |v| ctx.coerce_number(wb, v));
         match name {
             "CONVERT" => units::convert(
-                coerce_number(a)?,
+                self.coerce_number(wb, a)?,
                 &values[1].to_plain_string(),
                 &values[2].to_plain_string(),
             )
             .map(CellValue::Number),
-            n if n.starts_with("IM") || n == "COMPLEX" => complex::calculate(n, &values),
+            n if n.starts_with("IM") || n == "COMPLEX" => complex::calculate(self, wb, n, &values),
             n if n.starts_with("BIT") => {
-                bits(n, coerce_number(a)?, second()?).map(CellValue::Number)
+                bits(n, self.coerce_number(wb, a)?, second(self)?).map(CellValue::Number)
             }
             n if n.starts_with("BESSEL") => {
                 // Bound the linear recurrence even for a malicious order.
-                let order = second()?;
+                let order = second(self)?;
                 if !(0.0..=100_000.).contains(&order) {
                     return Err(Num);
                 }
                 if let Some(e) = self.charge_work(order as u64 + 2048) {
                     return Err(e);
                 }
-                bessel::calculate(n, coerce_number(a)?, order as i32).map(CellValue::Number)
+                bessel::calculate(n, self.coerce_number(wb, a)?, order as i32)
+                    .map(CellValue::Number)
             }
             "DELTA" | "GESTEP" | "ERF" | "ERF.PRECISE" | "ERFC" | "ERFC.PRECISE" => {
-                let x = coerce_number(a)?;
+                let x = self.coerce_number(wb, a)?;
                 Ok(CellValue::Number(match name {
-                    "DELTA" => f64::from(u8::from(x == second()?)),
-                    "GESTEP" => f64::from(u8::from(x >= second()?)),
+                    "DELTA" => f64::from(u8::from(x == second(self)?)),
+                    "GESTEP" => f64::from(u8::from(x >= second(self)?)),
                     "ERFC" | "ERFC.PRECISE" => libm::erfc(x),
-                    "ERF" if values.len() == 2 => libm::erf(second()?) - libm::erf(x),
+                    "ERF" if values.len() == 2 => libm::erf(second(self)?) - libm::erf(x),
                     _ => libm::erf(x),
                 }))
             }
-            _ => base(name, a, values.get(1)),
+            _ => base(self, wb, name, a, values.get(1)),
         }
     }
 }
@@ -155,11 +156,17 @@ fn radix(code: &str) -> u32 {
     }
 }
 
-fn base(name: &str, input: &CellValue, places: Option<&CellValue>) -> Answer<CellValue> {
+fn base(
+    ctx: &mut EvalCtx<'_, '_>,
+    wb: &Workbook,
+    name: &str,
+    input: &CellValue,
+    places: Option<&CellValue>,
+) -> Answer<CellValue> {
     let from = radix(&name[..3]);
     let to = radix(&name[4..]);
     let number = if from == 10 {
-        coerce_number(input)?.trunc() as i64
+        ctx.coerce_number(wb, input)?.trunc() as i64
     } else if input.is_empty() || matches!(input, CellValue::Text(t) if t.is_empty()) {
         0
     } else {
@@ -184,7 +191,7 @@ fn base(name: &str, input: &CellValue, places: Option<&CellValue>) -> Answer<Cel
     }
     let width = match places {
         Some(v) if number >= 0 => {
-            let count = coerce_number(v)?.trunc();
+            let count = ctx.coerce_number(wb, v)?.trunc();
             if !(1.0..=10.).contains(&count) {
                 return Err(Num);
             }

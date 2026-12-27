@@ -843,22 +843,22 @@ impl EvalCtx<'_, '_> {
             },
             Expr::Unary { op, expr } => {
                 let grid = self.grid(wb, at, expr);
-                self.each(&[&grid], |_, values| {
+                self.each(&[&grid], |ctx, values| {
                     if unknown(&values[0]) {
                         return values[0].clone();
                     }
-                    eval_unary(*op, &values[0])
+                    ctx.eval_unary(wb, *op, &values[0])
                 })
             }
             Expr::Binary { op, left, right } => {
                 let left = self.grid(wb, at, left);
                 let right = self.grid(wb, at, right);
-                self.each(&[&left, &right], |_, values| {
+                self.each(&[&left, &right], |ctx, values| {
                     match (&values[0], &values[1]) {
                         (CellValue::Error(e), _) | (_, CellValue::Error(e)) => CellValue::Error(*e),
                         (a, b) if unknown(a) || unknown(b) => {
                             // Nothing times any number is nothing.
-                            let nothing = |v: &CellValue| coerce_number(v) == Ok(0.);
+                            let mut nothing = |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
                             CellValue::Number(
                                 if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
                                     0.
@@ -867,7 +867,7 @@ impl EvalCtx<'_, '_> {
                                 },
                             )
                         }
-                        (a, b) => eval_binary(*op, a.clone(), b.clone()),
+                        (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
                     }
                 })
             }
@@ -1014,7 +1014,7 @@ impl EvalCtx<'_, '_> {
                 if !which.is_one() {
                     return self.one_by_one(wb, at, name, args);
                 }
-                match coerce_number(&which.first()) {
+                match self.coerce_number(wb, &which.first()) {
                     _ if unknown(&which.first()) => Ok(which),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
@@ -1321,7 +1321,7 @@ impl EvalCtx<'_, '_> {
             Some(arg) => {
                 let value = self.grid(wb, at, arg).first();
                 self.unsupported |= unknown(&value);
-                coerce_number(&value)
+                self.coerce_number(wb, &value)
             }
         }
     }
@@ -1378,7 +1378,10 @@ impl EvalCtx<'_, '_> {
             Some(arg) => {
                 let grid = ctx.grid(wb, at, arg);
                 ctx.unsupported |= grid.cells.iter().any(unknown);
-                grid.cells.iter().map(coerce_number).collect::<Attempt<_>>()
+                grid.cells
+                    .iter()
+                    .map(|v| ctx.coerce_number(wb, v))
+                    .collect::<Attempt<_>>()
             }
         };
         let columns: Vec<f64> = list(self, 1)?;
@@ -1683,8 +1686,8 @@ impl EvalCtx<'_, '_> {
             // One number for a single row counts its columns.
             col = std::mem::replace(&mut row, Grid::one(CellValue::Number(1.)));
         }
-        let place = |value: &CellValue, size: usize| {
-            let n = coerce_number(value)?.trunc();
+        let place = |ctx: &mut Self, value: &CellValue, size: usize| {
+            let n = ctx.coerce_number(wb, value)?.trunc();
             if n < 0. {
                 Err(CellError::Value)
             } else if n > size as f64 {
@@ -1697,7 +1700,10 @@ impl EvalCtx<'_, '_> {
         if !row.is_one() || !col.is_one() {
             return Ok(self.each(&[&row, &col], |ctx, values| {
                 ctx.unsupported |= values.iter().any(unknown);
-                match (place(&values[0], height), place(&values[1], width)) {
+                match (
+                    place(ctx, &values[0], height),
+                    place(ctx, &values[1], width),
+                ) {
                     (Ok(row), Ok(col)) => {
                         // A block of blocks.
                         ctx.unsupported |=
@@ -1710,8 +1716,8 @@ impl EvalCtx<'_, '_> {
             }));
         }
         self.unsupported |= unknown(&row.first()) || unknown(&col.first());
-        let row = place(&row.first(), height)?;
-        let col = place(&col.first(), width)?;
+        let row = place(self, &row.first(), height)?;
+        let col = place(self, &col.first(), width)?;
         Ok(self.part(wb, &source, row, col))
     }
 
