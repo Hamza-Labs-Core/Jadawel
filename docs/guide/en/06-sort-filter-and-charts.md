@@ -14,7 +14,17 @@ The **Sort and filter** dialog opens. Its title shows the column and the rows it
 
 The first row stays in place. Sorting moves whole rows, with every column of each row, also the columns you did not select.
 
-Jadawel does not sort rows that hold merged cells, array formulas, results of a [formula that fills more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell) or hidden rows. It also does not sort a sheet with hyperlinks, or rows of which only some have a formatting rule. Give the rule all the rows first.
+For quick sorting, jadawel does not sort rows that hold merged cells, array formulas, results of a [formula that fills more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell) or hidden rows. It also does not sort a sheet with hyperlinks, or rows of which only some have a formatting rule. Give the rule all the rows first.
+
+### Custom sort
+
+Select the rectangle to rearrange and run **Custom sort** from the command field. Column 1 means the first column of the selection. For **Sort left to right**, enter a row number instead. **My data has headers** keeps the first row or, when sorting horizontally, the first column in place.
+
+Choose **Cell values** or a weekday or month list in English or Arabic. For **Custom list**, type values in order, separated by commas, such as Low,Medium,High. Unlisted values follow the list. Use **Case-sensitive** to distinguish capitals. For Arabic names, **Ignore leading ال** compares الزيتون as زيتون.
+
+For **Fill colour** or **Font colour**, enter a code such as #FF0000. This includes colours from formatting rules. For **Rule icon**, enter the Excel icon set and its zero-based index, such as 3Arrows:0. Choose whether matches come first or last.
+
+Choose **Add** for a tie-breaker. Use **Previous** and **Next** to inspect levels, **Copy** or **Delete** to change them and **Up** or **Down** to change priority. Use <kbd>Tab</kbd> to move, <kbd>Ctrl+Enter</kbd> to sort or <kbd>Esc</kbd> to cancel. Notes, links, styles and cell rules move with the selection. Press <kbd>Ctrl+Z</kbd> once to undo the sort. Clear filters first and select cells outside tables.
 
 ### Show only some rows
 
@@ -128,7 +138,7 @@ A rule covers all the cells you selected, also those that a filter hides.
 
 ### Compare numbers at a glance
 
-Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use Tab to move between controls and the arrow keys in the gallery.
+Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use <kbd>Tab</kbd> to move between controls and the arrow keys in the gallery.
 
 - **Data bars** show gains and losses. Choose a bar color and a negative color. Turn **Gradient** off for solid bars. Press **Axis** to cycle through automatic placement, the middle of the cell and no axis. With a middle axis, −5 and 5 have equal lengths on opposite sides.
 - **Color scale** lets you change the two end colors and the optional middle color. Use the lowest or highest value, a number, a percentage of the range, a percentile or a formula such as `=$B$1`. The 50th percentile is the median.
@@ -239,7 +249,7 @@ An animated GIF shows its first picture. An SVG drawing with text shows the pict
 
 ## Sparklines
 
-Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and tab to the sparkline range.
+Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and press <kbd>Tab</kbd> to reach the sparkline range.
 
 - Enter `A1:C1` for one row or `A1:A6` for one column. Enter `A1:C6` to place six sparklines in D1 through D6. Choose Shared axis to compare rows on the same scale.
 - Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.

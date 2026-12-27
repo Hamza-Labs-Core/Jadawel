@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+mod custom;
 use crate::arabic_order::ArabicOrder;
 use crate::filter::{AutoFilter, ColorRule, FilterColors, FilterParts, FilterRule, Pass};
+pub use custom::{SortLevel, SortOn, SortOptions};
 use std::collections::BTreeSet;
 
 /// Shown when the cells of a formatting rule would not stay together.
@@ -364,13 +366,24 @@ impl EditSession {
         whole: bool,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<RecalcReport> {
+        self.change_lines(index, first, order, whole, None, apply)
+    }
+    fn change_lines(
+        &mut self,
+        index: usize,
+        first: u32,
+        order: Vec<u32>,
+        whole: bool,
+        bounds: Option<(MergedRange, bool)>,
+        apply: impl FnOnce(&mut Sheet),
+    ) -> Result<RecalcReport> {
         self.note_inputs();
         let sheet = &mut self.wb.sheets[index];
-        let mut change = RowChange::capture(sheet, index, first, &order);
+        let mut change = RowChange::capture(sheet, index, first, &order, bounds);
         if change.size() > MAX_HISTORY_BYTES {
             return Err(invalid("This operation is too large to undo."));
         }
-        permute(sheet, first, &order);
+        permute(sheet, first, &order, bounds);
         sheet.moved |= !order.is_empty();
         let name = sheet.name.clone();
         apply(sheet);
@@ -380,6 +393,7 @@ impl EditSession {
                 sheet: name,
                 first,
                 order: order.clone(),
+                bounds,
             });
         }
         if order.is_empty() {
@@ -425,6 +439,7 @@ pub(super) struct RowChange {
     index: usize,
     first: u32,
     order: Vec<u32>,
+    bounds: Option<(MergedRange, bool)>,
     formulas: Vec<((u32, u32), std::sync::Arc<str>)>,
     filter: Option<AutoFilter>,
     parts: crate::filter::FilterParts,
@@ -435,7 +450,13 @@ pub(super) struct RowChange {
     formats: Option<(usize, Vec<crate::table::DxfStyle>)>,
 }
 impl RowChange {
-    fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
+    fn capture(
+        sh: &Sheet,
+        index: usize,
+        first: u32,
+        order: &[u32],
+        bounds: Option<(MergedRange, bool)>,
+    ) -> Self {
         let mut inverse = vec![0; order.len()];
         for (i, &dest) in order.iter().enumerate() {
             inverse[(dest - first) as usize] = first + i as u32;
@@ -444,7 +465,12 @@ impl RowChange {
             vec![]
         } else {
             sh.cells
-                .range((first, 0)..(first + order.len() as u32, 0))
+                .iter()
+                .filter(|&(&(r, c), _)| {
+                    bounds.map_or(r >= first && r < first + order.len() as u32, |(b, _)| {
+                        b.contains(r, c)
+                    })
+                })
                 .filter_map(|(&key, c)| Some((key, c.formula.clone()?)))
                 .collect()
         };
@@ -452,6 +478,7 @@ impl RowChange {
             index,
             first,
             order: inverse,
+            bounds,
             formulas,
             filter: sh.auto_filter.clone(),
             parts: sh.filter_parts.clone(),
@@ -474,8 +501,8 @@ impl RowChange {
     }
     pub(super) fn swap(&mut self, wb: &mut Workbook) {
         let sh = &mut wb.sheets[self.index];
-        let mut inverse = Self::capture(sh, self.index, self.first, &self.order);
-        permute(sh, self.first, &self.order);
+        let mut inverse = Self::capture(sh, self.index, self.first, &self.order, self.bounds);
+        permute(sh, self.first, &self.order, self.bounds);
         for (k, f) in self.formulas.drain(..) {
             if let Some(c) = sh.cells.get_mut(&k) {
                 c.formula = Some(f);
@@ -499,7 +526,7 @@ impl RowChange {
         *self = inverse;
     }
 }
-fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
+fn permute(sheet: &mut Sheet, first: u32, order: &[u32], bounds: Option<(MergedRange, bool)>) {
     if order.is_empty() {
         return;
     }
@@ -509,20 +536,37 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
             .copied()
             .unwrap_or(row)
     };
-    for ((row, col), mut cell) in std::mem::take(&mut sheet.cells) {
-        let to = map(row);
-        if row != to {
+    let target = |(r, c)| match bounds {
+        Some((b, _)) if !b.contains(r, c) => (r, c),
+        Some((_, true)) => (r, map(c)),
+        _ => (map(r), c),
+    };
+    for (at, mut cell) in std::mem::take(&mut sheet.cells) {
+        let to = target(at);
+        if at != to {
             if let Some(f) = &cell.formula {
-                cell.formula =
-                    Some(shift_formula_relative(f, i64::from(to) - i64::from(row), 0).into());
+                cell.formula = Some(
+                    shift_formula_relative(
+                        f,
+                        i64::from(to.0) - i64::from(at.0),
+                        i64::from(to.1) - i64::from(at.1),
+                    )
+                    .into(),
+                );
             }
         }
-        sheet.cells.insert((to, col), cell);
+        sheet.cells.insert(to, cell);
     }
-    sheet.rows = std::mem::take(&mut sheet.rows)
+    sheet.comments = std::mem::take(&mut sheet.comments)
         .into_iter()
-        .map(|(r, s)| (map(r), s))
+        .map(|(at, v)| (target(at), v))
         .collect();
+    if bounds.is_none() {
+        sheet.rows = std::mem::take(&mut sheet.rows)
+            .into_iter()
+            .map(|(r, s)| (map(r), s))
+            .collect();
+    }
     recompute_sheet_extents(sheet);
 }
 

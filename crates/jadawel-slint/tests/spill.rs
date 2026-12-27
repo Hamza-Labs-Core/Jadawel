@@ -176,3 +176,25 @@ fn pictures_of_filled_cells() {
             .unwrap();
     }
 }
+
+#[test]
+fn rtl_spill_follows_the_left_arrow_and_recovers_from_a_blocker() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut s = EditSession::new_blank(true);
+    s.set_cell_input(0, 0, 0, "=HSTACK(TAKE({1,2},,1),CHOOSECOLS({3,4},1))")
+        .unwrap();
+    assert_eq!(s.workbook().sheets[0].filled_by(0, 1).unwrap().end_col, 1);
+    let w = window(s);
+    press(&w, Key::LeftArrow);
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_draft(), "3");
+    assert_eq!(w.get_filled_from(), "A1");
+    assert!(labelled(&w, "B1 Filled by the formula in A1 "));
+    write(&w, "x");
+    press(&w, Key::UpArrow);
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_display_value(), "#SPILL!");
+    press(&w, Key::LeftArrow);
+    press(&w, Key::Delete);
+    assert_eq!(w.get_filled_from(), "A1");
+}

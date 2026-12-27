@@ -2505,6 +2505,7 @@ fn toolbar_preserves_quick_commands() {
         (140, "Shape outline"),
         (141, "Shape text color"),
         (142, "Delete shape"),
+        (143, "Custom sort"),
         (118, "Next picture"),
         (119, "Next chart"),
         (120, "Change chart"),
@@ -3261,4 +3262,28 @@ fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
         w.get_view_flags().iter().collect::<Vec<_>>(),
         vec![true, true, true, false]
     );
+}
+
+#[test]
+fn custom_sort_keyboard_and_levels() {
+    let mut s = EditSession::new_blank(false);
+    for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, v).unwrap();
+    }
+    let w = editor(s);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(143);
+        assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_desc(true);
+        act(&w, A::CustomSort, 2);
+        assert_eq!(w.get_sort_count(), 2);
+        assert!(w.get_sort_desc());
+        act(&w, A::CustomSort, 4);
+        assert_eq!(w.get_sort_index(), 0);
+        act(&w, A::CustomSort, 3);
+        assert_eq!(w.get_sort_count(), 1);
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
+    }
 }

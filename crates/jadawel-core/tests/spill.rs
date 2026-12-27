@@ -456,7 +456,7 @@ fn functions_that_are_not_worked_out_here_keep_the_result_of_the_file() {
     let name = "xl/worksheets/sheet1.xml";
     let bytes = with_part(&saved(&s), name, |xml| {
         assert!(xml.contains("_xlfn.SEQUENCE(1,3)"));
-        xml.replace("_xlfn.SEQUENCE(1,3)", "_xlfn.WRAPROWS(A1,3)")
+        xml.replace("_xlfn.SEQUENCE(1,3)", "_xlfn.STOCKHISTORY(A1,3)")
     });
     let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
     let mut s = EditSession::from_workbook(wb);
@@ -464,7 +464,7 @@ fn functions_that_are_not_worked_out_here_keep_the_result_of_the_file() {
     assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6,,2");
     let again = saved(&s);
     let sheet = part(&again, name);
-    assert!(sheet.contains("ref=\"C1:E1\"") && sheet.contains("_xlfn.WRAPROWS("));
+    assert!(sheet.contains("ref=\"C1:E1\"") && sheet.contains("_xlfn.STOCKHISTORY("));
     assert!(s.undo());
     assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6");
 }
@@ -725,5 +725,127 @@ fn excel_lambda_prefixes_are_only_in_the_file() {
             input
         );
         assert_eq!(region(&s, "E1:H8"), region(&again, "E1:H8"), "{input}");
+    }
+}
+
+#[test]
+fn shape_ranges() {
+    for (input, expected) in [
+        ("=TAKE(A2:C4,2,-2)", "3,10|9,20"),
+        ("=TAKE(A2:C4,-1,9)", "Fig,5,30"),
+        ("=TAKE(A2:C4,,1)", "Fig|Date|Fig"),
+        ("=DROP(A2:C4,1,-1)", "Date,9|Fig,5"),
+        ("=DROP(A2:C4,-2,1)", "3,10"),
+        ("=DROP(A2:C4,,2)", "10|20|30"),
+        ("=DROP(A2:C4,3)", "#CALC!"),
+        ("=TAKE(A2:C4,0)", "#CALC!"),
+        ("=TAKE(A2:C4,1/0)", "#DIV/0!"),
+        ("=EXPAND(B2,2,2)", "3,#N/A|#N/A,#N/A"),
+        ("=EXPAND(B2:B3,,2,0)", "3,0|9,0"),
+        ("=EXPAND(A2:C4,2)", "#VALUE!"),
+        ("=CHOOSECOLS(A2:C3,-1,1,-1)", "10,Fig,10|20,Date,20"),
+        ("=CHOOSEROWS(B2:C4,{3;1},-2)", "5,30|3,10|9,20"),
+        ("=CHOOSECOLS(A2:C3,0)", "#VALUE!"),
+        ("=CHOOSEROWS(A2:C3,-3)", "#VALUE!"),
+        ("=HSTACK(B2:B3,C2,1/0)", "3,10,#DIV/0!|9,#N/A,#N/A"),
+        ("=VSTACK(A2:B2,A3)", "Fig,3|Date,#N/A"),
+        ("=TOCOL(B2:C3)", "3|10|9|20"),
+        ("=TOROW(B2:C3,,TRUE)", "3,9,10,20"),
+        ("=TOROW(B2:C3,4)", "#VALUE!"),
+        ("=WRAPROWS(B2:B4,2)", "3,9|5,#N/A"),
+        ("=WRAPCOLS(B2:B4,2,0)", "3,5|9,0"),
+        ("=WRAPROWS(B2:B3,9)", "3,9"),
+        ("=WRAPROWS(B2:C3,2)", "#VALUE!"),
+        ("=WRAPCOLS(B2:B4,0)", "#NUM!"),
+        ("=TRANSPOSE(B2:C3)", "3,9|10,20"),
+        ("=TRIMRANGE(B6:D8)", "7,50"),
+        ("=TRIMRANGE(B6:D8,0,2)", "7,50|0,0|0,0"),
+        ("=TRIMRANGE(B6:D8,1,0)", "7,50,0|0,0,0|0,0,0"),
+        ("=TRIMRANGE(B6:D8,-1)", "#VALUE!"),
+        ("=TAKE(B:B,3)", "Sold|3|9"),
+        ("=TRIMRANGE(B:B)", "Sold|3|9|5|1|7"),
+        ("=TOCOL(B:B,1)", "Sold|3|9|5|1|7"),
+        ("=SUM(TAKE(VSTACK(B2:B3,B4),-2))", "14"),
+    ] {
+        assert_eq!(block(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn blanks_and_errors_are_distinct_before_spilling() {
+    let mut s = session(&[("B2", "1"), ("B3", "=1/0"), ("C3", "4")]);
+    for (mode, expected) in [
+        (0, "1,0,#DIV/0!,4"),
+        (1, "1,#DIV/0!,4"),
+        (2, "1,0,4"),
+        (3, "1,4"),
+    ] {
+        put(&mut s, "E1", &format!("=TOROW(B2:C3,{mode})"));
+        assert_eq!(region(&s, "E1:H1"), expected);
+    }
+    put(&mut s, "E1", "=TOCOL(B2:C3,1,TRUE)");
+    assert_eq!(region(&s, "E1:E3"), "1|#DIV/0!|4");
+    put(&mut s, "E1", "=TOCOL(A1:A3,3)");
+    assert_eq!(shown(&s, "E1"), "#CALC!");
+    put(&mut s, "E1", "=TRIMRANGE(A1:D4,1,3)");
+    assert_eq!(region(&s, "E1:H4"), "1,0|#DIV/0!,4|0,0");
+}
+
+#[test]
+fn shaping_spills_round_trip_in_logical_column_order() {
+    for body in [
+        "TAKE(A1:B2,2)",
+        "DROP(A1:B3,-1)",
+        "EXPAND(A1:B2,2,2)",
+        "CHOOSECOLS(A1:B2,1,2)",
+        "CHOOSEROWS(A1:B2,1,2)",
+        "HSTACK(A1:A2,B1:B2)",
+        "VSTACK(A1:B1,A2:B2)",
+        "TOCOL(A1:B2)",
+        "TOROW(A1:B2)",
+        "WRAPCOLS(A1:A4,2)",
+        "WRAPROWS(A1:A4,2)",
+        "TRANSPOSE(A1:B2)",
+        "TRIMRANGE(A1:C2)",
+    ] {
+        let mut s = EditSession::new_blank(true);
+        for (cell, input) in [
+            ("A1", "1"),
+            ("B1", "2"),
+            ("A2", "3"),
+            ("B2", "4"),
+            ("A3", "5"),
+            ("A4", "6"),
+        ] {
+            put(&mut s, cell, input);
+        }
+        put(&mut s, "E1", &format!("={body}"));
+        let bytes = saved(&s);
+        let path = "xl/worksheets/sheet1.xml";
+        let xml = part(&bytes, path);
+        let prefix = if body.starts_with("TRANSPOSE") {
+            ""
+        } else {
+            "_xlfn."
+        };
+        assert!(xml.contains(&format!(">{prefix}{body}</f>")), "{xml}");
+        assert!(xml.contains("rightToLeft=\"1\"") && xml.contains("cm=\"1\""));
+        assert!(part(&bytes, "xl/metadata.xml").contains("XLDAPR"));
+        let plain = with_part(&bytes, path, |xml| xml.replace("_xlfn.", ""));
+        for data in [&bytes, &plain] {
+            let wb = parse_bytes(data, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+            assert!(wb.sheets[0].get_cell(0, 4).unwrap().spill.is_some());
+            let mut again = EditSession::from_workbook(wb);
+            assert_eq!(
+                jadawel_core::formula::shown_formula(&formula(&again, "E1")),
+                body
+            );
+            put(&mut again, "A1", "9");
+            assert_eq!(shown(&again, "E1"), "9", "{body}");
+            assert_eq!(
+                region(&again, "E1:H4"),
+                region(&s, "E1:H4").replacen('1', "9", 1)
+            );
+        }
     }
 }

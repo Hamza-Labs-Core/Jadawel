@@ -40,7 +40,7 @@ A sheet with some kinds of styled charts or diagrams cannot be duplicated, and n
 
 On January, press <kbd>Ctrl+K</kbd> and choose **Toggle sheet for group typing**. Open February and repeat. A check mark identifies each selected sheet. The status bar and screen reader tell you when typing affects more than one sheet.
 
-Type a value or formula on a selected sheet and press Enter. The same address changes on every selected sheet. On an unselected sheet you type there alone. Choose **Ungroup sheets** to finish. Undo reverses the whole entry together and clears the group.
+Type a value or formula on a selected sheet and press <kbd>Enter</kbd>. The same address changes on every selected sheet. On an unselected sheet you type there alone. Choose **Ungroup sheets** to finish. Undo reverses the whole entry together and clears the group.
 
 ### Copy or move to another workbook
 
@@ -52,7 +52,7 @@ Transfer is for standalone sheets. Sheets with notes, conditional formatting, un
 
 ### Move a sheet
 
-- Drag the sheet up or down in the list. A line shows where it goes. In a long list, hold it at the top or bottom edge to scroll. Press Esc to cancel.
+- Drag the sheet up or down in the list. A line shows where it goes. In a long list, hold it at the top or bottom edge to scroll. Press <kbd>Esc</kbd> to cancel.
 - Or open the sheet and choose **Move sheet up** or **Move sheet down**.
 
 A formula such as `=SUM(Jan:Mar!B2)` [adds up the sheets](03-enter-and-edit.md#add-up-several-sheets) from `Jan` to `Mar` in the order of the list. When you move one of them out, its number is no longer in the sum. When you move `Jan` below `Mar`, the sum begins with the next sheet.
