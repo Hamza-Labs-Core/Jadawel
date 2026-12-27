@@ -1188,7 +1188,11 @@ impl Sheet {
                 self.comments.insert((r, c), text);
             }
         }
-        self.has_comments = !self.comments.is_empty();
+        self.has_comments = !self.comments.is_empty()
+            || self
+                .kept
+                .as_ref()
+                .is_some_and(|k| !k.comments.text.is_empty());
     }
 
     pub fn is_visible(&self) -> bool {

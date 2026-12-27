@@ -168,10 +168,10 @@ struct CommentPositions {
 
 impl Comments {
     pub(crate) fn current(wb: &Workbook, sheet: &Sheet, at: (u32, u32)) -> Option<(u32, u32)> {
-        if !sheet.moved {
+        if wb.steps.is_empty() && sheet.copied.is_none() {
             return Some(at);
         }
-        match steps::track_of(wb, sheet)?.cell(at.0, at.1) {
+        match steps::track_of(wb, sheet)?.note(at.0, at.1) {
             steps::Fate::Stays(place) => Some(place),
             _ => None,
         }
@@ -344,7 +344,7 @@ impl Workbook {
         if comments.text.is_empty() {
             return None;
         }
-        if !sheet.moved || (self.steps.is_empty() && sheet.copied.is_none()) {
+        if self.steps.is_empty() && sheet.copied.is_none() {
             return comments.text.get(&(row, col));
         }
         let track = steps::track_of(self, sheet)?;
@@ -359,7 +359,7 @@ impl Workbook {
         {
             cache.originals.clear();
             for &(r, c) in comments.text.keys() {
-                if let steps::Fate::Stays(place) = track.cell(r, c) {
+                if let steps::Fate::Stays(place) = track.note(r, c) {
                     cache.originals.insert(place, (r, c));
                 }
             }

@@ -537,6 +537,16 @@ Use the filter to cycle through all names, errors, workbook names and worksheet 
 
 To name several ranges, select the headings and data together. Choose **Create Names from Selection**, mark the edges with headings and choose **Create**. The headings stay outside the ranges. Spaces and punctuation become underscores. If two headings produce the same name, change one heading and try again.
 
+## Insert, delete or clear cells
+
+Select a cell or rectangle. Press <kbd>Ctrl++</kbd> or <kbd>Ctrl+Shift+=</kbd> to insert, or <kbd>Ctrl+-</kbd> to delete. You can also open the structure pane or press <kbd>Ctrl+Shift+K</kbd> and choose **Insert cells** or **Delete cells**.
+
+Use <kbd>Tab</kbd> to choose a direction, **Entire row** or **Entire column**. Press <kbd>Enter</kbd> to apply or <kbd>Esc</kbd> to cancel. Inserting shifts cells down or toward later columns. On a right-to-left sheet, B moves left to C. Deleting pulls cells up or toward earlier columns. A reference to a deleted cell becomes `#REF!`.
+
+If a shift would split a merge, table or array, select the whole block or use entire rows or columns. Unprotect the sheet first and make sure there is room at the edge.
+
+To leave cells in place, press <kbd>Delete</kbd> for **Clear contents**. The command list also offers **Clear formats**, **Clear comments and notes**, **Clear hyperlinks** and **Clear all**. Clearing formats removes conditional formatting too. Clearing all also removes validation. Press <kbd>Ctrl+Z</kbd> to undo the selection in one step.
+
 ## Cell links and comments
 
 Select a cell and press <kbd>Ctrl+K</kbd> or choose **Link** in the inspector. Enter an HTTP or HTTPS web address, an email address such as mailto:info@example.org, or a destination such as `Sheet2!A1` or `'ورقة ١'!B3`. Leave the display text blank to keep the current value, or enter text to replace it. Choose **Save**.

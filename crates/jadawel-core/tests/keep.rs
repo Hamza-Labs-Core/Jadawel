@@ -2803,3 +2803,71 @@ fn only_new_legacy_notes_add_shapes_beside_a_thread() {
         Some("New note")
     );
 }
+
+#[test]
+fn partial_shift_and_clear_notes_survive_excel_save() {
+    let package = everything();
+    let mut s = open(&package);
+    s.shift_cells(1, first_cell(), true, false).unwrap();
+    let moved = save("shift-one-cell", &package, &s);
+    let sheet = moved.text(ARABIC);
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A2:A11">"#));
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="B1:B10">"#));
+    assert!(sheet.contains(r#"<dataValidation type="list" allowBlank="1" sqref="A2">"#));
+    assert!(moved
+        .text("xl/comments1.xml")
+        .contains(r#"<comment ref="A2""#));
+    let a2 = MergedRange::clamped(1, 0, 1, 0);
+    s.clear_selected(1, &[a2], jadawel_core::edit::ClearKind::Comments)
+        .unwrap();
+    let after = save("clear-one-note", &package, &s);
+    assert!(!after.text("xl/comments1.xml").contains("<comment "));
+    assert!(after.text(ARABIC).contains(r#"<cellWatch r="A2""#));
+    assert!(s.undo());
+    assert!(s.workbook().cell_comment(1, 1, 0).is_some());
+    assert!(s.redo());
+    assert!(s.workbook().cell_comment(1, 1, 0).is_none());
+}
+
+#[test]
+fn clear_comments_hides_edited_and_imported_notes_until_undo() {
+    use jadawel_core::edit::ClearKind;
+    let mut s = open(&discussion_with_notes());
+    s.set_comment(1, 0, 0, Some("Edited")).unwrap();
+    s.set_comment(1, 0, 2, Some("Keep")).unwrap();
+    let selected = MergedRange::clamped(0, 0, 0, 1);
+    s.clear_selected(1, &[selected], ClearKind::Comments)
+        .unwrap();
+    for col in 0..=1 {
+        assert!(s.workbook().comment_body(1, 0, col).is_none());
+        assert!(s.workbook().cell_comment(1, 0, col).is_none());
+    }
+    assert!(s.undo());
+    assert_eq!(
+        s.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("Edited")
+    );
+    assert!(s.workbook().cell_comment(1, 0, 1).unwrap().contains("رد"));
+    assert!(s.redo());
+    for (name, bytes) in [
+        (
+            "notes.xlsx",
+            jadawel_core::write_xlsx(s.workbook()).unwrap(),
+        ),
+        ("notes.ods", jadawel_core::write_ods(s.workbook()).unwrap()),
+    ] {
+        let again = EditSession::open(&bytes, Some(name), &Default::default()).unwrap();
+        assert!(again.workbook().cell_comment(1, 0, 0).is_none());
+        assert!(again.workbook().cell_comment(1, 0, 1).is_none());
+        assert_eq!(
+            again.workbook().comment_body(1, 0, 2).as_deref(),
+            Some("Keep")
+        );
+    }
+    s.set_comment(1, 0, 0, Some("Replacement")).unwrap();
+    let again = open_bytes(&jadawel_core::write_xlsx(s.workbook()).unwrap());
+    assert_eq!(
+        again.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("Replacement")
+    );
+}

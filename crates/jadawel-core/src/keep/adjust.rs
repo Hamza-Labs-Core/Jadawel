@@ -475,7 +475,7 @@ pub(super) fn comments(track: Track<'_>, xml: &str) -> Option<String> {
             continue;
         }
         let (row, col) = parse_cell_ref(node.attribute("ref")?)?;
-        match track.cell(row, col) {
+        match track.note(row, col) {
             Fate::Stays((row, col)) => {
                 let name = crate::write::cell_ref_a1(row, col);
                 edits.attribute(node, "ref", Some(&name));
@@ -520,7 +520,7 @@ pub(super) fn notes(track: Track<'_>, xml: &str) -> Option<String> {
         };
         let (row_node, row) = number("Row")?;
         let (col_node, col) = number("Column")?;
-        let (new_row, new_col) = match track.cell(row, col) {
+        let (new_row, new_col) = match track.note(row, col) {
             Fate::Stays(place) => place,
             Fate::Gone => {
                 edits.remove(data.parent_element()?);
