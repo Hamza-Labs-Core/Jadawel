@@ -66,11 +66,12 @@ pub use auto_sum::{
     auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE, IN_TABLE_MESSAGE,
     NO_NUMBERS_MESSAGE, PARTLY_TABLE_MESSAGE, TOO_MANY_TOTALS_MESSAGE, TOTAL_SPACE_MESSAGE,
 };
+pub use cell_change::UNDO_WARNING;
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 use entries::CopiedEntries;
-pub use entries::MAX_MISFITS;
+pub use entries::{EntryTrial, MAX_MISFITS};
 pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
@@ -297,6 +298,8 @@ pub struct EditSession {
     shown_entries: Option<(u64, usize, Arc<SheetEntries>)>,
     /// The same edit is under way for several areas, which is one undo step.
     in_step: bool,
+    trial: bool,
+    pending_range: Option<Box<cell_change::Pending>>,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -360,6 +363,8 @@ impl EditSession {
             filter_rules: KnownRules::default(),
             shown_entries: None,
             in_step: false,
+            trial: false,
+            pending_range: None,
         }
     }
 
@@ -810,6 +815,16 @@ impl EditSession {
 
     /// Drawing parts and columns held only by the history, each counted once.
     fn history_shared_bytes(&self) -> usize {
+        let steps = self.undo_stack.iter().chain(&self.redo_stack);
+        let workbooks = steps.filter_map(|entry| match &entry.state {
+            UndoState::Full(wb) => Some(wb.as_ref()),
+            UndoState::Cells(change) => Some(&change.shell),
+            UndoState::Rows(_) => None,
+        });
+        self.retained_parts(workbooks)
+    }
+
+    fn retained_parts<'a>(&self, workbooks: impl Iterator<Item = &'a Workbook>) -> usize {
         let mut seen = HashSet::new();
         let mut columns = HashSet::new();
         let mut count = |wb: &Workbook| {
@@ -818,15 +833,7 @@ impl EditSession {
             columns.sum::<usize>() + count_drawing_parts(wb, &mut seen)
         };
         count(&self.wb);
-        let steps = self.undo_stack.iter().chain(&self.redo_stack);
-        steps
-            .filter_map(|entry| match &entry.state {
-                UndoState::Full(wb) => Some(wb.as_ref()),
-                UndoState::Cells(change) => Some(&change.shell),
-                UndoState::Rows(_) => None,
-            })
-            .map(count)
-            .sum()
+        workbooks.map(count).sum()
     }
 
     /// Whether the drawings still fit in a file after an edit.
@@ -929,6 +936,32 @@ impl EditSession {
         M: FnOnce(&mut Workbook, bool) -> T,
         R: FnOnce(&mut Workbook, T),
     {
+        let area = match &proj {
+            ArrayBudgetProjection::FillRange {
+                sheet,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+                ..
+            }
+            | ArrayBudgetProjection::ClearRange {
+                sheet,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+            } => Some((*sheet, MergedRange::clamped(*r_lo, *c_lo, *r_hi, *c_hi))),
+            ArrayBudgetProjection::SetCell {
+                sheet, row, col, ..
+            } if self.trial => Some((*sheet, MergedRange::clamped(*row, *col, *row, *col))),
+            _ => None,
+        };
+        if let Some(area) = area {
+            return self.edit_cells(&[area], proj, |wb| {
+                mutate(wb, false);
+            });
+        }
         self.note_inputs();
         let cur_bytes = approx_workbook_bytes(&self.wb);
         let totals = totals::Totals::of(&self.wb);
@@ -1621,58 +1654,21 @@ impl EditSession {
             return Ok(report);
         }
 
-        let formats = self.wb.dxf_styles.len();
-        let mut report = self.run_recalc_transaction_with_rollback(
-            proj,
-            |wb, needs_rollback| {
-                let sheet = &mut wb.sheets[sheet_idx];
-                let backup = needs_rollback.then(|| {
-                    let old_rules = (
-                        sheet.rules.clone(),
-                        sheet.has_conditional_formats,
-                        sheet.entry_rules.clone(),
-                    );
-                    let cells = CellDeltaBackup {
-                        sheet: sheet_idx,
-                        prev_cells: planned
-                            .iter()
-                            .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
-                            .collect(),
-                        prev_tables: sheet.tables.clone(),
-                        prev_max_row: sheet.max_row,
-                        prev_max_col: sheet.max_col,
-                    };
-                    (cells, sheet.merged_cells.clone(), old_rules)
-                });
-                merges.apply(&mut sheet.merged_cells);
-                for ((r, c), next_cell) in planned {
-                    match next_cell {
-                        Some(cell) => sheet.set_cell(r, c, cell),
-                        None => {
-                            sheet.cells.remove(&(r, c));
-                        }
+        let mut report = self.run_recalc_transaction(proj, |wb| {
+            let sheet = &mut wb.sheets[sheet_idx];
+            merges.apply(&mut sheet.merged_cells);
+            for ((r, c), next_cell) in planned {
+                match next_cell {
+                    Some(cell) => sheet.set_cell(r, c, cell),
+                    None => {
+                        sheet.cells.remove(&(r, c));
                     }
                 }
-                recompute_sheet_extents(sheet);
-                rules.put(wb, sheet_idx);
-                entries.put(wb, sheet_idx);
-                backup
-            },
-            |wb, backup| {
-                if let Some((delta, merged_cells, old_rules)) = backup {
-                    delta.restore(wb);
-                    let sheet = &mut wb.sheets[sheet_idx];
-                    sheet.merged_cells = merged_cells;
-                    (
-                        sheet.rules,
-                        sheet.has_conditional_formats,
-                        sheet.entry_rules,
-                    ) = old_rules;
-                    wb.dxf_styles.truncate(formats);
-                    wb.dxfs.truncate(formats);
-                }
-            },
-        )?;
+            }
+            recompute_sheet_extents(sheet);
+            rules.put(wb, sheet_idx);
+            entries.put(wb, sheet_idx);
+        })?;
         report.rules_left = rules_left;
         report.entries_left = entries_left;
         report.rules_kept = rules_kept;
@@ -1691,24 +1687,11 @@ impl EditSession {
             self.check_coords(sheet_idx, area.end_row, area.end_col)?;
         }
         self.check_content_edits(sheet_idx, areas)?;
-        self.as_one_step(|edit| {
-            edit.note_inputs();
-            let totals = totals::Totals::of(&edit.wb);
-            spill::retract(&mut edit.wb);
-            clear_cells(&mut edit.wb, sheet_idx, areas);
-            totals.follow(&mut edit.wb);
-            if !edit.drawings_fit() {
-                return Err(drawings_too_large());
-            }
-            edit.recalc = edit.recalculate()?;
-            if edit.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
-                return Err(JadawelError::SecurityLimit(
-                    "recalculation exceeded session cell budget".to_string(),
-                ));
-            }
-            edit.revision = edit.alloc_revision();
-            Ok(())
+        let targets: Vec<_> = areas.iter().map(|&area| (sheet_idx, area)).collect();
+        self.edit_cells(&targets, ArrayBudgetProjection::None, |wb| {
+            clear_cells(wb, sheet_idx, areas)
         })
+        .map(drop)
     }
 
     /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
@@ -1727,13 +1710,6 @@ impl EditSession {
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
         self.check_content_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
-        let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
-            t.header_row
-                && t.range.start_row >= r_lo
-                && t.range.start_row <= r_hi
-                && t.range.start_col <= c_hi
-                && t.range.end_col >= c_lo
-        });
         let proj = ArrayBudgetProjection::ClearRange {
             sheet: sheet_idx,
             r_lo,
@@ -1741,110 +1717,8 @@ impl EditSession {
             c_lo,
             c_hi,
         };
-        if touches_table_header {
-            let area = MergedRange::clamped(r_lo, c_lo, r_hi, c_hi);
-            return self.run_recalc_transaction(proj, |wb| clear_cells(wb, sheet_idx, &[area]));
-        }
-        self.run_recalc_transaction_with_rollback(
-            proj,
-            |wb, needs_rollback| {
-                let sheet = &mut wb.sheets[sheet_idx];
-                let keys: Vec<(u32, u32)> = sheet
-                    .cells
-                    .range((r_lo, c_lo)..=(r_hi, c_hi))
-                    .filter_map(|(&(r, c), _)| {
-                        (!sheet.filtered_out(r) && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
-                            .then_some((r, c))
-                    })
-                    .collect();
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: keys
-                        .iter()
-                        .map(|&key| (key, sheet.cells.get(&key).cloned()))
-                        .collect(),
-                    prev_tables: sheet.tables.clone(),
-                    prev_max_row: sheet.max_row,
-                    prev_max_col: sheet.max_col,
-                });
-                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
-                    Vec::new();
-                for key in keys {
-                    if let Some(t_idx) = sheet.tables.iter().position(|t| {
-                        t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some()
-                    }) {
-                        let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
-                        let unique_name =
-                            sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
-                        let disp = sheet.tables[t_idx].display_name.clone();
-                        let internal = sheet.tables[t_idx].name.clone();
-                        let rng = sheet.tables[t_idx].range;
-                        if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
-                            if tc.name != unique_name {
-                                renamed_cols.push((
-                                    disp,
-                                    internal,
-                                    rng,
-                                    tc.name.clone(),
-                                    unique_name.clone(),
-                                ));
-                                tc.name = unique_name.clone();
-                                sheet.tables[t_idx].dirty = true;
-                            }
-                        }
-                        if let Some(cell) = sheet.cells.get_mut(&key) {
-                            cell.value = CellValue::text(unique_name);
-                            cell.formula = None;
-                            cell.array_range = None;
-                            cell.spill = None;
-                        }
-                        continue;
-                    }
-                    let inherits = sheet.empty_style(key.0, key.1).is_some();
-                    if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 && !inherits {
-                            sheet.cells.remove(&key);
-                        } else {
-                            cell.value = CellValue::Empty;
-                            cell.formula = None;
-                            cell.array_range = None;
-                            cell.spill = None;
-                        }
-                    }
-                }
-                recompute_sheet_extents(sheet);
-                for (disp, internal, rng, old_c, new_c) in renamed_cols {
-                    rewrite_workbook_structured_refs(
-                        wb,
-                        Some((sheet_idx, rng)),
-                        &StructuredRefRewrite::RenameColumn {
-                            table_name: &disp,
-                            old_col: &old_c,
-                            new_col: &new_c,
-                            rewrite_unqualified: true,
-                        },
-                    );
-                    if !internal.eq_ignore_ascii_case(&disp) {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            None,
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &internal,
-                                old_col: &old_c,
-                                new_col: &new_c,
-                                rewrite_unqualified: false,
-                            },
-                        );
-                    }
-                }
-                backup
-            },
-            |wb, backup| {
-                if let Some(delta) = backup {
-                    delta.restore(wb);
-                }
-            },
-        )
+        let area = MergedRange::clamped(r_lo, c_lo, r_hi, c_hi);
+        self.run_recalc_transaction(proj, |wb| clear_cells(wb, sheet_idx, &[area]))
     }
 
     /// Insert checkboxes on empty or boolean cells, or remove just their formatting.
