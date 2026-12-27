@@ -547,9 +547,16 @@ impl crate::table::TableAutoFilter {
     /// Interpret the table's lossless payload with the same rules as a sheet.
     /// A payload that cannot be interpreted must be kept intact and left inactive for editing.
     pub fn criteria(&self) -> Option<AutoFilter> {
-        let Some(raw) = self.raw_inner_xml.as_deref() else {
+        if self.raw_inner_xml.is_none() {
             return Some(AutoFilter::new(self.range));
-        };
+        }
+        let xml = self.wrapped()?;
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        AutoFilter::read_columns(self.range, doc.root_element().first_element_child()?, &xml)
+    }
+
+    fn wrapped(&self) -> Option<String> {
+        let raw = self.raw_inner_xml.as_deref()?;
         if raw.len() > crate::table::MAX_TABLE_AUTOFILTER_XML_BYTES {
             return None;
         }
@@ -569,8 +576,38 @@ impl crate::table::TableAutoFilter {
             xml.push_str(&format!("<autoFilter>{raw}</autoFilter>"));
         }
         xml.push_str("</root>");
+        Some(xml)
+    }
+
+    /// Clear the conditions without dropping the table's nested sort state,
+    /// namespace bindings, button visibility or the identity of the filter.
+    pub(crate) fn clear_criteria(&mut self) -> Option<()> {
+        let xml = self.wrapped()?;
         let doc = roxmltree::Document::parse(&xml).ok()?;
-        AutoFilter::read_columns(self.range, doc.root_element().first_element_child()?, &xml)
+        let root = doc.root_element().first_element_child()?;
+        let active = AutoFilter::read_columns(self.range, root, &xml)?;
+        if active.columns.is_empty() {
+            return None;
+        }
+        let mut updated = xml[root.range()].to_owned();
+        let start = root.range().start;
+        for col in root
+            .children()
+            .rev()
+            .filter(|n| n.has_tag_name("filterColumn"))
+        {
+            for child in col.children().rev().filter(|n| n.is_element()) {
+                let span = child.range();
+                updated.replace_range(span.start - start..span.end - start, "");
+            }
+        }
+        let open = root.first_child()?.range().start - start;
+        let tail = root.range().end - root.last_child()?.range().end;
+        self.raw_inner_xml = Some(updated[open..updated.len() - tail].to_owned());
+        if self.raw_element_xml.is_some() {
+            self.raw_element_xml = Some(updated);
+        }
+        Some(())
     }
 }
 
@@ -849,13 +886,34 @@ pub(crate) fn visibility(
     let mut table_active = false;
     let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
     let needs_colors = matches!(mode, Visibility::Reapply | Visibility::Recalculated);
-    let mut add = |filter: &AutoFilter| {
+    let mut add = |filter: &AutoFilter, worksheet: bool| {
         let range = filter.range;
         if range.start_row >= range.end_row {
             return;
         }
         // An arrow alone never owns a hidden row.
         if filter.columns.is_empty() {
+            return;
+        }
+        // XLSX stores just one hidden bit. For the worksheet AutoFilter, trust that
+        // saved result even when the current condition would accept the row (#289).
+        // Clear and Reapply can then release it. Headers, arrows without criteria
+        // and rows hidden by hand during this session are outside this inference.
+        // Exact table lists have a separate manual-hide convention (#288).
+        // For table conditions, use the same policy as the worksheet.
+        if mode == Visibility::Open
+            && (worksheet
+                || filter
+                    .columns
+                    .values()
+                    .any(|r| matches!(r, FilterRule::Conditions { .. })))
+        {
+            filtered.extend(
+                sheet
+                    .rows
+                    .range(range.start_row + 1..=range.end_row)
+                    .filter_map(|(&row, spec)| spec.hidden.then_some(row)),
+            );
             return;
         }
         let preserved = filter.is_preserved();
@@ -909,7 +967,7 @@ pub(crate) fn visibility(
         }
     };
     if let Some(f) = &sheet.auto_filter {
-        add(f);
+        add(f, true);
     }
     for f in sheet
         .tables
@@ -920,7 +978,7 @@ pub(crate) fn visibility(
         let Some(rule) = f.criteria() else { continue };
         if !rule.columns.is_empty() {
             table_active = true;
-            add(&rule);
+            add(&rule, false);
         }
     }
     if mode == Visibility::Restore {

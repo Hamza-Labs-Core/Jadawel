@@ -214,6 +214,22 @@ impl EditSession {
                 sheet.filter_parts.filter = None;
                 sheet.auto_filter = None;
             })?;
+        } else if self.wb.sheets[index].table_filter_active {
+            // ODS database ranges and XLSX tables carry their own criteria.
+            // With a worksheet filter present, Clear only removes that filter.
+            self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+                let sheet = &mut wb.sheets[index];
+                for table in &mut sheet.tables {
+                    let Some(filter) = &mut table.autofilter else {
+                        continue;
+                    };
+                    if filter.clear_criteria().is_some() {
+                        table.dirty = true;
+                    }
+                }
+                restore_rows(sheet);
+                sheet.table_filter_active = false;
+            })?;
         }
         Ok(())
     }

@@ -3759,7 +3759,7 @@ impl Editor {
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
         );
-        w.set_filter_active(sheet.auto_filter.is_some());
+        w.set_filter_active(sheet.has_filter());
         w.set_filter_preserved(sheet.auto_filter.as_ref().is_some_and(|f| {
             f.is_preserved()
                 || (f.range.end_row - f.range.start_row) as usize

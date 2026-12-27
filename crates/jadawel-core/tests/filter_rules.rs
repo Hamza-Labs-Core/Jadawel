@@ -567,6 +567,179 @@ fn filtered(columns: &str) -> Package {
 }
 
 #[test]
+fn saved_hidden_data_rows_belong_to_the_active_filter_even_if_they_match() {
+    let mut file = filtered(r#"<filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn>"#)
+        .replace(SALES, r#"ref="A1:B10""#, r#"ref="A1:B9""#);
+    for row in [1, 3, 7, 10] {
+        file = file.replace(
+            SALES,
+            &format!(r#"<row r="{row}">"#),
+            &format!(r#"<row r="{row}" hidden="1">"#),
+        );
+    }
+    let mut s = open(&file.bytes());
+    let hidden = |s: &EditSession| {
+        (1..=10)
+            .filter(|r| s.workbook().sheets[0].is_row_hidden(r - 1))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hidden(&s), [1, 3, 7, 10]);
+    assert_eq!(
+        s.workbook().sheets[0].filter_hidden_rows,
+        BTreeSet::from([2, 6])
+    );
+    s.clear_filter(0).unwrap();
+    assert_eq!(hidden(&s), [1, 10]);
+    assert!(s.undo());
+    assert_eq!(hidden(&s), [1, 3, 7, 10]);
+    s.reapply_filter(0).unwrap();
+    assert_eq!(hidden(&s), [1, 2, 3, 4, 5, 10]);
+    assert!(s.undo());
+    assert_eq!(hidden(&s), [1, 3, 7, 10]);
+    assert!(s.redo());
+    s.clear_filter(0).unwrap();
+    assert_eq!(hidden(&s), [1, 10]);
+}
+
+#[test]
+fn saved_table_conditions_release_matching_rows_and_keep_button_and_sort_metadata() {
+    let mut s = orders();
+    s.create_table(0, 0, 0, 5, 2, Default::default()).unwrap();
+    let mut book = s.workbook().clone();
+    let sheet = &mut book.sheets[0];
+    let table = &mut sheet.tables[0];
+    let inner = r#"<filterColumn colId="1" hiddenButton="1"><customFilters><customFilter operator="greaterThan" val="B"/></customFilters></filterColumn><sortState ref="A2:C6"><sortCondition ref="B2:B6"/></sortState>"#;
+    table.autofilter = Some(TableAutoFilter {
+        raw_inner_xml: Some(inner.to_owned()),
+        raw_element_xml: Some(format!(r#"<autoFilter ref="A1:C6">{inner}</autoFilter>"#)),
+        ..TableAutoFilter::simple(table.range)
+    });
+    sheet.rows.entry(1).or_default().hidden = true;
+    let mut s = open(&write_xlsx(&book).unwrap());
+    assert_eq!(shown(&s), [2, 3, 4, 5, 6]);
+    s.reapply_filter(0).unwrap();
+    assert_eq!(shown(&s), [1, 2, 3, 5, 6]);
+    s.clear_filter(0).unwrap();
+    assert_eq!(shown(&s), [1, 2, 3, 4, 5, 6]);
+    let read = open(&write_xlsx(s.workbook()).unwrap());
+    let filter = read.workbook().sheets[0].tables[0]
+        .autofilter
+        .as_ref()
+        .unwrap();
+    assert!(filter.criteria().unwrap().columns.is_empty());
+    let xml = filter.raw_inner_xml.as_deref().unwrap();
+    assert!(
+        xml.contains(r#"hiddenButton="1""#) && xml.contains("sortState"),
+        "{xml}"
+    );
+    assert!(s.undo());
+    assert_eq!(shown(&s), [1, 2, 3, 5, 6]);
+}
+
+#[test]
+fn relational_text_filters_follow_excel_in_english_and_arabic() {
+    // Ordered groups from Range.AutoFilter in Excel 16.0 build 20625 (en-US).
+    // Set text cells directly so that digit strings stay text.
+    let groups: &[&[&str]] = &[
+        &["2a"],
+        &["9"],
+        &["a", "A"],
+        &["á"],
+        &["aa"],
+        &["B", "b"],
+        &["z"],
+        &["ء"],
+        &["آ", "أ", "إ", "ا"],
+        &["اب", "إب"],
+        &["آدم", "أدم", "إدم", "ادم"],
+        &["ب"],
+        &["ة"],
+        &["ت"],
+        &["م", "مـ"],
+        &["مَ"],
+        &["مُ"],
+        &["مِ"],
+        &["مّ"],
+        &["ما"],
+        &["ن"],
+        &["ه"],
+        &["و"],
+        &["ى"],
+        &["ي"],
+    ];
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    let mut data = Vec::new();
+    for (group, words) in groups.iter().enumerate() {
+        for &word in *words {
+            let row = data.len() as u32 + 1;
+            book.sheets[0].set_cell(
+                row,
+                0,
+                Cell {
+                    value: CellValue::text(word),
+                    ..Default::default()
+                },
+            );
+            data.push((row, group, word));
+        }
+    }
+    let range = MergedRange::clamped(0, 0, data.len() as u32, 0);
+    for (i, &words) in groups.iter().enumerate().skip(2) {
+        for test in [T::Greater, T::GreaterOrEqual, T::Less, T::LessOrEqual] {
+            let mut s = EditSession::from_workbook(book.clone());
+            let rule = conditions(&s, true, &[(test, words[0])]);
+            s.filter_column(0, range, 0, rule).unwrap();
+            for &(row, group, word) in &data {
+                let visible = match test {
+                    T::Greater => group > i,
+                    T::GreaterOrEqual => group >= i,
+                    T::Less => group < i,
+                    T::LessOrEqual => group <= i,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    !s.workbook().sheets[0].is_row_hidden(row),
+                    visible,
+                    "{word} {test:?} {}",
+                    words[0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn xlsx_custom_filters_compare_marks_and_digits_after_reopening() {
+    let mut book = EditSession::new_blank(true).workbook().clone();
+    for (row, word) in ["Name", "٢", "محمد", "مُحَمَّد", "محـمد", "ن", "A"]
+        .into_iter()
+        .enumerate()
+    {
+        book.sheets[0].set_cell(
+            row as u32,
+            0,
+            Cell {
+                value: CellValue::text(word),
+                ..Default::default()
+            },
+        );
+    }
+    for (test, visible) in [
+        (T::Less, vec![1, 3, 6]),
+        (T::LessOrEqual, vec![1, 2, 3, 4, 6]),
+        (T::Greater, vec![5]),
+        (T::GreaterOrEqual, vec![2, 4, 5]),
+    ] {
+        let mut s = EditSession::from_workbook(book.clone());
+        let rule = conditions(&s, true, &[(test, "محمد")]);
+        s.filter_column(0, all(), 0, rule).unwrap();
+        let mut s = open(&write_xlsx(s.workbook()).unwrap());
+        s.reapply_filter(0).unwrap();
+        assert_eq!(shown(&s), visible, "{test:?}");
+    }
+}
+
+#[test]
 fn blank_cells_are_known_in_every_form() {
     let rules = ["", " "].map(|blank| {
         let s = open(
