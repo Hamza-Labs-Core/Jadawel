@@ -2903,6 +2903,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
+            "ACCRINT" | "ACCRINTM" | "AMORDEGRC" | "AMORLINC" | "COUPDAYBS" | "COUPDAYS"
+            | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "DISC" | "DOLLARDE"
+            | "DOLLARFR" | "DURATION" | "INTRATE" | "ISPMT" | "MDURATION" | "ODDFPRICE"
+            | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICE" | "PRICEDISC" | "PRICEMAT"
+            | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELD" | "YIELDDISC"
+            | "YIELDMAT" => self.financial(wb, (sheet_idx, cur_row, cur_col), name, args),
             "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
             | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
             | "EOMONTH" | "DATEDIF" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS"

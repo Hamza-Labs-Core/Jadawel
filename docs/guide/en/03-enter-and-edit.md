@@ -431,6 +431,19 @@ On a sheet from Excel, move to the cell where a linked control begins. The scree
 
 Save as .xlsx or keep .xlsm if the file contains macros. Jadawel never runs scripts or assigned macros. Controls need direct links inside the workbook. Moving cells can cause Excel drawing controls to be omitted on save. Check the save warning.
 
+## Bonds and Treasury bills
+
+Type `=tbillp` and press <kbd>Tab</kbd> to insert `TBILLPRICE(`. The screen reader announces the current argument. Use cell references or `DATE` for dates. For example, `=TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09)` gives 98.45 per 100 of face value. Use `TBILLYIELD` for the annual yield from a price or `TBILLEQ` for the bond-equivalent yield from a discount rate.
+
+For a coupon bond, enter `=PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0)`. The price rounds to 94.63. Settlement comes before maturity. The annual coupon is 5.75%, the annual yield is 6.5%, and the bond repays 100. Use frequency 1 for annual payments, 2 for half-yearly or 4 for quarterly. To find the yield instead, replace `PRICE` with `YIELD` and enter the price in place of 0.065.
+
+The optional basis selects how to count days. Use 0 (default) for US 30/360, 1 for actual/actual, 2 for actual/360, 3 for actual/365 or 4 for European 30/360. The depreciation functions exclude 2. Treasury bills use actual days and take no basis.
+
+- Use `COUPPCD`, `COUPNCD` and `COUPNUM` for payment dates and count. `COUPDAYBS`, `COUPDAYSNC` and `COUPDAYS` give elapsed, remaining and total days. `DURATION` and `MDURATION` measure duration in years.
+- Use `ACCRINT` for periodic interest or `ACCRINTM` for interest at maturity. Par defaults to 1,000. For an irregular first or last coupon use `ODDFPRICE`, `ODDFYIELD`, `ODDLPRICE` or `ODDLYIELD`.
+- For discounted securities use `DISC`, `PRICEDISC`, `YIELDDISC`, `INTRATE` or `RECEIVED`. For interest paid at maturity use `PRICEMAT` or `YIELDMAT`.
+- Convert quotes with `DOLLARDE` and `DOLLARFR`. Use `ISPMT` for equal principal payments, starting with period 0. Use `AMORLINC` or `AMORDEGRC` for straight-line or accelerated depreciation.
+
 ## Engineering functions
 
 Type a formula in a cell and press <kbd>Enter</kbd>. Use the Engineering category in the function list to read the arguments and an example.
