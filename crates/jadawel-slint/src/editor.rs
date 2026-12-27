@@ -174,7 +174,7 @@ impl OpenedFile {
             )));
         }
         let name = path.file_name().and_then(|n| n.to_str());
-        let unlocked = if msoffice_crypto::is_cfb_office(&bytes) {
+        let unlocked = if crate::password::needs_prompt(&bytes) {
             let rtl = prompt.ok_or(JadawelError::UnsupportedFormat)?;
             let Some(pair) = crate::password::prompt(&bytes, rtl)? else {
                 return Ok(None);

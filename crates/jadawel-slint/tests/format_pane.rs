@@ -220,6 +220,10 @@ fn the_colour_dialog_works_with_the_keyboard() {
     assert_eq!(w.get_dialog(), "");
     assert!(!format.get_has_ink());
     assert!(w.get_grid_has_focus());
+    // The longer command still opens the shape dialog.
+    command(&w, "Insert rectangle");
+    command(&w, "Shape text color");
+    assert_eq!(w.get_dialog(), "shape");
 }
 
 #[test]
