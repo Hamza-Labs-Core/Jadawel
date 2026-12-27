@@ -470,6 +470,16 @@ Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
 - **Evaluate Formula** shows one calculation at a time. For `=B1+2*3`, read B1, then the product, then the sum. Use <kbd>Enter</kbd> to advance and <kbd>Page Up</kbd> to go back.
 - **Error Checking** explains formula errors across sheets. **Circular References** lists formulas that lead back to themselves. Select a row and press <kbd>Enter</kbd> to inspect it.
 - **Add Watch** tracks the active cell. Add cells on other sheets and reopen **Watch Window** to compare names, values and formulas as you edit. Press <kbd>Delete</kbd> on a watch to remove it.
-- **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl</kbd> and the grave accent key to switch back.
+- **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl+Backtick</kbd> (the grave accent key) to switch back.
 
 Watches, arrows and the formula display setting last only in this session. Saving does not add them to the workbook.
+
+## Calculation options
+
+Press <kbd>Ctrl+K</kbd> and choose **Calculation options**. Select the mode button to cycle through **Automatic**, **Automatic except data tables** and **Manual**, then choose **Apply**. Ordinary formulas update after edits in both automatic modes. Excel what-if data tables retain their cached results in Jadawel.
+
+In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</kbd> to update this sheet using cached values from other sheets. Press <kbd>F9</kbd> to update the workbook. On a linked picture, use **Calculate workbook** from the command list because <kbd>F9</kbd> reviews its link.
+
+A circular reference such as `A1 -> B1 -> A1` appears in the status bar and is announced. Correct one of the formulas, or enable **Iterative calculation** for an intentional loop. Calculation stops when no change exceeds **Maximum change** (default `0.001`) or after **Maximum iterations** (default `100`). Reaching the limit does not guarantee convergence.
+
+**Precision as displayed** rounds numbers to the displayed decimal places before dependent formulas use them. Save a copy first. Hidden digits can be lost permanently. XLSX keeps all these options. ODS stores iteration and precision settings.

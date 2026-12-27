@@ -420,6 +420,10 @@ fn a_result_in_many_cells_is_saved_without_a_question() {
         session
             .set_cell_input(1, 11, 6, "=SORT(A1:B10,1,-1)")
             .unwrap();
+        // The fixture uses manual calculation. F9 establishes the spill range.
+        assert!(session.workbook().needs_calculation);
+        session.recalculate_with_date(None).unwrap();
+        assert!(!session.workbook().needs_calculation);
     });
     let cell = r#"cm="1"><f t="array" ref="G12:H21">_xlfn._xlws.SORT("#;
     assert!(saved.text(ARABIC).contains(cell));
@@ -1237,8 +1241,12 @@ fn functions_of_the_macros_are_not_taken_for_those_of_excel() {
         )
     };
     let text = |text: &str| CellValue::text(text);
-    // The edit calculates everything again, except what only the macros can.
+    // Manual mode keeps the cached Excel result until F9. Macro results
+    // must survive even that explicit calculation.
     session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert!(session.workbook().needs_calculation);
+    assert_eq!(cell(&session, 0, 4).0, CellValue::Number(0.0));
+    session.recalculate_with_date(None).unwrap();
     assert!(session.recalc_report().incomplete());
     assert_eq!(cell(&session, 0, 2).0, text("kept"));
     assert_eq!(cell(&session, 0, 3).0, text("kept too"));
