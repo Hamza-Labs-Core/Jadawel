@@ -230,6 +230,11 @@ fn joined(fills: impl Iterator<Item = (Rect, Color)>) -> Vec<(Rect, Color)> {
 }
 
 impl Renderer {
+    /// Draw an embedded margin picture in paper coordinates.
+    pub fn draw_margin_picture(&self, page: &mut dyn Page, rect: Rect, picture: &Picture) -> bool {
+        self.page_picture(page, rect, None, picture)
+    }
+
     /// A picture on paper, with all that its file has. Returns whether it is there.
     fn page_picture(
         &self,
@@ -515,7 +520,7 @@ impl Renderer {
     pub fn draw_margin_text(
         &self,
         sections: &[Vec<jadawel_core::model::RichTextRun>; 3],
-        bounds: Rect,
+        bounds: [Rect; 3],
         footer: bool,
         rtl: bool,
         page: &mut dyn Page,
@@ -523,21 +528,24 @@ impl Renderer {
         // The shaper takes 96 dpi units and adds cell padding. Undo that
         // padding for the layout, keeping the actual margin as the clip.
         let scale = 72. / 96.;
-        let clip = Rect::new(
-            bounds.x / scale,
-            bounds.y / scale,
-            bounds.w / scale,
-            bounds.h / scale,
-        );
-        let rect = Rect::new(clip.x - 5., clip.y - 2., clip.w + 10., clip.h + 4.);
         let align = [
             HorizontalAlign::Left,
             HorizontalAlign::Center,
             HorizontalAlign::Right,
         ];
         page.push_transform(tiny_skia::Transform::from_scale(scale, scale));
-        for (runs, horizontal) in sections.iter().zip(align) {
+        for ((runs, horizontal), bounds) in sections.iter().zip(align).zip(bounds) {
             let Some(first) = runs.first() else { continue };
+            if bounds.w <= 0. || bounds.h <= 0. {
+                continue;
+            }
+            let clip = Rect::new(
+                bounds.x / scale,
+                bounds.y / scale,
+                bounds.w / scale,
+                bounds.h / scale,
+            );
+            let rect = Rect::new(clip.x - 5., clip.y - 2., clip.w + 10., clip.h + 4.);
             let style = TextStyleSpec {
                 rtl: rtl
                     || runs
