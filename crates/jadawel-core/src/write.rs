@@ -992,6 +992,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         .collect();
     let mut sst = SstBuilder::new(budget.part_bytes);
 
+    let formats: Vec<_> = wb
+        .styles
+        .iter()
+        .chain(wb.named_styles.iter().map(|n| &n.style))
+        .collect();
+    let theme = wb.theme_part();
     // 3. Resolve custom number formats (consulting both inline `style.num_fmt_code` and `wb.number_formats`)
     //    using checked ID allocation starting at 164 (never loops infinitely even if `u32::MAX` is used).
     let mut custom_fmts: Vec<(u32, String)> = Vec::new();
@@ -1001,7 +1007,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         .copied()
         .filter(|&id| id >= 164)
         .collect();
-    for st in &wb.styles {
+    for st in &formats {
         if st.num_fmt_id >= 164 {
             used_ids.insert(st.num_fmt_id);
         }
@@ -1020,8 +1026,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             })?;
         }
     };
-    let mut style_num_fmt_ids: Vec<u32> = Vec::with_capacity(wb.styles.len());
-    for style in &wb.styles {
+    let mut style_num_fmt_ids: Vec<u32> = Vec::with_capacity(formats.len());
+    for style in &formats {
         let resolved_code = style
             .num_fmt_code
             .as_deref()
@@ -1054,6 +1060,13 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
     let mut total_uncompressed = Written { bytes: 0, budget };
+    if let Some(xml) = &theme {
+        zip.start_file(crate::styles::THEME, opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(xml.matches('<').count())?;
+        w.push_str(xml)?;
+    }
     let mut property_rels = String::new();
     let mut property_types = String::new();
     for (index, (path, content_type, rel)) in
@@ -1124,8 +1137,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("</numFmts>")?;
         }
         w.charge_nodes(1)?;
-        w.push_str(&format!("<fonts count=\"{}\">", wb.styles.len()))?;
-        for st in &wb.styles {
+        w.push_str(&format!("<fonts count=\"{}\">", formats.len()))?;
+        for st in &formats {
             w.charge_nodes(8)?;
             w.push_str("<font>")?;
             if st.font.bold {
@@ -1147,7 +1160,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 11.0
             };
             w.push_str(&format!("<sz val=\"{sz}\"/>"))?;
-            if let Some(c) = st.font.color {
+            if let Some(link) = st.theme_ink {
+                w.push_str(&format!("<color {}/>", link.attrs()))?;
+            } else if let Some(c) = st.font.color {
                 w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)))?;
             }
             w.push_str("<name val=\"")?;
@@ -1158,11 +1173,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
         w.push_str("</fonts>")?;
 
-        let mut fill_ids: Vec<usize> = Vec::with_capacity(wb.styles.len());
+        let mut fill_ids: Vec<usize> = Vec::with_capacity(formats.len());
         // One record per shared imported fill or distinct solid colour.
         let mut custom_fills = Vec::new();
         let mut ids = std::collections::HashMap::new();
-        for st in &wb.styles {
+        for st in &formats {
             let fill = &st.fill;
             let imported = fill
                 .imported
@@ -1172,24 +1187,34 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 fill_ids.push(0);
                 continue;
             }
-            let key = (imported.map(std::ptr::from_ref), fill.background);
+            let key = (
+                imported.map(std::ptr::from_ref),
+                fill.background,
+                st.theme_fill.map(|l| (l.slot, l.tint.to_bits())),
+            );
             let id = ids.entry(key).or_insert_with(|| {
-                custom_fills.push((imported, fill.background));
+                custom_fills.push((imported, fill.background, st.theme_fill));
                 custom_fills.len() + 1
             });
             fill_ids.push(*id);
         }
         tracing::trace!(
-            formats = wb.styles.len(),
+            formats = formats.len(),
             fills = custom_fills.len(),
             "writing cell formats"
         );
         w.charge_nodes(5)?;
         w.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()))?;
         w.push_str(r#"<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#)?;
-        for (imported, bg) in custom_fills {
+        for (imported, bg, link) in custom_fills {
             w.push_str("<fill>")?;
-            if let Some(fill) = imported {
+            if let Some(link) = link {
+                w.charge_nodes(3)?;
+                w.push_str(&format!(
+                    r#"<patternFill patternType="solid"><fgColor {}/></patternFill>"#,
+                    link.attrs()
+                ))?;
+            } else if let Some(fill) = imported {
                 w.charge_nodes(1 + fill.nodes)?;
                 w.push_str(&fill.xml)?;
             } else if let Some(bg) = bg {
@@ -1204,8 +1229,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         w.push_str("</fills>")?;
 
         w.charge_nodes(1)?;
-        w.push_str(&format!("<borders count=\"{}\">", wb.styles.len()))?;
-        for st in &wb.styles {
+        w.push_str(&format!("<borders count=\"{}\">", formats.len()))?;
+        for st in &formats {
             w.charge_nodes(11)?;
             w.push_str("<border")?;
             if st.borders.diagonal_up {
@@ -1253,86 +1278,131 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         w.push_str("</borders>")?;
 
         w.charge_nodes(1)?;
-        w.push_str(&format!("<cellXfs count=\"{}\">", wb.styles.len()))?;
-        for (idx, st) in wb.styles.iter().enumerate() {
-            let nf = style_num_fmt_ids[idx];
-            let fill_id = fill_ids[idx];
-            let qp = if st.quote_prefix {
-                " quotePrefix=\"1\""
-            } else {
-                ""
-            };
-            w.push_str(&format!(
-                "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
-                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\" applyProtection=\"1\"{qp}>"
-            ))?;
-            let h_str = match st.alignment.horizontal {
-                HorizontalAlign::General => "general",
-                HorizontalAlign::Left => "left",
-                HorizontalAlign::Center => "center",
-                HorizontalAlign::Right => "right",
-                HorizontalAlign::Justify => "justify",
-                HorizontalAlign::Fill => "fill",
-                HorizontalAlign::Distributed => "distributed",
-                HorizontalAlign::CenterContinuous => "centerContinuous",
-            };
-            let v_str = match st.alignment.vertical {
-                VerticalAlign::Top => "top",
-                VerticalAlign::Center => "center",
-                VerticalAlign::Bottom => "bottom",
-                VerticalAlign::Distributed => "distributed",
-                VerticalAlign::Justify => "justify",
-            };
-            w.push_str(&format!(
-                "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
-            ))?;
-            for (name, enabled) in [
-                ("shrinkToFit", st.alignment.shrink_to_fit),
-                ("justifyLastLine", st.alignment.justify_last_line),
-                ("mergeCell", st.alignment.merge_cell),
-            ] {
-                if enabled {
-                    w.push_str(&format!(" {name}=\"1\""))?;
-                }
+        let split = wb.styles.len();
+        let parent_ids: std::collections::HashMap<_, _> = wb
+            .named_styles
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.name.as_ref(), i))
+            .collect();
+        for (tag, range) in [
+            ("cellStyleXfs", split..formats.len()),
+            ("cellXfs", 0..split),
+        ] {
+            if range.is_empty() {
+                continue;
             }
-            if st.alignment.relative_indent != 0 {
-                w.push_str(&format!(
-                    " relativeIndent=\"{}\"",
-                    st.alignment.relative_indent
-                ))?;
-            }
-            if st.alignment.wrap_text {
-                w.push_str(" wrapText=\"1\"")?;
-            }
-            if st.alignment.text_rotation != 0 {
-                let raw_rot = if st.alignment.text_rotation < 0 {
-                    90 + (-st.alignment.text_rotation).min(90)
-                } else if st.alignment.text_rotation == 255 {
-                    255
+            w.push_str(&format!(r#"<{tag} count="{}">"#, range.len()))?;
+            for idx in range {
+                let st = formats[idx];
+                let parent = if idx < split && !wb.named_styles.is_empty() {
+                    format!(
+                        r#" xfId="{}""#,
+                        st.named
+                            .as_deref()
+                            .and_then(|name| parent_ids.get(name))
+                            .copied()
+                            .unwrap_or(0)
+                    )
                 } else {
-                    st.alignment.text_rotation.min(90)
+                    String::new()
                 };
-                w.push_str(&format!(" textRotation=\"{raw_rot}\""))?;
-            }
-            if st.alignment.reading_order > 0 {
-                w.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order))?;
-            }
-            if st.alignment.indent > 0 {
-                w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
-            }
-            w.charge_nodes(2)?;
-            w.push_str("/>")?;
-            if st.unlocked || st.hidden_formula {
-                w.charge_nodes(1)?;
+                let nf = style_num_fmt_ids[idx];
+                let fill_id = fill_ids[idx];
+                let qp = if st.quote_prefix {
+                    " quotePrefix=\"1\""
+                } else {
+                    ""
+                };
                 w.push_str(&format!(
-                    r#"<protection locked="{}" hidden="{}"/>"#,
-                    u8::from(!st.unlocked),
-                    u8::from(st.hidden_formula)
+                "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
+                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\" applyProtection=\"1\"{qp}{parent}>"
+            ))?;
+                let h_str = match st.alignment.horizontal {
+                    HorizontalAlign::General => "general",
+                    HorizontalAlign::Left => "left",
+                    HorizontalAlign::Center => "center",
+                    HorizontalAlign::Right => "right",
+                    HorizontalAlign::Justify => "justify",
+                    HorizontalAlign::Fill => "fill",
+                    HorizontalAlign::Distributed => "distributed",
+                    HorizontalAlign::CenterContinuous => "centerContinuous",
+                };
+                let v_str = match st.alignment.vertical {
+                    VerticalAlign::Top => "top",
+                    VerticalAlign::Center => "center",
+                    VerticalAlign::Bottom => "bottom",
+                    VerticalAlign::Distributed => "distributed",
+                    VerticalAlign::Justify => "justify",
+                };
+                w.push_str(&format!(
+                    "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
                 ))?;
+                for (name, enabled) in [
+                    ("shrinkToFit", st.alignment.shrink_to_fit),
+                    ("justifyLastLine", st.alignment.justify_last_line),
+                    ("mergeCell", st.alignment.merge_cell),
+                ] {
+                    if enabled {
+                        w.push_str(&format!(" {name}=\"1\""))?;
+                    }
+                }
+                if st.alignment.relative_indent != 0 {
+                    w.push_str(&format!(
+                        " relativeIndent=\"{}\"",
+                        st.alignment.relative_indent
+                    ))?;
+                }
+                if st.alignment.wrap_text {
+                    w.push_str(" wrapText=\"1\"")?;
+                }
+                if st.alignment.text_rotation != 0 {
+                    let raw_rot = if st.alignment.text_rotation < 0 {
+                        90 + (-st.alignment.text_rotation).min(90)
+                    } else if st.alignment.text_rotation == 255 {
+                        255
+                    } else {
+                        st.alignment.text_rotation.min(90)
+                    };
+                    w.push_str(&format!(" textRotation=\"{raw_rot}\""))?;
+                }
+                if st.alignment.reading_order > 0 {
+                    w.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order))?;
+                }
+                if st.alignment.indent > 0 {
+                    w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
+                }
+                w.charge_nodes(2)?;
+                w.push_str("/>")?;
+                if st.unlocked || st.hidden_formula {
+                    w.charge_nodes(1)?;
+                    w.push_str(&format!(
+                        r#"<protection locked="{}" hidden="{}"/>"#,
+                        u8::from(!st.unlocked),
+                        u8::from(st.hidden_formula)
+                    ))?;
+                }
+                w.push_str("</xf>")?;
             }
-            w.push_str("</xf>")?;
+            w.push_str(&format!("</{tag}>"))?;
         }
-        w.push_str("</cellXfs>")?;
+        if !wb.named_styles.is_empty() {
+            w.charge_nodes(wb.named_styles.len() + 2)?;
+            w.push_str(&format!(
+                r#"<cellStyles count="{}">"#,
+                wb.named_styles.len()
+            ))?;
+            for (idx, n) in wb.named_styles.iter().enumerate() {
+                w.push_str(r#"<cellStyle name=""#)?;
+                w.write_escaped_attr(&n.name)?;
+                w.push_str(&format!(r#"" xfId="{idx}""#))?;
+                if let Some(id) = n.builtin {
+                    w.push_str(&format!(r#" builtinId="{id}""#))?;
+                }
+                w.push_str("/>")?;
+            }
+            w.push_str("</cellStyles>")?;
+        }
 
         // Emit `<dxfs>` and `<tableStyles>` only when present so workbooks without
         // differential/custom table styles stay byte-identical to prior output.
@@ -1526,6 +1596,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             || p.eq_ignore_ascii_case("_rels/.rels")
             || p.eq_ignore_ascii_case("xl/workbook.xml")
             || p.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels")
+            || p.eq_ignore_ascii_case(crate::styles::THEME)
             || p.eq_ignore_ascii_case("xl/styles.xml")
             || p.eq_ignore_ascii_case("xl/sharedStrings.xml")
             || p.eq_ignore_ascii_case("xl/metadata.xml")
@@ -2746,6 +2817,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
              <Relationship Id=\"rId1\" Type=\"{STYLES_REL_TYPE}\" Target=\"styles.xml\"/>\
              <Relationship Id=\"rId2\" Type=\"{SST_REL_TYPE}\" Target=\"sharedStrings.xml\"/>"
         ))?;
+        if theme.is_some() {
+            w.push_str(r#"<Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>"#)?;
+        }
         for idx in 0..wb.sheets.len() {
             let sid = idx + 1;
             let rid = idx + 3;
@@ -2789,6 +2863,13 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
              <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
             kind.content_type()
         ))?;
+        if theme.is_some() {
+            w.push_str(&format!(
+                r#"<Override PartName="/{}" ContentType="{}"/>"#,
+                crate::styles::THEME,
+                crate::styles::MIME
+            ))?;
+        }
         if spills {
             w.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#)?;
         }

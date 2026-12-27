@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/icons.slint");
     println!("cargo:rerun-if-changed=ui/widgets.slint");
     println!("cargo:rerun-if-changed=ui/cell-format.slint");
+    println!("cargo:rerun-if-changed=ui/style-dialog.slint");
     println!("cargo:rerun-if-changed=ui/format-pane.slint");
     println!("cargo:rerun-if-changed=ui/format-dialogs.slint");
     println!("cargo:rerun-if-changed=ui/cell-size.slint");

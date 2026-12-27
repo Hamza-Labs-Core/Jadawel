@@ -409,6 +409,9 @@ pub struct Alignment {
 /// Complete resolved cell style record.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CellStyle {
+    pub named: Option<Arc<str>>,
+    pub theme_fill: Option<crate::styles::Link>,
+    pub theme_ink: Option<crate::styles::Link>,
     pub font: FontStyle,
     pub fill: FillStyle,
     pub borders: Borders,
@@ -1421,6 +1424,11 @@ pub struct Workbook {
     pub number_formats: HashMap<u32, Arc<str>>,
     pub(crate) cell_pictures: Arc<crate::picture::CellPictures>,
     pub theme_colors: Vec<Color>,
+    pub named_styles: Vec<crate::styles::Named>,
+    pub theme_pair: usize,
+    pub(crate) theme_changed: bool,
+    pub(crate) names_changed: bool,
+    pub(crate) theme_xml: Option<Arc<str>>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
     /// Those of the workbook's names that the file keeps out of lists, in small letters.
@@ -1521,6 +1529,11 @@ impl Workbook {
             number_formats: HashMap::new(),
             cell_pictures: Default::default(),
             theme_colors: default_theme_colors(),
+            named_styles: Vec::new(),
+            theme_pair: 0,
+            theme_changed: false,
+            names_changed: false,
+            theme_xml: None,
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
             hidden_names: Default::default(),

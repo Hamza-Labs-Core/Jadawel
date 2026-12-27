@@ -50,6 +50,7 @@ mod sheet_view;
 mod shown;
 pub mod sparkline;
 mod special;
+pub mod styles;
 pub mod table;
 pub mod table_looks;
 pub mod table_xml;
