@@ -40,11 +40,23 @@ impl Fields {
         &self,
         markup: &str,
         sheet: &str,
-        page: usize,
-        count: usize,
+        numbers: (usize, usize, bool),
         scale: f32,
         theme: &[Color],
     ) -> ([Vec<RichTextRun>; 3], [bool; 3]) {
+        let (page, count, eastern) = numbers;
+        let digits = |n: usize| {
+            n.to_string()
+                .chars()
+                .map(|c| {
+                    if eastern {
+                        char::from_u32('٠' as u32 + c as u32 - '0' as u32).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        };
         let mut sections = [Vec::new(), Vec::new(), Vec::new()];
         let mut fonts: [FontStyle; 3] = std::array::from_fn(|_| FontStyle::default());
         let mut section: usize = 1;
@@ -76,8 +88,8 @@ impl Fields {
             let font = &mut fonts[section];
             match code {
                 '&' => text.push('&'),
-                'P' => text.push_str(&page.to_string()),
-                'N' => text.push_str(&count.to_string()),
+                'P' => text.push_str(&digits(page)),
+                'N' => text.push_str(&digits(count)),
                 'D' => text.push_str(&self.date),
                 'T' => text.push_str(&self.time),
                 'Z' => text.push_str(&self.directory),
@@ -158,8 +170,13 @@ mod tests {
 
     #[test]
     fn fields_do_not_interpret_inserted_codes() {
-        let (runs, picture) =
-            fields().expand("&L&Z&F&C&A && &P/&N&R&D &T&&G", "A&P", 2, 7, 1., &[]);
+        let (runs, picture) = fields().expand(
+            "&L&Z&F&C&A && &P/&N&R&D &T&&G",
+            "A&P",
+            (2, 7, false),
+            1.,
+            &[],
+        );
         assert_eq!(picture, [false; 3]);
         assert_eq!(
             runs.map(|r| r[0].text.to_string()),
@@ -168,12 +185,22 @@ mod tests {
     }
 
     #[test]
+    fn eastern_numbers_leave_dates_and_sheet_names_alone() {
+        let (runs, pictures) =
+            fields().expand("&L&A&C&P / &N&R&D&G", "2026", (10, 23, true), 1., &[]);
+        assert_eq!(
+            runs.map(|s| s[0].text.to_string()),
+            ["2026", "١٠ / ٢٣", "2026-12-26"]
+        );
+        assert_eq!(pictures, [false, false, true]);
+    }
+
+    #[test]
     fn styles_are_local_to_each_section() {
         let (runs, picture) = fields().expand(
             r#"&L&"Arial,Bold Italic"&14&K123456&Uone&Utwo&Rplain&G&L&Bthree"#,
             "",
-            1,
-            1,
+            (1, 1, false),
             0.5,
             &[],
         );
@@ -191,7 +218,7 @@ mod tests {
     #[test]
     fn theme_tint_and_incomplete_codes() {
         let blue = Color::rgb(0, 0, 255);
-        let (runs, _) = fields().expand("&K00.+50blue&Kx&", "", 1, 1, 1., &[blue]);
+        let (runs, _) = fields().expand("&K00.+50blue&Kx&", "", (1, 1, false), 1., &[blue]);
         assert_eq!(
             runs[1][0].font.as_ref().unwrap().color,
             Some(blue.with_tint(0.5))

@@ -18,6 +18,7 @@ import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
+import { PageForm, PageDialog } from "page-dialog.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { FilterForm, FilterDialog } from "filter-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
@@ -1297,6 +1298,7 @@ export component JadawelEditor inherits Window {
         { id: 159, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
         { id: 160, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
         { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
+        { id: 206, ar: "إعداد الصفحة…", en: "Page setup…", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
         { id: 112, ar: "مسح ناحية الطباعة", en: "Clear print area", keys: "" },
@@ -1450,6 +1452,14 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if (id == 206) {
+            if (!root.read-only && !root.update-installing && root.dialog == "" && root.action(EditAction.commit,0)) {
+                PageForm.open();
+                root.dialog = "page";
+                pages.enter();
+            }
+            return;
+        }
         if (id >= 130 && id <= 142) {
             if (root.update-installing || (id != 130 && root.read-only) || !root.action(EditAction.commit,0)) { return; }
             if (id == 135 || (id >= 137 && id <= 141)) {
@@ -1777,6 +1787,13 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     entry-question.turn(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
+                }
+                return reject;
+            }
+            if (root.dialog == "page") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if (pages.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
                 return reject;
             }
@@ -3026,6 +3043,10 @@ export component JadawelEditor inherits Window {
             apply(kind,value) => { if (CellSize.apply(kind,value)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
+        pages := PageDialog {
+            visible: root.dialog == "page"; width: 100%; height: 100%;
+            done => { root.dismiss(); }
+        }
         tables := TableDialog {
             visible: root.dialog == "table"; width: 100%; height: 100%; shade: root.page-shade;
             message: root.message;
@@ -3069,7 +3090,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "styles" && root.dialog != "spelling" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

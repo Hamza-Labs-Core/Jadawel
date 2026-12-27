@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, DialogButton } from "widgets.slint";
+import { Check } from "table-dialog.slint";
+import { Card, Entry } from "format-dialogs.slint";
+
+export global PageForm {
+    callback open();
+    callback picture(int);
+    callback apply() -> bool;
+    callback switch-variant(int);
+    in-out property <int> paper;
+    in-out property <int> row;
+    in-out property <string> selection;
+    in-out property <string> column;
+    in-out property <string> error;
+    in-out property <bool> landscape;
+    in-out property <bool> fit;
+    in-out property <bool> centered;
+    in-out property <bool> vertical;
+    in-out property <bool> gridlines;
+    in-out property <bool> headings;
+    in-out property <bool> across;
+    in-out property <bool> first;
+    in-out property <bool> even;
+    in-out property <bool> eastern;
+    in-out property <bool> horizontal-break;
+    in-out property <bool> vertical-break;
+    in-out property <string> percent;
+    in-out property <string> wide;
+    in-out property <string> tall;
+    in-out property <string> top;
+    in-out property <string> right;
+    in-out property <string> bottom;
+    in-out property <string> left;
+    in-out property <string> header;
+    in-out property <string> footer;
+    in-out property <string> area;
+    in-out property <string> rows;
+    in-out property <string> columns;
+    in-out property <string> hl;
+    in-out property <string> hc;
+    in-out property <string> hr;
+    in-out property <string> fl;
+    in-out property <string> fc;
+    in-out property <string> fr;
+    in property <int> variant;
+}
+
+component Choice inherits DialogButton {
+    accessible-checkable: true;
+    accessible-checked: root.primary;
+}
+
+component Value inherits Rectangle {
+    in property <string> caption;
+    in-out property <string> value <=> field.text;
+    height: 54px;
+    Label { width: 100%; height: 22px; text: root.caption; }
+    field := Entry { width: 100%; y: 23px; name: root.caption; }
+}
+
+export component PageDialog inherits Rectangle {
+    callback done();
+    private property <int> tab;
+    public function enter() { root.tab = 0; page.focus(); }
+    public function wrap(back: bool) -> bool {
+        if (back && page.has-focus) { apply.focus(); return true; }
+        if (!back && apply.has-focus) { page.focus(); return true; }
+        return false;
+    }
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        title: Tokens.rtl ? "إعداد الصفحة" : "Page setup";
+        width: 740px; height: 478px;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        page := Choice {
+            x: Tokens.rtl ? 550px : 19px; y: 48px; width: 171px;
+            primary: root.tab == 0; label: Tokens.rtl ? "الصفحة" : "Page";
+            clicked => { root.tab = 0; }
+        }
+        Choice {
+            x: Tokens.rtl ? 373px : 196px; y: 48px; width: 171px;
+            primary: root.tab == 1; label: Tokens.rtl ? "الهوامش" : "Margins";
+            clicked => { root.tab = 1; }
+        }
+        Choice {
+            x: Tokens.rtl ? 196px : 373px; y: 48px; width: 171px;
+            primary: root.tab == 2; label: Tokens.rtl ? "الورقة" : "Sheet";
+            clicked => { root.tab = 2; }
+        }
+        Choice {
+            x: Tokens.rtl ? 19px : 550px; y: 48px; width: 171px;
+            primary: root.tab == 3; label: Tokens.rtl ? "الرأس والتذييل" : "Headers & footers";
+            clicked => { root.tab = 3; }
+        }
+        Rectangle {
+            visible: root.tab == 0; x: 20px; y: 98px; width: 700px; height: 290px;
+            Label { width: 100%; height: 24px; text: Tokens.rtl ? "حجم الورق" : "Paper size"; }
+            Choice { x: Tokens.rtl ? 590px : 0px; y: 28px; width: 110px;
+                label: "A4"; primary: PageForm.paper == 9;
+                clicked => { PageForm.paper = 9; } }
+            Choice { x: Tokens.rtl ? 472px : 118px; y: 28px; width: 110px;
+                label: "A3"; primary: PageForm.paper == 8;
+                clicked => { PageForm.paper = 8; } }
+            Choice { x: Tokens.rtl ? 354px : 236px; y: 28px; width: 110px;
+                label: "A5"; primary: PageForm.paper == 11;
+                clicked => { PageForm.paper = 11; } }
+            Choice { x: Tokens.rtl ? 236px : 354px; y: 28px; width: 110px;
+                label: Tokens.rtl ? "خطاب" : "Letter"; primary: PageForm.paper == 1;
+                clicked => { PageForm.paper = 1; } }
+            Choice { x: Tokens.rtl ? 118px : 472px; y: 28px; width: 110px;
+                label: Tokens.rtl ? "قانوني" : "Legal"; primary: PageForm.paper == 5;
+                clicked => { PageForm.paper = 5; } }
+            Choice { x: Tokens.rtl ? 0px : 590px; y: 28px; width: 110px;
+                label: Tokens.rtl ? "تابلويد" : "Tabloid"; primary: PageForm.paper == 3;
+                clicked => { PageForm.paper = 3; } }
+            Choice { x: Tokens.rtl ? 534px : 0px; y: 83px; width: 166px;
+                label: Tokens.rtl ? "عمودي" : "Portrait"; primary: !PageForm.landscape;
+                clicked => { PageForm.landscape = false; } }
+            Choice { x: Tokens.rtl ? 359px : 175px; y: 83px; width: 166px;
+                label: Tokens.rtl ? "أفقي" : "Landscape"; primary: PageForm.landscape;
+                clicked => { PageForm.landscape = true; } }
+            Choice { x: Tokens.rtl ? 180px : 354px; y: 83px; width: 166px;
+                label: Tokens.rtl ? "لأسفل ثم عبر" : "Down, then over"; primary: !PageForm.across;
+                clicked => { PageForm.across = false; } }
+            Choice { x: Tokens.rtl ? 5px : 529px; y: 83px; width: 166px;
+                label: Tokens.rtl ? "عبر ثم لأسفل" : "Over, then down"; primary: PageForm.across;
+                clicked => { PageForm.across = true; } }
+            Choice { x: Tokens.rtl ? 380px : 0px; y: 145px; width: 320px;
+                label: Tokens.rtl ? "تحجيم بنسبة مئوية" : "Scale by percentage"; primary: !PageForm.fit;
+                clicked => { PageForm.fit = false; } }
+            Choice { x: Tokens.rtl ? 0px : 350px; y: 145px; width: 350px;
+                label: Tokens.rtl ? "احتواء في صفحات" : "Fit to pages"; primary: PageForm.fit;
+                clicked => { PageForm.fit = true; } }
+            Value { x: Tokens.rtl ? 380px : 0px; y: 190px; width: 320px;
+                caption: Tokens.rtl ? "الحجم العادي (%) · ١٠–٤٠٠" : "Normal size (%) · 10–400"; value <=> PageForm.percent; }
+            Value { x: Tokens.rtl ? 185px : 350px; y: 190px; width: 165px;
+                caption: Tokens.rtl ? "صفحات عرضًا" : "Pages wide"; value <=> PageForm.wide; }
+            Value { x: Tokens.rtl ? 0px : 535px; y: 190px; width: 165px;
+                caption: Tokens.rtl ? "صفحات طولًا" : "Pages tall"; value <=> PageForm.tall; }
+            Label { y: 258px; width: 100%; height: 24px; text: Tokens.rtl ? "أدخل صفرًا لعدد غير محدود من الصفحات." : "Enter zero for as many pages as needed."; }
+        }
+        Rectangle {
+            visible: root.tab == 1; x: 20px; y: 98px; width: 700px; height: 290px;
+            Value { x: Tokens.rtl ? 480px : 0px; y: 0px; width: 220px;
+                caption: Tokens.rtl ? "أعلى (بوصة)" : "Top (inches)"; value <=> PageForm.top; }
+            Value { x: 240px; y: 0px; width: 220px;
+                caption: Tokens.rtl ? "أسفل (بوصة)" : "Bottom (inches)"; value <=> PageForm.bottom; }
+            Value { x: Tokens.rtl ? 0px : 480px; y: 0px; width: 220px;
+                caption: Tokens.rtl ? "يسار (بوصة)" : "Left (inches)"; value <=> PageForm.left; }
+            Value { x: Tokens.rtl ? 480px : 0px; y: 80px; width: 220px;
+                caption: Tokens.rtl ? "يمين (بوصة)" : "Right (inches)"; value <=> PageForm.right; }
+            Value { x: 240px; y: 80px; width: 220px;
+                caption: Tokens.rtl ? "الرأس (بوصة)" : "Header (inches)"; value <=> PageForm.header; }
+            Value { x: Tokens.rtl ? 0px : 480px; y: 80px; width: 220px;
+                caption: Tokens.rtl ? "التذييل (بوصة)" : "Footer (inches)"; value <=> PageForm.footer; }
+            Check { x: Tokens.rtl ? 360px : 0px; y: 175px; width: 340px;
+                text: Tokens.rtl ? "توسيط أفقي" : "Center horizontally"; checked: PageForm.centered;
+                toggled => { PageForm.centered = !PageForm.centered; } }
+            Check { x: Tokens.rtl ? 0px : 360px; y: 175px; width: 340px;
+                text: Tokens.rtl ? "توسيط عمودي" : "Center vertically"; checked: PageForm.vertical;
+                toggled => { PageForm.vertical = !PageForm.vertical; } }
+        }
+        Rectangle {
+            visible: root.tab == 2; x: 20px; y: 98px; width: 700px; height: 290px;
+            Value { x: Tokens.rtl ? 310px : 0px; y: 0px; width: 390px;
+                caption: Tokens.rtl ? "ناحية الطباعة · A1:D30, F1:G8" : "Print area · A1:D30, F1:G8"; value <=> PageForm.area; }
+            DialogButton { x: Tokens.rtl ? 127px : 405px; y: 23px; width: 168px;
+                label: Tokens.rtl ? "استخدام التحديد" : "Use selection"; primary: false;
+                clicked => { PageForm.area = PageForm.selection; PageForm.error = Tokens.rtl ? "حُدّدت ناحية الطباعة." : "Print area set to selection."; } }
+            DialogButton { x: Tokens.rtl ? 0px : 585px; y: 23px; width: 115px;
+                label: Tokens.rtl ? "مسح" : "Clear"; primary: false;
+                clicked => { PageForm.area = ""; PageForm.error = Tokens.rtl ? "مُسحت ناحية الطباعة." : "Print area cleared."; } }
+            Value { x: Tokens.rtl ? 360px : 0px; y: 78px; width: 340px;
+                caption: Tokens.rtl ? "صفوف مكررة في الأعلى · 1:2" : "Rows to repeat at top · 1:2"; value <=> PageForm.rows; }
+            Value { x: Tokens.rtl ? 0px : 360px; y: 78px; width: 340px;
+                caption: Tokens.rtl ? "أعمدة مكررة على اليسار · A:B" : "Columns to repeat at left · A:B"; value <=> PageForm.columns; }
+            Check { x: Tokens.rtl ? 360px : 0px; y: 150px; width: 340px;
+                text: Tokens.rtl ? "طباعة خطوط الشبكة" : "Print gridlines"; checked: PageForm.gridlines;
+                toggled => { PageForm.gridlines = !PageForm.gridlines; } }
+            Check { x: Tokens.rtl ? 0px : 360px; y: 150px; width: 340px;
+                text: Tokens.rtl ? "طباعة عناوين الصفوف والأعمدة" : "Print row and column headings"; checked: PageForm.headings;
+                toggled => { PageForm.headings = !PageForm.headings; } }
+            Check { x: Tokens.rtl ? 360px : 0px; y: 198px; width: 340px;
+                available: PageForm.row > 1; text: (Tokens.rtl ? "فاصل قبل الصف " : "Break before row ") + PageForm.row; checked: PageForm.horizontal-break;
+                toggled => { PageForm.horizontal-break = !PageForm.horizontal-break; } }
+            Check { x: Tokens.rtl ? 0px : 360px; y: 198px; width: 340px;
+                available: PageForm.column != "A"; text: (Tokens.rtl ? "فاصل قبل العمود " : "Break before column ") + PageForm.column; checked: PageForm.vertical-break;
+                toggled => { PageForm.vertical-break = !PageForm.vertical-break; } }
+            Label { y: 248px; width: 100%; height: 24px; text: Tokens.rtl ? "ألغِ التحديد لإزالة الفاصل. قد يتجاهل الاحتواء الفواصل اليدوية." : "Uncheck to remove a break. Fit to pages can override manual breaks."; }
+        }
+        Rectangle {
+            visible: root.tab == 3; x: 20px; y: 98px; width: 700px; height: 290px;
+            Check { x: Tokens.rtl ? 485px : 0px; y: 0px; width: 215px;
+                text: Tokens.rtl ? "تمييز الفردي والزوجي" : "Different odd/even"; checked: PageForm.even;
+                toggled => { PageForm.even = !PageForm.even; } }
+            Check { x: Tokens.rtl ? 265px : 225px; y: 0px; width: 210px;
+                text: Tokens.rtl ? "تمييز الصفحة الأولى" : "Different first page"; checked: PageForm.first;
+                toggled => { PageForm.first = !PageForm.first; } }
+            Check { x: Tokens.rtl ? 0px : 440px; y: 0px; width: 260px;
+                text: Tokens.rtl ? "أرقام الصفحات ٠١٢٣٤٥٦٧٨٩" : "Page digits ٠١٢٣٤٥٦٧٨٩"; checked: PageForm.eastern;
+                toggled => { PageForm.eastern = !PageForm.eastern; } }
+            Choice { x: Tokens.rtl ? 480px : 0px; y: 39px; width: 220px;
+                label: Tokens.rtl ? "فردية / افتراضية" : "Odd / default"; primary: PageForm.variant == 0;
+                clicked => { PageForm.switch-variant(0); } }
+            Choice { x: 240px; y: 39px; width: 220px;
+                label: Tokens.rtl ? "زوجية" : "Even"; primary: PageForm.variant == 1;
+                clicked => { PageForm.switch-variant(1); } }
+            Choice { x: Tokens.rtl ? 0px : 480px; y: 39px; width: 220px;
+                label: Tokens.rtl ? "الأولى" : "First"; primary: PageForm.variant == 2;
+                clicked => { PageForm.switch-variant(2); } }
+            Value { x: Tokens.rtl ? 542px : 0px; y: 85px; width: 158px;
+                caption: Tokens.rtl ? "الرأس · يسار" : "Header · left"; value <=> PageForm.hl; }
+            DialogButton { x: Tokens.rtl ? 480px : 164px; y: 108px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "الرأس · يسار" : "Header · left");
+                clicked => { PageForm.picture(0); } }
+            Value { x: Tokens.rtl ? 302px : 240px; y: 85px; width: 158px;
+                caption: Tokens.rtl ? "الرأس · وسط" : "Header · center"; value <=> PageForm.hc; }
+            DialogButton { x: Tokens.rtl ? 240px : 404px; y: 108px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "الرأس · وسط" : "Header · center");
+                clicked => { PageForm.picture(1); } }
+            Value { x: Tokens.rtl ? 62px : 480px; y: 85px; width: 158px;
+                caption: Tokens.rtl ? "الرأس · يمين" : "Header · right"; value <=> PageForm.hr; }
+            DialogButton { x: Tokens.rtl ? 0px : 644px; y: 108px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "الرأس · يمين" : "Header · right");
+                clicked => { PageForm.picture(2); } }
+            Value { x: Tokens.rtl ? 542px : 0px; y: 151px; width: 158px;
+                caption: Tokens.rtl ? "التذييل · يسار" : "Footer · left"; value <=> PageForm.fl; }
+            DialogButton { x: Tokens.rtl ? 480px : 164px; y: 174px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "التذييل · يسار" : "Footer · left");
+                clicked => { PageForm.picture(3); } }
+            Value { x: Tokens.rtl ? 302px : 240px; y: 151px; width: 158px;
+                caption: Tokens.rtl ? "التذييل · وسط" : "Footer · center"; value <=> PageForm.fc; }
+            DialogButton { x: Tokens.rtl ? 240px : 404px; y: 174px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "التذييل · وسط" : "Footer · center");
+                clicked => { PageForm.picture(4); } }
+            Value { x: Tokens.rtl ? 62px : 480px; y: 151px; width: 158px;
+                caption: Tokens.rtl ? "التذييل · يمين" : "Footer · right"; value <=> PageForm.fr; }
+            DialogButton { x: Tokens.rtl ? 0px : 644px; y: 174px; width: 56px;
+                label: "PNG"; description: (Tokens.rtl ? "إدراج صورة " : "Insert picture ") + (Tokens.rtl ? "التذييل · يمين" : "Footer · right");
+                clicked => { PageForm.picture(5); } }
+            Label { y: 224px; width: 100%; height: 24px; text: Tokens.rtl ? "&P الصفحة   &N المجموع   &D التاريخ   &T الوقت   &F الملف   &A الورقة" : "&P Page    &N Pages    &D Date    &T Time    &F File    &A Sheet"; }
+            Label { y: 252px; width: 100%; height: 24px; text: Tokens.rtl ? "&G صورة مضمّنة في هذا القسم     && علامة العطف" : "&G Picture embedded in this section    && Literal ampersand"; }
+        }
+        Label { x: 20px; y: 390px; width: 700px; height: 29px; text: PageForm.error; accessible-live-region: assertive; }
+        DialogButton { x: Tokens.rtl ? 160px : 450px; y: 426px; width: 130px;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.done(); } }
+        apply := DialogButton { x: Tokens.rtl ? 20px : 590px; y: 426px; width: 130px; primary: true;
+            label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { if (PageForm.apply()) { root.done(); } } }
+    }
+}
