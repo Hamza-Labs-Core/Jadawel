@@ -138,7 +138,7 @@ A rule covers all the cells you selected, also those that a filter hides.
 
 ### Compare numbers at a glance
 
-Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use Tab to move between controls and the arrow keys in the gallery.
+Select the numbers and press <kbd>Ctrl+Shift+J</kbd>. Choose **New rule**, then pick a preset. Use <kbd>Tab</kbd> to move between controls and the arrow keys in the gallery.
 
 - **Data bars** show gains and losses. Choose a bar color and a negative color. Turn **Gradient** off for solid bars. Press **Axis** to cycle through automatic placement, the middle of the cell and no axis. With a middle axis, −5 and 5 have equal lengths on opposite sides.
 - **Color scale** lets you change the two end colors and the optional middle color. Use the lowest or highest value, a number, a percentage of the range, a percentile or a formula such as `=$B$1`. The 50th percentile is the median.
@@ -249,7 +249,7 @@ An animated GIF shows its first picture. An SVG drawing with text shows the pict
 
 ## Sparklines
 
-Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and tab to the sparkline range.
+Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also open Insert chart and press <kbd>Tab</kbd> to reach the sparkline range.
 
 - Enter `A1:C1` for one row or `A1:A6` for one column. Enter `A1:C6` to place six sparklines in D1 through D6. Choose Shared axis to compare rows on the same scale.
 - Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.

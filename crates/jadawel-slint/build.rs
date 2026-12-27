@@ -1,4 +1,9 @@
 fn main() {
+    // The windows integration test launches copies of its own executable.
+    // Give those processes the same main-thread stack as the desktop binary.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-tests=/STACK:8388608");
+    }
     guide_build::embed("../../docs/guide");
     println!("cargo:rerun-if-changed=ui/editor.slint");
     println!("cargo:rerun-if-changed=ui/editor-caption.slint");

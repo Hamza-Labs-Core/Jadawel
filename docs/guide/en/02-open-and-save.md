@@ -102,7 +102,7 @@ When you save in Excel format, Jadawel keeps the pivot table, its saved data, sl
 
 ## What a saved file loses
 
-Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use **Alt + Page Down** and **Alt + Page Up**. Arabic notes read from right to left.
+Point at a cell to read its note or discussion. You can also select the cell with the arrow keys. The text appears below the grid and is available to screen readers. For a long discussion, scroll there or use <kbd>Alt+Page Down</kbd> and <kbd>Alt+Page Up</kbd>. Arabic notes read from right to left.
 
 When you save as XLSX, the file keeps authors, times, replies and whether a discussion is resolved. Notes and replies follow their cells when you sort rows or insert or delete rows or columns. Deleting the cell itself removes its discussion.
 

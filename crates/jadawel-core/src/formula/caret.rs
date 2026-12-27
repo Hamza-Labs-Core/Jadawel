@@ -555,6 +555,8 @@ mod tests {
 
     #[test]
     fn functions_and_names_are_offered() {
+        assert_eq!(accepted("=cumip|"), "=CUMIPMT(|");
+        assert_eq!(call("=PMT(0.1,2,210,,|", false), "PMT 4");
         assert_eq!(offers("=su|")[0], "SUM");
         assert!(offers("=su|").contains(&"SUBTOTAL".to_owned()));
         assert_eq!(offers("=vl|"), ["VLOOKUP"]);

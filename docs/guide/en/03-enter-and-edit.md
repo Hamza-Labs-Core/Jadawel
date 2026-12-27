@@ -462,6 +462,17 @@ On a sheet from Excel, move to the cell where a linked control begins. The scree
 
 Save as .xlsx or keep .xlsm if the file contains macros. Jadawel never runs scripts or assigned macros. Controls need direct links inside the workbook. Moving cells can cause Excel drawing controls to be omitted on save. Check the save warning.
 
+## Loans, savings and investments
+
+Enter money you receive as positive and money you pay as negative. Match the rate to the payment interval. For a loan of 10,000 at 8% per year over ten months, `=PMT(0.08/12,10,10000)` gives a monthly payment of −1,037.03. The optional payment type is `0` for the end of each period or `1` for the beginning. For a lease paid in advance, use `=PMT(0.08/12,10,10000,0,1)`.
+
+- Use `IPMT` and `PPMT` for interest and principal in one payment. The first payment is number 1. For totals over a range, use `CUMIPMT` and `CUMPRINC` with both period numbers and the payment type.
+- Use `PV` for today’s value, `FV` for the final balance, `NPER` for the number of payments and `RATE` for the rate per payment.
+- For regular cash flows, add today’s investment separately in `=A2+NPV(0.08,A3:A7)`. Text, blank cells and logical values in the range are skipped. Use `=IRR(A2:A7)` for the return including today’s investment, or `MIRR` for separate financing and reinvestment rates.
+- For uneven intervals use `=XNPV(0.08,A2:A7,B2:B7)` or `=XIRR(A2:A7,B2:B7)`. Pair each amount with a date. The first date must be the earliest. These functions count actual days over 365. Include both payments and receipts when finding a return. The initial guess for `RATE`, `IRR` and `XIRR` is 10%. Try another guess if no rate is found.
+- Convert annual rates with `EFFECT` and `NOMINAL`. Use `RRI` for the growth rate between two balances, `PDURATION` for the time needed and `FVSCHEDULE` when each period has its own rate.
+- For depreciation use `SLN` for equal amounts, `SYD` for the sum of years’ digits, `DB` for a fixed declining rate or `DDB` for an accelerated rate. In `VDB`, the interval starts at 0 for the first period. It switches to straight-line when that gives more depreciation. Set the last argument to `TRUE` to keep the declining balance method.
+
 ## Bonds and Treasury bills
 
 Type `=tbillp` and press <kbd>Tab</kbd> to insert `TBILLPRICE(`. The screen reader announces the current argument. Use cell references or `DATE` for dates. For example, `=TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09)` gives 98.45 per 100 of face value. Use `TBILLYIELD` for the annual yield from a price or `TBILLEQ` for the bond-equivalent yield from a discount rate.
@@ -495,7 +506,7 @@ Select a cell and press <kbd>Ctrl+K</kbd> to search for a command.
 - **Add Watch** tracks the active cell. Add cells on other sheets and reopen **Watch Window** to compare names, values and formulas as you edit. Press <kbd>Delete</kbd> on a watch to remove it.
 - **Show Formulas** switches the current sheet between formulas and results. Press <kbd>Ctrl+Backtick</kbd> (the grave accent key) to switch back.
 
-Watches, arrows and the formula display setting last only in this session. Saving does not add them to the workbook.
+Watches and arrows last only in this session. Saving an Excel or ODS workbook keeps the Show Formulas setting for each sheet.
 
 ## Calculation options
 
