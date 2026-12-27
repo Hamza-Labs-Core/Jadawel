@@ -252,7 +252,7 @@ impl Line {
 }
 
 /// The value at a part of the list, from 0 to 1.
-fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
+pub(super) fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
     let count = list.len() as f64;
     let place = if is_exclusive {
         if part <= 0. || part >= 1. {
@@ -279,7 +279,7 @@ fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
 }
 
 /// How often each number is there, the first one first.
-fn tally(numbers: &[f64]) -> Vec<(f64, usize)> {
+pub(super) fn tally(numbers: &[f64]) -> Vec<(f64, usize)> {
     let mut found: Vec<(f64, usize)> = Vec::new();
     let mut places = HashMap::new();
     for &number in numbers {

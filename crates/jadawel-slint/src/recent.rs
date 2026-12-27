@@ -838,7 +838,7 @@ mod tests {
         std::fs::write(&old, "another file").unwrap();
         let answer = old.clone();
         files::stand_in_save(move |_| Answer::Files(vec![answer.clone()]));
-        // Jadawel keeps the last result of FACT, and cannot calculate it again.
+        // Jadawel keeps the last result of CUBEVALUE, and cannot calculate it again.
         let mut book = jadawel_core::edit::EditSession::new_blank(false)
             .workbook()
             .clone();
@@ -851,7 +851,7 @@ mod tests {
             book.sheets[0].set_cell(0, col, cell);
         };
         cell(0, 5., None);
-        cell(1, 120., Some("FACT(A1)"));
+        cell(1, 120., Some("CUBEVALUE(\"Sales\",A1)"));
         let source = folder.0.join("source.xlsx");
         std::fs::write(&source, jadawel_core::write_xlsx(&book).unwrap()).unwrap();
         let (win, _) = folder.window(Some(&source));

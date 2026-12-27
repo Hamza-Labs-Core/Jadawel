@@ -312,6 +312,13 @@ impl Workbook {
                     Some(area)
                 }
             })
+            .chain(
+                sheet
+                    .summaries
+                    .values()
+                    .filter(|s| s.origin.as_ref().is_some_and(|o| o.dirty))
+                    .map(|s| s.output),
+            )
     }
 }
 
@@ -562,6 +569,37 @@ fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
         style.origin = Origin(Some((id, index as u32)));
     }
     Some(())
+}
+
+/// Avoid reusing an imported pivot part number or cache ID, including orphan parts.
+pub(crate) fn reserved_pivots(wb: &Workbook) -> std::collections::HashSet<usize> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(source) = ready(wb) {
+        for path in source
+            .part_names()
+            .iter()
+            .filter(|path| path.starts_with("xl/pivot"))
+        {
+            if let Some(stem) = path.strip_suffix(".xml") {
+                if let Ok(n) = stem
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse::<usize>()
+                {
+                    ids.insert(n);
+                }
+            }
+        }
+        if let Some(xml) = Archive::open(&source.bytes).and_then(|mut a| a.text("xl/workbook.xml"))
+        {
+            if let Ok(doc) = roxmltree::Document::parse(&xml) {
+                ids.extend(
+                    doc.descendants()
+                        .filter_map(|node| node.attribute("cacheId")?.parse::<usize>().ok()),
+                );
+            }
+        }
+    }
+    ids
 }
 
 fn ready(wb: &Workbook) -> Option<&Source> {

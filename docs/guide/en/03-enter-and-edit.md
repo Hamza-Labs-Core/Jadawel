@@ -85,6 +85,12 @@ To look for a function, click **Insert function** beside the formula bar, or pre
 
 The list has only functions that Jadawel can work out.
 
+## Convert Roman numerals
+
+Enter `=ROMAN(1999)` in `A1` to get the text `MCMXCIX`. The second argument sets the form from classic (0) to simplified (4). For example, `=ROMAN(499,0)` gives `CDXCIX` and `=ROMAN(499,4)` gives `ID`.
+
+Use `=ARABIC(A1)` or `=ARABIC("MCMXCIX")` to get the number `1999` back. You can use it in calculations, so `=ARABIC(A1)+1` gives `2000`. ARABIC returns a numeric value. Display settings determine how the digits look.
+
 ## Web data and pictures
 
 `=ENCODEURL("a b")` gives `a%20b`. It encodes text locally, including Arabic letters. If A1 contains XML, `=FILTERXML(A1,"//item")` lists the matching values down the column. You can use child paths, a leading `//`, `*`, positions such as `[2]`, attribute tests such as `[@id='a']`, and a final `/@id` or `/text()`. Invalid XML or no matches gives `#VALUE!`. Other XPath features may need Excel.
