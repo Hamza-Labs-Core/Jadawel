@@ -585,7 +585,13 @@ pub fn kit_driver(
             Action::Check => controller.check(),
             Action::Install => controller.install(),
             Action::Dismiss => controller.dismiss(),
-            Action::Refresh => controller.refresh(),
+            Action::Refresh => {
+                // Slint can deliver a queued language change after the editor has
+                // supplied its own banner. An idle controller has nothing to translate.
+                if controller.view().phase != Phase::Idle {
+                    controller.refresh();
+                }
+            }
         }
     }))
 }

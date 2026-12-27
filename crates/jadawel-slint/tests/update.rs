@@ -121,6 +121,10 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
         } else {
             "Jadawel 0.2.0 is available.".into()
         });
+        // A queued language notification must not clear this editor-owned banner
+        // while the shared controller is idle.
+        ui.invoke_ui_rtl_changed(rtl);
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Available);
         assert_eq!(ui.get_update_banner_height(), 42.0);
         assert_eq!(ui.get_grid_y(), baseline_grid_y + 42.0);
         assert_eq!(ui.get_grid_height(), baseline_grid_h - 42.0);
