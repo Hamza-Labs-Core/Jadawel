@@ -13,6 +13,10 @@ use jadawel_slint::{
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
+
 const NEXT: i32 = 119;
 const CHANGE: i32 = 120;
 
@@ -59,8 +63,7 @@ fn harvest(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
+    init_platform(false);
     let w = JadawelEditor::new().unwrap();
     let clipboard = std::sync::Arc::new(MemoryClipboard::new());
     bind_editor_with_clipboard(&w, session, None, clipboard).unwrap();
@@ -740,14 +743,7 @@ fn chart_samples() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     // The testing backend with the renderer of the app, which can draw.
-    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
-        i_slint_backend_testing::TestingBackendOptions {
-            mock_time: true,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
-    .unwrap();
+    init_platform(true);
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
