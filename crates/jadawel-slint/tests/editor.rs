@@ -8,14 +8,12 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
 
-fn init_backend() {
-    // Each test thread needs its own platform, shared by all its windows.
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
-}
+#[path = "support/platform.rs"]
+mod test_platform;
+use test_platform::init_platform;
 
 fn editor(session: EditSession) -> JadawelEditor {
-    init_backend();
+    init_platform(false);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -369,14 +367,8 @@ fn truncation_fails_closed() {
 /// directions. The optional snapshots also let reviewers inspect CI's output.
 #[test]
 fn desktop_shell_and_pointer_input() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
     use slint::{platform::PointerEventButton, LogicalPosition};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -894,13 +886,7 @@ fn losing_book() -> EditSession {
 
 #[test]
 fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, losing_book(), None).unwrap();
     w.show().unwrap();
@@ -2195,7 +2181,7 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 /// The optional directory adds external samples without redistributing them.
 #[test]
 fn save_corpus_round_trip_or_warning() {
-    init_backend();
+    init_platform(false);
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
     if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
         dirs.push(dir.into());
@@ -2379,6 +2365,23 @@ fn toolbar_preserves_quick_commands() {
         (15, "Unmerge"),
         (16, "Clear contents"),
         (17, "Switch sheet direction (RTL ↔ LTR)"),
+        (173, "Gridlines"),
+        (174, "Row and column headings"),
+        (175, "Zero values"),
+        (177, "Split horizontally"),
+        (178, "Split vertically"),
+        (179, "Split into four panes"),
+        (180, "Remove split"),
+        (181, "Next pane"),
+        (182, "Move split left"),
+        (183, "Move split right"),
+        (184, "Move split up"),
+        (185, "Move split down"),
+        (186, "Normal view"),
+        (187, "Page Break Preview"),
+        (188, "Page Layout"),
+        (189, "Full Screen"),
+        (190, "New Window"),
         (18, "Freeze or unfreeze panes"),
         (19, "Add sheet"),
         (20, "Rename sheet"),
@@ -2413,9 +2416,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
-        (216, "Remove Duplicates"),
-        (217, "Text to Columns"),
-        (218, "Flash Fill"),
+        (217, "Remove Duplicates"),
+        (218, "Text to Columns"),
+        (219, "Flash Fill"),
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
@@ -2435,6 +2438,7 @@ fn toolbar_preserves_quick_commands() {
         (50, "Underline"),
         (51, "Strikethrough"),
         (52, "Custom number format"),
+        (216, "Format Cells"),
         (53, "Fill color"),
         (54, "Text color"),
         (55, "Align top"),
@@ -2553,11 +2557,15 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
+    assert_eq!(names[&216], "Format Cells");
+    assert_eq!(names[&217], "Remove Duplicates");
+    assert_eq!(names[&218], "Text to Columns");
+    assert_eq!(names[&219], "Flash Fill");
 }
 
 #[test]
 fn csv_save_asks_for_a_new_workbook() {
-    init_backend();
+    init_platform(false);
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
@@ -2574,7 +2582,7 @@ fn csv_save_asks_for_a_new_workbook() {
 #[test]
 fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     use std::io::{Cursor, Write};
-    init_backend();
+    init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("مبيعات.xlsx");
     let mut session = EditSession::new_blank(true);
@@ -2612,7 +2620,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
 
 #[test]
 fn an_interrupted_save_is_offered_once() {
-    init_backend();
+    init_platform(false);
     let bytes = |text: &str| {
         let mut session = EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, text).unwrap();
@@ -2906,13 +2914,7 @@ fn insert_chart_from_keyboard_in_both_languages() {
         session.set_cell_input(0, row, 0, label).unwrap();
         session.set_cell_input(0, row, 1, n).unwrap();
     }
-    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        mock_time: true,
-        threading: false,
-        renderer_name: Some("software".into()),
-    })))
-    .unwrap();
+    init_platform(true);
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1360., 840.));
@@ -3238,6 +3240,33 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 }
 
 #[test]
+fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
+    let w = editor(EditSession::new_blank(true));
+    for id in [173, 174, 175, 228] {
+        w.invoke_run_command(id);
+    }
+    assert_eq!(
+        w.get_view_flags().iter().collect::<Vec<_>>(),
+        vec![false, false, false, true]
+    );
+    assert!(!w.get_view_note().is_empty());
+    w.invoke_run_command(179);
+    assert_eq!(w.get_other_panes().row_count(), 3);
+    let x = w.get_bar_x();
+    w.invoke_run_command(182);
+    assert!(w.get_bar_x() < x);
+    w.invoke_run_command(181);
+    assert!(w.get_pane_left() < w.get_bar_x());
+    w.invoke_run_command(180);
+    assert_eq!(w.get_other_panes().row_count(), 0);
+    w.invoke_run_command(19);
+    assert_eq!(
+        w.get_view_flags().iter().collect::<Vec<_>>(),
+        vec![true, true, true, false]
+    );
+}
+
+#[test]
 fn custom_sort_keyboard_and_levels() {
     let mut s = EditSession::new_blank(false);
     for (r, v) in ["Heading", "z", "a"].iter().enumerate() {
@@ -3264,6 +3293,7 @@ fn custom_sort_keyboard_and_levels() {
 #[test]
 fn cleanup_keyboard_and_result_announcements() {
     use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+    init_platform(true);
     for arabic in [false, true] {
         let mut s = EditSession::new_blank(false);
         for (r, name) in ["Name", "علي", "علي", "هند"].iter().enumerate() {
@@ -3272,8 +3302,10 @@ fn cleanup_keyboard_and_result_announcements() {
         let w = editor(s);
         w.set_ui_rtl(arabic);
         assert!(w.invoke_navigate(3, 0, true));
-        w.invoke_run_command(216);
+        w.invoke_run_command(217);
         assert_eq!(w.get_dialog(), "dedup");
+        // Render the lazy dialog before sending keys to its first focus stop.
+        w.window().take_snapshot().unwrap();
         press(&w, Key::Backtab);
         press(&w, Key::Return);
         assert_eq!(w.get_dialog(), "");
@@ -3288,8 +3320,9 @@ fn cleanup_keyboard_and_result_announcements() {
                 .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
         }
         act(&w, A::Undo, 0);
-        w.invoke_run_command(217);
+        w.invoke_run_command(218);
         assert_eq!(w.get_dialog(), "split");
+        w.window().take_snapshot().unwrap();
         press(&w, Key::Escape);
         assert_eq!(w.get_dialog(), "");
     }
@@ -3322,7 +3355,7 @@ fn split_preview_changes_with_separator_and_waits_for_overwrite() {
     s.set_cell_input(0, 0, 1, "keep").unwrap();
     let w = editor(s);
     w.set_ui_rtl(false);
-    w.invoke_run_command(217);
+    w.invoke_run_command(218);
     let form = w.global::<CleanupForm>();
     assert_eq!(form.get_columns().row_count(), 1);
     form.set_separator("؛".into());

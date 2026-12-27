@@ -27,7 +27,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+I</kbd> | Italic |
 | <kbd>Ctrl+U</kbd> | Underline |
 | <kbd>Ctrl+5</kbd> | Strikethrough |
-| <kbd>Ctrl+1</kbd> | Custom number format |
+| <kbd>Ctrl+1</kbd> | Format Cells |
 | <kbd>Ctrl+Shift+7</kbd> | Outside borders |
 | <kbd>Ctrl+Shift+-</kbd> | No borders |
 | <kbd>Ctrl+Z</kbd> | Undo |

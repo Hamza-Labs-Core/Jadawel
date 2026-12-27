@@ -33,8 +33,8 @@ export component CleanupDialog inherits Rectangle {
         ? ["عام", "نص", "تاريخ يوم/شهر/سنة", "تاريخ شهر/يوم/سنة", "تاريخ سنة/شهر/يوم", "تخطي العمود"]
         : ["General", "Text", "Date DMY", "Date MDY", "Date YMD", "Skip column"];
     pure function start(p: length, w: length) -> length { return Tokens.rtl ? 582px - p - w : 18px + p; }
-    public function open() { root.offset = 0; mode.focus(); }
-    public function wrap(back: bool) -> bool {
+    init => { mode.focus(); }
+    function wrap(back: bool) -> bool {
         if back && mode.has-focus { finish.focus(); return true; }
         if !back && finish.has-focus { mode.focus(); return true; }
         return false;
@@ -42,90 +42,100 @@ export component CleanupDialog inherits Rectangle {
     function refresh() { root.offset = 0; root.preview(); }
     background: Tokens.scrim;
     TouchArea { scroll-event(ev) => { accept } }
-    Card {
-        width: 600px; height: 502px;
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-        title: root.splitting ? (Tokens.rtl ? "تقسيم النص إلى أعمدة" : "Text to Columns")
-            : (Tokens.rtl ? "إزالة التكرارات" : "Remove Duplicates");
-        mode := DialogButton {
-            x: root.start(0px, 154px); y: 46px; width: 154px;
-            label: !root.splitting ? (Tokens.rtl ? "تحديد الكل" : "Select All")
-                : CleanupForm.fixed ? (Tokens.rtl ? "عرض ثابت" : "Fixed width") : (Tokens.rtl ? "محدّد بفاصل" : "Delimited");
-            clicked => {
-                if root.splitting {
-                    CleanupForm.fixed = !CleanupForm.fixed;
-                    CleanupForm.separator = CleanupForm.fixed ? "3, 8" : ",";
-                    root.refresh();
-                } else { CleanupForm.choose(-1,1); }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(ev) => {
+            if ev.text == Key.Tab || ev.text == Key.Backtab {
+                if root.wrap(ev.modifiers.shift || ev.text == Key.Backtab) { return accept; }
             }
+            return reject;
         }
-        Rectangle {
-            visible: !root.splitting; width: 100%; height: 100%;
-            DialogButton { x: root.start(162px,154px); y: 46px; width: 154px;
-                label: Tokens.rtl ? "إلغاء تحديد الكل" : "Unselect All"; clicked => { CleanupForm.choose(-1,0); } }
-            Check { x: 18px; y: 88px; width: 564px; text: Tokens.rtl ? "تحتوي بياناتي على رؤوس" : "My data has headers";
-                checked: CleanupForm.headers; toggled => { CleanupForm.headers = !CleanupForm.headers; } }
-            Check { x: 18px; y: 120px; width: 564px; text: Tokens.rtl ? "تجاهل التشكيل والتطويل" : "Ignore Arabic vowel marks and kashida";
-                checked: CleanupForm.normalize; toggled => { CleanupForm.normalize = !CleanupForm.normalize; } }
-            for slot in 6: Check {
-                private property <int> idx: root.offset + slot;
-                visible: self.idx < CleanupForm.columns.length;
-                x: 18px; y: 158px + slot * 31px; width: 564px;
-                text: !self.visible ? "" : CleanupForm.columns[self.idx].name + (CleanupForm.headers ? "   " + CleanupForm.columns[self.idx].heading : "");
-                checked: self.visible && CleanupForm.columns[self.idx].selected;
-                toggled => { CleanupForm.choose(self.idx,2); }
-            }
-        }
-        Rectangle {
-            visible: root.splitting; width: 100%; height: 100%;
-            Label { x: root.start(162px,224px); y: 46px; width: 224px; height: 30px;
-                text: CleanupForm.fixed ? (Tokens.rtl ? "فصل بعد الأحرف مثل 3، 8" : "Break after characters (3, 8)") : (Tokens.rtl ? "الفاصل أو رمز مخصص" : "Separator or custom character"); }
-            Entry { x: root.start(394px,170px); y: 46px; width: 170px;
-                name: CleanupForm.fixed ? (Tokens.rtl ? "مواضع الفصل" : "Break positions") : (Tokens.rtl ? "الفاصل" : "Separator");
-                text <=> CleanupForm.separator; edited => { root.refresh(); } }
-            if !CleanupForm.fixed: Rectangle {
-                for symbol[i] in [",",";","\u{0009}"," ","،","؛"]: DialogButton {
-                    x: root.start(i * 94px,88px); y: 84px; width: 88px;
-                    label: i == 2 ? (Tokens.rtl ? "جدولة" : "Tab") : i == 3 ? (Tokens.rtl ? "مسافة" : "Space") : symbol;
-                    primary: CleanupForm.separator == symbol;
-                    clicked => { CleanupForm.separator = symbol; root.refresh(); }
-                }
-                Check { x: root.start(0px,340px); y: 121px; width: 340px;
-                    text: Tokens.rtl ? "اعتبار الفواصل المتتالية فاصلًا واحدًا" : "Treat consecutive delimiters as one";
-                    checked: CleanupForm.collapse; toggled => { CleanupForm.collapse = !CleanupForm.collapse; root.refresh(); } }
-                DialogButton { x: root.start(348px,216px); y: 121px; width: 216px;
-                    label: (Tokens.rtl ? "مؤهل النص   " : "Text qualifier   ") + (CleanupForm.qualifier == 0 ? "\"" : CleanupForm.qualifier == 1 ? "'" : (Tokens.rtl ? "بدون" : "None"));
-                    clicked => { CleanupForm.qualifier = CleanupForm.qualifier == 2 ? 0 : CleanupForm.qualifier + 1; root.refresh(); } }
-            }
-            Label { x: 18px; y: 155px; width: 564px; height: 28px;
-                text: Tokens.rtl ? "معاينة • اضغط على نوع العمود لتغييره" : "Preview • Select a column type to change it"; }
-            for slot in 3: Rectangle {
-                private property <int> idx: root.offset + slot;
-                visible: self.idx < CleanupForm.columns.length;
-                x: 18px + (root.sheet-rtl ? 2 - slot : slot) * 190px; y: 186px;
-                width: 184px; height: 164px; border-color: Tokens.border-control; border-width: 1px; clip: true;
-                DialogButton { width: 100%; label: !parent.visible ? "" : (parent.idx + 1) + "  " + root.types[CleanupForm.columns[parent.idx].kind];
-                    clicked => { CleanupForm.choose(parent.idx,3); } }
-                for sample[j] in (root.offset + slot < CleanupForm.columns.length ? CleanupForm.columns[root.offset + slot].samples : []): Label {
-                    x: 6px; y: 32px + j * 26px; width: 172px; height: 26px;
-                    text: sample; accessible-role: text; accessible-label: sample;
+        Card {
+            width: 600px; height: 502px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            title: root.splitting ? (Tokens.rtl ? "تقسيم النص إلى أعمدة" : "Text to Columns")
+                : (Tokens.rtl ? "إزالة التكرارات" : "Remove Duplicates");
+            mode := DialogButton {
+                x: root.start(0px, 154px); y: 46px; width: 154px;
+                label: !root.splitting ? (Tokens.rtl ? "تحديد الكل" : "Select All")
+                    : CleanupForm.fixed ? (Tokens.rtl ? "عرض ثابت" : "Fixed width") : (Tokens.rtl ? "محدّد بفاصل" : "Delimited");
+                clicked => {
+                    if root.splitting {
+                        CleanupForm.fixed = !CleanupForm.fixed;
+                        CleanupForm.separator = CleanupForm.fixed ? "3, 8" : ",";
+                        root.refresh();
+                    } else { CleanupForm.choose(-1,1); }
                 }
             }
+            Rectangle {
+                visible: !root.splitting; width: 100%; height: 100%;
+                DialogButton { x: root.start(162px,154px); y: 46px; width: 154px;
+                    label: Tokens.rtl ? "إلغاء تحديد الكل" : "Unselect All"; clicked => { CleanupForm.choose(-1,0); } }
+                Check { x: 18px; y: 88px; width: 564px; text: Tokens.rtl ? "تحتوي بياناتي على رؤوس" : "My data has headers";
+                    checked: CleanupForm.headers; toggled => { CleanupForm.headers = !CleanupForm.headers; } }
+                Check { x: 18px; y: 120px; width: 564px; text: Tokens.rtl ? "تجاهل التشكيل والتطويل" : "Ignore Arabic vowel marks and kashida";
+                    checked: CleanupForm.normalize; toggled => { CleanupForm.normalize = !CleanupForm.normalize; } }
+                for slot in 6: Check {
+                    private property <int> idx: root.offset + slot;
+                    visible: self.idx < CleanupForm.columns.length;
+                    x: 18px; y: 158px + slot * 31px; width: 564px;
+                    text: !self.visible ? "" : CleanupForm.columns[self.idx].name + (CleanupForm.headers ? "   " + CleanupForm.columns[self.idx].heading : "");
+                    checked: self.visible && CleanupForm.columns[self.idx].selected;
+                    toggled => { CleanupForm.choose(self.idx,2); }
+                }
+            }
+            Rectangle {
+                visible: root.splitting; width: 100%; height: 100%;
+                Label { x: root.start(162px,224px); y: 46px; width: 224px; height: 30px;
+                    text: CleanupForm.fixed ? (Tokens.rtl ? "فصل بعد الأحرف مثل 3، 8" : "Break after characters (3, 8)") : (Tokens.rtl ? "الفاصل أو رمز مخصص" : "Separator or custom character"); }
+                Entry { x: root.start(394px,170px); y: 46px; width: 170px;
+                    name: CleanupForm.fixed ? (Tokens.rtl ? "مواضع الفصل" : "Break positions") : (Tokens.rtl ? "الفاصل" : "Separator");
+                    text <=> CleanupForm.separator; edited => { root.refresh(); } }
+                if !CleanupForm.fixed: Rectangle {
+                    for symbol[i] in [",",";","\u{0009}"," ","،","؛"]: DialogButton {
+                        x: root.start(i * 94px,88px); y: 84px; width: 88px;
+                        label: i == 2 ? (Tokens.rtl ? "جدولة" : "Tab") : i == 3 ? (Tokens.rtl ? "مسافة" : "Space") : symbol;
+                        primary: CleanupForm.separator == symbol;
+                        clicked => { CleanupForm.separator = symbol; root.refresh(); }
+                    }
+                    Check { x: root.start(0px,340px); y: 121px; width: 340px;
+                        text: Tokens.rtl ? "اعتبار الفواصل المتتالية فاصلًا واحدًا" : "Treat consecutive delimiters as one";
+                        checked: CleanupForm.collapse; toggled => { CleanupForm.collapse = !CleanupForm.collapse; root.refresh(); } }
+                    DialogButton { x: root.start(348px,216px); y: 121px; width: 216px;
+                        label: (Tokens.rtl ? "مؤهل النص   " : "Text qualifier   ") + (CleanupForm.qualifier == 0 ? "\"" : CleanupForm.qualifier == 1 ? "'" : (Tokens.rtl ? "بدون" : "None"));
+                        clicked => { CleanupForm.qualifier = CleanupForm.qualifier == 2 ? 0 : CleanupForm.qualifier + 1; root.refresh(); } }
+                }
+                Label { x: 18px; y: 155px; width: 564px; height: 28px;
+                    text: Tokens.rtl ? "معاينة • اضغط على نوع العمود لتغييره" : "Preview • Select a column type to change it"; }
+                for slot in 3: Rectangle {
+                    private property <int> idx: root.offset + slot;
+                    visible: self.idx < CleanupForm.columns.length;
+                    x: 18px + (root.sheet-rtl ? 2 - slot : slot) * 190px; y: 186px;
+                    width: 184px; height: 164px; border-color: Tokens.border-control; border-width: 1px; clip: true;
+                    DialogButton { width: 100%; label: !parent.visible ? "" : (parent.idx + 1) + "  " + root.types[CleanupForm.columns[parent.idx].kind];
+                        clicked => { CleanupForm.choose(parent.idx,3); } }
+                    for sample[j] in (root.offset + slot < CleanupForm.columns.length ? CleanupForm.columns[root.offset + slot].samples : []): Label {
+                        x: 6px; y: 32px + j * 26px; width: 172px; height: 26px;
+                        text: sample; accessible-role: text; accessible-label: sample;
+                    }
+                }
+            }
+            DialogButton { x: root.start(0px,140px); y: 361px; width: 140px; ghost: true;
+                available: root.offset > 0; label: Tokens.rtl ? "السابق" : "Previous";
+                clicked => { root.offset = max(0, root.offset - root.size); } }
+            Label { x: 166px; y: 361px; width: 268px; height: 30px; horizontal-alignment: center;
+                text: CleanupForm.columns.length == 0 ? "" : (root.offset + 1) + " – " + min(root.offset + root.size,CleanupForm.columns.length) + " / " + CleanupForm.columns.length; }
+            DialogButton { x: root.start(424px,140px); y: 361px; width: 140px; ghost: true;
+                available: root.offset + root.size < CleanupForm.columns.length; label: Tokens.rtl ? "التالي" : "Next";
+                clicked => { root.offset += root.size; } }
+            Label { x: 18px; y: 396px; width: 564px; height: 52px; wrap: word-wrap;
+                text: root.message; color: Tokens.err-ink; accessible-live-region: polite; accessible-label: self.text; }
+            DialogButton { x: root.start(254px,140px); y: 454px; width: 140px;
+                label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+            finish := DialogButton { x: root.start(402px,162px); y: 454px; width: 162px; primary: true;
+                label: CleanupForm.confirming ? (Tokens.rtl ? "استبدال" : "Overwrite") : (Tokens.rtl ? "تطبيق" : "Apply");
+                clicked => { root.apply(); } }
         }
-        DialogButton { x: root.start(0px,140px); y: 361px; width: 140px; ghost: true;
-            available: root.offset > 0; label: Tokens.rtl ? "السابق" : "Previous";
-            clicked => { root.offset = max(0, root.offset - root.size); } }
-        Label { x: 166px; y: 361px; width: 268px; height: 30px; horizontal-alignment: center;
-            text: CleanupForm.columns.length == 0 ? "" : (root.offset + 1) + " – " + min(root.offset + root.size,CleanupForm.columns.length) + " / " + CleanupForm.columns.length; }
-        DialogButton { x: root.start(424px,140px); y: 361px; width: 140px; ghost: true;
-            available: root.offset + root.size < CleanupForm.columns.length; label: Tokens.rtl ? "التالي" : "Next";
-            clicked => { root.offset += root.size; } }
-        Label { x: 18px; y: 396px; width: 564px; height: 52px; wrap: word-wrap;
-            text: root.message; color: Tokens.err-ink; accessible-live-region: polite; accessible-label: self.text; }
-        DialogButton { x: root.start(254px,140px); y: 454px; width: 140px;
-            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
-        finish := DialogButton { x: root.start(402px,162px); y: 454px; width: 162px; primary: true;
-            label: CleanupForm.confirming ? (Tokens.rtl ? "استبدال" : "Overwrite") : (Tokens.rtl ? "تطبيق" : "Apply");
-            clicked => { root.apply(); } }
     }
 }

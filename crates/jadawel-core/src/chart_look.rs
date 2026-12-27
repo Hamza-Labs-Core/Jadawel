@@ -27,6 +27,8 @@ pub struct AxisLook {
 /// just made.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChartLook {
+    pub flat: bool,
+    pub data_table: bool,
     pub has_no_title: bool,
     pub legend: LegendPlace,
     /// Values at the columns and points, or percentages of a pie.

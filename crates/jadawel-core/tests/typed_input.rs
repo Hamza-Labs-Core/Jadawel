@@ -194,8 +194,9 @@ fn hours_over_a_day_are_shown_as_hours() {
     }
     // The cell can have the same number already, and show it as something else.
     for (code, typed, wanted) in [
-        ("h:mm", "30:00", "30:00"),
-        ("[Magenta]h:mm", "30:00", "30:00"),
+        ("h:mm", "30:00", "6:00"),
+        ("h:mm:ss", "30:00", "6:00:00"),
+        ("[Magenta]h:mm", "30:00", "6:00"),
         ("h:mm", "50%", "50%"),
     ] {
         let mut s = book("dd/MM/yyyy");
@@ -491,6 +492,47 @@ fn what_is_shown_while_editing_is_read_as_the_same_value() {
     assert_eq!(draft(&s), "20:07");
 }
 
+#[test]
+fn sums_of_times_keep_the_hours_and_respect_chosen_formats() {
+    for (second, expected) in [
+        ("15:00", "[h]:mm"),
+        ("15:00:00", "[h]:mm:ss"),
+        ("15:00:05", "[h]:mm:ss"),
+    ] {
+        let mut s = book("");
+        s.set_cell_input(0, 0, 1, "1:00").unwrap();
+        s.set_cell_input(0, 1, 1, second).unwrap();
+        s.set_cell_input(0, 0, 0, "=SUM(B1:B2)").unwrap();
+        assert_eq!(format(&s), "General");
+        s.set_cell_input(0, 0, 1, "15:00").unwrap();
+        assert_eq!(format(&s), expected);
+        assert!(s.undo());
+        assert_eq!(format(&s), "General");
+    }
+    for code in ["h:mm", "h:mm:ss", "h:mm AM/PM", "0.00", "General"] {
+        let mut s = book("");
+        s.set_cell_input(0, 0, 0, "8:00").unwrap();
+        let patch = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        s.set_cell_input(0, 0, 1, "15:00").unwrap();
+        if code.starts_with('h') {
+            s.set_cell_input(0, 0, 0, "30:00").unwrap();
+            assert_eq!(format(&s), code);
+        }
+        s.set_cell_input(0, 0, 0, "=SUM(B1,B1)").unwrap();
+        assert_eq!(value(&s), CellValue::Number(1.25));
+        assert_eq!(format(&s), code);
+    }
+    let mut s = book("");
+    s.set_cell_input(0, 0, 1, "15:00").unwrap();
+    s.set_cell_input(0, 1, 1, "1").unwrap();
+    s.set_cell_input(0, 0, 0, "=SUM(B1:B2)").unwrap();
+    assert_eq!(format(&s), "General");
+}
+
 /// Day 0 has no date that can be typed, so it is shown as a number.
 #[test]
 fn the_day_before_the_first_one_stays() {
@@ -508,10 +550,7 @@ fn the_day_before_the_first_one_stays() {
                 let typed = draft(&s);
                 s.set_cell_input(0, 0, 0, &typed).unwrap();
                 assert_eq!(value(&s), before, "{code}: {number}, {typed}");
-                // Who types 24:00 sees that, and not 0:00.
-                let is_long = code == "h:mm" && !["0", "0.5"].contains(&number);
-                let wanted = if is_long { "[h]:mm" } else { code };
-                assert_eq!(format(&s), wanted, "{number}, {typed}");
+                assert_eq!(format(&s), code, "{number}, {typed}");
             }
         }
     }

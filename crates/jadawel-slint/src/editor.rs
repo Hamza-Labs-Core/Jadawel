@@ -31,6 +31,7 @@ mod sparklines;
 mod spelling;
 mod table;
 mod unsaved_copy;
+mod views;
 
 use areas::Go;
 pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
@@ -46,9 +47,9 @@ use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::{
-    write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
-    EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
-    SelectionRange, Sheet, StylePatch, Viewport,
+    write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions, EditSession,
+    ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet,
+    StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -159,13 +160,14 @@ pub struct OpenedFile {
 
 impl OpenedFile {
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_with_csv(path, false, None)?.ok_or(JadawelError::UnsupportedFormat)
+        Self::read_with_csv(path, false, None, false)?.ok_or(JadawelError::UnsupportedFormat)
     }
 
     pub(crate) fn read_with_csv(
         path: &Path,
         decimal_comma: bool,
         prompt: Option<bool>,
+        import_text: bool,
     ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
@@ -190,6 +192,42 @@ impl OpenedFile {
         } else {
             None
         };
+        if import_text
+            && crate::reopen::is_text(path)
+            && unlocked.is_none()
+            && !matches!(bytes.as_slice(), [b'P', b'K', 3 | 5, _, ..])
+            && !bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        {
+            if bytes.len() as u64 > limits.max_input_bytes {
+                return Err(JadawelError::SecurityLimit(
+                    "Text import exceeds byte limit".into(),
+                ));
+            }
+            let data = std::rc::Rc::new(bytes);
+            let Some(options) = crate::text_import::prompt(
+                data.clone(),
+                prompt.unwrap_or_default(),
+                decimal_comma,
+            )?
+            else {
+                return Ok(None);
+            };
+            let book = jadawel_core::parser::csv::parse_options(
+                &data,
+                name.unwrap_or("Sheet1"),
+                jadawel_core::SourceFormat::Csv,
+                &limits,
+                &options,
+            )?;
+            return Ok(Some(Self {
+                session: EditSession::from_workbook(book),
+                document: (
+                    crate::store::Document::from_input(path, std::rc::Rc::unwrap_or_clone(data)),
+                    None,
+                ),
+                path: path.to_owned(),
+            }));
+        }
         let input = unlocked
             .as_ref()
             .map_or(bytes.as_slice(), |(_, plain)| plain.as_slice());
@@ -324,6 +362,7 @@ pub(crate) fn bind_editor_inner(
         mark,
         protected_install_dirs,
         sheet: first,
+        views: views::State::default(),
         viewport: Viewport::default(),
         renderer: pictures::renderer(win),
         told_picture: None,
@@ -483,6 +522,7 @@ pub(crate) fn bind_editor_inner(
         e.finish(&w, result)
     });
     format::bind(win, &editor);
+    views::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
     areas::bind(win, &editor);
@@ -1299,6 +1339,22 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid separator" => {
+                return if arabic {
+                    "اختر حرفًا واحدًا غير علامة الاقتباس."
+                } else {
+                    "Choose one separator other than a double quote."
+                }
+                .into()
+            }
+            "Cannot encode as Windows-1256" => {
+                return if arabic {
+                    "توجد أحرف لا يدعمها Windows-1256. اختر UTF-8."
+                } else {
+                    "Some characters cannot be saved in Windows-1256. Choose UTF-8."
+                }
+                .into()
+            }
             "protected ODS" => {
                 return if arabic {
                     "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من ODS."
@@ -1659,6 +1715,7 @@ struct Editor {
     protected_install_dirs: Vec<PathBuf>,
     sheet: usize,
     layout: GridLayout,
+    views: views::State,
     viewport: Viewport,
     renderer: Renderer,
     category_hints: Vec<jadawel_render::CategoryHint>,
@@ -1989,22 +2046,36 @@ impl Editor {
                 let bytes = self.encode(write_excel(book, kind.unwrap_or_default())?)?;
                 self.put(path, &bytes, replace, w)?;
             }
-            "csv" | "tsv" if export && self.password.is_some() => {
+            "csv" | "tsv" | "txt" | "tab" if export && self.password.is_some() => {
                 return Err(JadawelError::MalformedContent("protected export".into()));
             }
-            "csv" | "tsv" if export => {
-                let bytes = write_delimited(
+            "csv" | "tsv" | "txt" | "tab" if export => {
+                use jadawel_core::parser::csv::Coding;
+                let delimiter = match w.get_export_separator() {
+                    -1 if crate::reopen::is_tab(path) => '\t',
+                    -1 if w.get_csv_comma() => ';',
+                    -1 => ',',
+                    index => crate::text_import::separator(index, w.get_export_custom().as_str())
+                        .ok_or_else(|| invalid("Invalid separator"))?,
+                };
+                let coding = match w.get_export_coding() {
+                    0 => Coding::Utf8,
+                    2 => Coding::Utf16Le,
+                    3 => Coding::Windows1256,
+                    _ => Coding::Utf8Bom,
+                };
+                tracing::debug!(
+                    ?coding,
+                    custom = w.get_export_separator() == 5,
+                    "exporting active sheet"
+                );
+                let bytes = jadawel_core::write::write_text(
                     book,
                     self.sheet,
+                    delimiter,
+                    coding,
                     CsvExportOptions {
                         decimal_comma: w.get_csv_comma(),
-                        delimiter: if ext == "tsv" {
-                            b'\t'
-                        } else if w.get_csv_comma() {
-                            b';'
-                        } else {
-                            b','
-                        },
                         neutralize_formula_injection: true,
                         ..Default::default()
                     },
@@ -2421,6 +2492,7 @@ impl Editor {
                     ChartKind::Area,
                 ]
                 .get(arg as usize)
+                .or_else(|| charts::KINDS.get(arg as usize))
                 .copied()
                 .ok_or_else(|| invalid("Invalid chart type"))?;
                 self.session
@@ -2742,6 +2814,7 @@ impl Editor {
     }
 
     fn apply_opening_view(&mut self) {
+        self.views.loaded = None;
         let (zoom, leading, active) = self.current().opening_view();
         if let Some(percent) = zoom {
             self.viewport.zoom = (f32::from(percent) / 100.).clamp(0.5, 2.);
@@ -3548,8 +3621,24 @@ impl Editor {
     fn grid_size(&self) -> (f64, f64) {
         let v = &self.viewport;
         (
-            f64::from(v.width / v.zoom - self.layout.header_col_width()).max(1.),
-            f64::from(v.height / v.zoom - self.layout.header_row_height()).max(1.),
+            f64::from(
+                v.width / v.zoom
+                    - if v.show_headers {
+                        self.layout.header_col_width()
+                    } else {
+                        0.
+                    },
+            )
+            .max(1.),
+            f64::from(
+                v.height / v.zoom
+                    - if v.show_headers {
+                        self.layout.header_row_height()
+                    } else {
+                        0.
+                    },
+            )
+            .max(1.),
         )
     }
 
@@ -3900,8 +3989,7 @@ impl Editor {
         let (top, bottom) = self.active_rows();
         let (old, at) = (self.grid_size().1, self.viewport.scroll_y);
         let was_seen = bottom > at && top < at + old;
-        self.viewport.width = w.get_grid_width().clamp(1., 8192.);
-        self.viewport.height = w.get_grid_height().clamp(1., 8192.);
+        self.size_panes(w);
         let (width, height) = self.grid_size();
         // A message under the grid makes it lower. The active cell stays on the screen.
         if was_seen && height < old && top >= self.layout.frozen_height() {
@@ -3912,7 +4000,6 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         let old = &self.session.recalc_report().old_results;
         self.layout.set_old_results(self.sheet, old);
-        self.layout.show_formulas = self.audit.shows(self.current());
         let preview = self.chart_preview();
         let l = &self.layout;
         let v = &mut self.viewport;
@@ -3951,21 +4038,27 @@ impl Editor {
                     sheet.row_height_px(s.focus_row),
                 )
             };
-        let x = (l.header_col_width()
-            + (raw_x
-                - if raw_x < l.frozen_width() {
-                    0.
-                } else {
-                    v.scroll_x
-                }) as f32)
+        let x = (if v.show_headers {
+            l.header_col_width()
+        } else {
+            0.
+        } + (raw_x
+            - if raw_x < l.frozen_width() {
+                0.
+            } else {
+                v.scroll_x
+            }) as f32)
             * v.zoom;
-        let y = (l.header_row_height()
-            + (raw_y
-                - if raw_y < l.frozen_height() {
-                    0.
-                } else {
-                    v.scroll_y
-                }) as f32)
+        let y = (if v.show_headers {
+            l.header_row_height()
+        } else {
+            0.
+        } + (raw_y
+            - if raw_y < l.frozen_height() {
+                0.
+            } else {
+                v.scroll_y
+            }) as f32)
             * v.zoom;
         let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
         w.set_cell_width(cell_width);
@@ -4002,6 +4095,7 @@ impl Editor {
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());
         w.set_grid_image(Image::from_rgba8_premultiplied(buffer));
         w.set_frame_truncated(dl.cells_truncated || l.merges_truncated());
+        self.paint_views(w);
     }
 }
 

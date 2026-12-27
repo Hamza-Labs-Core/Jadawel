@@ -310,6 +310,14 @@ impl OwnFunctions {
 
 /// Find the functions that are called without a prefix, and where their names are.
 fn for_each_plain_call(formula: &str, mut found: impl FnMut(usize, &str)) {
+    for_each_call(formula, |at, name| {
+        if plain_function(name) == name {
+            found(at, name);
+        }
+    });
+}
+
+fn for_each_call(formula: &str, mut found: impl FnMut(usize, &str)) {
     if !formula.contains('(') {
         return;
     }
@@ -318,12 +326,35 @@ fn for_each_plain_call(formula: &str, mut found: impl FnMut(usize, &str)) {
     while let Some((piece, len)) = piece(&formula[i..]) {
         if let Piece::Name(name) = piece {
             let called = formula[i + len..].starts_with('(');
-            if called && before != Some('!') && plain_function(name) == name {
+            if called && before != Some('!') {
                 found(i, name);
             }
         }
         before = formula[i..i + len].chars().next_back();
         i += len;
+    }
+}
+
+/// Store the two modern financial calls as typed. Leave other file spellings
+/// intact, including Excel calls that would otherwise resolve to workbook macros.
+pub(crate) fn import_financial_calls(formula: &mut Arc<str>, own: &OwnFunctions) {
+    if !formula.contains('_') {
+        return;
+    }
+    let mut out = String::new();
+    let mut done = 0;
+    for_each_call(formula, |at, name| {
+        let Some(plain) = without(name, FUNCTION) else {
+            return;
+        };
+        if (same(plain, "RRI") || same(plain, "PDURATION")) && !own.has(plain) {
+            out.push_str(&formula[done..at]);
+            done = at + FUNCTION.len();
+        }
+    });
+    if done > 0 {
+        out.push_str(&formula[done..]);
+        *formula = out.into();
     }
 }
 
@@ -629,6 +660,24 @@ mod tests {
 
     fn to_file(formula: &str) -> Cow<'_, str> {
         super::to_file(formula, &OwnFunctions::default())
+    }
+
+    #[test]
+    fn financial_import_only_changes_unambiguous_calls() {
+        let file = r#"_xlfn.PDURATION(_xlfn.RRI(2,100,121),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#;
+        let mut formula: Arc<str> = file.into();
+        import_financial_calls(&mut formula, &OwnFunctions::default());
+        assert_eq!(
+            &*formula,
+            r#"PDURATION(RRI(2,100,121),100,121)+_xlfn.IFNA(1,2)&"_xlfn.RRI(""#
+        );
+        assert_eq!(to_file(&formula), file);
+
+        let own = OwnFunctions::in_formulas(["RRI(1)"].into_iter());
+        let mut formula: Arc<str> = "_xlfn.RRI(2,100,121)+Sheet1!_xlfn.PDURATION(1)".into();
+        let before = formula.clone();
+        import_financial_calls(&mut formula, &own);
+        assert_eq!(formula, before);
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub fn decode_text_auto(bytes: &[u8]) -> (String, &'static str) {
     // context. An Arabic definite article at a field boundary followed by
     // Arabic letters is a strong hint, even with ASCII values below it.
     if bytes
-        .split(|b| matches!(b, b',' | b';' | b'\t' | b'\n' | b'\r' | b'"' | b' '))
+        .split(|b| matches!(b, b'|' | b',' | b';' | b'\t' | b'\n' | b'\r' | b'"' | b' '))
         .any(|word| {
             word.starts_with(&[0xc7, 0xe1])
                 && word.len() >= 4
@@ -144,7 +144,7 @@ pub fn detect_delimiter(text: &str) -> char {
     }
 
     let mut best_delim = ',';
-    let mut best_score: i64 = -1;
+    let mut best_score = (0, 0);
 
     for &delim in &candidates {
         let counts: Vec<usize> = sample_lines
@@ -155,12 +155,26 @@ pub fn detect_delimiter(text: &str) -> char {
         if total == 0 {
             continue;
         }
-        let first = counts[0];
-        let consistent = counts.iter().filter(|&&c| c == first && c > 0).count();
-        let score = (consistent as i64) * 100 + (total as i64);
+        let consistent = counts
+            .iter()
+            .filter(|&&n| n > 0)
+            .map(|n| counts.iter().filter(|&count| count == n).count())
+            .max()
+            .unwrap_or_default();
+        let score = (consistent, total);
         if score > best_score {
             best_score = score;
             best_delim = delim;
+        }
+    }
+    if best_score.0 == 0 && sample_lines.len() > 1 {
+        let spaces = count_unquoted(sample_lines[0], ' ');
+        if spaces > 0
+            && sample_lines
+                .iter()
+                .all(|line| count_unquoted(line, ' ') == spaces)
+        {
+            return ' ';
         }
     }
     best_delim
@@ -199,6 +213,104 @@ pub(super) fn parse_with_region(
     limits: &SecurityLimits,
     region: Option<crate::typing::Region>,
 ) -> Result<Workbook> {
+    parse_options(
+        bytes,
+        title,
+        hint_format,
+        limits,
+        &TextImport {
+            delimiter: forced_delimiter.map(char::from),
+            region,
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Coding {
+    #[default]
+    Auto,
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Windows1256,
+    Windows1252,
+    Latin1,
+    ArabicIso,
+}
+
+impl Coding {
+    pub fn decode(self, bytes: &[u8]) -> (String, &'static str) {
+        let encoding = match self {
+            Self::Auto => return decode_text_auto(bytes),
+            Self::Utf8 | Self::Utf8Bom => UTF_8,
+            Self::Utf16Le => UTF_16LE,
+            Self::Utf16Be => UTF_16BE,
+            Self::Windows1256 => encoding_rs::WINDOWS_1256,
+            Self::Windows1252 => encoding_rs::WINDOWS_1252,
+            Self::ArabicIso => encoding_rs::ISO_8859_6,
+            Self::Latin1 => {
+                return (
+                    bytes.iter().copied().map(char::from).collect(),
+                    "ISO-8859-1",
+                )
+            }
+        };
+        let (text, _) = encoding.decode_with_bom_removal(bytes);
+        (text.into_owned(), encoding.name())
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum ColumnType {
+    #[default]
+    General,
+    Text,
+    Dmy,
+    Mdy,
+    Ymd,
+    Skip,
+}
+
+impl ColumnType {
+    fn date(self, raw: &str) -> Option<f64> {
+        let pattern = match self {
+            Self::Dmy => "%d-%m-%Y",
+            Self::Mdy => "%m-%d-%Y",
+            Self::Ymd => "%Y-%m-%d",
+            _ => return None,
+        };
+        let normalized = crate::typing::Region::default()
+            .plain(raw)
+            .replace(['/', '.'], "-");
+        let date = chrono::NaiveDate::parse_from_str(&normalized, pattern).ok()?;
+        Some(crate::hijri::gregorian_to_excel_serial(date, false))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TextImport {
+    pub coding: Coding,
+    pub delimiter: Option<char>,
+    /// One-based physical line, zero also starts at the beginning.
+    pub start_row: usize,
+    pub columns: Vec<ColumnType>,
+    pub region: Option<crate::typing::Region>,
+}
+
+pub fn valid_separator(ch: char) -> bool {
+    !matches!(ch, '\0' | '\r' | '\n' | '"')
+}
+
+#[tracing::instrument(skip_all, fields(bytes_len=bytes.len(), coding=?options.coding, columns=options.columns.len()))]
+pub fn parse_options(
+    bytes: &[u8],
+    title: &str,
+    hint_format: SourceFormat,
+    limits: &SecurityLimits,
+    options: &TextImport,
+) -> Result<Workbook> {
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(JadawelError::SecurityLimit(format!(
             "CSV/TSV input {} bytes exceeds max {}",
@@ -207,10 +319,63 @@ pub(super) fn parse_with_region(
         )));
     }
 
-    let (text, encoding_name) = decode_text_auto(bytes);
-    let delimiter = forced_delimiter
-        .map(|b| b as char)
-        .unwrap_or_else(|| detect_delimiter(&text));
+    let (decoded, encoding_name) = options.coding.decode(bytes);
+    parse_decoded(
+        &decoded,
+        encoding_name,
+        title,
+        hint_format,
+        limits,
+        options,
+        false,
+    )
+}
+
+/// Preview keeps skipped source columns visible so they can be selected again.
+pub fn preview(decoded: &str, options: &TextImport) -> Result<Workbook> {
+    parse_decoded(
+        decoded,
+        "preview",
+        "Preview",
+        SourceFormat::Csv,
+        &SecurityLimits::default(),
+        options,
+        true,
+    )
+}
+
+fn parse_decoded(
+    decoded: &str,
+    encoding_name: &str,
+    title: &str,
+    hint_format: SourceFormat,
+    limits: &SecurityLimits,
+    options: &TextImport,
+    preview: bool,
+) -> Result<Workbook> {
+    let mut text = decoded;
+    for _ in 1..options.start_row {
+        let Some(at) = text.find(['\r', '\n']) else {
+            text = "";
+            break;
+        };
+        let tail = &text[at..];
+        text = tail.strip_prefix("\r\n").unwrap_or(&tail[1..]);
+    }
+    if preview {
+        text = &text[..text.floor_char_boundary(256 * 1024)];
+    }
+    let region = options.region;
+    let delimiter = options.delimiter.unwrap_or_else(|| detect_delimiter(text));
+    if !valid_separator(delimiter) {
+        return Err(JadawelError::MalformedContent("Invalid separator".into()));
+    }
+    let skipped: Vec<_> = options
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (*t == ColumnType::Skip).then_some(i as u32))
+        .collect();
     let actual_format = if delimiter == '\t' {
         SourceFormat::Tsv
     } else {
@@ -218,9 +383,9 @@ pub(super) fn parse_with_region(
     };
 
     debug!(
-        decimal_comma = region.is_some(),
+        decimal_comma = region.and_then(|r|r.has_decimal_comma).unwrap_or_default(),
         encoding = encoding_name,
-        delimiter = ?delimiter,
+        automatic_separator = options.delimiter.is_none(),
         format = ?actual_format,
         "decoded delimited text"
     );
@@ -243,6 +408,7 @@ pub(super) fn parse_with_region(
     let mut ltr_chars: usize = 0;
 
     let mut field = String::new();
+    let mut quoted = false;
     let mut in_quotes = false;
     let mut chars = text.chars().peekable();
     let mut row_has_fields = false;
@@ -250,12 +416,22 @@ pub(super) fn parse_with_region(
     let flush_cell = |sheet: &mut Sheet,
                       row: u32,
                       col: u32,
+                      quoted: bool,
                       raw: &mut String,
                       materialized: &mut usize,
                       materialized_bytes: &mut usize,
                       rtl_chars: &mut usize,
                       ltr_chars: &mut usize|
      -> Result<()> {
+        let kind = options
+            .columns
+            .get(col as usize)
+            .copied()
+            .unwrap_or_default();
+        if !preview && kind == ColumnType::Skip {
+            raw.clear();
+            return Ok(());
+        }
         if raw.is_empty() {
             return Ok(());
         }
@@ -264,6 +440,11 @@ pub(super) fn parse_with_region(
                 "CSV coordinates ({row}, {col}) exceed limits"
             )));
         }
+        let col = if preview {
+            col
+        } else {
+            col - skipped.partition_point(|&i| i < col) as u32
+        };
         *materialized += 1;
         if *materialized > limits.max_materialized_cells {
             return Err(JadawelError::SecurityLimit(format!(
@@ -290,11 +471,20 @@ pub(super) fn parse_with_region(
                 }
             }
         }
-        let value = match region {
-            Some(region) => regional_number(raw, region)
-                .map(CellValue::Number)
-                .unwrap_or_else(|| parse_csv_scalar(raw, false)),
-            None => parse_csv_scalar(raw, true),
+        let date = kind.date(raw);
+        let value = if let Some(serial) = date {
+            CellValue::Number(serial)
+        } else if kind != ColumnType::General
+            || (quoted && raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_digit()))
+        {
+            CellValue::text(raw.as_str())
+        } else {
+            match region {
+                Some(region) => regional_number(raw, region)
+                    .map(CellValue::Number)
+                    .unwrap_or_else(|| parse_csv_scalar(raw, false)),
+                None => parse_csv_scalar(raw, true),
+            }
         };
         raw.clear();
         sheet.set_cell(
@@ -303,7 +493,7 @@ pub(super) fn parse_with_region(
             Cell {
                 value,
                 formula: None,
-                style_id: 0,
+                style_id: usize::from(date.is_some()),
                 hyperlink: None,
                 array_range: None,
                 spill: None,
@@ -331,6 +521,7 @@ pub(super) fn parse_with_region(
         }
 
         if ch == '"' && field.is_empty() {
+            quoted = true;
             in_quotes = true;
             row_has_fields = true;
         } else if ch == delimiter {
@@ -339,12 +530,14 @@ pub(super) fn parse_with_region(
                 &mut sheet,
                 row,
                 col,
+                quoted,
                 &mut field,
                 &mut materialized,
                 &mut materialized_bytes,
                 &mut rtl_chars,
                 &mut ltr_chars,
             )?;
+            quoted = false;
             col = col.saturating_add(1);
         } else if ch == '\r' || ch == '\n' {
             if ch == '\r' && chars.peek() == Some(&'\n') {
@@ -355,6 +548,7 @@ pub(super) fn parse_with_region(
                     &mut sheet,
                     row,
                     col,
+                    quoted,
                     &mut field,
                     &mut materialized,
                     &mut materialized_bytes,
@@ -364,6 +558,11 @@ pub(super) fn parse_with_region(
             }
             // Always advance the row counter on newline so blank lines are preserved!
             row = row.saturating_add(1);
+            if preview && row == 8 {
+                row_has_fields = false;
+                break;
+            }
+            quoted = false;
             col = 0;
             row_has_fields = false;
         } else {
@@ -377,6 +576,7 @@ pub(super) fn parse_with_region(
             &mut sheet,
             row,
             col,
+            quoted,
             &mut field,
             &mut materialized,
             &mut materialized_bytes,
@@ -390,6 +590,16 @@ pub(super) fn parse_with_region(
     }
 
     let mut wb = Workbook::new(title, actual_format);
+    if options
+        .columns
+        .iter()
+        .any(|t| matches!(t, ColumnType::Dmy | ColumnType::Mdy | ColumnType::Ymd))
+    {
+        wb.styles.push(crate::CellStyle {
+            num_fmt_id: 14,
+            ..Default::default()
+        });
+    }
     wb.sheets.push(sheet);
     Ok(wb)
 }
@@ -425,6 +635,17 @@ pub(crate) fn regional_number(raw: &str, region: crate::typing::Region) -> Optio
         .is_some_and(|(_, exponent)| exponent.contains(','))
     {
         return None;
+    }
+    if digits.contains(',') {
+        let mantissa = digits.split(['e', 'E']).next()?;
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut groups = whole.trim_start_matches(['+', '-']).split(',');
+        if fraction.contains(',')
+            || !(1..=3).contains(&groups.next()?.len())
+            || groups.any(|g| g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
     }
     let digits = digits.replace(',', "");
     if digits.starts_with('0') && digits.len() > 1 && digits.bytes().all(|b| b.is_ascii_digit()) {
