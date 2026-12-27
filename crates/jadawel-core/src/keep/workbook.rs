@@ -187,15 +187,23 @@ pub(super) fn write(
     if let Some(list) = child(root, "extLst").filter(|list| left == 0 && list.has_children()) {
         edits.remove(list);
     }
-    if !other && !changed {
+    let settings_changed = wb.calculation != crate::calculation::Calculation::read(root);
+    if !other && !changed && !settings_changed {
         return Some(None);
     }
     // Values of formulas that only Excel knows may be old by now.
     match child(root, "calcPr") {
-        Some(node) => edits.attribute(node, "fullCalcOnLoad", Some("1")),
+        Some(node) => {
+            edits.attribute(node, "fullCalcOnLoad", Some("1"));
+            if settings_changed {
+                for (k, v) in wb.calculation.attributes() {
+                    edits.attribute(node, k, Some(&v));
+                }
+            }
+        }
         None => {
             let at = place(root, &ORDER, "calcPr");
-            edits.replace(at..at, adopt("<calcPr fullCalcOnLoad=\"1\"/>", root));
+            edits.replace(at..at, adopt(&wb.calculation.xml(), root));
         }
     }
     Some(Some(edits.finish()))

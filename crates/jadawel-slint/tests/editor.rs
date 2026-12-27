@@ -2328,6 +2328,12 @@ fn toolbar_preserves_quick_commands() {
         (0, "Save"),
         (101, "Save as"),
         (205, "Save with password"),
+        (210, "Protect Sheet"),
+        (211, "Protect Workbook Structure"),
+        (212, "Lock Cells"),
+        (213, "Unlock Cells"),
+        (214, "Hide Formulas When Protected"),
+        (215, "Show Formulas When Protected"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
@@ -2438,6 +2444,9 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (162, "Calculation options"),
+        (163, "Calculate workbook"),
+        (164, "Calculate sheet"),
         (159, "Insert checkboxes"),
         (160, "Remove checkboxes"),
         (130, "Next shape"),
@@ -3120,4 +3129,55 @@ fn protection_commands_work_from_the_keyboard_and_announce_changes() {
     press(&w, Key::Return);
     assert!(!w.get_book_protected());
     assert_eq!(w.get_info(), "أُلغيت حماية بنية المصنف");
+}
+
+#[test]
+fn manual_and_circular_announcements_follow_keyboard_calculation() {
+    fn assert_announced_once(w: &JadawelEditor) {
+        use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+        if jadawel_slint::ui_has_debug_info() {
+            let note = w.get_calculation_note();
+            let announcements = ElementHandle::find_by_accessible_label(w, note.as_str())
+                .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+                .count();
+            assert_eq!(announcements, 1);
+        }
+    }
+
+    let w = editor(EditSession::new_blank(false));
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.invoke_run_command(162);
+        assert_eq!(w.get_dialog(), "calculation");
+        w.set_calculation_mode(2);
+        w.set_iteration(false);
+        w.set_iteration_count("0".into());
+        assert!(!w.invoke_calculate("settings".into()));
+        w.set_iteration_count("100".into());
+        assert!(w.invoke_calculate("settings".into()));
+        w.invoke_dismiss();
+        input(&w, "=A1+1");
+        assert!(w
+            .get_calculation_note()
+            .contains(if rtl { "احسب" } else { "Calculate" }));
+        assert_announced_once(&w);
+        w.invoke_focus_grid();
+        press(&w, Key::F9);
+        assert!(w.get_calculation_note().contains("A1 -> A1"));
+        assert!(w.get_calculation_note().contains(if rtl {
+            "مرجع دائري"
+        } else {
+            "Circular reference"
+        }));
+        assert_announced_once(&w);
+        input(&w, "1");
+        let shift: SharedString = Key::Shift.into();
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: shift.clone(),
+        });
+        press(&w, Key::F9);
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: shift });
+        assert!(w.get_calculation_note().is_empty());
+    }
 }

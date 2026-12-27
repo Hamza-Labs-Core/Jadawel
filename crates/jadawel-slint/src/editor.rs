@@ -721,6 +721,58 @@ pub(crate) fn bind_editor_inner(
 
     let weak = win.as_weak();
     let model = editor.clone();
+    win.on_calculate(move |kind| {
+        use jadawel_core::calculation::{Calculation, Mode};
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let sheet = e.sheet;
+        let result = match kind.as_str() {
+            "settings" => {
+                let Ok(count) = w.get_iteration_count().trim().parse::<u32>() else {
+                    return false;
+                };
+                let Ok(delta) = w.get_iteration_delta().trim().parse::<f64>() else {
+                    return false;
+                };
+                if count == 0 || !delta.is_finite() || delta < 0. {
+                    return false;
+                }
+                e.session.set_calculation(Calculation {
+                    mode: match w.get_calculation_mode() {
+                        1 => Mode::AutoNoTable,
+                        2 => Mode::Manual,
+                        _ => Mode::Automatic,
+                    },
+                    iterate: w.get_iteration(),
+                    count,
+                    delta,
+                    full_precision: !w.get_precision_shown(),
+                })
+            }
+            "sheet" => e.session.calculate_sheet(sheet),
+            "book" => e.session.recalculate_with_date(None).map(|_| ()),
+            _ => return false,
+        };
+        let ok = e.finish(&w, result);
+        if ok && w.get_calculation_note().is_empty() {
+            w.set_notice(
+                match (kind.as_str(), w.get_ui_rtl()) {
+                    ("settings", true) => "تم تحديث خيارات الحساب",
+                    ("settings", false) => "Calculation options updated",
+                    ("sheet", true) => "تم حساب الورقة",
+                    ("sheet", false) => "Sheet calculated",
+                    (_, true) => "تم حساب المصنف",
+                    (_, false) => "Workbook calculated",
+                }
+                .into(),
+            );
+        }
+        ok
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
             return false;
@@ -3477,6 +3529,47 @@ impl Editor {
     }
 
     fn sync_revision(&self, w: &Window) {
+        use jadawel_core::calculation::Mode;
+        let wb = self.session.workbook();
+        let c = wb.calculation;
+        w.set_calculation_mode(match c.mode {
+            Mode::Automatic => 0,
+            Mode::AutoNoTable => 1,
+            Mode::Manual => 2,
+        });
+        w.set_iteration(c.iterate);
+        w.set_iteration_count(c.count.to_string().into());
+        w.set_iteration_delta(c.delta.to_string().into());
+        w.set_precision_shown(!c.full_precision);
+        let ar = w.get_ui_rtl();
+        let mut note = String::new();
+        if wb.needs_calculation && c.mode == Mode::Manual {
+            note.push_str(if ar { "احسب · " } else { "Calculate · " });
+        }
+        if !wb.circular_path.is_empty() {
+            let path = wb
+                .circular_path
+                .iter()
+                .take(32)
+                .map(|&(s, r, col)| {
+                    let address =
+                        format!("{}{}", jadawel_core::model::col_index_to_name(col), r + 1);
+                    if s == self.sheet {
+                        address
+                    } else {
+                        format!("{}!{address}", wb.sheets[s].name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            note.push_str(if ar {
+                "مرجع دائري "
+            } else {
+                "Circular reference "
+            });
+            note.push_str(&format!("\u{2066}{path}\u{2069} · "));
+        }
+        w.set_calculation_note(note.into());
         let report = self.session.recalc_report();
         w.set_recalc_incomplete(report.incomplete());
         w.set_unsupported_formulas(report.unsupported_cells != 0);
