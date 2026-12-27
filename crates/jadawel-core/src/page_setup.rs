@@ -44,6 +44,14 @@ pub struct PageSetup {
 
 type Attributes = Vec<(String, String)>;
 
+/// An embedded header or footer picture with its printed size in points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarginPicture {
+    pub picture: crate::picture::Picture,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// The parts of a worksheet about printing, kept to be written again.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct PageParts {
@@ -53,6 +61,7 @@ pub(crate) struct PageParts {
     page: Attributes,
     /// `headerFooter` with its attributes and the texts in it.
     header: Option<(Attributes, Attributes)>,
+    pub(crate) pictures: std::collections::BTreeMap<String, MarginPicture>,
     rows: Vec<PageBreak>,
     cols: Vec<PageBreak>,
 }
@@ -392,18 +401,43 @@ impl Sheet {
         self.local_name(AREA).is_some() && self.print_areas().is_empty()
     }
 
+    fn margin_variant(&self, page: usize) -> &'static str {
+        let Some((flags, _)) = &self.page_parts.header else {
+            return "";
+        };
+        if page == 1 && on(flags, "differentFirst") {
+            "FIRST"
+        } else if page.is_multiple_of(2) && on(flags, "differentOddEven") {
+            "EVEN"
+        } else {
+            ""
+        }
+    }
+
+    /// Picture for a one-based sheet page and physical section (0 left, 1 centre, 2 right).
+    pub fn page_picture(
+        &self,
+        page: usize,
+        footer: bool,
+        section: usize,
+    ) -> Option<&MarginPicture> {
+        let side = ["L", "C", "R"].get(section)?;
+        let edge = if footer { "F" } else { "H" };
+        self.page_parts
+            .pictures
+            .get(&format!("{side}{edge}{}", self.margin_variant(page)))
+    }
+
     /// Header and footer markup for a one-based page within this sheet.
     /// An explicitly different but absent variant means a blank margin.
     pub fn page_text(&self, page: usize) -> [&str; 2] {
-        let Some((flags, texts)) = &self.page_parts.header else {
+        let Some((_, texts)) = &self.page_parts.header else {
             return ["", ""];
         };
-        let keys = if page == 1 && on(flags, "differentFirst") {
-            ["firstHeader", "firstFooter"]
-        } else if page.is_multiple_of(2) && on(flags, "differentOddEven") {
-            ["evenHeader", "evenFooter"]
-        } else {
-            ["oddHeader", "oddFooter"]
+        let keys = match self.margin_variant(page) {
+            "FIRST" => ["firstHeader", "firstFooter"],
+            "EVEN" => ["evenHeader", "evenFooter"],
+            _ => ["oddHeader", "oddFooter"],
         };
         keys.map(|key| get(texts, key).unwrap_or_default())
     }
@@ -576,6 +610,7 @@ mod tests {
                 ("orientation", "landscape"),
                 ("fitToHeight", "0"),
             ]),
+            pictures: Default::default(),
             header: Some((
                 pairs(&[("differentFirst", "1")]),
                 pairs(&[("oddFooter", "&C&P / &N \"<تقرير>\"")]),

@@ -248,6 +248,12 @@ pub enum DisplayCommand {
         rect: Rect,
         color: Color,
     },
+    SparkSegment {
+        from: (f32, f32),
+        to: (f32, f32),
+        width: f32,
+        color: Color,
+    },
     StrokeLine {
         x1: f32,
         y1: f32,
@@ -402,6 +408,7 @@ pub struct DisplayList {
 /// Remaining per-frame cell allowance shared by the freeze-pane quadrants.
 #[derive(Debug, Clone)]
 struct FrameBudget {
+    plots: std::collections::BTreeMap<(u32, u32), crate::sparkline::Plot>,
     cells_left: usize,
     truncated: bool,
     cut_numbers: Vec<(u32, u32)>,
@@ -1218,6 +1225,7 @@ impl GridLayout {
         let mut cmds = Vec::with_capacity(512);
         let find_set: HashSet<(u32, u32)> = vp.find_matches.iter().copied().collect();
         let mut budget = FrameBudget {
+            plots: crate::sparkline::plots(wb, sheet),
             cells_left: MAX_FRAME_CELLS,
             truncated: false,
             cut_numbers: Vec::new(),
@@ -1819,7 +1827,12 @@ impl GridLayout {
                 };
                 let look = looks.get(&(anchor_r, anchor_c)).or(own_look.as_ref());
                 let look = look.map(|look| &**look);
-                if cell_opt.is_some()
+                let spark = budget
+                    .plots
+                    .get(&(anchor_r, anchor_c))
+                    .filter(|_| !is_outside);
+                if spark.is_some()
+                    || cell_opt.is_some()
                     || table_hit.is_some()
                     || empty_style.is_some()
                     || look.is_some()
@@ -1855,6 +1868,9 @@ impl GridLayout {
                         self.emit_bar(cmds, bar, rect, zoom, style.fill.background);
                     }
 
+                    if let Some(plot) = spark {
+                        plot.draw(rect, zoom, cmds);
+                    }
                     // Every cell of a merged one keeps its own lines. Those on the far
                     // sides belong to the last row and column.
                     let mut borders = style.borders;
