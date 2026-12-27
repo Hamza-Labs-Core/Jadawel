@@ -1572,6 +1572,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
 
     let chart_paths = crate::chart_parts::paths(wb);
     let drawing_names = crate::chart_parts::drawing_names(wb);
+    let mut picture_names = crate::chart_parts::reserved(wb);
+    let mut next_picture = 1;
     // Part names are case-insensitive. Start with those that sheets own.
     let mut written_extra_parts: HashSet<String> = chart_paths
         .iter()
@@ -2685,7 +2687,30 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             rw.push_str("</Relationships>")?;
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
                 let name = &drawing_names[idx];
-                let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
+                let (mut drawing, mut rels) =
+                    crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
+                let pictures = crate::chart_picture::attach(
+                    sheet,
+                    &chart_paths[idx],
+                    &mut drawing,
+                    &mut rels,
+                    &mut picture_names,
+                    &mut next_picture,
+                )?;
+                for (at, path) in pictures {
+                    if written_extra_parts.insert(path.to_ascii_lowercase()) {
+                        let chart = sheet.charts[at].resolved(wb, sheet);
+                        let png = crate::chart_picture::render(&chart, sheet.right_to_left)?;
+                        let previous = sheet
+                            .drawing_parts
+                            .as_ref()
+                            .and_then(|d| d.files.get(&path))
+                            .map_or(0, |p| p.len());
+                        drawing_room.picture(png.len().saturating_sub(previous))?;
+                        write_drawing_part(&mut zip, &path, &png)?;
+                        extra_content_types.insert(format!("/{path}"), "image/png".into());
+                    }
+                }
                 write_drawing_part(&mut zip, &format!("xl/drawings/{name}"), drawing.as_bytes())?;
                 if !rels.is_empty() {
                     let path = format!("xl/drawings/_rels/{name}.rels");
@@ -3268,12 +3293,25 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             let name = &drawing_names[idx];
             w.charge_nodes(1 + sheet.charts.len())?;
             w.push_str(&format!(r#"<Override PartName="/xl/drawings/{name}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
-            for path in &chart_paths[idx] {
+            for (i, path) in chart_paths[idx].iter().enumerate() {
                 if !written_charts.remove(&path.to_ascii_lowercase()) {
                     continue;
                 }
                 let chart_path = crate::table_xml::escape_xml_attr(path);
-                w.push_str(&format!(r#"<Override PartName="/{chart_path}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
+                let extended = sheet.charts[i].kind.modern()
+                    || (sheet.charts[i].kind == crate::model::ChartKind::Unknown
+                        && sheet
+                            .chart_parts
+                            .get(i)
+                            .is_some_and(|s| crate::chart_ex::is_extended(s)));
+                let mime = if extended {
+                    crate::chart_ex::MIME
+                } else {
+                    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+                };
+                w.push_str(&format!(
+                    r#"<Override PartName="/{chart_path}" ContentType="{mime}"/>"#
+                ))?;
             }
         }
         for part_path in &all_table_part_paths {

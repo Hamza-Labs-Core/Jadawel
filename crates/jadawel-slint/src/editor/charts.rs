@@ -9,6 +9,7 @@ use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
 use jadawel_core::layout::{ChartPreview, Rect};
 use jadawel_core::model::{ChartKind, Errors, Trend};
+use jadawel_core::modern_chart::Bins;
 use jadawel_core::rules::typed_number;
 use jadawel_core::Workbook;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,7 +21,7 @@ const STALE_CHART_MESSAGE: &str =
     "The sheet changed after this chart was copied, so it would show other cells. Copy it again.";
 
 /// The kinds that can be drawn and changed, in the order of the list.
-pub(super) const KINDS: [ChartKind; 24] = [
+pub(super) const KINDS: [ChartKind; 31] = [
     ChartKind::Column,
     ChartKind::Line,
     ChartKind::Area,
@@ -45,6 +46,22 @@ pub(super) const KINDS: [ChartKind; 24] = [
     ChartKind::StockVolumeHlc,
     ChartKind::StockVolumeOhlc,
     ChartKind::Combo,
+    ChartKind::Waterfall,
+    ChartKind::Histogram,
+    ChartKind::Pareto,
+    ChartKind::BoxWhisker,
+    ChartKind::Treemap,
+    ChartKind::Sunburst,
+    ChartKind::Funnel,
+];
+
+const MODERN_START: usize = 24;
+const BINS: [Bins; 5] = [
+    Bins::Automatic,
+    Bins::Count(5),
+    Bins::Count(10),
+    Bins::Count(20),
+    Bins::Category,
 ];
 const TRENDS: [Option<Trend>; 7] = [
     None,
@@ -244,6 +261,14 @@ pub(super) fn kind_name(kind: ChartKind, ar: bool) -> &'static str {
         ChartKind::StockVolumeHlc => "مخطط حجم وأعلى وأدنى وإغلاق",
         ChartKind::StockVolumeOhlc => "مخطط حجم وافتتاح وأعلى وأدنى وإغلاق",
         ChartKind::Combo => "مخطط أعمدة وخط بمحور ثانٍ",
+        ChartKind::Waterfall => "مخطط شلال",
+        ChartKind::Histogram => "مخطط مدرج تكراري",
+        ChartKind::Pareto => "مخطط باريتو",
+        ChartKind::BoxWhisker => "مخطط صندوق وطرفان",
+        ChartKind::Treemap => "مخطط خريطة شجرية",
+        ChartKind::Sunburst => "مخطط أشعة الشمس",
+        ChartKind::Funnel => "مخطط قمع",
+        ChartKind::RegionMap => "بيانات الخريطة",
         ChartKind::Surface => "مخطط سطحي",
         _ => "مخطط",
     }
@@ -1120,7 +1145,13 @@ impl Editor {
                 next_row = row + 1;
                 C::SwapSeries(row)
             }
-            "kind" => match KINDS.get(at) {
+            "bins" if at < BINS.len() => C::Binning(BINS[at]),
+            "subtotal" => C::Subtotal(at),
+            "kind" => match KINDS.get(if info.kind.modern() {
+                at + MODERN_START
+            } else {
+                at
+            }) {
                 Some(kind) if *kind != info.kind => C::Kind(*kind),
                 _ => return Ok(()),
             },
@@ -1208,8 +1239,10 @@ impl Editor {
     /// Whether the numbers are at the points, also when the file does not say it.
     fn has_labels(&self, info: &ChartInfo) -> bool {
         let points = info.series.len() * self.points(info);
-        let by_itself =
-            info.kind == ChartKind::Pie || (info.kind == ChartKind::Column && points <= 6);
+        let by_itself = matches!(
+            info.kind,
+            ChartKind::Pie | ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Funnel
+        ) || (info.kind == ChartKind::Column && points <= 6);
         info.look.labels.unwrap_or(by_itself)
     }
 
@@ -1319,6 +1352,11 @@ impl Editor {
         {
             name.push_str(&format!(" · \u{2068}{description}\u{2069}"));
         }
+        if chart.kind.modern() {
+            let resolved = chart.resolved(self.session.workbook(), sheet);
+            name.push_str(" · ");
+            name.push_str(&jadawel_core::modern_chart::summary(&resolved, ar));
+        }
         let note = self.charts.moving.filter(|m| m.has_moved).map(|moving| {
             let [x, y, width, height] = moving.now;
             let cell = format_cell_ref(self.layout.row_at_y(y), self.layout.col_at_x(x));
@@ -1366,61 +1404,77 @@ impl Editor {
         };
         let ar = w.get_ui_rtl();
         let say = |en: &'static str, arabic: &'static str| if ar { arabic } else { en };
-        form.set_kinds(match ar {
-            true => names(&[
-                "أعمدة",
-                "خطي",
-                "مساحي",
-                "دائري",
-                "شريطي",
-                "شريطي مكدس",
-                "شريطي مكدس ١٠٠٪",
-                "أعمدة مكدسة",
-                "أعمدة مكدسة ١٠٠٪",
-                "خطي مكدس",
-                "خطي مكدس ١٠٠٪",
-                "مساحي مكدس",
-                "مساحي مكدس ١٠٠٪",
-                "مبعثر بنقاط",
-                "مبعثر بخطوط مستقيمة",
-                "مبعثر بخطوط منحنية",
-                "حلقي",
-                "راداري",
-                "فقاعي",
-                "أعلى وأدنى وإغلاق",
-                "افتتاح وأعلى وأدنى وإغلاق",
-                "حجم وأعلى وأدنى وإغلاق",
-                "حجم وافتتاح وأعلى وأدنى وإغلاق",
-                "أعمدة وخط بمحور ثانٍ",
-            ]),
-            false => names(&[
-                "Column",
-                "Line",
-                "Area",
-                "Pie",
-                "Bar",
-                "Stacked bar",
-                "100% stacked bar",
-                "Stacked column",
-                "100% stacked column",
-                "Stacked line",
-                "100% stacked line",
-                "Stacked area",
-                "100% stacked area",
-                "Scatter markers",
-                "Straight scatter",
-                "Smooth scatter",
-                "Doughnut",
-                "Radar",
-                "Bubble",
-                "High-low-close",
-                "Open-high-low-close",
-                "Volume and HLC",
-                "Volume and OHLC",
-                "Column and line, second axis",
-            ]),
+        form.set_modern(info.kind.modern());
+        form.set_map_data(info.kind == ChartKind::RegionMap);
+        form.set_can_add(!info.kind.modern() || info.kind == ChartKind::BoxWhisker);
+        form.set_histogram(matches!(
+            info.kind,
+            ChartKind::Histogram | ChartKind::Pareto
+        ));
+        let kinds = if info.kind.modern() {
+            &KINDS[MODERN_START..]
+        } else {
+            &KINDS[..MODERN_START]
+        };
+        form.set_kinds(if info.kind.modern() {
+            model(kinds.iter().map(|k| kind_name(*k, ar).into()).collect())
+        } else {
+            match ar {
+                true => names(&[
+                    "أعمدة",
+                    "خطي",
+                    "مساحي",
+                    "دائري",
+                    "شريطي",
+                    "شريطي مكدس",
+                    "شريطي مكدس ١٠٠٪",
+                    "أعمدة مكدسة",
+                    "أعمدة مكدسة ١٠٠٪",
+                    "خطي مكدس",
+                    "خطي مكدس ١٠٠٪",
+                    "مساحي مكدس",
+                    "مساحي مكدس ١٠٠٪",
+                    "مبعثر بنقاط",
+                    "مبعثر بخطوط مستقيمة",
+                    "مبعثر بخطوط منحنية",
+                    "حلقي",
+                    "راداري",
+                    "فقاعي",
+                    "أعلى وأدنى وإغلاق",
+                    "افتتاح وأعلى وأدنى وإغلاق",
+                    "حجم وأعلى وأدنى وإغلاق",
+                    "حجم وافتتاح وأعلى وأدنى وإغلاق",
+                    "أعمدة وخط بمحور ثانٍ",
+                ]),
+                false => names(&[
+                    "Column",
+                    "Line",
+                    "Area",
+                    "Pie",
+                    "Bar",
+                    "Stacked bar",
+                    "100% stacked bar",
+                    "Stacked column",
+                    "100% stacked column",
+                    "Stacked line",
+                    "100% stacked line",
+                    "Stacked area",
+                    "100% stacked area",
+                    "Scatter markers",
+                    "Straight scatter",
+                    "Smooth scatter",
+                    "Doughnut",
+                    "Radar",
+                    "Bubble",
+                    "High-low-close",
+                    "Open-high-low-close",
+                    "Volume and HLC",
+                    "Volume and OHLC",
+                    "Column and line, second axis",
+                ]),
+            }
         });
-        let kind = KINDS.iter().position(|kind| *kind == info.kind);
+        let kind = kinds.iter().position(|kind| *kind == info.kind);
         form.set_kind(kind.map_or(-1, |at| at as i32));
         form.set_kind_name(kind_name(info.kind, ar).into());
         form.set_has_data(info.changeable.data);
@@ -1468,6 +1522,41 @@ impl Editor {
             .shown
             .and_then(|at| self.current().charts.get(at))
             .and_then(|ch| ch.series.get(row));
+        let first = self
+            .charts
+            .shown
+            .and_then(|at| self.current().charts.get(at))
+            .and_then(|c| c.series.first());
+        let bins = first.map(|s| s.modern.bins).unwrap_or_default();
+        form.set_binning(
+            BINS.iter()
+                .position(|b| *b == bins)
+                .map_or(-1, |i| i as i32),
+        );
+        let totals = first
+            .filter(|_| info.kind == ChartKind::Waterfall)
+            .map(|s| {
+                s.cached_values
+                    .iter()
+                    .take(4096)
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let label = s
+                            .cached_categories
+                            .get(i)
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let mark = if s.modern.subtotals.contains(&i) {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        SharedString::from(format!("{mark}{} · {label} · {v}", i + 1))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        form.set_totals(model(totals));
         form.set_analysis(s.is_some_and(|s| s.group.supports_analysis()));
         let t = s.and_then(|s| s.trend);
         form.set_trend(match t {
@@ -1505,7 +1594,7 @@ impl Editor {
             }
             .into(),
         );
-        form.set_row(row as i32);
+        form.set_selected_index(row as i32);
         form.set_rows(model(rows));
         form.set_series_count(info.series.len() as i32);
         // A pie shows its first series only.

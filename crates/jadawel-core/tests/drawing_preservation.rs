@@ -1324,3 +1324,202 @@ fn a_chart_beside_a_damaged_picture_can_be_changed() {
     let saved = save(&session, "edit-damaged-deleted");
     assert_eq!(names(drawing(&saved, 1)), &left[..2]);
 }
+
+const CX_NS: &str = "http://schemas.microsoft.com/office/drawing/2014/chartex";
+const CX_MIME: &str = "application/vnd.ms-office.chartex+xml";
+const CX_REL: &str = "http://schemas.microsoft.com/office/2014/relationships/chartEx";
+
+#[test]
+fn extended_charts_have_a_choice_and_a_real_picture_and_survive_edits() {
+    use jadawel_core::chart_edit::ChartChange;
+    use jadawel_core::modern_chart::Bins;
+    use ChartKind::*;
+    let mut session = EditSession::new_blank(true);
+    for (r, (group, name, value)) in [
+        ("الفرع", "المنتج", "الوحدات"),
+        ("شرق", "تمر", "80"),
+        ("شرق", "زيت", "40"),
+        ("غرب", "تمر", "16"),
+        ("غرب", "زيت", "10"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (c, t) in [group, name, value].into_iter().enumerate() {
+            session.set_cell_input(0, r as u32, c as u32, t).unwrap();
+        }
+    }
+    let kinds = [
+        Waterfall, Histogram, Pareto, BoxWhisker, Treemap, Sunburst, Funnel, Column,
+    ];
+    for kind in kinds {
+        let left = if matches!(kind, Treemap | Sunburst) {
+            0
+        } else if kind == Histogram {
+            2
+        } else {
+            1
+        };
+        session
+            .insert_chart(0, MergedRange::clamped(0, left, 4, 2), kind)
+            .unwrap();
+    }
+    session
+        .change_chart(0, 0, &ChartChange::Subtotal(2))
+        .unwrap();
+    session
+        .change_chart(0, 1, &ChartChange::Binning(Bins::Count(5)))
+        .unwrap();
+    session
+        .change_chart(0, 2, &ChartChange::Binning(Bins::Category))
+        .unwrap();
+    let parts = save(&session, "modern-ar");
+    let draw = roxmltree::Document::parse(drawing(&parts, 1)).unwrap();
+    let rels =
+        roxmltree::Document::parse(text(&parts, "xl/drawings/_rels/drawing1.xml.rels")).unwrap();
+    let types = roxmltree::Document::parse(text(&parts, "[Content_Types].xml")).unwrap();
+    let alts: Vec<_> = draw
+        .descendants()
+        .filter(|n| n.has_tag_name("AlternateContent"))
+        .collect();
+    assert_eq!(alts.len(), 7);
+    for (i, alt) in alts.into_iter().enumerate() {
+        let choice = alt.children().find(|n| n.has_tag_name("Choice")).unwrap();
+        assert_eq!(choice.attribute("Requires"), Some("cx1"));
+        assert!(choice.lookup_namespace_uri(Some("cx1")).is_some());
+        let chart = choice
+            .descendants()
+            .find(|n| n.has_tag_name((CX_NS, "chart")))
+            .unwrap();
+        let fallback = alt.children().find(|n| n.has_tag_name("Fallback")).unwrap();
+        assert!(fallback.children().any(|n| n.has_tag_name("pic")));
+        let blip = fallback
+            .descendants()
+            .find(|n| n.has_tag_name("blip"))
+            .unwrap();
+        for (node, key, kind, mime) in [
+            (chart, "id", CX_REL, CX_MIME),
+            (
+                blip,
+                "embed",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+                "image/png",
+            ),
+        ] {
+            let id = node.attribute((REL, key)).unwrap();
+            let rel = rels
+                .descendants()
+                .find(|n| n.attribute("Id") == Some(id))
+                .unwrap();
+            assert_eq!(rel.attribute("Type"), Some(kind));
+            let path = jadawel_core::security::resolve_ooxml_target(
+                "xl/drawings",
+                rel.attribute("Target").unwrap(),
+            )
+            .unwrap();
+            let full = format!("/{path}");
+            let ty = types
+                .descendants()
+                .find(|n| n.attribute("PartName") == Some(full.as_str()))
+                .unwrap();
+            assert_eq!(ty.attribute("ContentType"), Some(mime));
+            if kind == CX_REL {
+                assert_eq!(path, format!("xl/charts/chartEx{}.xml", i + 1));
+                let xml = roxmltree::Document::parse(text(&parts, &path)).unwrap();
+                assert!(xml.root_element().has_tag_name((CX_NS, "chartSpace")));
+            } else {
+                let image = tiny_skia::Pixmap::decode_png(&parts[&path]).unwrap();
+                assert!(image.pixels().iter().any(|p| p.red() != 255));
+            }
+        }
+    }
+    let mut again = open(&pack(&parts));
+    let sheet = &again.workbook().sheets[0];
+    assert!(sheet.images.is_empty());
+    assert!(sheet.shapes().is_empty());
+    assert_eq!(
+        sheet.charts.iter().map(|c| c.kind).collect::<Vec<_>>(),
+        kinds
+    );
+    assert!(sheet.charts[0].series[0].modern.subtotals.contains(&2));
+    assert_eq!(sheet.charts[1].series[0].modern.bins, Bins::Count(5));
+    assert_eq!(sheet.charts[2].series[0].modern.bins, Bins::Category);
+    assert_eq!(
+        sheet.charts[4].series[0].modern.parents[0],
+        ["شرق", "شرق", "غرب", "غرب"]
+    );
+    for i in 0..7 {
+        again
+            .change_chart(0, i, &ChartChange::Title(Some(format!("رسم {i}"))))
+            .unwrap();
+    }
+    again.set_cell_input(0, 2, 0, "شمال").unwrap();
+    again.set_cell_input(0, 2, 2, "66").unwrap();
+    let changed = save(&again, "modern-edited");
+    assert_ne!(
+        parts["xl/media/chartEx1.png"],
+        changed["xl/media/chartEx1.png"]
+    );
+    let mut reopened = open(&pack(&changed));
+    for (i, chart) in reopened.workbook().sheets[0]
+        .charts
+        .iter()
+        .take(7)
+        .enumerate()
+    {
+        assert_eq!(chart.title, Some(format!("رسم {i}")));
+        assert_eq!(chart.series[0].cached_values[1], 66.);
+    }
+    assert_eq!(
+        reopened.workbook().sheets[0].charts[5].series[0]
+            .modern
+            .parents[0][1],
+        "شمال"
+    );
+    let copy = reopened.copy_chart(0, 0, (500., 280.)).unwrap();
+    reopened.paste_chart(0, &copy, (40., 100.)).unwrap();
+    reopened.delete_chart(0, 0).unwrap();
+    let after = save(&reopened, "modern-copy");
+    assert_eq!(drawing(&after, 1).matches("<mc:Choice").count(), 7);
+}
+
+#[test]
+fn imported_map_keeps_geography_byte_for_byte_and_is_never_a_second_picture() {
+    use jadawel_core::chart_edit::ChartChange;
+    let map = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chartData><cx:data id="42"><cx:strDim type="cat"><cx:lvl ptCount="2"><cx:pt idx="0">عمان</cx:pt><cx:pt idx="1">مصر</cx:pt></cx:lvl></cx:strDim><cx:numDim type="colorVal"><cx:f>Sheet1!$B$1:$B$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">10</cx:pt><cx:pt idx="1">20</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="regionMap"><cx:dataId val="42"/><cx:layoutPr><cx:geography projectionType="mercator" viewedRegionType="world" cultureLanguage="ar" cultureRegion="EG"/></cx:layoutPr></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>"#;
+    let path = "xl/charts/chartEx23.xml";
+    let choice = frame(4).replace("c:chart ", "cx:chart ").replace(
+        "http://schemas.openxmlformats.org/drawingml/2006/chart",
+        CX_NS,
+    );
+    let ac = format!(
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:cx="{CX_NS}"><mc:Choice Requires="cx">{choice}</mc:Choice><mc:Fallback><xdr:sp/></mc:Fallback></mc:AlternateContent>"#
+    );
+    let links = format!(
+        r#"<Relationships xmlns="{PACKAGE_REL}"><Relationship Id="rId1" Type="{CX_REL}" Target="../charts/chartEx23.xml"/></Relationships>"#
+    );
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .drawing("drawing1.xml", &anchored("", &ac), &[])
+        .file("xl/drawings/_rels/drawing1.xml.rels", links)
+        .part(path, CX_MIME, map)
+        .build("map");
+    let mut session = open(&source);
+    let sheet = &session.workbook().sheets[0];
+    assert_eq!(sheet.charts[0].kind, ChartKind::RegionMap);
+    assert!(sheet.images.is_empty());
+    assert!(sheet.shapes().is_empty());
+    assert!(session
+        .change_chart(0, 0, &ChartChange::Title(Some("Changed".into())))
+        .is_err());
+    session.set_cell_input(0, 1, 1, "35").unwrap();
+    let saved = save(&session, "map-edited");
+    assert_eq!(text(&saved, path), map);
+    let again = open(&pack(&saved));
+    let sheet = &again.workbook().sheets[0];
+    let chart = sheet.charts[0].resolved(again.workbook(), sheet);
+    let summary = jadawel_core::modern_chart::summary(&chart, true);
+    assert!(summary.contains("مصر") && summary.contains("35") && summary.contains("دون اتصال"));
+    assert!(sheet.images.is_empty());
+    assert!(sheet.shapes().is_empty());
+}

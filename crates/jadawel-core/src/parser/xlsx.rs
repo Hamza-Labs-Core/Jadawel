@@ -615,6 +615,8 @@ pub fn parse_xlsx_from_zip(
                         s.cached_values.len() * 8
                             + s.cached_categories
                                 .iter()
+                                .chain(s.modern.parents.iter().flatten())
+                                .chain(s.modern.map_classes.iter().flatten())
                                 .map(|v| v.len() + 24)
                                 .sum::<usize>()
                     })
@@ -2996,6 +2998,8 @@ fn parse_drawing(
         let anchor = parse_drawing_anchor(anchor_node);
 
         for child in anchor_node.children().filter(|n| n.is_element()) {
+            // A chartEx Choice and its compatibility picture are one object.
+            let child = crate::chart_ex::frame(child).unwrap_or(child);
             if (child.tag_name().name() == "pic") != reads_pictures {
                 continue;
             }
@@ -3156,6 +3160,12 @@ pub(crate) fn parse_chart_xml(
     limits: &SecurityLimits,
 ) -> Result<ChartModel> {
     let doc = parse_xml_safe(part_path, xml, limits)?;
+    if doc
+        .root_element()
+        .has_tag_name((crate::chart_ex::CX, "chartSpace"))
+    {
+        return Ok(crate::chart_ex::read(&doc, anchor));
+    }
     let mut model = ChartModel {
         anchor: anchor.clamped(),
         ..Default::default()
@@ -4117,8 +4127,11 @@ impl PreservedParts {
             }
             let rels = self.read(zip, &rels_path_of(&drawing), limits);
             let rels = rels.and_then(|c| parse_rels(&c.text?, limits).ok());
-            for chart in targets(&rels.unwrap_or_default(), &drawing, "/chart") {
-                self.part(zip, &chart, limits);
+            let rels = rels.unwrap_or_default();
+            for kind in ["/chart", "/chartEx"] {
+                for chart in targets(&rels, &drawing, kind) {
+                    self.part(zip, &chart, limits);
+                }
             }
         }
     }

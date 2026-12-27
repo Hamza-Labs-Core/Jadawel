@@ -5173,7 +5173,12 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                     total = total
                         .saturating_add(plus.len().saturating_add(minus.len()).saturating_mul(8));
                 }
-                for cat in &ser.cached_categories {
+                for cat in ser
+                    .cached_categories
+                    .iter()
+                    .chain(ser.modern.parents.iter().flatten())
+                    .chain(ser.modern.map_classes.iter().flatten())
+                {
                     total = total.saturating_add(24).saturating_add(cat.len());
                 }
             }

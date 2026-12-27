@@ -376,6 +376,7 @@ fn shift_preserved(sheet: &mut Sheet, raw: &DrawingParts, before: Option<Axis>, 
             continue;
         }
         for object in anchor.children().filter(Node::is_element) {
+            let object = crate::chart_ex::frame(object).unwrap_or(object);
             let model = match object.tag_name().name() {
                 "pic" => {
                     images += 1;

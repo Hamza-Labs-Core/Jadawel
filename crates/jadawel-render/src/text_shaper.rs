@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use nosos_text::ttf_parser::{GlyphId, OutlineBuilder};
+use nosos_text::ttf_parser::GlyphId;
 use nosos_text::{Font, Limits, Line, Options, Span, Style};
 use tiny_skia::{
     Color as SkiaColor, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint,
@@ -27,25 +27,7 @@ const MAX_FONT_PX: f32 = 2200.0;
 /// Matches `nosos-text`'s default byte budget (32 KiB) while also capping Excel's 32,767 char limit.
 const MAX_SHAPE_BYTES: usize = 32_767;
 
-struct SkiaOutline(PathBuilder);
-
-impl OutlineBuilder for SkiaOutline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(x, y);
-    }
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.0.quad_to(x1, y1, x, y);
-    }
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.0.cubic_to(x1, y1, x2, y2, x, y);
-    }
-    fn close(&mut self) {
-        self.0.close();
-    }
-}
+use jadawel_core::modern_chart::SkiaOutline;
 
 #[derive(Clone, Copy)]
 struct RunVisual {
