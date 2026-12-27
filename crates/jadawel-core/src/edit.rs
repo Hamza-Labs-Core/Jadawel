@@ -15,6 +15,7 @@ pub(crate) mod entries;
 mod format;
 pub(crate) mod names;
 pub use names::{Headings, ManagedName};
+pub mod outline;
 mod paint;
 mod paste;
 mod pivot;

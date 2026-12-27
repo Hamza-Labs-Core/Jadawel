@@ -721,6 +721,8 @@ pub struct ColumnSpec {
     pub outline: u8,
     /// The group that ends here is closed.
     pub collapsed: bool,
+    /// Set while a fold covers a line that was already manually hidden.
+    pub hidden_before_fold: bool,
 }
 
 /// Row height / visibility override.
@@ -735,6 +737,8 @@ pub struct RowSpec {
     pub outline: u8,
     /// The group that ends here is closed.
     pub collapsed: bool,
+    /// Set while a fold covers a line that was already manually hidden.
+    pub hidden_before_fold: bool,
 }
 
 /// Frozen header rows and columns at the leading edges of the sheet.

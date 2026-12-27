@@ -646,6 +646,16 @@ fn ods_pictures_in_empty_and_populated_cells_have_frames_and_media_after_each_sa
             .unwrap();
         session.set_picture_description(0, i, "صورة & وصف").unwrap();
     }
+    // The picture-only cell sits between two empty detail rows.
+    session
+        .outline(
+            0,
+            false,
+            199,
+            201,
+            jadawel_core::edit::outline::Outline::Group,
+        )
+        .unwrap();
     let mut bytes = write_ods(session.workbook()).unwrap();
     for _ in 0..2 {
         let parts = Package::read_all(&bytes);
@@ -657,6 +667,9 @@ fn ods_pictures_in_empty_and_populated_cells_have_frames_and_media_after_each_sa
         let sheet = &book.sheets[0];
         assert!(!sheet.loses_ods_drawings());
         assert_eq!(sheet.images.len(), 3);
+        for row in 199..=201 {
+            assert_eq!(sheet.outline_line(false, row).0, 1);
+        }
         assert!(sheet.right_to_left);
         assert_eq!(sheet.formatted_cell_text(1, 1, book), "نص");
         for image in &sheet.images {

@@ -333,3 +333,15 @@ Select the first cell marked Pivot/2 and reopen the command. Type `refresh` afte
 Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose a heading. Press <kbd>Ctrl+1</kbd> for Rows, <kbd>Ctrl+2</kbd> for Columns, <kbd>Ctrl+3</kbd> for Values or <kbd>Ctrl+4</kbd> for Filters. Assign a field again to move it to the end. Enter filter items after the colon, using `%20` for spaces or `*` for all items.
 
 Excel saves report filters and selected items in the pivot definition for new workbooks. Select a result in a supported imported worksheet pivot and open **Create pivot table** to edit its current layout or type `refresh`. External data sources and unsupported calculations remain read-only. ODS keeps the displayed cells and refresh instructions.
+
+## Group rows and columns
+
+Select detail rows and leave the summary outside the selection. Press <kbd>Alt+Shift+Right</kbd> to group or <kbd>Alt+Shift+Left</kbd> to ungroup. Select whole columns for a column group. In right-to-left sheets the row controls appear on the right.
+
+Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
+
+## Subtotals and consolidation
+
+Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
+
+Select an empty destination and choose **Consolidate**. Enter `SUM position A1:B4; Sheet2!A1:B4` to add matching positions. Replace `position` with `top`, `left` or `both` to match headings, row labels or both. Use SUM, AVERAGE, COUNT, MAX or MIN. The result is a snapshot.

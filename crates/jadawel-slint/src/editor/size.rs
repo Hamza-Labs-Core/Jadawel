@@ -548,6 +548,80 @@ impl Editor {
         let cols: Vec<_> = areas.iter().map(|a| a.start_col..=a.end_col).collect();
         let focus = self.selection();
         match kind {
+            "subtotal" | "remove-totals" | "consolidate" => {
+                self.one_area()?;
+                match kind {
+                    "subtotal" => {
+                        let normalized: String = value
+                            .chars()
+                            .map(|ch| match ch {
+                                '٠'..='٩' => char::from(b'0' + (ch as u32 - '٠' as u32) as u8),
+                                _ => ch,
+                            })
+                            .collect();
+                        let mut fields = normalized.split_whitespace();
+                        let error = || invalid("Check the outline or summary range.");
+                        let key = fields
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(error)?;
+                        let measure = fields
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(error)?;
+                        let name = fields.next().ok_or_else(error)?;
+                        if fields.next().is_some() {
+                            return Err(error());
+                        }
+                        self.session.subtotals(
+                            sheet,
+                            areas[0],
+                            key,
+                            measure,
+                            name,
+                            w.get_ui_rtl(),
+                        )?;
+                    }
+                    "remove-totals" => self.session.remove_subtotals(sheet, areas[0])?,
+                    _ => self.session.consolidate(
+                        sheet,
+                        areas[0].start_row,
+                        areas[0].start_col,
+                        value,
+                    )?,
+                }
+            }
+            "group" | "group-cols" | "ungroup" | "ungroup-cols" | "expand" | "collapse"
+            | "expand-rows" | "collapse-rows" | "expand-cols" | "collapse-cols" | "level-rows"
+            | "level-cols" | "auto-outline" | "clear-outline" => {
+                use jadawel_core::edit::outline::Outline;
+                self.one_area()?;
+                let a = areas[0];
+                let column = kind.ends_with("-cols")
+                    || (!kind.ends_with("-rows") && self.whole(true).is_some());
+                let (start, end) = if column {
+                    (a.start_col, a.end_col)
+                } else {
+                    (a.start_row, a.end_row)
+                };
+                let index = if value.is_empty() {
+                    start
+                } else {
+                    value
+                        .parse()
+                        .map_err(|_| invalid("Check the outline or summary range."))?
+                };
+                let action = match kind.split('-').next() {
+                    Some("group") => Outline::Group,
+                    Some("ungroup") => Outline::Ungroup,
+                    Some("expand") => Outline::Detail(true),
+                    Some("collapse") => Outline::Detail(false),
+                    Some("auto") => Outline::Auto,
+                    Some("level") => Outline::Level(index as u8),
+                    _ => Outline::Clear,
+                };
+                self.session.outline(sheet, column, index, end, action)?;
+            }
             "select-cols" | "select-rows" => {
                 let column = kind == "select-cols";
                 let (anchor, end) = if column {

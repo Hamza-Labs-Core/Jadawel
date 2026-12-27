@@ -216,6 +216,42 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     }
 }
 
+/// Open and close nested groups at sparse row and column boundaries.
+struct Groups {
+    kind: &'static str,
+    depth: u8,
+    folded: std::collections::BTreeSet<(u32, u8)>,
+}
+impl Groups {
+    fn new(sheet: &crate::Sheet, cols: bool) -> Self {
+        let folded = sheet
+            .groups(cols)
+            .into_iter()
+            .filter_map(|(a, _, s, d)| sheet.outline_line(cols, s).1.then_some((a, d)))
+            .collect();
+        Self {
+            kind: if cols { "column" } else { "row" },
+            depth: 0,
+            folded,
+        }
+    }
+    fn change(&mut self, out: &mut String, index: u32, depth: u8) {
+        while self.depth > depth {
+            write!(out, "</table:table-{}-group>", self.kind).unwrap();
+            self.depth -= 1;
+        }
+        while self.depth < depth {
+            let display = if self.folded.contains(&(index, self.depth)) {
+                r#" table:display="false""#
+            } else {
+                ""
+            };
+            write!(out, "<table:table-{}-group{display}>", self.kind).unwrap();
+            self.depth += 1;
+        }
+    }
+}
+
 const SVG: &str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 
 fn dimensions(image: &ImagePlaceholder) -> [(&'static str, String); 4] {
@@ -366,23 +402,44 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         if !absolute.is_empty() {
             write!(out, "<table:shapes>{absolute}</table:shapes>").unwrap();
         }
-        write!(
-            out,
-            r#"<table:table-column table:number-columns-repeated="{width}"/>"#
-        )
-        .unwrap();
+        let mut columns = Groups::new(sheet, true);
+        if sheet.columns.values().any(|s| s.outline > 0) {
+            for c in 0..width.max(sheet.columns.keys().next_back().map_or(0, |c| c + 1)) {
+                columns.change(&mut out, c, sheet.outline_line(true, c).0);
+                out.push_str("<table:table-column/>");
+            }
+            columns.change(&mut out, 0, 0);
+        } else {
+            write!(
+                out,
+                r#"<table:table-column table:number-columns-repeated="{width}"/>"#
+            )
+            .unwrap();
+        }
+        let mut rows = Groups::new(sheet, false);
         let mut next_row = 0;
         let mut next_col = 0;
-        // Merge the two sparse streams. A picture can be the only thing on the sheet.
+        // Pictures and outlined rows can exist without any populated cells.
+        let mut details = sheet
+            .rows
+            .iter()
+            .filter_map(|(&row, spec)| (spec.outline > 0).then_some((row, 0)))
+            .peekable();
         let mut cells = sheet.cells.iter().peekable();
         let mut frames = pictures.into_iter().peekable();
         let empty = Cell::default();
         loop {
             let cell_at = cells.peek().map(|(pos, _)| **pos);
             let frame_at = frames.peek().map(|(pos, _)| *pos);
-            let Some(pos @ (row, col)) = cell_at.into_iter().chain(frame_at).min() else {
+            let Some(pos @ (row, col)) = cell_at
+                .into_iter()
+                .chain(frame_at)
+                .chain(details.peek().copied())
+                .min()
+            else {
                 break;
             };
+            let _ = details.next_if_eq(&pos);
             let cell = if cell_at == Some(pos) {
                 cells.next().unwrap().1
             } else {
@@ -393,8 +450,10 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                     out.push_str("</table:table-row>");
                 }
                 if row > next_row {
+                    rows.change(&mut out, next_row, 0);
                     write!(out,r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,row-next_row).unwrap();
                 }
+                rows.change(&mut out, row, sheet.outline_line(false, row).0);
                 out.push_str("<table:table-row>");
                 next_row = row + 1;
                 next_col = 0;
@@ -428,6 +487,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             out.push_str("<table:table-row><table:table-cell/>");
         }
         out.push_str("</table:table-row>");
+        rows.change(&mut out, 0, 0);
         write_names(&mut out, &sheet.name, sheet.local_names.iter(), limit)?;
         out.push_str("</table:table>");
     }
