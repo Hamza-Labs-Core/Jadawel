@@ -68,6 +68,12 @@ const OLDER: &[&str] = &[
 
 /// Functions that take one value and are called for each one of a block. Those with ranges
 /// among their other arguments are in here too.
+fn takes_each(name: &str) -> bool {
+    EACH.contains(&name)
+        || statistics::elementwise(name)
+        || (engineering::FUNCTIONS.contains(&name) && !matches!(name, "IMSUM" | "IMPRODUCT"))
+}
+
 const EACH: &[&str] = &[
     "ABS",
     "ADDRESS",
@@ -300,8 +306,8 @@ pub(super) fn is_spilling(name: &str) -> bool {
 pub(super) fn takes_whole(name: &str, index: usize) -> bool {
     match name {
         "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "COUNT" | "COUNTA" | "COUNTBLANK"
-        | "PRODUCT" | "SUMPRODUCT" | "AND" | "OR" | "XOR" | "CONCAT" | "TEXTJOIN" | "ROWS"
-        | "COLUMNS" | "SINGLE" => true,
+        | "IMSUM" | "IMPRODUCT" | "PRODUCT" | "SUMPRODUCT" | "AND" | "OR" | "XOR" | "CONCAT"
+        | "TEXTJOIN" | "ROWS" | "COLUMNS" | "SINGLE" => true,
         "SUBTOTAL" => index > 0,
         "COUNTIF" | "INDEX" => index == 0,
         name if database::handles(name) => index != 1,
@@ -340,7 +346,7 @@ fn needs_cells(name: &str) -> bool {
 /// Whether `SUMPRODUCT` in a formula without Ctrl+Shift+Enter calls a function for each
 /// value of a block.
 pub(super) fn is_each_in_product(name: &str) -> bool {
-    (EACH.contains(&name) || statistics::elementwise(name)) && !NOT_IN_PRODUCTS.contains(&name)
+    takes_each(name) && !NOT_IN_PRODUCTS.contains(&name)
 }
 
 /// Whether an argument that is left out is known to mean what it means here.
@@ -1217,8 +1223,7 @@ impl EvalCtx<'_, '_> {
             if !grid.is_one() {
                 // What other functions do with a block is not known here.
                 let known = database::handles(name)
-                    || EACH.contains(&name)
-                    || statistics::elementwise(name)
+                    || takes_each(name)
                     || name.starts_with("HIJRI")
                     || name.starts_with("GREGORIAN");
                 self.unsupported |= !known;

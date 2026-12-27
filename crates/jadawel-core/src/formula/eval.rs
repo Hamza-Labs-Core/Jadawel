@@ -23,6 +23,7 @@ mod arrays;
 mod conditions;
 mod database;
 mod dates;
+mod engineering;
 mod info;
 mod inputs;
 mod lines;
@@ -2818,6 +2819,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Error(CellError::Ref)
                 }
             }
+
+            name if engineering::FUNCTIONS.contains(&name) => self
+                .engineering(wb, (sheet_idx, cur_row, cur_col), name, args)
+                .unwrap_or_else(CellValue::Error),
 
             // === Statistics ===
             name if statistics::is_known(name) => {
