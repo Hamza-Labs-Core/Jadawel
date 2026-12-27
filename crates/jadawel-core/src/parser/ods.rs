@@ -59,7 +59,7 @@ struct ParsedOdsFrame {
 }
 
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
-#[tracing::instrument(skip(zip, limits), fields(title))]
+#[tracing::instrument(skip_all)]
 pub fn parse_ods_from_zip(
     zip: &mut SafeZip,
     title: &str,
@@ -117,6 +117,11 @@ pub fn parse_ods_from_zip(
     let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
     let date_1904 = wb.date_1904;
+    // Dates are serial numbers in the model, even without an explicit ODF style.
+    let date_style = wb.add_style(CellStyle {
+        num_fmt_code: Some(Arc::from("yyyy-mm-dd")),
+        ..Default::default()
+    });
 
     for table in content_doc
         .descendants()
@@ -199,6 +204,7 @@ pub fn parse_ods_from_zip(
                         &mut sheet,
                         &style_map,
                         &row_styles,
+                        date_style,
                         date_1904,
                         &mut seen_merges,
                         &mut total_cells,
@@ -219,6 +225,7 @@ pub fn parse_ods_from_zip(
                             &mut sheet,
                             &style_map,
                             &row_styles,
+                            date_style,
                             date_1904,
                             &mut seen_merges,
                             &mut total_cells,
@@ -241,7 +248,6 @@ pub fn parse_ods_from_zip(
         }
 
         debug!(
-            sheet = %sheet.name,
             cells = sheet.cells.len(),
             rtl = sheet.right_to_left,
             protected = sheet.protected,
@@ -511,6 +517,7 @@ fn parse_ods_row(
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
+    date_style: usize,
     date_1904: bool,
     seen_merges: &mut HashSet<MergedRange>,
     total_cells: &mut usize,
@@ -561,7 +568,13 @@ fn parse_ods_row(
 
         let style_id = attr_local(cell_node, "style-name")
             .and_then(|s| style_map.get(s).copied())
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                if attr_local(cell_node, "value-type") == Some("date") {
+                    date_style
+                } else {
+                    0
+                }
+            });
         let formula = if let Some(raw_f) = attr_local(cell_node, "formula") {
             let conv = convert_ods_formula(raw_f);
             account_bytes(total_bytes, conv.len(), limits)?;
@@ -1069,7 +1082,7 @@ fn convert_ods_single_ref(token: &str) -> String {
     let t = token.trim();
     if let Some(rest) = t.strip_prefix('.') {
         rest.to_string()
-    } else if let Some((sheet, cell)) = t.split_once('.') {
+    } else if let Some((sheet, cell)) = t.rsplit_once('.') {
         let clean_sheet = sheet.trim_start_matches('$');
         format!("{clean_sheet}!{cell}")
     } else {

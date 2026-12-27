@@ -12,6 +12,7 @@ pub(crate) mod entries;
 mod format;
 mod paint;
 mod paste;
+mod pivot;
 mod replace;
 mod rules;
 mod sheet_ranges;
@@ -95,6 +96,9 @@ pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to b
 pub const TABLE_OVERLAP_MESSAGE: &str = "Table range cannot overlap an existing table.";
 /// Shown when a table range would contain merged cells.
 pub const TABLE_MERGE_MESSAGE: &str = "Tables cannot contain merged cells.";
+/// Shown when an edit would overwrite pivot results.
+pub const PIVOT_MESSAGE: &str =
+    "These cells belong to a pivot table. Edit the source data and refresh the table in Excel.";
 /// Shown when attempting to merge cells inside a table.
 pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
 /// Prefix shown when a structural edit would collide with a preserved unreadable or overlapping table.
@@ -128,6 +132,7 @@ pub enum FillDirection {
 /// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
 #[derive(Debug, Clone, Default)]
 pub struct StylePatch {
+    pub named: Option<Arc<CellStyle>>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
@@ -147,6 +152,9 @@ pub struct StylePatch {
 
 impl StylePatch {
     pub fn apply_to(&self, style: &mut CellStyle) {
+        if let Some(template) = &self.named {
+            crate::styles::apply(style, template);
+        }
         if let Some(b) = self.bold {
             style.font.bold = b;
         }
@@ -174,10 +182,12 @@ impl StylePatch {
             }
         }
         if let Some(c) = self.text_color {
+            style.theme_ink = None;
             style.font.color = c;
             style.font.theme_text = false;
         }
         if let Some(bg) = self.fill_color {
+            style.theme_fill = None;
             style.fill = FillStyle {
                 background: bg,
                 ..FillStyle::default()
@@ -542,6 +552,11 @@ impl EditSession {
         change(&mut self.wb.sheets[index]);
     }
 
+    pub(crate) fn edit_styles(&mut self) -> Result<&mut Workbook> {
+        self.ensure_editable()?;
+        self.push_undo_checkpoint();
+        Ok(&mut self.wb)
+    }
     pub fn workbook(&self) -> &Workbook {
         &self.wb
     }
@@ -925,7 +940,20 @@ impl EditSession {
         Ok(())
     }
 
+    fn check_pivot(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        if self
+            .wb
+            .pivot_ranges(sheet)
+            .any(|pivot| ranges_intersect(pivot, area))
+        {
+            tracing::debug!("refused pivot table edit");
+            return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
     fn check_unlocked(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        self.check_pivot(sheet, area)?;
         if !sheet.protected {
             return Ok(());
         }
@@ -1739,7 +1767,8 @@ impl EditSession {
         }
 
         let points = patch.font_size_pt.filter(|p| p.is_finite());
-        let resizes = points.is_some()
+        let resizes = patch.named.is_some()
+            || points.is_some()
             || patch.wrap_text.is_some()
             || patch.font_family.is_some()
             || patch.indent.is_some()
@@ -1747,12 +1776,14 @@ impl EditSession {
         let rows = range.start_row..=range.end_row;
         if whole {
             self.set_axis_style(sheet_idx, range, patch)?;
+            self.wb.register_preset(patch);
             if resizes {
                 self.refit_rows(sheet_idx, rows);
             }
             return Ok(());
         }
         self.push_undo_checkpoint();
+        self.wb.register_preset(patch);
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
         let mut larger = false;
         for r in range.start_row..=range.end_row {
@@ -2600,6 +2631,7 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
         let sh = &self.wb.sheets[sheet_idx];
+        self.check_pivot(sh, mr)?;
         if (mr.start_row..=mr.end_row).any(|r| sh.filtered_out(r)) {
             return Err(JadawelError::MalformedContent(
                 "Select a visible row.".into(),
@@ -3203,6 +3235,7 @@ impl EditSession {
             .end_col
             .saturating_sub(range.start_col)
             .saturating_add(1) as usize;
+        self.check_pivot(&self.wb.sheets[sheet_idx], range)?;
         if width > MAX_TABLE_COLUMNS {
             return Err(JadawelError::SecurityLimit(format!(
                 "table column count {width} exceeds limit {MAX_TABLE_COLUMNS}"
@@ -4649,6 +4682,11 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(64)
             .saturating_add(ts.name.len())
             .saturating_add(ts.elements.len().saturating_mul(144));
+    }
+    for named in &wb.named_styles {
+        total = total
+            .saturating_add(std::mem::size_of_val(named))
+            .saturating_add(named.name.len());
     }
     for v in wb.number_formats.values() {
         total = total.saturating_add(32).saturating_add(v.len());

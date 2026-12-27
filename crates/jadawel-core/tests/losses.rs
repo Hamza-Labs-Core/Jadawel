@@ -487,8 +487,17 @@ fn formats_are_named_for_the_sheets_that_use_them() {
             "</cellStyles>",
             r#"<cellStyle name="Good" xfId="0" builtinId="26"/>"#,
         ),
-        &[(K::NamedStyles, &[])],
+        &[],
         "named style",
+    );
+    check(
+        Package::new().before(
+            "xl/styles.xml",
+            "</cellStyles>",
+            r#"<cellStyle name="Missing format" xfId="99"/>"#,
+        ),
+        &[(K::NamedStyles, &[])],
+        "named style without a matching format",
     );
 }
 
@@ -630,7 +639,8 @@ fn parts_of_the_workbook_are_named() {
         ("xl/vbaProject.bin", Some(K::Macros)),
         ("_xmlsignatures/sig1.xml", Some(K::Signature)),
         ("customXml/item1.xml", Some(K::CustomXml)),
-        ("xl/theme/theme1.xml", Some(K::Theme)),
+        ("xl/theme/theme1.xml", None),
+        ("xl/theme/theme2.xml", Some(K::Theme)),
         ("xl/externalLinks/externalLink1.xml", Some(K::ExternalLinks)),
         ("xl/connections.xml", Some(K::DataConnections)),
         ("xl/richData/rdrichvalue.xml", Some(K::RichValues)),

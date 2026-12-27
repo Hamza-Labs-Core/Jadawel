@@ -556,12 +556,7 @@ pub(super) fn pivot_table(track: Track<'_>, xml: &str) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
     let node = child(doc.root_element(), "location")?;
     let old = parse_range_ref(node.attribute("ref")?)?;
-    let mut whole = old;
-    // Its filters are above it, with an empty row in between.
-    let filters = node.attribute("rowPageCount").and_then(|n| n.parse().ok());
-    if let Some(filters) = filters.filter(|n: &u32| *n > 0) {
-        whole.start_row = old.start_row.saturating_sub(filters.saturating_add(1));
-    }
+    let whole = pivot_area(node, old);
     let new = track.block(whole)?;
     let new = crate::model::MergedRange {
         start_row: new.start_row + (old.start_row - whole.start_row),
@@ -572,6 +567,19 @@ pub(super) fn pivot_table(track: Track<'_>, xml: &str) -> Option<String> {
         edits.attribute(node, "ref", Some(&area_name(new)));
     }
     Some(edits.finish())
+}
+
+pub(crate) fn pivot_area(
+    node: Node<'_, '_>,
+    old: crate::model::MergedRange,
+) -> crate::model::MergedRange {
+    let mut whole = old;
+    // Its filters are above it, with an empty row in between.
+    let filters = node.attribute("rowPageCount").and_then(|n| n.parse().ok());
+    if let Some(filters) = filters.filter(|n: &u32| *n > 0) {
+        whole.start_row = old.start_row.saturating_sub(filters.saturating_add(1));
+    }
+    whole
 }
 
 /// The cells that a pivot table counts. `None` if they are gone, or if something else in

@@ -137,3 +137,15 @@ fn excel_group_uses_one_scale_and_replaces_only_its_extension() {
     assert!(sheet.contains("<autoFilter"));
     assert!(!sheet.contains(">D2</xm:sqref>"));
 }
+
+#[test]
+fn ods_warns_about_new_sparklines() {
+    use jadawel_core::losses::{ods_omissions, LossKind};
+    let mut session = EditSession::new_blank(true);
+    session
+        .set_sparklines(0, (0, 3), "A1:C1", Style::default())
+        .unwrap();
+    assert!(ods_omissions(session.workbook()).contains(&LossKind::Sparklines));
+    session.clear_sparkline(0, (0, 3)).unwrap();
+    assert!(!ods_omissions(session.workbook()).contains(&LossKind::Sparklines));
+}

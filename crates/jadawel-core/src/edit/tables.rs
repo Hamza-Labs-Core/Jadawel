@@ -487,6 +487,10 @@ impl EditSession {
             .cells
             .range((row, line.start_col)..=(row, line.end_col))
             .any(filled)
+            && !self
+                .wb
+                .pivot_ranges(sheet)
+                .any(|pivot| ranges_intersect(pivot, line))
             && !sheet.tables.iter().any(|t| ranges_intersect(t.range, line))
             && !sheet
                 .merged_cells

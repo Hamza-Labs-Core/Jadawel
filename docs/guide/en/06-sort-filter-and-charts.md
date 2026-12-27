@@ -239,3 +239,16 @@ Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also 
 - Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.
 - Choose Line, Column or Win/loss to apply. Win/loss shows the sign only. Right to left places the first value on the right, as on an RTL sheet.
 - To edit, reopen the dialog on a sparkline. Keeping the range applies the style to its group. Clear removes only the active sparkline. Undo and Redo work for both changes.
+
+## Sales by month as a percentage of the total
+
+Select a rectangle with headings and at least one data row. For example, select Date, Region, Sales and Cost in that order. Dates must be spreadsheet dates. Press <kbd>Ctrl+K</kbd>, choose **Create pivot table**, type `1 3 month grand slicer=2 timeline=1 chart` and press <kbd>Enter</kbd>. Each month now shows its share of the sales in the current filter. January sales of 40 and February sales of 60 give 40% and 60%.
+
+- Count columns from 1 inside the selection. The first number groups rows and the second gives the values to sum. Use `3-4` for sales less cost. A calculation can combine two columns with `+`, `-`, `*` or `/`. Calculation errors contribute zero.
+- Group by `year`, `quarter`, `month`, `day` or `hijri` for Umm al-Qura months. In Arabic the report opens right to left with Arabic month names. For numbers, `bin=20` groups values from 0 up to but excluding 20, then 20 up to 40, and so on. Use `desc` to reverse the order.
+- Add `columns=2` to compare regions across the page, or `then=2` for a second row field. Use `compact` to combine labels, `outline` to show each outer label once or `tabular` to repeat it. Add `accent` for colored headings.
+- Choose `sum`, `grand`, `row` or `column` for amounts or percentages of the grand, row or column total. A zero denominator gives zero. Use `difference` for change from the preceding row (zero for the first) or `running` for cumulative amounts.
+- With `slicer=2`, select B1 and run **Open the list of the cell** to choose a region. With `timeline=1`, choose the first and last dates in D1 and F1. Clear an input to remove that limit. The figures and optional column chart update together. Groups without matches show zero.
+- Select a figure and run **Show pivot details** from <kbd>Ctrl+K</kbd>. A new sheet lists the matching records for that group before percentage or running calculations.
+
+Save as XLSX. Jadawel writes worksheet formulas, dropdowns and a range chart. Excel recalculates the formulas. Excel PivotTable Refresh and native slicer objects are unavailable. Create a fresh report after changing grouping keys or adding records. Leave the hidden calculation rows in place. The report supports up to 10,000 source rows, 256 fields, 50,000 source data cells and 10,000 result values. Charts support up to 12 series and 4,096 groups.

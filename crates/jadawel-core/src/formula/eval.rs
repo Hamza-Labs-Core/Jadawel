@@ -475,6 +475,8 @@ fn recalculate_once(
         skips: 0,
         work_carry: 0,
         depth: 0,
+        lambda_calls: 0,
+        lambda_depth: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,
@@ -1032,6 +1034,8 @@ pub fn evaluate_formula_str_at(
         skips: 0,
         work_carry: 0,
         depth: 0,
+        lambda_calls: 0,
+        lambda_depth: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,
@@ -1094,6 +1098,8 @@ pub fn evaluate_formula_str_with_clock(
         skips: 0,
         work_carry: 0,
         depth: 0,
+        lambda_calls: 0,
+        lambda_depth: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,
@@ -1171,6 +1177,8 @@ struct EvalCtx<'a, 'c> {
     /// Inner-loop iterations (wildcard matching) not yet converted into steps.
     work_carry: u64,
     depth: usize,
+    lambda_calls: usize,
+    lambda_depth: usize,
     timed_out: bool,
     /// Set when the formula being evaluated used an unknown function or name.
     unsupported: bool,
@@ -1529,7 +1537,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
                 eval_binary(*op, lv, rv)
             }
-            Expr::Call { .. } if has_blocks(expr) => {
+            Expr::Call { name, .. }
+                if has_blocks(expr) || arrays::named_lambda(wb, sheet_idx, name).is_some() =>
+            {
                 self.one_of(wb, (sheet_idx, cur_row, cur_col), expr)
             }
             Expr::Call { name, args } => {

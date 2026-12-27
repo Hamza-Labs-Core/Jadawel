@@ -259,6 +259,19 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        if matches!(&expr,Expr::Call{name,..} if name=="LAMBDA")
+            && matches!(self.peek(), Token::LParen)
+        {
+            self.join()?;
+            self.enter()?;
+            let mut args = self.arguments("LAMBDA")?;
+            self.leave();
+            args.insert(0, expr);
+            expr = Expr::Call {
+                name: "@APPLY".into(),
+                args,
+            };
+        }
         while matches!(self.peek(), Token::Percent) {
             self.advance();
             self.join()?;
@@ -268,6 +281,31 @@ impl Parser {
             };
         }
         Ok(expr)
+    }
+
+    fn arguments(&mut self, ident: &str) -> Result<Vec<Expr>> {
+        self.advance(); // consume '('
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Token::RParen) {
+            loop {
+                args.push(if matches!(self.peek(), Token::Comma | Token::RParen) {
+                    Expr::Missing
+                } else {
+                    self.parse_comparison()?
+                });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        if !matches!(self.advance(), Token::RParen) {
+            return Err(JadawelError::FormulaParse(format!(
+                "expected ')' after arguments to {ident}"
+            )));
+        }
+        Ok(args)
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -327,29 +365,21 @@ impl Parser {
             Token::SheetPrefix(sheet_name) => self.parse_ref_with_sheet(Some(sheet_name)),
             Token::Ident(ident) => {
                 if matches!(self.peek(), Token::LParen) {
-                    self.advance(); // consume '('
-                    let mut args = Vec::new();
-                    if !matches!(self.peek(), Token::RParen) {
-                        loop {
-                            args.push(if matches!(self.peek(), Token::Comma | Token::RParen) {
-                                Expr::Missing
-                            } else {
-                                self.parse_comparison()?
-                            });
-                            if matches!(self.peek(), Token::Comma) {
-                                self.advance();
-                            } else {
-                                break;
+                    let mut args = self.arguments(&ident)?;
+                    let clean_name =
+                        super::excel_names::plain_function(&ident).to_ascii_uppercase();
+                    if clean_name == "LAMBDA" {
+                        let count = args.len().saturating_sub(1);
+                        for parameter in &mut args[..count] {
+                            if let Expr::StructuredRef(raw) = parameter {
+                                if let Some(inner) =
+                                    raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                                {
+                                    *parameter = Expr::Name(format!("_xlop.{inner}"));
+                                }
                             }
                         }
                     }
-                    if !matches!(self.advance(), Token::RParen) {
-                        return Err(JadawelError::FormulaParse(format!(
-                            "expected ')' after arguments to {ident}"
-                        )));
-                    }
-                    let clean_name =
-                        super::excel_names::plain_function(&ident).to_ascii_uppercase();
                     // What a file has for `A1#`.
                     if clean_name == "ANCHORARRAY" && matches!(args[..], [Expr::CellRef { .. }]) {
                         Ok(Expr::Spilled(Box::new(args.remove(0))))
