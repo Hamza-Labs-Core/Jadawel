@@ -1028,6 +1028,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -1038,6 +1039,8 @@ pub struct Sheet {
     pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
+    /// Extra XLSX attributes by original spelling, including the comment.
+    pub(crate) name_attributes: BTreeMap<String, BTreeMap<String, String>>,
     /// Those of them that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
@@ -1116,6 +1119,72 @@ pub struct Sheet {
 /// Matching cells and the next search cursor.
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct PivotOrigin {
+    pub table: String,
+    pub cache: String,
+    pub protected: MergedRange,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PivotSummary {
+    pub origin: Option<PivotOrigin>,
+    pub filters: BTreeMap<u32, Vec<String>>,
+    pub source: String,
+    pub range: MergedRange,
+    pub output: MergedRange,
+    pub rows: Vec<u32>,
+    pub columns: Vec<u32>,
+    pub measures: Vec<(u32, String, String)>,
+}
+
+impl PivotSummary {
+    pub(crate) fn command(&self) -> String {
+        let number = |c: &u32| (c - self.range.start_col + 1).to_string();
+        let fields = |cs: &[u32]| cs.iter().map(number).collect::<Vec<_>>().join(",");
+        let mut words = vec![format!(
+            "rows={}",
+            if self.rows.is_empty() {
+                "-".into()
+            } else {
+                fields(&self.rows)
+            }
+        )];
+        if !self.columns.is_empty() {
+            words.push(format!("columns={}", fields(&self.columns)));
+        }
+        let values = self
+            .measures
+            .iter()
+            .map(|(c, op, _)| {
+                format!(
+                    "{}:{}",
+                    number(c),
+                    if op == "countNums" { "numbers" } else { op }
+                )
+            })
+            .collect::<Vec<_>>();
+        words.push(format!("values={}", values.join(",")));
+        for (c, items) in &self.filters {
+            if items.is_empty() {
+                words.push(format!("filter={}:*", number(c)));
+                continue;
+            }
+            let items = items
+                .iter()
+                .map(|s| {
+                    s.replace('%', "%25")
+                        .replace(' ', "%20")
+                        .replace('|', "%7C")
+                })
+                .collect::<Vec<_>>();
+            words.push(format!("filter={}:{}", number(c), items.join("|")));
+        }
+        words.join(" ")
+    }
+}
+
 impl Sheet {
     pub(crate) fn shift_comments(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
         if self.comments.is_empty() {
@@ -1158,12 +1227,14 @@ impl Sheet {
             protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
+            name_attributes: Default::default(),
             hidden_names: Default::default(),
             truncated: false,
             is_unread: false,
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
@@ -1593,6 +1664,8 @@ pub struct Workbook {
     pub(crate) theme_xml: Option<Arc<str>>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
+    /// Extra XLSX attributes by original spelling, including the comment.
+    pub(crate) name_attributes: BTreeMap<String, BTreeMap<String, String>>,
     /// Those of the workbook's names that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
@@ -1670,11 +1743,32 @@ impl Workbook {
 
     // Unqualified references in a local name resolve on its owning sheet.
     pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
-        self.sheets
-            .get(sheet)
-            .and_then(|s| s.local_names.get(name))
-            .map(|s| (sheet, s.as_str()))
-            .or_else(|| self.defined_names.get(name).map(|s| (0, s.as_str())))
+        let (sheet, name) = match name.rsplit_once('!') {
+            Some((on, key)) => (self.sheet_index_by_name(on)?, key),
+            None => (sheet, name),
+        };
+        let lower = name.to_lowercase();
+        if let Some(on) = self.sheets.get(sheet) {
+            let names = &on.local_names;
+            if let Some(value) = names.get(name).or_else(|| {
+                names
+                    .iter()
+                    .find(|(k, _)| k.to_lowercase() == lower)
+                    .map(|(_, v)| v)
+            }) {
+                return Some((sheet, value));
+            }
+        }
+        let names = &self.defined_names;
+        names
+            .get(name)
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|(k, _)| k.to_lowercase() == lower)
+                    .map(|(_, v)| v)
+            })
+            .map(|v| (0, v.as_str()))
     }
 
     pub fn new(title: impl Into<String>, source_format: SourceFormat) -> Self {
@@ -1703,6 +1797,7 @@ impl Workbook {
             theme_xml: None,
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
+            name_attributes: Default::default(),
             hidden_names: Default::default(),
             properties: Vec::new(),
             links: Vec::new(),

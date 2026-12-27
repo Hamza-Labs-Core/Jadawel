@@ -72,6 +72,7 @@ const OLDER: &[&str] = &[
 /// among their other arguments are in here too.
 fn takes_each(name: &str) -> bool {
     EACH.contains(&name)
+        || math::SCALAR.contains(&name)
         || statistics::elementwise(name)
         || (engineering::FUNCTIONS.contains(&name) && !matches!(name, "IMSUM" | "IMPRODUCT"))
 }
@@ -255,6 +256,14 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "CEILING.MATH",
+    "FLOOR.MATH",
+    "CEILING.PRECISE",
+    "FLOOR.PRECISE",
+    "ISO.CEILING",
+    "AGGREGATE",
+    "ROMAN",
+    "BASE",
     "TAKE",
     "DROP",
     "EXPAND",
@@ -362,6 +371,10 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "XIRR" => index < 2,
         "FVSCHEDULE" => index == 1,
         "SUBTOTAL" => index > 0,
+        "AGGREGATE" => index >= 2,
+        "SERIESSUM" => index == 3,
+        "MMULT" | "MINVERSE" => true,
+        name if math::REDUCE.contains(&name) => true,
         "COUNTIF" | "INDEX" => index == 0,
         name if database::handles(name) => index != 1,
         "SUMIF" | "AVERAGEIF" => index != 1,
@@ -601,7 +614,7 @@ fn from_block(expr: &Expr) -> bool {
 
 /// Functions that make one value out of all that they are given.
 pub(super) fn is_total(name: &str) -> bool {
-    takes_whole(name, 0) && !needs_one(name)
+    takes_whole(name, 0) && !is_spilling(name) && !needs_one(name)
 }
 
 /// Functions that have a value for each one that they are asked for.
@@ -856,25 +869,26 @@ impl EvalCtx<'_, '_> {
             },
             Expr::Unary { op, expr } => {
                 let grid = self.grid(wb, at, expr);
-                self.each(&[&grid], |_, values| {
+                self.each(&[&grid], |ctx, values| {
                     if unknown(&values[0]) {
                         return values[0].clone();
                     }
-                    eval_unary(*op, &values[0])
+                    ctx.eval_unary(wb, *op, &values[0])
                 })
             }
             Expr::Binary { left, rest } => {
                 let mut left = self.grid(wb, at, left);
                 for (op, right) in rest {
                     let right = self.grid(wb, at, right);
-                    left = self.each(&[&left, &right], |_, values| {
+                    left = self.each(&[&left, &right], |ctx, values| {
                         match (&values[0], &values[1]) {
                             (CellValue::Error(e), _) | (_, CellValue::Error(e)) => {
                                 CellValue::Error(*e)
                             }
                             (a, b) if unknown(a) || unknown(b) => {
                                 // Nothing times any number is nothing.
-                                let nothing = |v: &CellValue| coerce_number(v) == Ok(0.);
+                                let mut nothing =
+                                    |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
                                 CellValue::Number(
                                     if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
                                         0.
@@ -883,7 +897,7 @@ impl EvalCtx<'_, '_> {
                                     },
                                 )
                             }
-                            (a, b) => eval_binary(*op, a.clone(), b.clone()),
+                            (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
                         }
                     });
                 }
@@ -982,6 +996,8 @@ impl EvalCtx<'_, '_> {
             "SORTBY" => self.sort_by(wb, at, args),
             "UNIQUE" => self.unique(wb, at, args),
             "SEQUENCE" => self.sequence(wb, at, args),
+            "MMULT" | "MINVERSE" | "MUNIT" | "MDETERM" => self.matrix(wb, at, name, args),
+            "AGGREGATE" => return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, args)),
             "RANDARRAY" => self.rand_array(wb, at, args),
             "FREQUENCY" => self.frequency(wb, at, args),
             "MODE.MULT" => self.modes(wb, at, args),
@@ -1032,7 +1048,7 @@ impl EvalCtx<'_, '_> {
                 if !which.is_one() {
                     return self.one_by_one(wb, at, name, args);
                 }
-                match coerce_number(&which.first()) {
+                match self.coerce_number(wb, &which.first()) {
                     _ if unknown(&which.first()) => Ok(which),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
@@ -1339,7 +1355,7 @@ impl EvalCtx<'_, '_> {
             Some(arg) => {
                 let value = self.grid(wb, at, arg).first();
                 self.unsupported |= unknown(&value);
-                coerce_number(&value)
+                self.coerce_number(wb, &value)
             }
         }
     }
@@ -1396,7 +1412,10 @@ impl EvalCtx<'_, '_> {
             Some(arg) => {
                 let grid = ctx.grid(wb, at, arg);
                 ctx.unsupported |= grid.cells.iter().any(unknown);
-                grid.cells.iter().map(coerce_number).collect::<Attempt<_>>()
+                grid.cells
+                    .iter()
+                    .map(|v| ctx.coerce_number(wb, v))
+                    .collect::<Attempt<_>>()
             }
         };
         let columns: Vec<f64> = list(self, 1)?;
@@ -1555,21 +1574,12 @@ impl EvalCtx<'_, '_> {
         if from > to || whole && (from.fract() != 0. || to.fract() != 0.) {
             return Err(CellError::Value);
         }
-        // The same for each time that one recalculation comes by this cell.
-        let place = ((at.0 as u64) << 40) ^ (u64::from(at.1) << 16) ^ u64::from(at.2);
-        let mut state = self.seed ^ place.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut cells = Vec::with_capacity(rows * cols);
         for _ in 0..rows * cols {
             if let Some(error) = self.tick() {
                 return Err(error);
             }
-            // SplitMix64.
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut bits = state;
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            bits ^= bits >> 31;
-            let part = (bits >> 11) as f64 / (1u64 << 53) as f64;
+            let part = self.random_part(at);
             cells.push(CellValue::Number(if whole {
                 (from + (part * (to - from + 1.)).floor()).min(to)
             } else {
@@ -1701,8 +1711,8 @@ impl EvalCtx<'_, '_> {
             // One number for a single row counts its columns.
             col = std::mem::replace(&mut row, Grid::one(CellValue::Number(1.)));
         }
-        let place = |value: &CellValue, size: usize| {
-            let n = coerce_number(value)?.trunc();
+        let place = |ctx: &mut Self, value: &CellValue, size: usize| {
+            let n = ctx.coerce_number(wb, value)?.trunc();
             if n < 0. {
                 Err(CellError::Value)
             } else if n > size as f64 {
@@ -1715,7 +1725,10 @@ impl EvalCtx<'_, '_> {
         if !row.is_one() || !col.is_one() {
             return Ok(self.each(&[&row, &col], |ctx, values| {
                 ctx.unsupported |= values.iter().any(unknown);
-                match (place(&values[0], height), place(&values[1], width)) {
+                match (
+                    place(ctx, &values[0], height),
+                    place(ctx, &values[1], width),
+                ) {
                     (Ok(row), Ok(col)) => {
                         // A block of blocks.
                         ctx.unsupported |=
@@ -1728,8 +1741,8 @@ impl EvalCtx<'_, '_> {
             }));
         }
         self.unsupported |= unknown(&row.first()) || unknown(&col.first());
-        let row = place(&row.first(), height)?;
-        let col = place(&col.first(), width)?;
+        let row = place(self, &row.first(), height)?;
+        let col = place(self, &col.first(), width)?;
         Ok(self.part(wb, &source, row, col))
     }
 

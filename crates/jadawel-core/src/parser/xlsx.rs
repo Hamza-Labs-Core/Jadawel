@@ -30,6 +30,7 @@ use crate::xml_text::from_file;
 
 mod cell_pictures;
 mod comments;
+mod pivots;
 mod previews;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -344,6 +345,7 @@ pub fn parse_xlsx_from_zip(
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
     let mut hidden_names = HashMap::new();
+    let mut attributes = HashMap::<usize, std::collections::BTreeMap<_, _>>::new();
     let mut sheet_index = 0;
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
@@ -364,11 +366,25 @@ pub fn parse_xlsx_from_zip(
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
                         let is_hidden = is_xml_true(node.attribute("hidden"));
+                        let attrs: std::collections::BTreeMap<String, String> = node
+                            .attributes()
+                            .filter(|a| {
+                                a.namespace().is_none()
+                                    && !matches!(a.name(), "name" | "localSheetId" | "hidden")
+                            })
+                            .map(|a| (a.name().to_owned(), a.value().to_owned()))
+                            .collect();
                         if let Some(scope) = node.attribute("localSheetId") {
                             let Ok(index) = scope.parse::<usize>() else {
                                 wb.omitted_names = true;
                                 continue;
                             };
+                            if !attrs.is_empty() {
+                                attributes
+                                    .entry(index)
+                                    .or_default()
+                                    .insert(name.to_owned(), attrs);
+                            }
                             local_names
                                 .entry(index)
                                 .or_default()
@@ -382,6 +398,9 @@ pub fn parse_xlsx_from_zip(
                         }
                         if is_hidden {
                             wb.hidden_names.insert(name.to_lowercase());
+                        }
+                        if !attrs.is_empty() {
+                            wb.name_attributes.insert(name.to_owned(), attrs);
                         }
                         wb.defined_names
                             .insert(name.to_string(), text.trim().to_string());
@@ -485,6 +504,7 @@ pub fn parse_xlsx_from_zip(
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
+            sheet.name_attributes = attributes.remove(&index).unwrap_or_default();
             (sheet.local_names, sheet.hidden_names) = (names, hidden);
             sheet.is_unread = true;
             sheet.unkept.missing(&sheet_path);
@@ -524,6 +544,7 @@ pub fn parse_xlsx_from_zip(
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open, &mut filters)
             .apply(&mut sheet);
         sheet.visibility = visibility;
+        sheet.name_attributes = attributes.remove(&index).unwrap_or_default();
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         query_destinations(zip, &sheet_path, &sheet_rels, &sheet, &mut wb, limits);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
@@ -572,7 +593,10 @@ pub fn parse_xlsx_from_zip(
             .values_mut()
             .filter_map(|cell| cell.formula.as_mut())
         {
-            crate::formula::excel_names::import_financial_calls(formula, &wb.own_functions);
+            crate::formula::excel_names::import_math_and_financial_calls(
+                formula,
+                &wb.own_functions,
+            );
         }
     }
 
@@ -1983,7 +2007,15 @@ fn parse_worksheet(
         let doc = parse_xml_safe(&path, &xml, limits)?;
         if let Some(location) = crate::keep::child(doc.root_element(), "location") {
             if let Some(area) = location.attribute("ref").and_then(parse_range_ref) {
-                kept.pivots.push(crate::keep::pivot_area(location, area));
+                let protected = crate::keep::pivot_area(location, area);
+                kept.pivots.push(protected);
+                if let Some(summary) =
+                    pivots::read(zip, &path, doc.root_element(), area, protected, limits)?
+                {
+                    sheet
+                        .summaries
+                        .insert((area.start_row, area.start_col), summary);
+                }
             }
         }
     }

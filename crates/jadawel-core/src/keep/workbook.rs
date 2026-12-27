@@ -10,7 +10,7 @@ use super::R;
 use crate::losses::LossKind;
 
 /// The order of the parts of a workbook.
-const ORDER: [&str; 18] = [
+pub(super) const ORDER: [&str; 18] = [
     "fileVersion",
     "fileSharing",
     "workbookPr",
@@ -293,6 +293,13 @@ fn names(
             let index = place.to_string();
             changed |= node.attribute("localSheetId") != Some(&*index);
             edits.attribute(node, "localSheetId", Some(&index));
+        }
+        if let Some(new) = value {
+            let comment = new.attribute("comment");
+            if node.attribute("comment") != comment {
+                changed = true;
+                edits.attribute(node, "comment", comment);
+            }
         }
         if let Some(value) = value.map(|n| text(*n)).filter(|new| *new != text(node)) {
             changed = true;

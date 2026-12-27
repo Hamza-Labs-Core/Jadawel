@@ -85,6 +85,12 @@ To look for a function, click **Insert function** beside the formula bar, or pre
 
 The list has only functions that Jadawel can work out.
 
+## Convert Roman numerals
+
+Enter `=ROMAN(1999)` in `A1` to get the text `MCMXCIX`. The second argument sets the form from classic (0) to simplified (4). For example, `=ROMAN(499,0)` gives `CDXCIX` and `=ROMAN(499,4)` gives `ID`.
+
+Use `=ARABIC(A1)` or `=ARABIC("MCMXCIX")` to get the number `1999` back. You can use it in calculations, so `=ARABIC(A1)+1` gives `2000`. ARABIC returns a numeric value. Display settings determine how the digits look.
+
 ## Web data and pictures
 
 `=ENCODEURL("a b")` gives `a%20b`. It encodes text locally, including Arabic letters. If A1 contains XML, `=FILTERXML(A1,"//item")` lists the matching values down the column. You can use child paths, a leading `//`, `*`, positions such as `[2]`, attribute tests such as `[@id='a']`, and a final `/@id` or `/text()`. Invalid XML or no matches gives `#VALUE!`. Other XPath features may need Excel.
@@ -138,7 +144,7 @@ In many regions `1,5` is one and a half, for example in Morocco, Algeria, Tunisi
 - In a condition in quotes, write a point: `=COUNTIF(A1:A9;">1.5")`. Or use a cell: `">"&B1`. With `">1,5"` the formula shows `#UNKNOWN!`.
 - Number format codes stay the same everywhere: `#,##0.00` shows `1.234,50`.
 - The file does not change. Somebody in another region sees `1.5` and `=ROUND(1.25,1)`.
-- A text that a formula makes, such as `=A1&" kg"` or `=TEXT(A1,"0.0")`, still has a point. CSV and TSV use a point by default. For decimal commas, turn on **Decimal comma in CSV and TSV** in the File menu before opening or exporting a file.
+- Joining a number to text with `=A1&" kg"` still uses a point. To use your decimal mark, use `TEXT`. CSV and TSV use a point by default. For decimal commas, turn on **Decimal comma in CSV and TSV** in the File menu before opening or exporting a file.
 
 ## Formulas that fill more than one cell
 
@@ -179,7 +185,7 @@ On a right-to-left sheet, column A is first on the right. Press <kbd>←</kbd> t
 
 ## Write your own function
 
-Type `=LAMBDA(x,x*2)(4)` and press <kbd>Enter</kbd>. The result is 8. In Excel’s Name Manager, save `=LAMBDA(عدد,عدد*2)` as `ضعف`. When you open that workbook here, use `=ضعف(B2)`. A function can call itself. Give it a stopping condition. Deep or repeated calls can return `#NUM!`.
+Type `=LAMBDA(x,x*2)(4)` and press <kbd>Enter</kbd>. The result is 8. In **Name Manager**, save `=LAMBDA(عدد,عدد*2)` as `ضعف`. Then use `=ضعف(B2)`. A function can call itself. Give it a stopping condition. Deep or repeated calls can return `#NUM!`.
 
 Use brackets for an optional argument. In `=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5)`, leaving out y gives 5.
 
@@ -284,6 +290,9 @@ To forecast sales from both price and advertising spend, put past sales in C2:C1
 - `=PROPER(A1)` starts every word with a capital letter. Arabic stays as it is.
 - `=TRIM(A1)` removes spaces that are too many, and `=CLEAN(A1)` removes line breaks. For the fixed space of web pages use `=SUBSTITUTE(A1,CHAR(160)," ")`.
 - `=VALUE(A1)` turns text into a number. With `=NUMBERVALUE(A1,",",".")` you say which mark is for the decimals and which one for the thousands. Without them, it reads the marks of your computer. `=FIXED(A1,1)` turns a number into text with those marks.
+- In a region that writes `1.234,5`, both `=VALUE("1,5")` and `=--"1,5"` give `1,5`. Adding one gives `2,5`. If the region is unknown and the marks matter, Jadawel keeps the file’s result or shows `#UNKNOWN!` if there is none.
+- For 1234 and a half in A1, use `=TEXT(A1;"#.##0,0")` to get `1.234,5` in that region. Where the decimal mark is a point and the thousands mark is a comma, use `=TEXT(A1,"#,##0.0")` to get `1,234.5`.
+- Ordinary spaces around a number are ignored. A nonbreaking space (U+00A0) or narrow nonbreaking space (U+202F) counts only between groups of thousands when it matches your region’s mark. Elsewhere, including at the ends, the result is uncertain. The `TRIM` function leaves nonbreaking spaces in place.
 - `=ARRAYTOTEXT(A1:B3)`: all the cells in one text.
 - `=UNICHAR(1580)` and `=UNICODE("ج")` turn the number of a letter into the letter and back.
 
@@ -517,3 +526,13 @@ In manual mode, **Calculate** means results may be stale. Press <kbd>Shift+F9</k
 A circular reference such as `A1 -> B1 -> A1` appears in the status bar and is announced. Correct one of the formulas, or enable **Iterative calculation** for an intentional loop. Calculation stops when no change exceeds **Maximum change** (default `0.001`) or after **Maximum iterations** (default `100`). Reaching the limit does not guarantee convergence.
 
 **Precision as displayed** rounds numbers to the displayed decimal places before dependent formulas use them. Save a copy first. Hidden digits can be lost permanently. XLSX keeps all these options. ODS stores iteration and precision settings.
+
+## Name Manager
+
+Press <kbd>Ctrl+F3</kbd> or choose **Name Manager**. Select **Add**, enter a name such as `Tax_rate` or `نسبة_الضريبة`, and choose the workbook or a worksheet as its scope. Under **Refers To**, enter a constant, a formula, or a range such as `=Sales!$B$2:$B$12`. Add a comment and choose **Save**.
+
+Start with a letter, an underscore or a backslash. Use at most 255 characters and avoid spaces and cell addresses. Names ignore case. A sheet name definition takes precedence over a workbook definition on that sheet.
+
+Use the filter to cycle through all names, errors, workbook names and worksheet names. Select a name with the arrow keys. Press <kbd>Enter</kbd> to edit and again to save. A rename updates the formulas that use the name. Press <kbd>Delete</kbd> in the list to remove a name. Press <kbd>Esc</kbd> to close, then <kbd>Ctrl+Z</kbd> to undo the entire change.
+
+To name several ranges, select the headings and data together. Choose **Create Names from Selection**, mark the edges with headings and choose **Create**. The headings stay outside the ranges. Spaces and punctuation become underscores. If two headings produce the same name, change one heading and try again.

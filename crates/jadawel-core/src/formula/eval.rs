@@ -19,6 +19,7 @@ use crate::model::{
 };
 use crate::numfmt;
 
+mod aggregate;
 mod arrays;
 mod conditions;
 mod database;
@@ -28,6 +29,8 @@ mod info;
 mod inputs;
 mod lines;
 mod lookup;
+mod math;
+mod matrix;
 mod moving;
 mod old_results;
 mod patterns;
@@ -537,6 +540,7 @@ fn recalculate_once(
         patterns: Default::default(),
         circular: &circular,
         seed,
+        draw: 0,
     };
 
     // Snapshot original cached values of formula and array cells before Pass 1 when arrays
@@ -1147,6 +1151,7 @@ pub(super) fn evaluate_with_steps(
         patterns: Default::default(),
         circular: &empty,
         seed: random_seed(),
+        draw: 0,
     };
     if let Some(written) = written {
         expr = ctx.place(wb, at, &written, true).0;
@@ -1212,6 +1217,7 @@ pub fn evaluate_formula_str_with_clock(
         patterns: Default::default(),
         circular: &empty,
         seed: clock.random_seed().unwrap_or_else(random_seed),
+        draw: 0,
     };
     if let Some(written) = written {
         expr = ctx.place(wb, at, &written, true).0;
@@ -1310,6 +1316,7 @@ struct EvalCtx<'a, 'c> {
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
+    draw: u64,
 }
 
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
@@ -1625,7 +1632,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
-                eval_unary(*op, &v)
+                self.eval_unary(wb, *op, &v)
             }
             Expr::Binary { left, rest } => {
                 let mut lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
@@ -1658,7 +1665,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if let CellValue::Error(e) = rv {
                         return CellValue::Error(e);
                     }
-                    lv = eval_binary(*op, lv, rv);
+                    lv = self.eval_binary(wb, *op, lv, rv);
                 }
                 lv
             }
@@ -1781,7 +1788,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(n) => out.push(*n),
                     CellValue::Bool(b) if !by_ref => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Text(_) | CellValue::RichText(_) if !by_ref => {
-                        match coerce_number(v) {
+                        match self.coerce_number(wb, v) {
                             Ok(n) => out.push(n),
                             Err(_) => return Err(CellError::Value),
                         }
@@ -2008,134 +2015,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
-    fn subtotal(
-        &mut self,
-        wb: &Workbook,
-        index: usize,
-        row: u32,
-        col: u32,
-        args: &[Expr],
-    ) -> CellValue {
-        let Some((code, refs)) = args.split_first() else {
-            return CellValue::Error(CellError::Value);
-        };
-        let CellValue::Number(code) = self.eval_expr(wb, index, row, col, code) else {
-            return CellValue::Error(CellError::Value);
-        };
-        if refs.is_empty()
-            || code.fract() != 0.
-            || !((1.0..=11.).contains(&code) || (101.0..=111.).contains(&code))
-        {
-            return CellValue::Error(CellError::Value);
-        }
-        let op = code as u32 % 100;
-        let mut n = 0usize;
-        let mut nonempty = 0usize;
-        let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
-        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-        for arg in refs {
-            let bounds = match arg {
-                Expr::CellRef { .. } | Expr::RangeRef { .. } => {
-                    self.resolve_range_bounds(wb, index, arg)
-                }
-                // Keep Excel's cached value for an unresolved structured source.
-                Expr::StructuredRef(_) => {
-                    self.unsupported = true;
-                    return CellValue::Error(CellError::Ref);
-                }
-                _ => {
-                    self.unsupported = true;
-                    return CellValue::Error(CellError::Value);
-                }
-            };
-            let Some((si, r1, c1, r2, c2)) = bounds else {
-                return CellValue::Error(CellError::Ref);
-            };
-            let sh = &wb.sheets[si];
-            // Cells that look empty because nobody knows what fills them.
-            let rows = (si, r1.min(r2), 0)..=(si, r1.max(r2), u32::MAX);
-            let mut seen = 0;
-            let mut doubtful = |coords: &BTreeSet<CellCoord>| {
-                coords.range(rows.clone()).any(|&(_, r, c)| {
-                    seen += 1;
-                    let cell = sh.get_cell(r, c);
-                    (c1.min(c2)..=c1.max(c2)).contains(&c)
-                        && !sh.skip_row(r, code > 100.)
-                        && cell.is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty())
-                })
-            };
-            let (limited, unknown) = (doubtful(&self.limit_coords), doubtful(&self.unknown_coords));
-            self.limit_hit |= limited;
-            self.unsupported |= unknown;
-            if let Some(e) = self.charge_work(seen) {
-                return CellValue::Error(e);
-            }
-            for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
-                if let Some(e) = self.tick() {
-                    return CellValue::Error(e);
-                }
-                if !(c1.min(c2)..=c1.max(c2)).contains(&c)
-                    || sh.skip_row(r, code > 100.)
-                    || cell.formula.as_ref().is_some_and(|f| {
-                        f.trim_start()
-                            .get(..9)
-                            .is_some_and(|v| v.eq_ignore_ascii_case("SUBTOTAL("))
-                    })
-                {
-                    continue;
-                }
-                self.reads((si, r, c));
-                if !cell.value.is_empty() {
-                    nonempty += 1;
-                }
-                if nonempty > self.limits.max_range_elements {
-                    return CellValue::Error(self.hit_limit());
-                }
-                if let CellValue::Error(e) = cell.value {
-                    if op != 2 && op != 3 {
-                        return CellValue::Error(e);
-                    }
-                }
-                if let CellValue::Number(v) = cell.value {
-                    n += 1;
-                    sum += v;
-                    product *= v;
-                    min = min.min(v);
-                    max = max.max(v);
-                    let delta = v - mean;
-                    mean += delta / n as f64;
-                    m2 += delta * (v - mean);
-                }
-            }
-        }
-        let value = match op {
-            2 => n as f64,
-            3 => nonempty as f64,
-            9 => sum,
-            1 | 7 | 8 | 10 | 11 if n == 0 => return CellValue::Error(CellError::Div0),
-            7 | 10 if n < 2 => return CellValue::Error(CellError::Div0),
-            _ if n == 0 => 0.,
-            1 => mean,
-            4 => max,
-            5 => min,
-            6 => product,
-            7 | 8 | 10 | 11 => {
-                let v = m2 / (n - usize::from(op == 7 || op == 10)) as f64;
-                if op <= 8 {
-                    v.sqrt()
-                } else {
-                    v
-                }
-            }
-            _ => return CellValue::Error(CellError::Value),
-        };
-        if value.is_finite() {
-            CellValue::Number(value)
-        } else {
-            CellValue::Error(CellError::Num)
-        }
-    }
-
     fn eval_function(
         &mut self,
         wb: &Workbook,
@@ -2178,7 +2057,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
         }
         match name {
-            "SUBTOTAL" => self.subtotal(wb, sheet_idx, cur_row, cur_col, args),
+            "SUBTOTAL" | "AGGREGATE" => self
+                .subtotal(wb, (sheet_idx, cur_row, cur_col), name == "AGGREGATE", args)
+                .unwrap_or_else(CellValue::Error),
             // === Aggregation ===
             "SUM" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
                 Ok(nums) => CellValue::Number(nums.iter().sum()),
@@ -2657,27 +2538,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Error(CellError::Num)
                 }
             }
-            "CEILING" | "FLOOR" => {
-                let (Some(n), Some(sig)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                if sig == 0.0 {
-                    return CellValue::Number(0.0);
-                }
-                // 0.3 / 0.1 is a little less than 3 in binary.
-                let steps = decimal::to_15_digits(n / sig);
-                let steps = if name == "CEILING" {
-                    steps.ceil()
-                } else {
-                    steps.floor()
-                };
-                // Without the sign of a zero.
-                CellValue::Number(decimal::to_15_digits(steps * sig) + 0.0)
-            }
-
             // === Logical ===
             "TRUE" => CellValue::Bool(true),
             "FALSE" => CellValue::Bool(false),
@@ -2952,6 +2812,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
 
+            name if math::SCALAR.contains(&name)
+                || math::REDUCE.contains(&name)
+                || name == "SERIESSUM" =>
+            {
+                self.math(wb, (sheet_idx, cur_row, cur_col), name, args)
+                    .unwrap_or_else(CellValue::Error)
+            }
             name if engineering::FUNCTIONS.contains(&name) => self
                 .engineering(wb, (sheet_idx, cur_row, cur_col), name, args)
                 .unwrap_or_else(CellValue::Error),
@@ -3221,7 +3088,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg);
         // It may come from a name. No function may take it for a number out of range.
         self.unsupported |= unknown(&val);
-        coerce_number(&val).ok()
+        self.coerce_number(wb, &val).ok()
     }
 
     fn eval_text_arg(
@@ -3240,20 +3107,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 val.to_plain_string()
             })
             .unwrap_or_default()
-    }
-}
-
-fn coerce_number(v: &CellValue) -> std::result::Result<f64, CellError> {
-    match v {
-        CellValue::Empty => Ok(0.0),
-        CellValue::Number(n) => Ok(*n),
-        CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        CellValue::Text(s) => number_in(s),
-        CellValue::RichText(runs) => {
-            let s: String = runs.iter().map(|r| r.text.as_ref()).collect();
-            number_in(&s)
-        }
-        CellValue::Error(e) => Err(*e),
     }
 }
 
@@ -3282,34 +3135,72 @@ fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {
     }
 }
 
-fn eval_unary(op: UnaryOp, v: &CellValue) -> CellValue {
-    if let CellValue::Error(e) = v {
-        return CellValue::Error(*e);
+impl EvalCtx<'_, '_> {
+    fn eval_unary(&mut self, wb: &Workbook, op: UnaryOp, v: &CellValue) -> CellValue {
+        if let CellValue::Error(e) = v {
+            return CellValue::Error(*e);
+        }
+        let Ok(n) = self.coerce_number(wb, v) else {
+            return CellValue::Error(CellError::Value);
+        };
+        match op {
+            UnaryOp::Neg => CellValue::Number(-n),
+            UnaryOp::Pos => CellValue::Number(n),
+            UnaryOp::Percent => CellValue::Number(n / 100.0),
+        }
     }
-    let Ok(n) = coerce_number(v) else {
-        return CellValue::Error(CellError::Value);
-    };
-    match op {
-        UnaryOp::Neg => CellValue::Number(-n),
-        UnaryOp::Pos => CellValue::Number(n),
-        UnaryOp::Percent => CellValue::Number(n / 100.0),
+
+    fn eval_binary(
+        &mut self,
+        wb: &Workbook,
+        op: BinaryOp,
+        lv: CellValue,
+        rv: CellValue,
+    ) -> CellValue {
+        match op {
+            BinaryOp::Concat => {
+                let ls = lv.to_plain_string();
+                let rs = rv.to_plain_string();
+                if ls.chars().count().saturating_add(rs.chars().count()) > MAX_CELL_TEXT_CHARS {
+                    return CellValue::Error(CellError::Value);
+                }
+                CellValue::Text(Arc::from(format!("{ls}{rs}")))
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                let (Ok(a), Ok(b)) = (self.coerce_number(wb, &lv), self.coerce_number(wb, &rv))
+                else {
+                    return CellValue::Error(CellError::Value);
+                };
+                let res = match op {
+                    BinaryOp::Add => a + b,
+                    BinaryOp::Sub => a - b,
+                    BinaryOp::Mul => a * b,
+                    BinaryOp::Div => {
+                        if b == 0.0 {
+                            return CellValue::Error(CellError::Div0);
+                        }
+                        a / b
+                    }
+                    BinaryOp::Pow => a.powf(b),
+                    _ => unreachable!(),
+                };
+                if res.is_finite() {
+                    CellValue::Number(res)
+                } else {
+                    CellValue::Error(CellError::Num)
+                }
+            }
+            _ => compare_binary(op, &lv, &rv),
+        }
     }
 }
 
-fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
+fn compare_binary(op: BinaryOp, lv: &CellValue, rv: &CellValue) -> CellValue {
     match op {
-        BinaryOp::Concat => {
-            let ls = lv.to_plain_string();
-            let rs = rv.to_plain_string();
-            if ls.chars().count().saturating_add(rs.chars().count()) > MAX_CELL_TEXT_CHARS {
-                return CellValue::Error(CellError::Value);
-            }
-            CellValue::Text(Arc::from(format!("{ls}{rs}")))
-        }
-        BinaryOp::Eq => CellValue::Bool(values_equal(&lv, &rv)),
-        BinaryOp::Neq => CellValue::Bool(!values_equal(&lv, &rv)),
+        BinaryOp::Eq => CellValue::Bool(values_equal(lv, rv)),
+        BinaryOp::Neq => CellValue::Bool(!values_equal(lv, rv)),
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-            let ord = compare_values(&lv, &rv);
+            let ord = compare_values(lv, rv);
             let res = match op {
                 BinaryOp::Lt => ord < 0,
                 BinaryOp::Lte => ord <= 0,
@@ -3319,29 +3210,7 @@ fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
             };
             CellValue::Bool(res)
         }
-        _ => {
-            let (Ok(a), Ok(b)) = (coerce_number(&lv), coerce_number(&rv)) else {
-                return CellValue::Error(CellError::Value);
-            };
-            let res = match op {
-                BinaryOp::Add => a + b,
-                BinaryOp::Sub => a - b,
-                BinaryOp::Mul => a * b,
-                BinaryOp::Div => {
-                    if b == 0.0 {
-                        return CellValue::Error(CellError::Div0);
-                    }
-                    a / b
-                }
-                BinaryOp::Pow => a.powf(b),
-                _ => unreachable!(),
-            };
-            if res.is_finite() {
-                CellValue::Number(res)
-            } else {
-                CellValue::Error(CellError::Num)
-            }
-        }
+        _ => unreachable!(),
     }
 }
 

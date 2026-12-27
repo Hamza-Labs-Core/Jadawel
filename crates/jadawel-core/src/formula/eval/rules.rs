@@ -223,6 +223,7 @@ impl<'a> Checks<'a> {
             patterns: std::mem::take(&mut self.shared.patterns),
             circular: &self.none,
             seed: random_seed(),
+            draw: 0,
         };
         if moving::moves(wb, at.0, &expr, true) {
             expr = ctx.place(wb, at, &expr, false).0;
@@ -248,5 +249,5 @@ pub(crate) fn holds(a: &CellValue, op: BinaryOp, b: &CellValue) -> bool {
     if matches!(a, CellValue::Error(_)) || matches!(b, CellValue::Error(_)) {
         return false;
     }
-    eval_binary(op, a.clone(), b.clone()) == CellValue::Bool(true)
+    compare_binary(op, a, b) == CellValue::Bool(true)
 }

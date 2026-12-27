@@ -18,6 +18,7 @@ import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
+import { NameManager } from "name-manager.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
@@ -457,6 +458,7 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-x-ratio;
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
+    private property <bool> names-from-selection;
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
     /// Save, Keep editing or Discard changes: before the window closes, and before an update.
     private property <bool> asks-to-save: root.dialog == "discard" || root.dialog == "update" || root.dialog == "recover";
@@ -597,8 +599,12 @@ export component JadawelEditor inherits Window {
         : root.cell-error == "#NAME?" ? (root.ui-rtl
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
+    in property <bool> pivot-editable;
+    in property <string> pivot-initial;
+    property <int> pivot-index: 0;
     in property <string> pivot-range;
     property <string> pivot-note: root.pivot-range == "" ? "" :
+        root.pivot-editable ? (root.ui-rtl ? "جدول محوري قابل للتحديث " : "Editable pivot table ") + root.pivot-range :
         root.ui-rtl ? "جدول محوري " + root.pivot-range + " للقراءة فقط" :
         "Pivot table " + root.pivot-range + ", read only";
     in property <string> discussion;
@@ -670,6 +676,9 @@ export component JadawelEditor inherits Window {
     callback query-list(bool) -> string;
     callback run-query(bool, string) -> bool;
     callback linked-files(bool) -> string;
+    in property <[string]> pivot-fields;
+    callback prepare-pivot();
+    callback assign-pivot(string,int,int) -> string;
     callback pivot(string) -> bool;
     callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
@@ -1535,6 +1544,8 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 165, ar: "إدارة الأسماء", en: "Name Manager", keys: "Ctrl+F3" },
+        { id: 166, ar: "إنشاء أسماء من التحديد", en: "Create Names from Selection", keys: "" },
         { id: 162, ar: "خيارات الحساب", en: "Calculation options", keys: "" },
         { id: 163, ar: "حساب المصنف", en: "Calculate workbook", keys: "F9" },
         { id: 164, ar: "حساب الورقة", en: "Calculate sheet", keys: "Shift+F9" },
@@ -1712,7 +1723,7 @@ export component JadawelEditor inherits Window {
         }
         if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
-        if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
+        if id == 155 { root.pivot-index = 0; root.prepare-pivot(); root.open-dialog("pivot", root.pivot-initial); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
         if id == 170 { root.open-dialog("get-data", ""); return; }
         if id == 171 { root.open-dialog("queries", ""); return; }
@@ -1740,6 +1751,13 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
+        if id == 165 || id == 166 {
+            if !root.read-only && root.no-question && root.action(EditAction.commit,0) {
+                root.names-from-selection = id == 166;
+                root.dialog = "names";
+            }
+            return;
+        }
         if id >= 162 && id <= 164 { root.calculation-command(id); return; }
         if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
@@ -2004,6 +2022,10 @@ export component JadawelEditor inherits Window {
             }
             if (root.dialog == "large-edit") { return reject; }
             if (titlebar.shared-key(ev)) { return accept; }
+            if root.dialog == "names" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                return reject;
+            }
             if root.dialog == "" && !PrintState.open {
                 if ev.text == Key.F11 || (root.full-view && ev.text == Key.Escape && !root.inline-edit && !root.find-open) { root.run-command(189); return accept; }
             }
@@ -2137,6 +2159,16 @@ export component JadawelEditor inherits Window {
             }
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if root.dialog == "pivot" && parameter-field.has-focus && root.pivot-fields.length > 0 {
+                    if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
+                        root.pivot-index = mod(root.pivot-index + root.pivot-fields.length + (ev.text == Key.DownArrow ? 1 : -1),root.pivot-fields.length);
+                        return accept;
+                    }
+                    if ev.modifiers.control && (ev.text == "1" || ev.text == "2" || ev.text == "3" || ev.text == "4") {
+                        root.parameter = root.assign-pivot(root.parameter,root.pivot-index + 1,ev.text == "1" ? 0 : ev.text == "2" ? 1 : ev.text == "3" ? 2 : 3);
+                        return accept;
+                    }
+                }
                 // A key that is held down answers nothing.
                 if (ev.text == Key.Return && (parameter-field.has-focus || secret.has-focus) && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -2197,6 +2229,7 @@ export component JadawelEditor inherits Window {
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
+            if (ev.modifiers.control && ev.text == Key.F3) { if !ev.repeat { root.run-command(165); } return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             if (ev.text == Key.F3 && ev.modifiers.shift) { root.open-functions(); return accept; }
             // Option with this key is another sign on a Mac.
@@ -3200,6 +3233,12 @@ export component JadawelEditor inherits Window {
             }
         }
 
+        if root.dialog == "names": NameManager {
+            width: 100%; height: 100%;
+            rtl: root.ui-rtl;
+            from-selection: root.names-from-selection;
+            close => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "calculation"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
@@ -3618,14 +3657,14 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "names" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 // Leave room for the formats below the file name.
-                property <length> message-y: root.choosing-rights ? 342px : root.file-dialog ? 122px : 86px;
+                property <length> message-y: root.dialog == "pivot" ? 158px : root.choosing-rights ? 342px : root.file-dialog ? 122px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -3666,7 +3705,7 @@ export component JadawelEditor inherits Window {
                             : root.dialog == "queries" ? (root.ui-rtl ? "رقم المصدر أو الكل" : "Source number or all")
                             : root.dialog == "get-data" ? (root.ui-rtl ? "مسار الملف أو المجلد" : "File or folder path")
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "queries" || root.dialog == "get-data" || root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
+                        accessible-description: root.dialog == "pivot" && root.pivot-fields.length > 0 ? root.pivot-fields[root.pivot-index] + " " + message-label.text : root.dialog == "queries" || root.dialog == "get-data" || root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.choosing-rights: Label {
@@ -3700,6 +3739,32 @@ export component JadawelEditor inherits Window {
                         label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
                         clicked => { root.change-extension(ext); } }
                 }
+                if root.dialog == "pivot": Rectangle {
+                    x: 20px; y: 86px; width: 440px; height: 70px;
+                    field-strip := Flickable {
+                        width: 440px; height: 32px; viewport-width: max(440px,root.pivot-fields.length * 110px);
+                        for heading[i] in root.pivot-fields: Rectangle {
+                            x: i * 110px; width: 108px; height: 30px;
+                            accessible-role: text; accessible-label: heading;
+                            border-width: root.pivot-index == i ? 2px : 1px; border-color: root.pivot-index == i ? #267355 : #8b9ea5;
+                            Label { text: heading; horizontal-alignment: center; }
+                            TouchArea {
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.up && self.mouse-y >= 36px && self.mouse-y < 68px {
+                                        let slot = floor((field-strip.viewport-x + parent.x + self.mouse-x) / 110px);
+                                        if slot >= 0 && slot < 4 { root.parameter = root.assign-pivot(root.parameter,i+1,root.ui-rtl ? 3 - slot : slot); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for caption[j] in [root.ui-rtl ? "الصفوف" : "Rows",root.ui-rtl ? "الأعمدة" : "Columns",root.ui-rtl ? "القيم" : "Values",root.ui-rtl ? "عوامل التصفية" : "Filters"]: Rectangle {
+                        x: (root.ui-rtl ? 3 - j : j) * 110px; y: 36px; width: 108px; height: 32px;
+                        accessible-role: text; accessible-label: caption;
+                        border-width: 1px; border-color: #62887b;
+                        Label { text: caption; horizontal-alignment: center; }
+                    }
+                }
                 message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.dialog == "protect"
@@ -3707,8 +3772,8 @@ export component JadawelEditor inherits Window {
                         : root.message != "" ? root.message
                         : root.protecting ? (root.ui-rtl ? "أدخل كلمة المرور إن وُجدت أو اترك الحقل فارغًا. سيُمسح سجل التراجع." : "Enter a password or leave blank for none. This clears undo history.")
                         : root.dialog == "pivot"
-                        ? (root.ui-rtl ? "رقّم الأعمدة من ١. اكتب رقم حقل الصفوف ثم القيمة. المثال يحسب نسبة كل شهر من الإجمالي. أضف hijri للشهور الهجرية أو chart للرسم البياني."
-                        : "Number selected columns from 1. Enter row field then value field. The example shows each month’s share of the total. Replace month with hijri for Hijri months. Add chart for a linked chart.")
+                        ? (root.ui-rtl ? "اختر الحقل بالسهمين لأعلى ولأسفل ثم اضغط Ctrl+1–4 لإضافته إلى الصفوف أو الأعمدة أو القيم أو عوامل التصفية. مثال rows=1 columns=2 values=3:sum filter=4:East. اكتب refresh عند خلية التقرير الأولى."
+                        : "Use Up/Down to choose a field and Ctrl+1–4 to append it to Rows, Columns, Values or Filters. Example rows=1 columns=2 values=3:sum filter=4:East. At the report’s first cell type refresh.")
                         : root.dialog == "queries"
                         ? (root.ui-rtl ? "راجع المسارات قبل التحديث. أدخل رقم المصدر أو الكل لقراءة المصادر المرقمة واستبدال بياناتها." : "Review the paths. Enter a number or all to read the numbered sources and replace their data.")
                         : root.dialog == "get-data"

@@ -10,6 +10,8 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+pub(crate) mod names;
+pub use names::{Headings, ManagedName};
 mod paint;
 mod paste;
 mod pivot;
@@ -258,6 +260,7 @@ impl StylePatch {
 
 #[derive(Debug, Clone)]
 enum UndoState {
+    AppendPivot(Option<Box<Sheet>>),
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
     Cells(Box<cell_change::CellChange>),
@@ -751,6 +754,13 @@ impl EditSession {
         };
         self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
         match &mut entry.state {
+            UndoState::AppendPivot(sheet) => {
+                if let Some(out) = sheet.take() {
+                    self.wb.sheets.push(*out);
+                } else {
+                    *sheet = self.wb.sheets.pop().map(Box::new);
+                }
+            }
             UndoState::Full(wb) => {
                 entry.approx_bytes = approx_workbook_bytes(&self.wb);
                 std::mem::swap(&mut self.wb, wb);
@@ -817,7 +827,7 @@ impl EditSession {
         let workbooks = steps.filter_map(|entry| match &entry.state {
             UndoState::Full(wb) => Some(wb.as_ref()),
             UndoState::Cells(change) => Some(&change.shell),
-            UndoState::Rows(_) => None,
+            UndoState::Rows(_) | UndoState::AppendPivot(_) => None,
         });
         self.retained_parts(workbooks)
     }
@@ -3287,6 +3297,9 @@ impl EditSession {
                 {
                     dup.hidden_names.insert(name.to_lowercase());
                 }
+                if let Some(attrs) = foreign.unwrap_or(wb).name_attributes.get(&name) {
+                    dup.name_attributes.insert(name.clone(), attrs.clone());
+                }
                 dup.local_names.insert(name, expr);
             }
             if let Some(other) = foreign {
@@ -3298,6 +3311,9 @@ impl EditSession {
                     if let Some(expr) = other.defined_names.get(&name) {
                         if other.hidden_names.contains(&name.to_lowercase()) {
                             dup.hidden_names.insert(name.to_lowercase());
+                        }
+                        if let Some(attrs) = other.name_attributes.get(&name) {
+                            dup.name_attributes.insert(name.clone(), attrs.clone());
                         }
                         dup.local_names.insert(name, expr.clone());
                     }
@@ -4921,6 +4937,16 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
     }
     for (_, props) in &wb.properties {
         total = total.saturating_add(props.len());
+    }
+    for attrs in
+        std::iter::once(&wb.name_attributes).chain(wb.sheets.iter().map(|s| &s.name_attributes))
+    {
+        for (name, fields) in attrs {
+            total = total.saturating_add(64 + name.len());
+            for (key, value) in fields {
+                total = total.saturating_add(64 + key.len() + value.len());
+            }
+        }
     }
     for (k, v) in &wb.defined_names {
         total = total

@@ -252,7 +252,7 @@ impl Line {
 }
 
 /// The value at a part of the list, from 0 to 1.
-fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
+pub(super) fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
     let count = list.len() as f64;
     let place = if is_exclusive {
         if part <= 0. || part >= 1. {
@@ -279,7 +279,7 @@ fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
 }
 
 /// How often each number is there, the first one first.
-fn tally(numbers: &[f64]) -> Vec<(f64, usize)> {
+pub(super) fn tally(numbers: &[f64]) -> Vec<(f64, usize)> {
     let mut found: Vec<(f64, usize)> = Vec::new();
     let mut places = HashMap::new();
     for &number in numbers {
@@ -530,7 +530,7 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<f64> {
         let value = self.value(wb, at, arg)?;
         self.unsupported |= unknown(&value);
-        coerce_number(&value)
+        self.coerce_number(wb, &value)
     }
 
     /// The numbers of one range or block. Text, logical values and blank cells do not count.
@@ -655,7 +655,7 @@ impl EvalCtx<'_, '_> {
                 match value {
                     CellValue::Empty => {}
                     CellValue::Text(_) | CellValue::RichText(_) if from_cells => numbers.push(0.),
-                    value => numbers.push(coerce_number(value)?),
+                    value => numbers.push(self.coerce_number(wb, value)?),
                 }
             }
         }

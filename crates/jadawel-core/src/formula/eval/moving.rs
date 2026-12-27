@@ -258,6 +258,7 @@ pub(super) fn guess(
         patterns: Default::default(),
         circular: &none,
         seed: 0,
+        draw: 0,
     };
     for (&at, reader) in &mut moving.held {
         if ctx.is_exhausted() {
@@ -592,7 +593,8 @@ impl EvalCtx<'_, '_> {
                 None | Some(Expr::Missing) => continue,
                 Some(arg) => arg,
             };
-            let told = coerce_number(&self.told(wb, at, arg)?)?;
+            let value = self.told(wb, at, arg)?;
+            let told = self.coerce_number(wb, &value)?;
             // Whether -0.5 is 0 or -1 is not described.
             self.unsupported |= told < 0. && told.fract() != 0.;
             if told.abs() > 1e7 {
