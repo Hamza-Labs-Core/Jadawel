@@ -562,7 +562,7 @@ export component JadawelEditor inherits Window {
     callback pivot(string) -> bool;
     callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
-    /// The kind of Excel file that a name belongs to, such as `XLSM`.
+    /// The kind of spreadsheet that a name belongs to, such as `XLSM`.
     pure callback excel-kind(string) -> string;
     private property <string> file-kind: root.file-dialog ? root.excel-kind(root.parameter) : "";
     /// The kind that the list of losses is for.
@@ -2886,8 +2886,8 @@ export component JadawelEditor inherits Window {
                 // Up to eight lines at a time. Longer lists scroll.
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
-                // The formats of an export need a row, and a message needs room only when there is one.
-                property <length> message-y: root.dialog == "export" ? 122px : 86px;
+                // Leave room for the formats below the file name.
+                property <length> message-y: root.file-dialog ? 122px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -2916,12 +2916,22 @@ export component JadawelEditor inherits Window {
                     }
                     parameter-field := Field {
                         visible: root.dialog != "protect";
-                        accessible-label: root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options") : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : "";
+                        accessible-label: root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
+                            : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
+                            : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
+                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
                 if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
+                if root.dialog == "save": HorizontalLayout {
+                    x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
+                    for ext in ["xlsx","ods"]: Tool {
+                        width: 218px; ghost: true; available: !root.confirming-stale;
+                        label: ext == "xlsx" ? "Excel (.xlsx)" : (root.ui-rtl ? "جدول بيانات \u{2066}OpenDocument\u{2069}" : "OpenDocument Spreadsheet");
+                        clicked => { root.change-extension(ext); }
+                    }
+                }
                 if root.dialog == "export": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
@@ -2947,7 +2957,11 @@ export component JadawelEditor inherits Window {
                 losses := Flickable {
                     x: 20px; y: parent.below-message; width: 440px; height: parent.loss-height; visible: root.omissions != "";
                     content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
-                    loss-text := Text { y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
+                    loss-text := Text {
+                        accessible-role: text;
+                        accessible-label: root.omissions;
+                        accessible-live-region: AccessibleLiveness.polite;
+                        y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
                         font-size: 12px; horizontal-alignment: root.ui-rtl ? right : left;
                         color: Tokens.warn-ink; text: root.omissions; }
                 }

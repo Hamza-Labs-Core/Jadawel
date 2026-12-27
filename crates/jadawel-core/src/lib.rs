@@ -58,6 +58,7 @@ pub mod text;
 pub mod typing;
 pub mod validation;
 pub mod write;
+mod write_ods;
 mod xml_text;
 
 pub use accepted::AcceptedLosses;
@@ -94,3 +95,4 @@ pub use table::{
 };
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
 pub use write::{col_index_to_letters, write_delimited, write_excel, write_xlsx, CsvExportOptions};
+pub use write_ods::write_ods;

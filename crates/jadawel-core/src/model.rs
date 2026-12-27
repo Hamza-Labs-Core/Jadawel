@@ -1444,6 +1444,7 @@ pub struct Workbook {
     pub(crate) readings: Arc<crate::keep::Readings>,
     /// The opened file, which a save starts from.
     pub(crate) source: Option<Arc<crate::keep::Source>>,
+    pub(crate) ods_package: Option<Arc<[u8]>>,
     /// Functions of its macros that must not be taken for those of Excel.
     pub(crate) own_functions: crate::formula::excel_names::OwnFunctions,
     /// Where cells and sheets went since the file was opened, so that a save can bring
@@ -1546,6 +1547,7 @@ impl Workbook {
             unkept: Default::default(),
             readings: Arc::default(),
             source: None,
+            ods_package: None,
             own_functions: Default::default(),
             steps: Vec::new(),
             drawing_change: DrawingChange::None,
@@ -1577,7 +1579,13 @@ impl Workbook {
     #[doc(hidden)]
     pub fn forget_source(&mut self) {
         self.source = None;
+        self.ods_package = None;
         self.steps.clear();
+    }
+
+    /// Whether saving can carry over parts of the opened OpenDocument file.
+    pub fn has_ods_package(&self) -> bool {
+        self.ods_package.is_some()
     }
 
     pub fn style(&self, style_id: usize) -> &CellStyle {

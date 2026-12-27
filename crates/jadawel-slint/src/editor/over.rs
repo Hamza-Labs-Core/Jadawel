@@ -56,9 +56,9 @@ pub(super) fn write(
             "refusing to overwrite protected input workbook".into(),
         )));
     }
-    // Only an Excel file holds what Excel would keep from running.
+    // Workbook packages can carry active parts. Preserve their download mark.
     let none = Mark::default();
-    let mark = if ExcelKind::of(path).is_some() {
+    let mark = if ExcelKind::of(path).is_some() || super::is_ods(path) {
         mark
     } else {
         &none

@@ -138,6 +138,26 @@ pub(crate) struct Unkept {
     pub(crate) rows: KindSet,
 }
 
+/// The ODS writer cannot reuse the Excel package or its sheet rules.
+pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
+    let mut lost = wb.unkept.kinds;
+    for sheet in &wb.sheets {
+        lost.add(sheet.unkept.kinds);
+        lost.add(sheet.unkept.extensions);
+        lost.add(sheet.unkept.rows);
+        if !sheet.sparklines.is_empty() {
+            lost.insert(LossKind::Sparklines);
+        }
+        if sheet.has_conditional_formats || sheet.rules.is_some() {
+            lost.insert(LossKind::ConditionalFormatting);
+        }
+        if sheet.entry_rules.is_some() {
+            lost.insert(LossKind::DataValidation);
+        }
+    }
+    lost.iter().collect()
+}
+
 /// One kind of content that a save leaves out, and where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loss {

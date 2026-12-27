@@ -72,7 +72,9 @@ pub fn parse_bytes_with_csv_region(
         }
         if zip.contains("content.xml") {
             info!(title_len = title.chars().count(), "detected ODS workbook");
-            return ods::parse_ods_from_zip(&mut zip, &title, limits);
+            let mut wb = ods::parse_ods_from_zip(&mut zip, &title, limits)?;
+            wb.ods_package = Some(bytes.into());
+            return Ok(wb);
         }
         return Err(JadawelError::MalformedArchive(
             "ZIP archive is neither XLSX (missing xl/workbook.xml) nor ODS (missing content.xml)"
