@@ -285,3 +285,15 @@ Press <kbd>Ctrl+K</kbd> and choose **Queries & Connections**. Use <kbd>Page Up</
 Enter a source number and press <kbd>Enter</kbd> to replace its imported values. To update every numbered source together, choose **Refresh All**, review the paths and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel. Only refresh paths you trust. If a file is missing or headings no longer match, the batch leaves your data unchanged. Press <kbd>Ctrl+Z</kbd> to undo a successful refresh.
 
 Save as XLSX to keep the source paths. CSV and TSV imports also include an Excel text connection. Refresh folders and workbook imports in Jadawel. Check the paths before sharing a workbook.
+
+## Group rows and columns
+
+Select detail rows and leave the summary outside the selection. Press <kbd>Alt+Shift+Right</kbd> to group or <kbd>Alt+Shift+Left</kbd> to ungroup. Select whole columns for a column group. In right-to-left sheets the row controls appear on the right.
+
+Choose **Hide Detail** or **Show Detail** from <kbd>Ctrl+K</kbd>, or use the minus and plus buttons. Level 1 shows summaries. Higher numbers reveal more detail. **Auto Outline** rebuilds groups from adjacent SUM and SUBTOTAL ranges. **Clear Outline** expands and removes the groups.
+
+## Subtotals and consolidation
+
+Sort by the grouping column. Select the headings and data, press <kbd>Ctrl+K</kbd> and choose **Subtotal**. Enter `1 2 SUM` to group by the first selected column and sum the second. Try COUNT, AVERAGE, MAX or MIN instead. Each change gets a subtotal, followed by a grand total. Select a cell in the report and choose **Remove All Subtotals** to restore the detail rows. Undo either operation with <kbd>Ctrl+Z</kbd>.
+
+Select an empty destination and choose **Consolidate**. Enter `SUM position A1:B4; Sheet2!A1:B4` to add matching positions. Replace `position` with `top`, `left` or `both` to match headings, row labels or both. Use SUM, AVERAGE, COUNT, MAX or MIN. The result is a snapshot.

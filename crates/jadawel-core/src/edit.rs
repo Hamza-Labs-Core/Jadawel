@@ -10,6 +10,7 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+pub mod outline;
 mod paint;
 mod paste;
 mod pivot;

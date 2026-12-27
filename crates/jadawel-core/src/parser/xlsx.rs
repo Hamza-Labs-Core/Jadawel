@@ -2055,6 +2055,13 @@ fn parse_worksheet(
                 }
             }
             "sheetFormatPr" => {
+                sheet.excel_view.depths = ["outlineLevelRow", "outlineLevelCol"].map(|name| {
+                    section
+                        .attribute(name)
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or_default()
+                        .min(7)
+                });
                 if let Some(ht) = section
                     .attribute("defaultRowHeight")
                     .and_then(|s| s.parse::<f32>().ok())
@@ -2105,6 +2112,7 @@ fn parse_worksheet(
                         default_style_id: col_node.attribute("style").and_then(|s| s.parse().ok()),
                         outline: outline_level(col_node),
                         collapsed: is_xml_true(col_node.attribute("collapsed")),
+                        hidden_before_fold: false,
                     };
                     let capped_max = max_c
                         .min(limits.max_col_index)
@@ -2162,6 +2170,7 @@ fn parse_worksheet(
                                 fitted,
                                 outline,
                                 collapsed,
+                                hidden_before_fold: false,
                             },
                         );
                     }

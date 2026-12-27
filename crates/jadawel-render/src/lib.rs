@@ -466,6 +466,38 @@ impl Renderer {
                 }
                 DisplayCommand::DrawCornerHeader { rect } => {
                     fill_rect(&mut pixmap, *rect, theme.header_bg, scale, None);
+                    for mark in &dl.outline {
+                        let r = mark.rect;
+                        if mark.symbol.is_empty() {
+                            fill_rect(&mut pixmap, r, theme.header_ink, scale, None);
+                            continue;
+                        }
+                        fill_rect(&mut pixmap, r, theme.header_bg, scale, None);
+                        stroke_rect(&mut pixmap, r, 1., theme.header_border, false, scale, None);
+                        self.shaper.draw_text(
+                            &mut pixmap,
+                            r,
+                            r,
+                            full_clip,
+                            &mark.symbol,
+                            None,
+                            &TextStyleSpec {
+                                font_family: "Carlito".into(),
+                                font_size_pt: 9. * dl.zoom,
+                                bold: true,
+                                italic: false,
+                                rtl: false,
+                            },
+                            theme.header_ink,
+                            HorizontalAlign::Center,
+                            VerticalAlign::Center,
+                            false,
+                            false,
+                            false,
+                            0,
+                            scale,
+                        );
+                    }
                     stroke_rect(
                         &mut pixmap,
                         *rect,

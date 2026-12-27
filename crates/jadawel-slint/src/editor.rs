@@ -1508,6 +1508,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Enter width and height in pixels." => "أدخل العرض والارتفاع بالبكسل.",
             "Enter a six-digit RGB color." => "أدخل رمز لون RGB من ست خانات.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
+            "Check the outline or summary range." => "تحقّق من المخطط التفصيلي أو نطاق التلخيص.",
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
@@ -3928,6 +3929,34 @@ impl Editor {
             self.renderer.shaper(),
             preview.as_ref(),
         );
+        let buttons = dl
+            .outline
+            .iter()
+            .filter(|m| !m.symbol.is_empty())
+            .map(|m| {
+                let (axis, ar) = if m.columns {
+                    ("columns", "الأعمدة")
+                } else {
+                    ("rows", "الصفوف")
+                };
+                let (action, en, verb, n) = match m.symbol.as_str() {
+                    "+" => ("expand", "Show detail", "إظهار التفاصيل", m.index + 1),
+                    "−" => ("collapse", "Hide detail", "إخفاء التفاصيل", m.index + 1),
+                    _ => ("level", "Level", "المستوى", m.index),
+                };
+                crate::OutlineButton {
+                    px: m.rect.x,
+                    py: m.rect.y,
+                    span: m.rect.w,
+                    tall: m.rect.h,
+                    action: format!("{action}-{}", if m.columns { "cols" } else { "rows" }).into(),
+                    target: m.index.to_string().into(),
+                    en: format!("{en} {axis} {n}").into(),
+                    ar: format!("{verb} {ar} {n}").into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        w.set_outline_buttons(ModelRc::from(Rc::new(VecModel::from(buttons))));
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);

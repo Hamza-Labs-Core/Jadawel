@@ -73,7 +73,9 @@ component ScrollThumb inherits Rectangle {
     }
 }
 
+export struct OutlineButton { px: float, py: float, span: float, tall: float, action: string, target: string, en: string, ar: string }
 export component JadawelEditor inherits Window {
+    in property <[OutlineButton]> outline-buttons;
     title: (root.dirty || root.pending ? "● " : "") + root.workbook-title + " — Jadawel";
     icon: @image-url("../../../assets/logo.png");
     preferred-width: 1360px; preferred-height: 840px;
@@ -1196,6 +1198,9 @@ export component JadawelEditor inherits Window {
             root.dismiss();
             if picture { root.open-picture(address); } else { root.open-online(address); }
         }
+        else if (root.dialog == "subtotal" || root.dialog == "consolidate") {
+            if (CellSize.apply(root.dialog,root.parameter)) { root.dismiss(); }
+        }
         else if (root.dialog == "pivot") {
             if (root.pivot(root.parameter)) { root.dismiss(); }
         }
@@ -1310,6 +1315,19 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 216, ar: "تجميع", en: "Group", keys: "Alt+Shift+→" },
+        { id: 217, ar: "فك التجميع", en: "Ungroup", keys: "Alt+Shift+←" },
+        { id: 218, ar: "إظهار التفاصيل", en: "Show Detail", keys: "" },
+        { id: 219, ar: "إخفاء التفاصيل", en: "Hide Detail", keys: "" },
+        { id: 220, ar: "مسح المخطط التفصيلي", en: "Clear Outline", keys: "" },
+        { id: 221, ar: "مخطط تفصيلي تلقائي", en: "Auto Outline", keys: "" },
+        { id: 222, ar: "إجمالي فرعي", en: "Subtotal", keys: "" },
+        { id: 223, ar: "إزالة كل الإجماليات الفرعية", en: "Remove All Subtotals", keys: "" },
+        { id: 224, ar: "دمج البيانات", en: "Consolidate", keys: "" },
+        { id: 225, ar: "تجميع الأعمدة", en: "Group Columns", keys: "" },
+        { id: 226, ar: "فك تجميع الأعمدة", en: "Ungroup Columns", keys: "" },
+        { id: 227, ar: "إظهار تفاصيل الأعمدة", en: "Show Column Detail", keys: "" },
+        { id: 228, ar: "إخفاء تفاصيل الأعمدة", en: "Hide Column Detail", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
         { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
@@ -1551,6 +1569,13 @@ export component JadawelEditor inherits Window {
         }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id >= 216 && id <= 228 {
+            if (root.read-only) { return; }
+            if id == 222 { root.open-dialog("subtotal", "1 2 SUM"); return; }
+            if id == 224 { root.open-dialog("consolidate", "SUM position A1:B4; D1:E4"); return; }
+            root.run-size(["group","ungroup","expand","collapse","clear-outline","auto-outline","","remove-totals","","group-cols","ungroup-cols","expand-cols","collapse-cols"][id - 216],"");
+            return;
+        }
         if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
         if id == 170 { root.open-dialog("get-data", ""); return; }
@@ -2002,6 +2027,10 @@ export component JadawelEditor inherits Window {
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             if (ev.text == Key.F3 && ev.modifiers.shift) { root.open-functions(); return accept; }
+            if (grid-keys.has-focus && ev.modifiers.alt && ev.modifiers.shift && !root.read-only
+                && (ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
+                root.run-size(ev.text == Key.RightArrow ? "group" : "ungroup",""); return accept;
+            }
             // Option with this key is another sign on a Mac.
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && (ev.text == "=" || ev.text == "≠")
                 && (grid-keys.has-focus || entry.has-focus || formula.has-focus)) { root.auto-sum(); return accept; }
@@ -2658,6 +2687,20 @@ export component JadawelEditor inherits Window {
                         accept
                     }
                 }
+                for mark in root.outline-buttons: FocusScope {
+                    x: mark.px * 1px; y: mark.py * 1px;
+                    width: mark.span * 1px; height: mark.tall * 1px;
+                    enabled: !root.read-only && root.dialog == "";
+                    accessible-role: button;
+                    accessible-label: root.ui-rtl ? mark.ar : mark.en;
+                    accessible-action-default => { root.run-size(mark.action, mark.target); }
+                    key-pressed(ev) => {
+                        if (ev.text == Key.Return || ev.text == " ") { root.run-size(mark.action, mark.target); return accept; }
+                        reject
+                    }
+                    Rectangle { border-width: parent.has-focus ? 2px : 0px; border-color: Tokens.accent; }
+                    TouchArea { clicked => { root.run-size(mark.action, mark.target); } }
+                }
                 EntryCircles { width: 100%; height: 100%; }
                 if EntryCheck.has-button && EntryCheck.on-screen && !root.inline-edit: EntryListButton {
                     mirrored: root.sheet-rtl; room: parent.width - (root.thumb-y < 1 && !root.sheet-rtl ? 12px : 0px);
@@ -3255,6 +3298,8 @@ export component JadawelEditor inherits Window {
                     text: root.dialog == "sheet-lock" ? root.sheet-action : root.dialog == "book-lock" ? root.book-action : root.dialog == "shape" ? root.shape-title : root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "subtotal" ? (root.ui-rtl ? "إجمالي فرعي" : "Subtotal")
+                        : root.dialog == "consolidate" ? (root.ui-rtl ? "دمج البيانات" : "Consolidate")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
                         : root.dialog == "queries" ? (root.ui-rtl ? "الاستعلامات والاتصالات" : "Queries & Connections")
                         : root.dialog == "get-data" ? (root.ui-rtl ? "الحصول على بيانات" : "Get Data")
@@ -3282,11 +3327,13 @@ export component JadawelEditor inherits Window {
                         horizontal-alignment: root.dialog == "shape" && root.ui-rtl ? right : left;
                         accessible-label: root.dialog == "shape" ? root.shape-title
                             : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
+                            : root.dialog == "subtotal" ? (root.ui-rtl ? "عمود التجميع والقيمة والدالة" : "Group column, value column and function")
+                            : root.dialog == "consolidate" ? (root.ui-rtl ? "الدالة والمطابقة والنطاقات" : "Function, matching mode and ranges")
                             : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
                             : root.dialog == "queries" ? (root.ui-rtl ? "رقم المصدر أو الكل" : "Source number or all")
                             : root.dialog == "get-data" ? (root.ui-rtl ? "مسار الملف أو المجلد" : "File or folder path")
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "queries" || root.dialog == "get-data" || root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
+                        accessible-description: root.dialog == "queries" || root.dialog == "get-data" || root.dialog == "links" || root.dialog == "subtotal" || root.dialog == "consolidate" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : root.omissions;
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.choosing-rights: Label {
@@ -3326,6 +3373,12 @@ export component JadawelEditor inherits Window {
                         ? (root.ui-rtl ? "تُطبّق كلمة المرور على عمليات الحفظ التالية ويتوقف الاسترداد التلقائي." : "Applies to all subsequent saves. Automatic recovery will turn off.")
                         : root.message != "" ? root.message
                         : root.protecting ? (root.ui-rtl ? "أدخل كلمة المرور إن وُجدت أو اترك الحقل فارغًا. سيُمسح سجل التراجع." : "Enter a password or leave blank for none. This clears undo history.")
+                        : root.dialog == "subtotal"
+                        ? (root.ui-rtl ? "حدّد بيانات مرتّبة مع العناوين. اكتب رقم عمود التجميع ثم عمود القيم بدءًا من ١، ثم الدالة SUM أو COUNT أو AVERAGE أو MAX أو MIN."
+                        : "Select sorted data with headers. Enter group and value column numbers starting at 1, then SUM, COUNT, AVERAGE, MAX or MIN.")
+                        : root.dialog == "consolidate"
+                        ? (root.ui-rtl ? "اكتب الدالة ثم طريقة المطابقة: position للموضع أو top للعناوين أو left للتسميات أو both لكليهما. افصل النطاقات بعلامة ;"
+                        : "Enter function, then position, top, left or both for label matching. Separate ranges with ; and prefix other sheets with Sheet2!")
                         : root.dialog == "pivot"
                         ? (root.ui-rtl ? "رقّم الأعمدة من ١. اكتب رقم حقل الصفوف ثم القيمة. المثال يحسب نسبة كل شهر من الإجمالي. أضف hijri للشهور الهجرية أو chart للرسم البياني."
                         : "Number selected columns from 1. Enter row field then value field. The example shows each month’s share of the total. Replace month with hijri for Hijri months. Add chart for a linked chart.")
@@ -3365,6 +3418,7 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "subtotal" || root.dialog == "consolidate" ? (root.ui-rtl ? "تطبيق" : "Apply")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء" : "Create")
                         : root.dialog == "queries" ? (root.ui-rtl ? "تحديث" : "Refresh")
                         : root.dialog == "get-data" ? (root.ui-rtl ? "استيراد" : "Import")

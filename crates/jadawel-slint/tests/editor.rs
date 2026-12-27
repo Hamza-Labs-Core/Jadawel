@@ -2386,6 +2386,19 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
+        (216, "Group"),
+        (217, "Ungroup"),
+        (218, "Show Detail"),
+        (219, "Hide Detail"),
+        (220, "Clear Outline"),
+        (221, "Auto Outline"),
+        (222, "Subtotal"),
+        (223, "Remove All Subtotals"),
+        (224, "Consolidate"),
+        (225, "Group Columns"),
+        (226, "Ungroup Columns"),
+        (227, "Show Column Detail"),
+        (228, "Hide Column Detail"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -3215,5 +3228,36 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
         w.window()
             .dispatch_event(WindowEvent::KeyReleased { text: shift });
         assert!(w.get_calculation_note().is_empty());
+    }
+}
+
+#[test]
+fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
+    let w = editor(EditSession::new_blank(true));
+    w.invoke_run_command(216);
+    w.invoke_redraw(0., 0.);
+    let fold = w
+        .get_outline_buttons()
+        .iter()
+        .find(|b| b.action == "collapse-rows")
+        .unwrap();
+    assert!(!fold.ar.is_empty() && !fold.en.is_empty());
+    assert!(w
+        .global::<jadawel_slint::CellSize>()
+        .invoke_apply(fold.action, fold.target));
+    assert!(w
+        .get_outline_buttons()
+        .iter()
+        .any(|b| b.action == "expand-rows"));
+    w.invoke_run_command(220);
+    assert_eq!(w.get_outline_buttons().row_count(), 0);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for (id, kind) in [(222, "subtotal"), (224, "consolidate")] {
+            w.invoke_run_command(id);
+            assert_eq!(w.get_dialog(), kind);
+            assert!(!w.get_parameter().is_empty());
+            w.invoke_dismiss();
+        }
     }
 }

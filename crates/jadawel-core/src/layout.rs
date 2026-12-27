@@ -395,6 +395,7 @@ pub enum DisplayCommand {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DisplayList {
+    pub outline: Vec<OutlineMark>,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub zoom: f32,
@@ -766,11 +767,119 @@ pub struct GridLayout {
     frozen_rows: u32,
     frozen_cols: u32,
     right_to_left: bool,
+    depths: [u8; 2],
     header_col_width: f32,
     header_row_height: f32,
     rules: Option<Arc<SheetRules>>,
     /// The results that may be out of date, and which sheet this is.
     old_results: Option<(usize, OldResults)>,
+}
+
+/// A bar, level selector or fold button, in the same coordinates as the grid.
+#[derive(Debug, Clone)]
+pub struct OutlineMark {
+    pub rect: Rect,
+    pub columns: bool,
+    pub index: u32,
+    pub symbol: String,
+}
+
+struct Gutter<'a> {
+    sheet: &'a Sheet,
+    step: f32,
+    width: f32,
+    marks: Vec<OutlineMark>,
+}
+impl Gutter<'_> {
+    fn rect(&self, cols: bool, across: f32, along: f32, w: f32, h: f32) -> Rect {
+        let mut rect = if cols {
+            Rect::new(along, across, h, w)
+        } else {
+            Rect::new(across, along, w, h)
+        };
+        if !cols && self.sheet.right_to_left {
+            rect.x = self.width - rect.right();
+        }
+        rect
+    }
+    fn levels(&mut self, cols: bool, n: u8, span: f32) {
+        if n == 0 {
+            return;
+        }
+        for i in 0..=n {
+            let pos = if cols && self.sheet.right_to_left {
+                self.width - span
+            } else {
+                span - self.step
+            };
+            let rect = self.rect(cols, f32::from(i) * self.step, pos, self.step, self.step);
+            self.marks.push(OutlineMark {
+                rect,
+                columns: cols,
+                index: u32::from(i) + 1,
+                symbol: (i + 1).to_string(),
+            });
+        }
+    }
+    fn line(&mut self, cols: bool, index: u32, start: f32, size: f32, clip: f32) {
+        let (d, closed) = self.sheet.outline_line(cols, index);
+        let end = if cols && self.sheet.right_to_left {
+            (start + size).min(clip)
+        } else {
+            start + size
+        };
+        let start = if cols && self.sheet.right_to_left {
+            start.max(0.)
+        } else {
+            start.max(clip)
+        };
+        if end <= start {
+            return;
+        }
+        for level in 0..d.min(7) {
+            let rect = self.rect(
+                cols,
+                (f32::from(level) + 0.5) * self.step - 1.,
+                start,
+                2.,
+                end - start,
+            );
+            self.marks.push(OutlineMark {
+                rect,
+                columns: cols,
+                index,
+                symbol: String::new(),
+            });
+        }
+        let detail = if self.sheet.summary_after(cols) {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        };
+        if detail.is_some_and(|i| self.sheet.outline_line(cols, i).0 > d) {
+            let side = self.step.min(end - start);
+            let rect = self.rect(
+                cols,
+                f32::from(d) * self.step,
+                start + (end - start - side) / 2.,
+                self.step,
+                side,
+            );
+            self.marks.push(OutlineMark {
+                rect,
+                columns: cols,
+                index,
+                symbol: if closed { "+" } else { "−" }.into(),
+            });
+        }
+    }
+}
+fn gutter_size(depth: u8) -> f32 {
+    if depth == 0 {
+        0.
+    } else {
+        18. * f32::from(depth + 1)
+    }
 }
 
 impl GridLayout {
@@ -849,7 +958,9 @@ impl GridLayout {
         let frozen_cols = sheet.freeze_panes.frozen_cols.min(extent_cols);
 
         let digits = extent_rows.to_string().len().max(3);
-        let header_col_width = (digits as f32 * 8.5 + 16.0).clamp(42.0, 80.0);
+        let depths = sheet.outline_depths();
+        let header_col_width =
+            gutter_size(depths[0]) + (digits as f32 * 8.5 + 16.0).clamp(42.0, 80.0);
 
         Self {
             rows,
@@ -859,7 +970,8 @@ impl GridLayout {
             frozen_cols,
             right_to_left: sheet.right_to_left,
             header_col_width,
-            header_row_height: 24.0,
+            depths,
+            header_row_height: 24.0 + gutter_size(depths[1]),
             rules: None,
             old_results: None,
         }
@@ -1409,8 +1521,19 @@ impl GridLayout {
             });
         }
 
+        let mut gutter = Gutter {
+            sheet,
+            step: 18. * zoom,
+            width: vp.width,
+            marks: Vec::new(),
+        };
         // 7. Column and row headers (strictly bounded to visible rows/cols).
         if vp.show_headers {
+            let [rd, cd] = self.depths;
+            let rw = gutter_size(rd) * zoom;
+            let ch = gutter_size(cd) * zoom;
+            gutter.levels(false, rd, hdr_h);
+            gutter.levels(true, cd, hdr_w);
             if has_scroll_cols && scroll_col_start <= scroll_col_end {
                 cmds.push(DisplayCommand::PushClip(Rect::new(
                     body_clip.x,
@@ -1425,8 +1548,21 @@ impl GridLayout {
                     }
                     let gx = ((self.cols.offset_of(c) - scroll_x) as f32) * zoom;
                     let x = self.map_x(gx, w, vp);
+                    if cd > 0 {
+                        gutter.line(
+                            true,
+                            c,
+                            x,
+                            w,
+                            if self.right_to_left {
+                                body_clip.right()
+                            } else {
+                                body_clip.x
+                            },
+                        );
+                    }
                     cmds.push(DisplayCommand::DrawHeaderCell {
-                        rect: Rect::new(x, 0.0, w, hdr_h),
+                        rect: Rect::new(x, ch, w, hdr_h - ch),
                         label: col_index_to_name(c),
                         selected: selected_col(c),
                         is_row_header: false,
@@ -1443,8 +1579,21 @@ impl GridLayout {
                     }
                     let gx = (self.cols.offset_of(c) as f32) * zoom;
                     let x = self.map_x(gx, w, vp);
+                    if cd > 0 {
+                        gutter.line(
+                            true,
+                            c,
+                            x,
+                            w,
+                            if self.right_to_left {
+                                vp.width - hdr_w
+                            } else {
+                                hdr_w
+                            },
+                        );
+                    }
                     cmds.push(DisplayCommand::DrawHeaderCell {
-                        rect: Rect::new(x, 0.0, w, hdr_h),
+                        rect: Rect::new(x, ch, w, hdr_h - ch),
                         label: col_index_to_name(c),
                         selected: selected_col(c),
                         is_row_header: false,
@@ -1470,8 +1619,16 @@ impl GridLayout {
                         continue;
                     }
                     let y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
+                    if rd > 0 {
+                        gutter.line(false, r, y, h, hdr_h + (fh as f32) * zoom);
+                    }
                     cmds.push(DisplayCommand::DrawHeaderCell {
-                        rect: Rect::new(row_hdr_x, y, hdr_w, h),
+                        rect: Rect::new(
+                            row_hdr_x + if self.right_to_left { 0. } else { rw },
+                            y,
+                            hdr_w - rw,
+                            h,
+                        ),
                         label: r.saturating_add(1).to_string(),
                         selected: selected_row(r),
                         is_row_header: true,
@@ -1487,8 +1644,16 @@ impl GridLayout {
                         continue;
                     }
                     let y = hdr_h + (self.rows.offset_of(r) as f32) * zoom;
+                    if rd > 0 {
+                        gutter.line(false, r, y, h, hdr_h);
+                    }
                     cmds.push(DisplayCommand::DrawHeaderCell {
-                        rect: Rect::new(row_hdr_x, y, hdr_w, h),
+                        rect: Rect::new(
+                            row_hdr_x + if self.right_to_left { 0. } else { rw },
+                            y,
+                            hdr_w - rw,
+                            h,
+                        ),
                         label: r.saturating_add(1).to_string(),
                         selected: selected_row(r),
                         is_row_header: true,
@@ -1509,6 +1674,7 @@ impl GridLayout {
         );
 
         DisplayList {
+            outline: gutter.marks,
             viewport_width: vp.width,
             viewport_height: vp.height,
             zoom,

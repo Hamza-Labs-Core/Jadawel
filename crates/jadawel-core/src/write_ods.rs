@@ -130,6 +130,41 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell) {
     }
 }
 
+/// Open and close nested groups at sparse row and column boundaries.
+struct Groups {
+    kind: &'static str,
+    depth: u8,
+    folded: std::collections::BTreeSet<(u32, u8)>,
+}
+impl Groups {
+    fn new(sheet: &crate::Sheet, cols: bool) -> Self {
+        let folded = sheet
+            .groups(cols)
+            .into_iter()
+            .filter_map(|(a, _, s, d)| sheet.outline_line(cols, s).1.then_some((a, d)))
+            .collect();
+        Self {
+            kind: if cols { "column" } else { "row" },
+            depth: 0,
+            folded,
+        }
+    }
+    fn change(&mut self, out: &mut String, index: u32, depth: u8) {
+        while self.depth > depth {
+            write!(out, "</table:table-{}-group>", self.kind).unwrap();
+            self.depth -= 1;
+        }
+        while self.depth < depth {
+            let display = if self.folded.contains(&(index, self.depth)) {
+                r#" table:display="false""#
+            } else {
+                ""
+            };
+            write!(out, "<table:table-{}-group{display}>", self.kind).unwrap();
+            self.depth += 1;
+        }
+    }
+}
 fn content(wb: &Workbook) -> Result<String> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
@@ -151,39 +186,69 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     for sheet in &wb.sheets {
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
         let width = sheet.cells.keys().map(|&(_, c)| c + 1).max().unwrap_or(1);
-        write!(out,r#"<table:table table:name="{}" table:style-name="{direction}"><table:table-column table:number-columns-repeated="{width}"/>"#,escape(&sheet.name)).unwrap();
+        write!(
+            out,
+            r#"<table:table table:name="{}" table:style-name="{direction}">"#,
+            escape(&sheet.name)
+        )
+        .unwrap();
+        let mut columns = Groups::new(sheet, true);
+        if sheet.columns.values().any(|s| s.outline > 0) {
+            for c in 0..width.max(sheet.columns.keys().next_back().map_or(0, |c| c + 1)) {
+                columns.change(&mut out, c, sheet.outline_line(true, c).0);
+                out.push_str("<table:table-column/>");
+            }
+            columns.change(&mut out, 0, 0);
+        } else {
+            write!(
+                out,
+                r#"<table:table-column table:number-columns-repeated="{width}"/>"#
+            )
+            .unwrap();
+        }
+        let mut rows = Groups::new(sheet, false);
         let mut next_row = 0;
-        let mut next_col = 0;
-        for (&(row, col), cell) in &sheet.cells {
-            if row >= next_row {
-                if next_row != 0 {
-                    out.push_str("</table:table-row>");
-                }
-                if row > next_row {
-                    write!(out,r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,row-next_row).unwrap();
-                }
-                out.push_str("<table:table-row>");
-                next_row = row + 1;
-                next_col = 0;
-            }
-            if col > next_col {
-                write!(
-                    out,
-                    r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
-                    col - next_col
-                )
-                .unwrap();
-            }
-            cell_xml(&mut out, wb, cell);
-            next_col = col + 1;
-            if out.len() as u64 > limit {
-                return Err(JadawelError::SecurityLimit("ODS content too large".into()));
-            }
+        let mut used: std::collections::BTreeSet<_> = sheet.cells.keys().map(|k| k.0).collect();
+        used.extend(
+            sheet
+                .rows
+                .iter()
+                .filter_map(|(&i, s)| (s.outline > 0).then_some(i)),
+        );
+        if used.is_empty() {
+            used.insert(0);
         }
-        if next_row == 0 {
-            out.push_str("<table:table-row><table:table-cell/>");
+        for row in used {
+            if row > next_row {
+                rows.change(&mut out, next_row, 0);
+                write!(out,r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,row-next_row).unwrap();
+            }
+            rows.change(&mut out, row, sheet.outline_line(false, row).0);
+            out.push_str("<table:table-row>");
+            next_row = row + 1;
+            let mut next_col = 0;
+            for (&(_, col), cell) in sheet.cells.range((row, 0)..=(row, u32::MAX)) {
+                if col > next_col {
+                    write!(
+                        out,
+                        r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
+                        col - next_col
+                    )
+                    .unwrap();
+                }
+                cell_xml(&mut out, wb, cell);
+                next_col = col + 1;
+                if out.len() as u64 > limit {
+                    return Err(JadawelError::SecurityLimit("ODS content too large".into()));
+                }
+            }
+            if next_col == 0 {
+                out.push_str("<table:table-cell/>");
+            }
+            out.push_str("</table:table-row>");
         }
-        out.push_str("</table:table-row></table:table>");
+        rows.change(&mut out, 0, 0);
+        out.push_str("</table:table>");
     }
     out.push_str("</office:spreadsheet></office:body></office:document-content>");
     Ok(out)

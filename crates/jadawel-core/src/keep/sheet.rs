@@ -198,8 +198,9 @@ impl Changes<'_, '_> {
         };
         let height = old.default_row_height_px != sheet.default_row_height_px;
         let width = old.default_col_width_px != sheet.default_col_width_px;
-        let rows = old.rows != sheet.rows;
-        let columns = old.columns != sheet.columns;
+        let rows = old.rows != sheet.rows || old.excel_view.depths[0] != sheet.excel_view.depths[0];
+        let columns =
+            old.columns != sheet.columns || old.excel_view.depths[1] != sheet.excel_view.depths[1];
         let own = height || old.custom_default_height != sheet.custom_default_height;
         // Rows without cells are hidden, unless they say something else.
         let hidden = cells && new.has_attribute("zeroHeight");
