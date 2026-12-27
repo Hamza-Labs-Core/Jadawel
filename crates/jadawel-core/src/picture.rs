@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The pictures of a sheet: the file of each one, and how the sheet shows it.
+pub use crate::chart_edit::worksheet_pictures::{INVALID_PICTURE, MAX_INSERT_BYTES, NO_SELECTION};
 use std::sync::Arc;
 
 use roxmltree::Node;

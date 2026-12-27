@@ -779,6 +779,8 @@ pub struct ImagePlaceholder {
     pub name: String,
     pub description: Option<String>,
     pub target_part: Option<String>,
+    /// The OpenDocument frame, including alternate representations and local namespaces.
+    pub ods_frame: Option<Arc<str>>,
     pub anchor: DrawingAnchor,
     /// Without it, a frame shows where the image is.
     pub picture: Option<crate::picture::Picture>,
@@ -1276,7 +1278,36 @@ impl Sheet {
 
     /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
     pub fn keeps_pictures(&self) -> bool {
-        self.drawing_parts.is_some()
+        if self.images.is_empty() {
+            return self.drawing_parts.is_some();
+        }
+        self.images.iter().all(|img| {
+            if img.ods_frame.is_some() {
+                crate::chart_edit::worksheet_pictures::media(img).is_some()
+            } else {
+                self.drawing_parts.is_some()
+            }
+        })
+    }
+
+    /// ODS retains native frames and embedded media. Other drawings and Excel effects
+    /// need an omission warning even when all of the picture files were copied.
+    pub fn loses_ods_drawings(&self) -> bool {
+        self.lost_drawings
+            || !self.shapes().is_empty()
+            || self.has_undrawn()
+            || self.images.iter().any(|i| {
+                i.ods_frame.is_none()
+                    && (crate::chart_edit::worksheet_pictures::media(i).is_none()
+                        || i.is_hidden
+                        || i.picture.as_ref().is_some_and(|p| {
+                            p.turn != 0.
+                                || p.crop != [0.; 4]
+                                || p.flip != (false, false)
+                                || p.opacity != 1.
+                                || p.svg.is_some()
+                        }))
+            })
     }
 
     /// Whether the file has pictures, charts or shapes that could not be read,

@@ -581,6 +581,7 @@ pub(crate) fn bind_editor_inner(
     go_to::bind(win, &editor);
     names::bind(win, &editor);
     shapes::bind(win, &editor);
+    pictures::bind(win, &editor);
     queries::bind(win, &editor);
     let model = editor.clone();
     win.on_linked_files(move |rtl| {
@@ -1674,6 +1675,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
             r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
             r if charts::in_arabic(r).is_some() => charts::in_arabic(r).unwrap_or_default(),
+            jadawel_core::picture::INVALID_PICTURE => "اختر صورة صالحة بصيغة PNG أو JPEG أو WebP لا يتجاوز حجمها ١٢ ميبيبايت.",
+            jadawel_core::picture::NO_SELECTION => "حدد صورة في الورقة أولًا.",
             pictures::NO_PICTURES => "لا توجد صور في هذه الورقة.",
             "Choose Next shape first." => "اختر الشكل التالي أولًا.",
             "Cannot change this shape." => "لا يمكن تعديل هذا الشكل.",
@@ -2523,7 +2526,9 @@ impl Editor {
         self.commit_here(w)?;
         match action {
             Action::Cut if self.has_chart() => return self.run_chart(w, "cut"),
-            Clear if self.has_chart() => return self.run_chart(w, "delete"),
+            Clear if self.chosen_picture().is_some() || self.has_chart() => {
+                return self.run_chart(w, "delete");
+            }
             // The cells behind a chart are not what anybody means.
             Paste if self.has_chart() => return self.run_chart(w, "paste"),
             Paste if arg != 1 && self.paste_chart()? => return Ok(()),

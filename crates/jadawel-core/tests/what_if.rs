@@ -88,6 +88,24 @@ fn two() -> EditSession {
 }
 
 #[test]
+fn ods_picture_and_data_table_operation_can_share_a_cell() {
+    let mut edit = two();
+    let at = parse_cell_ref("D2").unwrap();
+    let png: &[u8] = b"\x89PNG\r\n\x1a\npicture";
+    edit.insert_picture(0, at, "Result", png.to_vec(), (32, 32))
+        .unwrap();
+    let bytes = write_ods(edit.workbook()).unwrap();
+    let mut reopened = open(&bytes, "picture.ods");
+    let images = &reopened.workbook().sheets[0].images;
+    assert_eq!(images.len(), 1);
+    assert_eq!((images[0].anchor.from_row, images[0].anchor.from_col), at);
+    assert_eq!(&*images[0].picture.as_ref().unwrap().bytes, png);
+    reopened.set_cell_input(0, 0, 3, "8").unwrap();
+    assert_eq!(number(&reopened, 0, "D2"), 81.);
+    assert_eq!(number(&reopened, 0, "F1"), 276.);
+}
+
+#[test]
 fn native_two_input_table_survives_both_writers_and_updates_dependents() {
     let e = two();
     assert_eq!(number(&e, 0, "F1"), 196.);

@@ -50,12 +50,109 @@ enum ParsedOdsCellItem {
 
 struct ParsedOdsFrame {
     name: String,
+    description: Option<String>,
+    xml: Arc<str>,
     is_chart: bool,
     width_px: Option<f32>,
     height_px: Option<f32>,
     offset: (f32, f32),
     /// The files of the picture, which can be there in two kinds.
     files: Vec<String>,
+}
+
+// Keep the frame independently of the surrounding content.xml. Its prefixes, including
+// any used only by extensions, can be different from those of our new document.
+fn read_frame(frame: Node<'_, '_>) -> Option<ParsedOdsFrame> {
+    let is_chart = frame.children().any(|ch| ch.has_tag_name("object"));
+    if !is_chart && !frame.children().any(|ch| ch.has_tag_name("image")) {
+        return None;
+    }
+    let raw = crate::keep::raw(frame);
+    let head = &raw[..crate::keep::tag_len(raw)];
+    let at = 1 + crate::keep::tag_name(&raw[1..]).len();
+    let mut xml = raw[..at].to_owned();
+    for ns in frame.namespaces() {
+        if ns.name() == Some("xml") {
+            continue;
+        }
+        let name = ns
+            .name()
+            .map_or_else(|| "xmlns".to_owned(), |s| format!("xmlns:{s}"));
+        if !crate::keep::declares(head, &name) {
+            xml.push_str(&format!(
+                r#" {name}="{}""#,
+                crate::table_xml::escape_xml_attr(ns.uri())
+            ));
+        }
+    }
+    xml.push_str(&raw[at..]);
+    let length = |name| {
+        let raw = attr_local(frame, name)?;
+        parse_ods_length_px_with_limit(raw, 1_000_000.)
+    };
+    let description = ["desc", "title"].into_iter().find_map(|tag| {
+        frame
+            .children()
+            .find(|n| n.has_tag_name(tag))?
+            .text()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    });
+    Some(ParsedOdsFrame {
+        name: attr_local(frame, "name").unwrap_or("Object").to_owned(),
+        description,
+        xml: xml.into(),
+        is_chart,
+        width_px: length("width"),
+        height_px: length("height"),
+        offset: (
+            length("x").unwrap_or_default(),
+            length("y").unwrap_or_default(),
+        ),
+        files: frame
+            .children()
+            .filter(|n| n.has_tag_name("image"))
+            .filter_map(|n| attr_local(n, "href"))
+            .filter(|s| !s.contains(['\r', '\n']))
+            .map(|s| s.strip_prefix("./").unwrap_or(s).to_owned())
+            .collect(),
+    })
+}
+
+impl ParsedOdsFrame {
+    fn add(&self, sheet: &mut Sheet, r: u32, c: u32, absolute: bool) {
+        let anchor = DrawingAnchor {
+            from_row: r,
+            from_col: c,
+            to_row: r.saturating_add(8),
+            to_col: c.saturating_add(4),
+            width_px: self.width_px,
+            height_px: self.height_px,
+            from_offset: self.offset,
+            is_absolute: absolute,
+            ..Default::default()
+        }
+        .clamped();
+        if self.is_chart {
+            sheet.charts.push(ChartModel {
+                title: Some(self.name.clone()),
+                kind: ChartKind::Column,
+                series: Vec::new(),
+                show_legend: true,
+                anchor,
+                look: Default::default(),
+            });
+        } else {
+            sheet.images.push(ImagePlaceholder {
+                name: self.name.clone(),
+                description: self.description.clone(),
+                target_part: Some(self.files.join("\n")).filter(|f| !f.is_empty()),
+                ods_frame: Some(self.xml.clone()),
+                anchor,
+                ..Default::default()
+            });
+        }
+    }
 }
 
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
@@ -177,6 +274,20 @@ pub fn parse_ods_from_zip(
 
         for child in table.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
+                "shapes" => {
+                    for node in child.children().filter(Node::is_element) {
+                        if let Some(frame) = node
+                            .has_tag_name("frame")
+                            .then(|| read_frame(node))
+                            .flatten()
+                        {
+                            account_bytes(&mut total_bytes, frame.xml.len(), limits)?;
+                            frame.add(&mut sheet, 0, 0, true);
+                        } else {
+                            sheet.lost_drawings = true;
+                        }
+                    }
+                }
                 "table-column" => {
                     let repeat = attr_local(child, "number-columns-repeated")
                         .and_then(|s| s.parse::<u32>().ok())
@@ -610,31 +721,11 @@ fn parse_ods_row(
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "frame")
         {
-            let frame_name = attr_local(frame, "name").unwrap_or("Object").to_string();
-            let w = attr_local(frame, "width").and_then(parse_ods_length_px);
-            let h = attr_local(frame, "height").and_then(parse_ods_length_px);
-            let is_chart = frame.children().any(|ch| ch.tag_name().name() == "object");
-            let is_img = frame.children().any(|ch| ch.tag_name().name() == "image");
-            if is_chart || is_img {
-                frames.push(ParsedOdsFrame {
-                    name: frame_name,
-                    is_chart,
-                    width_px: w,
-                    height_px: h,
-                    offset: ["x", "y"]
-                        .map(|name| attr_local(frame, name).and_then(parse_ods_length_px))
-                        .map(|px| px.unwrap_or(0.).max(0.))
-                        .into(),
-                    // One that is turned has its place in there too, which is not read.
-                    files: match attr_local(frame, "transform") {
-                        Some(_) => Vec::new(),
-                        None => (frame.children())
-                            .filter(|n| n.is_element() && n.tag_name().name() == "image")
-                            .filter_map(|n| attr_local(n, "href"))
-                            .map(|href| href.trim_start_matches("./").to_owned())
-                            .collect(),
-                    },
-                });
+            if let Some(frame) = read_frame(frame) {
+                account_bytes(total_bytes, frame.xml.len(), limits)?;
+                frames.push(frame);
+            } else {
+                sheet.lost_drawings = true;
             }
         }
 
@@ -823,34 +914,14 @@ fn parse_ods_row(
                     frames,
                 } => {
                     for f in frames {
-                        let anchor = DrawingAnchor {
-                            from_row: r,
-                            from_col: c_cursor,
-                            to_row: r.saturating_add(8),
-                            to_col: c_cursor.saturating_add(4),
-                            width_px: f.width_px,
-                            height_px: f.height_px,
-                            from_offset: f.offset,
-                            ..DrawingAnchor::default()
-                        }
-                        .clamped();
-                        if f.is_chart {
-                            sheet.charts.push(ChartModel {
-                                title: Some(f.name.clone()),
-                                kind: ChartKind::Column,
-                                series: Vec::new(),
-                                show_legend: true,
-                                anchor,
-                                look: Default::default(),
-                            });
-                        } else {
-                            sheet.images.push(ImagePlaceholder {
-                                name: f.name.clone(),
-                                target_part: Some(f.files.join("\n")).filter(|f| !f.is_empty()),
-                                anchor,
-                                ..ImagePlaceholder::default()
-                            });
-                        }
+                        account_bytes(
+                            total_bytes,
+                            128 + f.name.len()
+                                + f.description.as_ref().map_or(0, String::len)
+                                + f.files.iter().map(String::len).sum::<usize>(),
+                            limits,
+                        )?;
+                        f.add(sheet, r, c_cursor, false);
                     }
 
                     if *span_cols > 1 || *span_rows > 1 {
@@ -1350,21 +1421,25 @@ fn parse_ods_border(spec: &str) -> BorderEdge {
 }
 
 fn parse_ods_length_px(val: &str) -> Option<f32> {
+    parse_ods_length_px_with_limit(val, 2000.)
+}
+
+fn parse_ods_length_px_with_limit(val: &str, limit: f32) -> Option<f32> {
     let s = val.trim();
     if let Some(v) = s.strip_suffix("cm").and_then(|n| n.parse::<f32>().ok()) {
-        return Some((v * 37.795_277).clamp(0.0, 2000.0));
+        return Some((v * 37.795_277).clamp(0.0, limit));
     }
     if let Some(v) = s.strip_suffix("mm").and_then(|n| n.parse::<f32>().ok()) {
-        return Some((v * 3.779_528).clamp(0.0, 2000.0));
+        return Some((v * 3.779_528).clamp(0.0, limit));
     }
     if let Some(v) = s.strip_suffix("in").and_then(|n| n.parse::<f32>().ok()) {
-        return Some((v * 96.0).clamp(0.0, 2000.0));
+        return Some((v * 96.0).clamp(0.0, limit));
     }
     if let Some(v) = s.strip_suffix("pt").and_then(|n| n.parse::<f32>().ok()) {
-        return Some((v * (96.0 / 72.0)).clamp(0.0, 2000.0));
+        return Some((v * (96.0 / 72.0)).clamp(0.0, limit));
     }
     if let Some(v) = s.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()) {
-        return Some(v.clamp(0.0, 2000.0));
+        return Some(v.clamp(0.0, limit));
     }
     None
 }

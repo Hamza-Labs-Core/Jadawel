@@ -175,6 +175,8 @@ impl Budget {
 
 /// A new file with everything the model holds and nothing else.
 pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<Vec<u8>> {
+    let converted = crate::chart_edit::worksheet_pictures::from_ods(wb)?;
+    let wb = converted.as_ref().unwrap_or(wb);
     if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
         return Err(JadawelError::SecurityLimit(
             "refusing to serialize truncated workbook".to_string(),
