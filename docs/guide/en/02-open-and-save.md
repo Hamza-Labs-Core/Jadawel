@@ -6,7 +6,9 @@ Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook
 
 ## Open a file
 
-Press <kbd>Ctrl+O</kbd>, or choose **File** > **Open**, and pick one file or several. You can also double-click a file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
+Press <kbd>Ctrl+O</kbd>, or choose **File** > **Open**, and pick one file or several. You can also double-click a file, or drop it on the Jadawel shortcut. Jadawel reads `.xls`, `.xlsb`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
+
+For an older Excel file (`.xls`) or a binary workbook (`.xlsb`), press <kbd>Ctrl+S</kbd> and choose **Save a copy**. Pick a new `.xlsx` name. The original stays unchanged. Check the copy before sharing it. Unsupported formulas keep only their saved results, and macros do not carry over.
 
 Each file you open from Jadawel gets a window of its own. A blank workbook you did not use closes.
 

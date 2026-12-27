@@ -2884,7 +2884,7 @@ fn ignoring_one_word_or_all_lasts_only_for_this_review() {
 
 #[test]
 fn spelling_by_keyboard_announces_mixed_text_and_changes_all_in_one_step() {
-    use i_slint_backend_testing::ElementHandle;
+    use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
     let mut s = EditSession::new_blank(true);
     let original = "recieve الكتاب المدرصة recieve";
     s.set_cell_input(0, 0, 0, original).unwrap();
@@ -2918,4 +2918,11 @@ fn spelling_by_keyboard_announces_mixed_text_and_changes_all_in_one_step() {
     assert_eq!(w.get_dialog(), "");
     assert_eq!(w.get_draft(), "receive الكتاب المدرسة receive");
     assert_eq!(w.get_notice(), "اكتمل التدقيق الإملائي.");
+    if jadawel_slint::ui_has_debug_info() {
+        let notice = w.get_notice();
+        let announcements = ElementHandle::find_by_accessible_label(&w, notice.as_str())
+            .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+            .count();
+        assert_eq!(announcements, 1);
+    }
 }
