@@ -206,8 +206,9 @@ impl Changes<'_, '_> {
         };
         let height = old.default_row_height_px != sheet.default_row_height_px;
         let width = old.default_col_width_px != sheet.default_col_width_px;
-        let rows = old.rows != sheet.rows;
-        let columns = old.columns != sheet.columns;
+        let rows = old.rows != sheet.rows || old.excel_view.depths[0] != sheet.excel_view.depths[0];
+        let columns =
+            old.columns != sheet.columns || old.excel_view.depths[1] != sheet.excel_view.depths[1];
         let own = height || old.custom_default_height != sheet.custom_default_height;
         // Rows without cells are hidden, unless they say something else.
         let hidden = cells && new.has_attribute("zeroHeight");
@@ -302,6 +303,7 @@ fn dimension(wb: &crate::model::Workbook, sheet: &Sheet) -> String {
 
 /// The drawing and the tables of a sheet by the ids of their links.
 pub(super) struct Ids {
+    pub notes: Option<String>,
     pub page_images: Option<String>,
     pub drawing: Option<String>,
     pub tables: Vec<String>,
@@ -367,6 +369,12 @@ pub(super) fn write(
             changes.set("hyperlinks", hyperlinks);
         }
         changes.set("drawing", &drawing.unwrap_or_default());
+        if let Some(id) = &ids.notes {
+            changes.set(
+                "legacyDrawing",
+                &format!(r#"<legacyDrawing{links} r:id="{}"/>"#, escape(id)),
+            );
+        }
         if let Some(xml) = &margin {
             changes.set("legacyDrawingHF", xml);
         }
@@ -387,6 +395,13 @@ pub(super) fn write(
     }
     if old.protection != sheet.protection || old.protected != sheet.protected {
         changes.set("sheetProtection", rebuilt_part("sheetProtection"));
+    }
+    let mut replaced = Vec::new();
+    if own.rebuild_scenarios {
+        if let Some(node) = child(root, "scenarios") {
+            replaced.push(node.range());
+        }
+        changes.set("scenarios", rebuilt_part("scenarios"));
     }
     if old.auto_filter != sheet.auto_filter || old.filter_parts != sheet.filter_parts {
         changes.set("autoFilter", rebuilt_part("autoFilter"));
@@ -415,7 +430,7 @@ pub(super) fn write(
     }
     // Preserve unrelated XML (including legacyDrawingHF) and avoid
     // applying structural edits twice to replaced break lists.
-    let mut replaced = Vec::new();
+
     for name in sheet.page_parts.changed_elements(&old.page_parts) {
         if let Some(node) = child(root, name) {
             replaced.push(node.range());
@@ -425,6 +440,12 @@ pub(super) fn write(
     let named = |name: &str| child(root, name).and_then(|n| n.attribute((R, "id")));
     if named("drawing") != ids.drawing.as_deref() {
         changes.set("drawing", &drawing.unwrap_or_default());
+    }
+    if let Some(id) = &ids.notes {
+        changes.set(
+            "legacyDrawing",
+            &format!(r#"<legacyDrawing{links} r:id="{}"/>"#, escape(id)),
+        );
     }
     if let Some(xml) = &margin {
         changes.set("legacyDrawingHF", xml);

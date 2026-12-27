@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Ctrl+S on a workbook with content the editor does not show: what a save would lose is
 //! named before it is lost, once, and no other kind of file is ever written over.
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use jadawel_slint::{open_editor_file, EditAction as A, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, SharedString};
@@ -76,7 +79,7 @@ fn delete_row(ui: &JadawelEditor) {
 
 #[test]
 fn the_save_starts_from_the_opened_file() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
     act(&ui, A::Bold, 0);
@@ -91,7 +94,7 @@ fn the_save_starts_from_the_opened_file() {
 
 #[test]
 fn a_copy_keeps_classic_notes_without_a_warning() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let notes = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Team</author></authors><commentList><comment ref="A1" authorId="0"><text><t>x</t></text></comment></commentList></comments>"#;
     let noted = Package::new()
@@ -114,7 +117,7 @@ fn a_copy_keeps_classic_notes_without_a_warning() {
 
 #[test]
 fn a_copy_warns_about_threaded_comments_in_both_languages() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let threaded = Package::new()
         .part(
@@ -146,7 +149,7 @@ fn a_copy_warns_about_threaded_comments_in_both_languages() {
 
 #[test]
 fn a_loss_is_named_with_its_sheet_before_it_happens() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let before = book();
     for (rtl, name) in [(false, "conditional formatting"), (true, "التنسيق الشرطي")] {
@@ -170,7 +173,7 @@ fn a_loss_is_named_with_its_sheet_before_it_happens() {
 
 #[test]
 fn only_a_new_loss_is_asked_about_again() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
     delete_row(&ui);
@@ -211,7 +214,7 @@ fn only_a_new_loss_is_asked_about_again() {
 
 #[test]
 fn binary_excel_and_disguised_ods_files_are_never_written_over() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     for (extension, rtl) in [
         ("ods", true),
@@ -265,7 +268,7 @@ fn binary_excel_and_disguised_ods_files_are_never_written_over() {
 
 #[test]
 fn a_file_with_macros_and_a_template_stay_what_they_are() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     const VBA: &str = "xl/vbaProject.bin";
     const TYPES: &str = "[Content_Types].xml";
     let dir = tempfile::tempdir().unwrap();
@@ -361,7 +364,7 @@ fn close(ui: &JadawelEditor) {
 
 #[test]
 fn save_before_closing_names_the_losses_first() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let before = book();
     let (ui, path) = open(dir.path(), "book.xlsx", &before);
@@ -394,7 +397,7 @@ fn save_before_closing_names_the_losses_first() {
 
 #[test]
 fn excel_disguised_as_ods_closes_after_its_copy_is_saved() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let before = book();
     let (ui, path) = open(dir.path(), "book.ods", &before);
@@ -422,7 +425,7 @@ fn excel_disguised_as_ods_closes_after_its_copy_is_saved() {
 
 #[test]
 fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let before = fullest_book();
     for (rtl, words) in [(false, "too large"), (true, "كبير جدًا")] {
@@ -458,7 +461,7 @@ fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
 
 #[test]
 fn save_as_ods_describes_losses_in_both_languages() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let (ui, _) = open(dir.path(), "source.xlsx", &book());
     for (arabic, formatting, validation) in [
@@ -486,7 +489,7 @@ fn save_as_ods_describes_losses_in_both_languages() {
 
 #[test]
 fn ctrl_s_writes_an_open_ods_twice() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let blank = jadawel_core::EditSession::new_blank(true);
     let bytes = jadawel_core::write_ods(blank.workbook()).unwrap();
@@ -512,7 +515,7 @@ fn ctrl_s_writes_an_open_ods_twice() {
 
 #[test]
 fn password_on_an_ods_requires_an_excel_copy() {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
     let blank = jadawel_core::EditSession::new_blank(true);
     let bytes = jadawel_core::write_ods(blank.workbook()).unwrap();

@@ -45,6 +45,7 @@ fn read(node: Node<'_, '_>, names: &'static [&'static str]) -> Attributes {
 pub(crate) struct ExcelView {
     pub color: Option<(Option<Color>, Attributes)>,
     pub outline: Attributes,
+    pub depths: [u8; 2],
     pub view: Attributes,
     pub freeze: FreezePanes,
     pub pane: Option<Attributes>,

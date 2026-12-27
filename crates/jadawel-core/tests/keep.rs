@@ -1484,7 +1484,9 @@ fn sliced(drawing: bool) -> Package {
     }
     let place = |column: u32, object: &str| {
         let corner = |name: &str, column: u32, row: u32| {
-            format!("<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{name}>")
+            format!(
+                "<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{name}>"
+            )
         };
         let (from, to) = (corner("from", column, 1), corner("to", column + 2, 9));
         format!("<xdr:twoCellAnchor>{from}{to}{object}<xdr:clientData/></xdr:twoCellAnchor>")
@@ -2761,6 +2763,48 @@ fn custom_sort_maps_cell_rules_and_links() {
 }
 
 #[test]
+fn cell_note_edits_keep_people_and_replies() {
+    let source = discussion_with_notes();
+    let mut session = open(&source);
+    session.set_comment(1, 0, 0, Some("جديد")).unwrap();
+    session.set_comment(1, 0, 1, Some("Revised")).unwrap();
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let again = open_bytes(&bytes);
+    assert_eq!(
+        again.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("جديد")
+    );
+    let note = again.workbook().cell_comment(1, 0, 0).unwrap();
+    assert!(note.contains("Sam"));
+    let thread = again.workbook().cell_comment(1, 0, 1).unwrap();
+    assert!(thread.contains("Lee") && thread.contains("Revised") && thread.contains("رد"));
+    let saved = Package::read(&bytes);
+    assert_eq!(saved.text(PEOPLE), source.text(PEOPLE));
+    assert_eq!(saved.text(VML), source.text(VML));
+}
+
+#[test]
+fn only_new_legacy_notes_add_shapes_beside_a_thread() {
+    let source = discussion_with_notes();
+    let mut session = open(&source);
+    session.set_comment(1, 0, 1, Some("Revised")).unwrap();
+    session.set_comment(1, 0, 2, Some("New note")).unwrap();
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let saved = Package::read(&bytes);
+    let drawing = saved.text(VML);
+    assert_eq!(drawing.matches("<v:shape ").count(), 2);
+    assert!(!drawing.contains("<x:Column>1</x:Column>"));
+    assert!(drawing.contains("<x:Column>2</x:Column>"));
+    assert_eq!(
+        open_bytes(&bytes)
+            .workbook()
+            .comment_body(1, 0, 2)
+            .as_deref(),
+        Some("New note")
+    );
+}
+
+#[test]
 fn partial_shift_and_clear_notes_survive_excel_save() {
     let package = everything();
     let mut s = open(&package);
@@ -2783,4 +2827,47 @@ fn partial_shift_and_clear_notes_survive_excel_save() {
     assert!(s.workbook().cell_comment(1, 1, 0).is_some());
     assert!(s.redo());
     assert!(s.workbook().cell_comment(1, 1, 0).is_none());
+}
+
+#[test]
+fn clear_comments_hides_edited_and_imported_notes_until_undo() {
+    use jadawel_core::edit::ClearKind;
+    let mut s = open(&discussion_with_notes());
+    s.set_comment(1, 0, 0, Some("Edited")).unwrap();
+    s.set_comment(1, 0, 2, Some("Keep")).unwrap();
+    let selected = MergedRange::clamped(0, 0, 0, 1);
+    s.clear_selected(1, &[selected], ClearKind::Comments)
+        .unwrap();
+    for col in 0..=1 {
+        assert!(s.workbook().comment_body(1, 0, col).is_none());
+        assert!(s.workbook().cell_comment(1, 0, col).is_none());
+    }
+    assert!(s.undo());
+    assert_eq!(
+        s.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("Edited")
+    );
+    assert!(s.workbook().cell_comment(1, 0, 1).unwrap().contains("رد"));
+    assert!(s.redo());
+    for (name, bytes) in [
+        (
+            "notes.xlsx",
+            jadawel_core::write_xlsx(s.workbook()).unwrap(),
+        ),
+        ("notes.ods", jadawel_core::write_ods(s.workbook()).unwrap()),
+    ] {
+        let again = EditSession::open(&bytes, Some(name), &Default::default()).unwrap();
+        assert!(again.workbook().cell_comment(1, 0, 0).is_none());
+        assert!(again.workbook().cell_comment(1, 0, 1).is_none());
+        assert_eq!(
+            again.workbook().comment_body(1, 0, 2).as_deref(),
+            Some("Keep")
+        );
+    }
+    s.set_comment(1, 0, 0, Some("Replacement")).unwrap();
+    let again = open_bytes(&jadawel_core::write_xlsx(s.workbook()).unwrap());
+    assert_eq!(
+        again.workbook().comment_body(1, 0, 0).as_deref(),
+        Some("Replacement")
+    );
 }

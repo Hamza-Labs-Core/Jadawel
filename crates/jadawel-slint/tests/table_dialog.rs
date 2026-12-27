@@ -1,4 +1,7 @@
 //! The table dialog: what it finds, what it makes, and the keyboard.
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::edit::TableSetup;
 use jadawel_core::model::MergedRange;
@@ -38,7 +41,7 @@ fn sales() -> EditSession {
 }
 
 fn editor(session: EditSession) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     window(session)
 }
 

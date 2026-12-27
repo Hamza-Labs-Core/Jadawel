@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The opened package and the one that is saved.
 pub(crate) mod connections;
+mod notes;
 mod pivots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
@@ -539,7 +540,28 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
                 links.retain(|l| Some(l.id.as_str()) != id);
             }
         }
+        let note_id = if sheet.comments.is_empty() {
+            None
+        } else {
+            let drawing = own.kept.and_then(|k| {
+                let doc = Document::parse(&k.shell).ok()?;
+                child(doc.root_element(), "legacyDrawing")?
+                    .attribute((R, "id"))
+                    .map(str::to_owned)
+            });
+            notes::update(
+                sheet,
+                &mut plan.archive,
+                &mut plan.edited,
+                &mut links,
+                &mut used,
+                &mut names,
+                &mut notes,
+                drawing.as_deref(),
+            )?
+        };
         let mut ids = Ids {
+            notes: note_id,
             page_images: None,
             drawing: None,
             tables: Vec::new(),
@@ -636,7 +658,9 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
                     })
             });
         let body = match own.kept {
-            Some(_) if own.same && (same_ids || own.is_foreign()) => Body::Source,
+            Some(_) if ids.notes.is_none() && own.same && (same_ids || own.is_foreign()) => {
+                Body::Source
+            }
             kept => {
                 let cells = match kept.filter(|_| own.same_cells) {
                     Some(kept) => {

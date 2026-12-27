@@ -721,6 +721,8 @@ pub struct ColumnSpec {
     pub outline: u8,
     /// The group that ends here is closed.
     pub collapsed: bool,
+    /// Set while a fold covers a line that was already manually hidden.
+    pub hidden_before_fold: bool,
 }
 
 /// Row height / visibility override.
@@ -735,6 +737,8 @@ pub struct RowSpec {
     pub outline: u8,
     /// The group that ends here is closed.
     pub collapsed: bool,
+    /// Set while a fold covers a line that was already manually hidden.
+    pub hidden_before_fold: bool,
 }
 
 /// Frozen header rows and columns at the leading edges of the sheet.
@@ -1030,6 +1034,7 @@ pub(crate) struct DrawingParts {
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
+    pub scenarios: Vec<crate::what_if::Scenario>,
     pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
@@ -1064,6 +1069,7 @@ pub struct Sheet {
     pub hidden_row_ranges: Vec<(u32, u32)>,
     pub has_comments: bool,
     /// Plain text notes imported from binary Excel sheets.
+    pub(crate) note_authors: BTreeMap<(u32, u32), Arc<str>>,
     pub comments: BTreeMap<(u32, u32), Arc<str>>,
     pub has_conditional_formats: bool,
     /// What the file had here that saving leaves out.
@@ -1192,7 +1198,9 @@ impl Sheet {
         if self.comments.is_empty() {
             return;
         }
+        let mut authors = std::mem::take(&mut self.note_authors);
         for ((mut r, mut c), text) in std::mem::take(&mut self.comments) {
+            let author = authors.remove(&(r, c));
             let axis = if rows { &mut r } else { &mut c };
             if *axis >= at {
                 if delete {
@@ -1205,10 +1213,17 @@ impl Sheet {
                 }
             }
             if r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS {
+                if let Some(author) = author {
+                    self.note_authors.insert((r, c), author);
+                }
                 self.comments.insert((r, c), text);
             }
         }
-        self.has_comments = !self.comments.is_empty();
+        self.has_comments = !self.comments.is_empty()
+            || self
+                .kept
+                .as_ref()
+                .is_some_and(|k| !k.comments.text.is_empty());
     }
 
     pub fn is_visible(&self) -> bool {
@@ -1236,6 +1251,7 @@ impl Sheet {
             formatting_truncated: false,
             tab_color: None,
             excel_view: Default::default(),
+            scenarios: Vec::new(),
             summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
             cells: BTreeMap::new(),
@@ -1244,6 +1260,7 @@ impl Sheet {
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             has_comments: false,
+            note_authors: BTreeMap::new(),
             comments: BTreeMap::new(),
             has_conditional_formats: false,
             rules: None,

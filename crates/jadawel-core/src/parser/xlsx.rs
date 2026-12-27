@@ -1990,8 +1990,6 @@ fn parse_worksheet(
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
-    let links = rels.values().map(|r| r.rel_type.as_str());
-    sheet.unkept.sheet(root, links, lost_content);
     let mut kept = crate::keep::Kept::new(part_path, root);
     // Pivot tables are linked directly by the sheet, without a worksheet element.
     let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -2028,6 +2026,7 @@ fn parse_worksheet(
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
     let mut zero_height = false;
     let mut shown_rows = BTreeSet::new();
+    let mut data_tables = Vec::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();
     let mut drawing_rids: Vec<String> = Vec::new();
@@ -2055,6 +2054,14 @@ fn parse_worksheet(
                     sheet.tab_color = parse_color_node(tc, theme_colors, indexed_colors);
                     sheet.excel_view.read_color(tc, sheet.tab_color);
                 }
+            }
+            "scenarios" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.scenarios = section
+                    .children()
+                    .filter(|n| n.has_tag_name("scenario"))
+                    .filter_map(crate::what_if::Scenario::read)
+                    .collect();
             }
             "protectedRanges" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
@@ -2101,6 +2108,13 @@ fn parse_worksheet(
                 }
             }
             "sheetFormatPr" => {
+                sheet.excel_view.depths = ["outlineLevelRow", "outlineLevelCol"].map(|name| {
+                    section
+                        .attribute(name)
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or_default()
+                        .min(7)
+                });
                 if let Some(ht) = section
                     .attribute("defaultRowHeight")
                     .and_then(|s| s.parse::<f32>().ok())
@@ -2151,6 +2165,7 @@ fn parse_worksheet(
                         default_style_id: col_node.attribute("style").and_then(|s| s.parse().ok()),
                         outline: outline_level(col_node),
                         collapsed: is_xml_true(col_node.attribute("collapsed")),
+                        hidden_before_fold: false,
                     };
                     let capped_max = max_c
                         .min(limits.max_col_index)
@@ -2208,6 +2223,7 @@ fn parse_worksheet(
                                 fitted,
                                 outline,
                                 collapsed,
+                                hidden_before_fold: false,
                             },
                         );
                     }
@@ -2262,6 +2278,13 @@ fn parse_worksheet(
                             // It is only told apart from a value by the error beside it.
                             cell.picture = cell.picture().cloned();
                         }
+                        let table = c_node
+                            .children()
+                            .find(|n| n.has_tag_name("f") && n.attribute("t") == Some("dataTable"))
+                            .and_then(|n| crate::what_if::DataTable::read(n, (r_idx, c_idx)));
+                        if let Some(table) = table {
+                            data_tables.push(table);
+                        }
                         if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
                             special.insert((r_idx, c_idx), extra);
                         }
@@ -2273,6 +2296,7 @@ fn parse_worksheet(
                             || cell.style_id != 0
                             || (c_node.has_attribute("s")
                                 && sheet.empty_style(r_idx, c_idx).is_some())
+                            || table.is_some()
                             || pending_si.is_some()
                         {
                             *total_cells += 1;
@@ -2452,8 +2476,6 @@ fn parse_worksheet(
         }
     }
 
-    sheet.special = Arc::new(special);
-
     // Second pass: resolve shared-formula followers that appeared before their anchor.
     for (r, c, si) in pending_followers {
         if let Some(def) = shared_formulas.get(&si) {
@@ -2466,6 +2488,31 @@ fn parse_worksheet(
             }
         }
     }
+
+    // Keep opaque or damaged tables on the lossless path. In particular,
+    // a cached number without a source formula must not become a new zero.
+    for table in data_tables {
+        let at = (table.body.start_row, table.body.start_col);
+        if sheet
+            .cells
+            .get(&table.source(at))
+            .is_some_and(|c| c.formula.is_some())
+        {
+            if let Some(cell) = sheet.cells.get_mut(&at) {
+                table.attach(cell);
+                if special
+                    .get_mut(&at)
+                    .is_some_and(|extra| extra.take_table(cell))
+                {
+                    special.remove(&at);
+                }
+            }
+        }
+    }
+    sheet.special = Arc::new(special);
+    // Only a successfully attached table survives a save without the source.
+    let links = rels.values().map(|r| r.rel_type.as_str());
+    sheet.unkept = Unkept::sheet(root, links, lost_content, &sheet);
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
     for rid in drawing_rids {

@@ -24,6 +24,9 @@
 //! 7. Direct keyboard access to `UpdateBanner` (`Shift+F6` and `Ctrl+Shift+U`)
 //!    tested by pumping the event loop BEFORE releasing held modifiers, without stealing spreadsheet `Tab`
 
+#[path = "support/palette.rs"]
+mod palette;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -406,7 +409,7 @@ fn new_editor_with_backend(backend: Arc<MockBackend>) -> (JadawelEditor, Arc<Ato
 fn run_palette_check_for_updates(ui: &JadawelEditor) {
     if jadawel_slint::ui_has_debug_info() {
         let t = ui.global::<KitText>();
-        click_label(ui, &t.get_command_field_label());
+        click_label(ui, palette::command_label(ui));
         type_text(ui.window(), &t.get_check_for_updates());
         press_key(ui.window(), Key::Return);
     } else {

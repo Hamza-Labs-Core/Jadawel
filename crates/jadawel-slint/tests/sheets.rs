@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Whole sheets in the sheets pane: duplicate, move, hide and color.
+#[path = "support/platform.rs"]
+mod test_platform;
+
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor, SheetTools};
@@ -12,8 +15,7 @@ fn editor(rtl: bool) -> JadawelEditor {
 }
 
 fn editor_with(names: &[&str], rtl: bool) -> JadawelEditor {
-    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
-    STARTED.with(|()| ());
+    test_platform::init_platform(false);
     let mut s = EditSession::new_blank(rtl);
     s.rename_sheet(0, names[0]).unwrap();
     for name in &names[1..] {
@@ -124,7 +126,7 @@ fn transfer_between_windows_validates_the_clipboard_before_editing() {
             })
         }
     }
-    i_slint_backend_testing::init_no_event_loop();
+    test_platform::init_platform(false);
     let clipboard = Arc::new(Clipboard::default());
     let window = |rtl| {
         let w = JadawelEditor::new().unwrap();

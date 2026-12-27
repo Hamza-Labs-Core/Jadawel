@@ -39,6 +39,7 @@ pub(crate) mod spill;
 mod statistics;
 mod text_order;
 mod texts;
+mod what_if;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -260,12 +261,24 @@ fn recalculate_workbook_inner(
     let mut rounded = (!wb.calculation.full_precision).then(|| wb.clone());
     let target = rounded.as_mut().unwrap_or(wb);
     target.round_inputs();
-    let report = spill::settle(
-        target,
-        limits,
-        &mut deadline,
-        |wb, limits, deadline, spills| recalculate_once(wb, limits, now, seed, deadline, spills),
-    )?;
+    let tables = target.calculation.mode != crate::calculation::Mode::AutoNoTable
+        && target.sheets.iter().any(|s| {
+            s.cells
+                .values()
+                .any(|c| crate::what_if::DataTable::of(c).is_some())
+        });
+    let report = if tables {
+        what_if::calculate(target, limits, now, seed, &mut deadline)?
+    } else {
+        spill::settle(
+            target,
+            limits,
+            &mut deadline,
+            |wb, limits, deadline, spills| {
+                recalculate_once(wb, limits, now, seed, deadline, spills)
+            },
+        )?
+    };
     if let Some(rounded) = rounded {
         *wb = rounded;
     }
@@ -302,6 +315,9 @@ fn recalculate_once(
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
             if let Some(formula) = &cell.formula {
+                if crate::what_if::DataTable::of(cell).is_some() {
+                    continue;
+                }
                 let area = cell
                     .array_range
                     .filter(|ar| ar.end_row > ar.start_row || ar.end_col > ar.start_col);

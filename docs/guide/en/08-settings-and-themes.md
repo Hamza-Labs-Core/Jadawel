@@ -5,7 +5,7 @@ Language, theme and dark page are in Settings. They are one choice for all Makta
 ## Open Settings
 
 - Click **Settings** in the title bar, or press <kbd>Ctrl+,</kbd>.
-- Or press <kbd>Ctrl+K</kbd>, type **Settings** and press <kbd>Enter</kbd>.
+- Or press <kbd>Ctrl+Shift+K</kbd>, type **Settings** and press <kbd>Enter</kbd>.
 
 A choice applies at once. You do not have to save it.
 
@@ -48,7 +48,7 @@ The commands **Show or hide the sheets pane** and **Show or hide the format pane
 
 ## Run a command by name
 
-Press <kbd>Ctrl+K</kbd>. The command field lists the commands, with a shortcut where there is one, such as **Sort and filter** <kbd>Ctrl+Shift+L</kbd>. You can type the name in Arabic or English.
+Press <kbd>Ctrl+Shift+K</kbd>. The command field lists the commands, with a shortcut where there is one, such as **Sort and filter** <kbd>Ctrl+Shift+L</kbd>. You can type the name in Arabic or English.
 
 ## Update Jadawel
 

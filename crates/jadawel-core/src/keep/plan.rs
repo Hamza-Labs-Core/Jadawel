@@ -55,6 +55,8 @@ pub(super) struct SheetPlan<'a> {
     pub special: Option<Special>,
     /// Links to other parts that are written, without tables and the drawing.
     pub links: Vec<Link>,
+    /// A scenario edit needs new XML. For a pure move, adjust the original references.
+    pub rebuild_scenarios: bool,
     /// The formatting rules, or `None` if they are the ones in the file.
     pub rules: Option<super::rules::Written>,
     /// The same for the rules that say what may be typed.
@@ -284,6 +286,21 @@ fn same_links(old: &Sheet, sheet: &Sheet) -> bool {
         && old.chart_parts == sheet.chart_parts
 }
 
+/// If only addresses changed, the normal XML edits preserve Excel's extra
+/// scenario settings, such as the current selection and number formats.
+fn scenarios_moved(old: &Sheet, sheet: &Sheet, track: Track<'_>) -> bool {
+    old.scenarios.len() == sheet.scenarios.len()
+        && old.scenarios.iter().zip(&sheet.scenarios).all(|(a, b)| {
+            a.name == b.name
+                && a.comment == b.comment
+                && a.inputs.len() == b.inputs.len()
+                && a.inputs
+                    .iter()
+                    .zip(&b.inputs)
+                    .all(|(((r, c), v), (at, w))| v == w && track.cell(*r, *c) == Fate::Stays(*at))
+        })
+}
+
 /// Everything about a sheet that its XML holds, except for cells and links in them.
 fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
     !sheet.sparks_changed
@@ -295,6 +312,7 @@ fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
         && old.page_parts == sheet.page_parts
         && old.merged_cells == sheet.merged_cells
         && old.columns == sheet.columns
+        && old.scenarios == sheet.scenarios
         && old.auto_filter == sheet.auto_filter
         && old.filter_parts == sheet.filter_parts
         && old.default_col_width_px == sheet.default_col_width_px
@@ -658,6 +676,11 @@ impl<'a> Plan<'a> {
             return Some(());
         }
 
+        own.rebuild_scenarios = old.scenarios != sheet.scenarios
+            && !(sheet.moved && track.is_some_and(|t| scenarios_moved(old, sheet, t)));
+        if own.rebuild_scenarios && old.unkept.kinds().contains(K::Scenarios) {
+            own.lost.insert(K::Scenarios);
+        }
         let doc = roxmltree::Document::parse(&kept.shell).ok()?;
         let root = doc.root_element();
         // What names its own sheet still means the first one in a copy.

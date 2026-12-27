@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, DialogButton } from "widgets.slint";
+import { Card, Entry } from "format-dialogs.slint";
+
+export global WhatIf {
+    callback prepare(string);
+    callback run(string) -> bool;
+    in property <string> status;
+    in property <bool> solved;
+    in-out property <string> set-cell;
+    in-out property <string> target;
+    in-out property <string> changing;
+    in-out property <string> selection;
+    in-out property <string> row-input;
+    in-out property <string> column-input;
+    in-out property <string> scenario-name;
+    in-out property <string> comment;
+    in-out property <string> inputs;
+    in-out property <string> results;
+    in property <int> selected;
+    in property <int> count;
+    in-out property <string> timeline;
+    in-out property <string> values;
+    in-out property <string> until;
+    in-out property <string> confidence;
+    in-out property <string> season;
+}
+
+component Setting inherits Rectangle {
+    in property <string> caption;
+    in property <bool> words;
+    in-out property <string> text <=> field.text;
+    out property <bool> has-focus: field.has-focus;
+    callback edited();
+    callback accepted();
+    public function start() { field.start(); }
+    x: 20px; width: 530px; height: 32px;
+    Label {
+        x: Tokens.rtl ? parent.width - self.width : 0px;
+        width: 190px; height: 100%; text: root.caption;
+    }
+    field := Entry {
+        x: Tokens.rtl ? 0px : 196px; width: parent.width - 196px;
+        name: root.caption; words: root.words;
+        edited(value) => { root.edited(); }
+        accepted => { root.accepted(); }
+    }
+}
+
+component Panel inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <length> size;
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        width: 570px; height: root.size;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        title: root.title;
+        Label {
+            x: 20px; y: 42px; width: parent.width - 40px; height: 40px;
+            wrap: word-wrap; text: root.hint; color: Tokens.ink-body;
+        }
+        Label {
+            x: 20px; y: parent.height - 98px; width: parent.width - 40px; height: 44px;
+            text: WhatIf.status; wrap: word-wrap; accessible-live-region: assertive;
+            accessible-label: self.text; color: Tokens.ink;
+        }
+        @children
+    }
+}
+
+export component GoalSeekDialog inherits FocusScope {
+    callback done();
+    init => { formula.start(); }
+    function submit() { if WhatIf.run(WhatIf.solved ? "accept" : "seek") { root.done(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && formula.has-focus { solve.focus(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && solve.has-focus { formula.start(); return accept; }
+        }
+        return reject;
+    }
+    Panel {
+        title: Tokens.rtl ? "البحث عن الهدف" : "Goal Seek"; size: 316px;
+        hint: Tokens.rtl ? "اختر خلية صيغة وقيمة مستهدفة وخلية رقمية لتغييرها. راجع النتيجة قبل تطبيقها." : "Choose a formula, its target and a numeric input. Review the solution before applying it.";
+        formula := Setting {
+            y: 88px; caption: Tokens.rtl ? "خلية الصيغة" : "Set cell"; text <=> WhatIf.set-cell;
+            edited => { WhatIf.run("reset"); } accepted => { target.start(); }
+        }
+        target := Setting {
+            y: 130px; caption: Tokens.rtl ? "القيمة المستهدفة" : "To value"; text <=> WhatIf.target;
+            edited => { WhatIf.run("reset"); } accepted => { changing.start(); }
+        }
+        changing := Setting {
+            y: 172px; caption: Tokens.rtl ? "بتغيير الخلية" : "By changing cell"; text <=> WhatIf.changing;
+            edited => { WhatIf.run("reset"); } accepted => { if !WhatIf.solved { root.submit(); } solve.focus(); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 166px : 274px; y: 268px; width: 130px;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.done(); }
+        }
+        solve := DialogButton {
+            x: Tokens.rtl ? 20px : 412px; y: 268px; width: 138px; primary: true;
+            label: WhatIf.solved ? (Tokens.rtl ? "تطبيق" : "Apply") : (Tokens.rtl ? "بحث" : "Seek");
+            clicked => { root.submit(); }
+        }
+    }
+}
+
+export component DataTableDialog inherits FocusScope {
+    callback done();
+    init => { area.start(); }
+    function submit() { if WhatIf.run("table") { root.done(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && area.has-focus { create.focus(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && create.has-focus { area.start(); return accept; }
+        }
+        return reject;
+    }
+    Panel {
+        title: Tokens.rtl ? "جدول البيانات" : "Data Table"; size: 316px;
+        hint: Tokens.rtl ? "ضمّن صف العناوين وعمودها واترك النتائج فارغة. أدخل مرجع خلية للصف أو العمود أو كليهما." : "Include the top row and left column. Leave the results empty. Supply a row input, column input or both.";
+        area := Setting {
+            y: 88px; caption: Tokens.rtl ? "نطاق الجدول" : "Table range"; text <=> WhatIf.selection;
+            accepted => { across.start(); }
+        }
+        across := Setting {
+            y: 130px; caption: Tokens.rtl ? "خلية إدخال الصف" : "Row input cell"; text <=> WhatIf.row-input;
+            accepted => { down.start(); }
+        }
+        down := Setting {
+            y: 172px; caption: Tokens.rtl ? "خلية إدخال العمود" : "Column input cell"; text <=> WhatIf.column-input;
+            accepted => { root.submit(); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 166px : 274px; y: 268px; width: 130px;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.done(); }
+        }
+        create := DialogButton {
+            x: Tokens.rtl ? 20px : 412px; y: 268px; width: 138px; primary: true;
+            label: Tokens.rtl ? "إنشاء" : "Create"; clicked => { root.submit(); }
+        }
+    }
+}
+
+export component ForecastSheetDialog inherits FocusScope {
+    callback done();
+    init => { timeline.start(); }
+    function submit() { if WhatIf.run("forecast") { root.done(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && timeline.has-focus { create.focus(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && create.has-focus { timeline.start(); return accept; }
+        }
+        return reject;
+    }
+    Panel {
+        title: Tokens.rtl ? "ورقة التنبؤ" : "Forecast Sheet"; size: 400px;
+        hint: Tokens.rtl ? "استخدم فترات متساوية. للموسمية اكتب ١ للاكتشاف التلقائي أو طول الدورة أو ٠ بلا موسمية أو خطي للاتجاه الخطي." : "Use equal time steps. For seasonality enter 1 for automatic, a cycle length, 0 for no season or linear for a straight trend.";
+        timeline := Setting {
+            y: 88px; caption: Tokens.rtl ? "نطاق الزمن" : "Timeline range"; text <=> WhatIf.timeline;
+            accepted => { values.start(); }
+        }
+        values := Setting {
+            y: 130px; caption: Tokens.rtl ? "نطاق القيم" : "Values range"; text <=> WhatIf.values;
+            accepted => { until.start(); }
+        }
+        until := Setting {
+            y: 172px; caption: Tokens.rtl ? "نهاية التنبؤ" : "Forecast end"; text <=> WhatIf.until;
+            accepted => { level.start(); }
+        }
+        level := Setting {
+            y: 214px; caption: Tokens.rtl ? "مستوى الثقة ٪" : "Confidence (%)"; text <=> WhatIf.confidence;
+            accepted => { season.start(); }
+        }
+        season := Setting {
+            y: 256px; caption: Tokens.rtl ? "الموسمية أو خطي" : "Seasonality or linear"; text <=> WhatIf.season;
+            accepted => { root.submit(); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 166px : 274px; y: 352px; width: 130px;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.done(); }
+        }
+        create := DialogButton {
+            x: Tokens.rtl ? 20px : 412px; y: 352px; width: 138px; primary: true;
+            label: Tokens.rtl ? "إنشاء" : "Create"; clicked => { root.submit(); }
+        }
+    }
+}
+
+export component ScenarioManagerDialog inherits FocusScope {
+    callback done();
+    init => { name-input.start(); }
+    private property <bool> deleting;
+    function choose(command: string) {
+        root.deleting = false;
+        WhatIf.run(command);
+        name-input.start();
+    }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && previous.has-focus { save.focus(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && save.has-focus { previous.focus(); return accept; }
+        }
+        return reject;
+    }
+    Panel {
+        title: Tokens.rtl ? "إدارة السيناريوهات" : "Scenario Manager"; size: 402px;
+        hint: Tokens.rtl ? "اكتب مثل A1=12;B1=5 أو مرجع الخلية لحفظ قيمتها الحالية. افصل خلايا النتائج بفاصلة." : "Enter A1=12;B1=5 or just a cell address to capture its current value. Separate result cells with commas.";
+        previous := DialogButton {
+            x: Tokens.rtl ? 458px : 20px; y: 86px; width: 92px; ghost: true;
+            label: Tokens.rtl ? "السابق" : "Previous"; clicked => { root.choose("previous"); }
+        }
+        Label {
+            x: Tokens.rtl ? 330px : 118px; y: 86px; width: 122px; height: 30px; horizontal-alignment: center;
+            text: WhatIf.selected < 0 ? (Tokens.rtl ? "سيناريو جديد" : "New scenario") : (WhatIf.selected + 1) + " / " + WhatIf.count;
+            accessible-live-region: polite;
+        }
+        DialogButton {
+            x: Tokens.rtl ? 232px : 246px; y: 86px; width: 92px; ghost: true;
+            label: Tokens.rtl ? "التالي" : "Next"; clicked => { root.choose("next"); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 132px : 346px; y: 86px; width: 92px; ghost: true;
+            label: Tokens.rtl ? "جديد" : "New"; clicked => { root.choose("new"); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 20px : 446px; y: 86px; width: 104px; ghost: true; available: WhatIf.selected >= 0;
+            label: root.deleting ? (Tokens.rtl ? "تأكيد الحذف" : "Confirm delete") : (Tokens.rtl ? "حذف" : "Delete");
+            clicked => { if root.deleting { root.choose("delete"); } else { root.deleting = true; } }
+        }
+        name-input := Setting {
+            y: 128px; caption: Tokens.rtl ? "اسم السيناريو" : "Scenario name"; text <=> WhatIf.scenario-name; words: true;
+            accepted => { inputs.start(); }
+        }
+        inputs := Setting {
+            y: 170px; caption: Tokens.rtl ? "الخلايا المتغيرة والقيم" : "Changing cells and values"; text <=> WhatIf.inputs;
+            accepted => { comment.start(); }
+        }
+        comment := Setting {
+            y: 212px; caption: Tokens.rtl ? "التعليق" : "Comment"; text <=> WhatIf.comment; words: true;
+            accepted => { save.focus(); }
+        }
+        results := Setting {
+            y: 254px; caption: Tokens.rtl ? "خلايا النتائج للملخص" : "Summary result cells"; text <=> WhatIf.results;
+            accepted => { if WhatIf.run("summary") { root.done(); } }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 438px : 20px; y: 354px; width: 112px;
+            label: Tokens.rtl ? "إغلاق" : "Close"; clicked => { root.done(); }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 282px : 140px; y: 354px; width: 148px; ghost: true; available: WhatIf.count > 0;
+            label: Tokens.rtl ? "ملخص السيناريوهات" : "Scenario Summary"; clicked => { if WhatIf.run("summary") { root.done(); } }
+        }
+        DialogButton {
+            x: Tokens.rtl ? 162px : 296px; y: 354px; width: 112px; ghost: true; available: WhatIf.selected >= 0;
+            label: Tokens.rtl ? "إظهار" : "Show"; clicked => { if WhatIf.run("show") { root.done(); } }
+        }
+        save := DialogButton {
+            x: Tokens.rtl ? 20px : 416px; y: 354px; width: 134px; primary: true;
+            label: WhatIf.selected < 0 ? (Tokens.rtl ? "إضافة" : "Add") : (Tokens.rtl ? "حفظ التعديلات" : "Save changes");
+            clicked => { root.choose("save"); }
+        }
+    }
+}

@@ -71,6 +71,11 @@ pub fn install(win: &JadawelEditor) {
             ui.set_white_page(look.page < 0);
         },
     }
+    win.on_launch_cell_link(|address| {
+        if jadawel_core::Workbook::safe_external_link(address.trim()) {
+            launch_browser(address.trim());
+        }
+    });
     win.on_open_online(|address| browse(&address));
     win.on_open_picture(|address| {
         if picture_address(&address) {

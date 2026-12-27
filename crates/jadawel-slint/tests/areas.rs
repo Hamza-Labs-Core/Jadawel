@@ -333,7 +333,7 @@ fn go_to_special_selects_one_kind_of_cells() {
     let (w, _) = editor(false);
     // The command field finds them by the name that Excel uses.
     let special = |command: &str| {
-        press(&w, &[Key::Control.into(), "k".into()]);
+        press(&w, &[Key::Alt.into(), "q".into()]);
         for c in command.chars() {
             press(&w, &[c.into()]);
         }

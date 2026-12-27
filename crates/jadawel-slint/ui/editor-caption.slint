@@ -82,7 +82,7 @@ component Button inherits Rectangle {
     }
 }
 
-/// A keyboard shortcut chip such as "Ctrl+K".
+/// A keyboard shortcut chip such as "Ctrl+Shift+K".
 component Chip inherits Rectangle {
     in property <string> text;
     width: chip-text.preferred-width + 10px;
@@ -171,7 +171,7 @@ export component TitleBar inherits Rectangle {
     private property <SuiteApp> me: Suite.apps[root.app];
     private property <bool> editing;
 
-    /// Open the command palette with an empty query (the field and Ctrl+K).
+    /// Open the command palette with an empty query (the field and Ctrl+Shift+K).
     public function open-palette() {
         RecentFiles.refresh();
         root.query = "";
@@ -366,7 +366,7 @@ export component TitleBar inherits Rectangle {
         border-color: !(field-area.has-hover || field-focus.has-focus) ? under.border
             : under.shown ? Tokens.ink : Tokens.border-strong;
         accessible-role: button;
-        accessible-label: KitText.command-field-label;
+        accessible-label: Tokens.rtl ? "بحث أو أمر سريع (Ctrl+Shift+K)" : "Search or run a command (Ctrl+Shift+K)";
         accessible-action-default => { root.open-palette(); }
         field-focus := FocusScope {
             focus-on-click: false;
@@ -393,7 +393,7 @@ export component TitleBar inherits Rectangle {
                     overflow: elide;
                 }
             }
-            shortcut := Chip { text: "Ctrl+K"; }
+            shortcut := Chip { text: "Ctrl+Shift+K"; }
         }
         field-area := TouchArea {
             mouse-cursor: pointer;

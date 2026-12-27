@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_view_comes_back_and_a_damaged_one_is_ignored() {
-        i_slint_backend_testing::init_no_event_loop();
+        crate::test_backend::init_platform(false);
         let win = window();
         assert!(win.invoke_action(EditAction::SelectSheet, 1));
         assert!(win.invoke_action(EditAction::Zoom, 150));
@@ -456,7 +456,7 @@ mod tests {
         let folder = home.clone();
         // Settings are kept per thread, so each start of the app is a thread of its own.
         let seen = std::thread::spawn(move || {
-            i_slint_backend_testing::init_no_event_loop();
+            crate::test_backend::init_platform(false);
             let store = Store::at(&folder);
             if chosen.is_some() {
                 store

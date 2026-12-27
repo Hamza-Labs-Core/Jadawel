@@ -1894,13 +1894,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
     }
     for (idx, sheet) in wb.sheets.iter().enumerate() {
-        let binary = matches!(
-            wb.source_format,
-            crate::SourceFormat::Xls | crate::SourceFormat::Xlsb
-        );
-        let notes = !sheet.comments.is_empty();
+        let notes = crate::keep::ready(wb).is_none() && !sheet.comments.is_empty();
         let margin_images = !sheet.page_parts.pictures.is_empty();
-        let links = binary && sheet.cells.values().any(|c| c.hyperlink.is_some());
+        let links =
+            crate::keep::ready(wb).is_none() && sheet.cells.values().any(|c| c.hyperlink.is_some());
         let sheet_tables = &prepared_tables_by_sheet[idx];
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
@@ -2070,8 +2067,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars}\"{custom_height}{zero_height}"
         ))?;
         // Excel makes room for the outline according to these.
-        let row_levels = sheet.rows.values().map(|s| s.outline).max().unwrap_or(0);
-        let col_levels = sheet.columns.values().map(|s| s.outline).max().unwrap_or(0);
+        let [row_levels, col_levels] = sheet.outline_depths();
         if row_levels > 0 {
             w.push_str(&format!(" outlineLevelRow=\"{row_levels}\""))?;
         }
@@ -2248,49 +2244,56 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         CellValue::Error(_) => " t=\"e\"",
                         CellValue::Number(_) | CellValue::Empty => "",
                     };
-                    let f_attrs = if let Some(ar) = cell.array_range {
-                        let a = cell_ref_a1(ar.start_row, ar.start_col);
-                        let b = cell_ref_a1(ar.end_row, ar.end_col);
-                        format!(" t=\"array\" ref=\"{a}:{b}\"")
-                    } else if cell.spill.is_some() {
-                        format!(" t=\"array\" ref=\"{aref}\"")
-                    } else {
-                        String::new()
-                    };
-                    let cm = if cell.spill.is_some() {
-                        " cm=\"1\""
-                    } else {
-                        ""
-                    };
-                    w.push_str(&format!(
-                        "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
-                    ))?;
-                    if sheet_renames.is_empty() {
-                        w.write_escaped_text(&encode_formula(
-                            formula,
-                            &table_names,
-                            Some(sheet),
-                            &wb.own_functions,
+                    if let Some(table) = crate::what_if::DataTable::of(cell) {
+                        w.push_str(&format!(
+                            r#"<c r="{aref}"{style_attr}{t_attr}>{}"#,
+                            table.xml()
                         ))?;
                     } else {
-                        let mut rewritten = formula.to_string();
-                        for (old_t, new_t) in sheet_renames {
-                            rewritten = rewrite_structured_refs_in_formula(
+                        let f_attrs = if let Some(ar) = cell.array_range {
+                            let a = cell_ref_a1(ar.start_row, ar.start_col);
+                            let b = cell_ref_a1(ar.end_row, ar.end_col);
+                            format!(" t=\"array\" ref=\"{a}:{b}\"")
+                        } else if cell.spill.is_some() {
+                            format!(" t=\"array\" ref=\"{aref}\"")
+                        } else {
+                            String::new()
+                        };
+                        let cm = if cell.spill.is_some() {
+                            " cm=\"1\""
+                        } else {
+                            ""
+                        };
+                        w.push_str(&format!(
+                            "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
+                        ))?;
+                        if sheet_renames.is_empty() {
+                            w.write_escaped_text(&encode_formula(
+                                formula,
+                                &table_names,
+                                Some(sheet),
+                                &wb.own_functions,
+                            ))?;
+                        } else {
+                            let mut rewritten = formula.to_string();
+                            for (old_t, new_t) in sheet_renames {
+                                rewritten = rewrite_structured_refs_in_formula(
+                                    &rewritten,
+                                    &StructuredRefRewrite::RenameTable {
+                                        old_table: old_t,
+                                        new_table: new_t,
+                                    },
+                                );
+                            }
+                            w.write_escaped_text(&encode_formula(
                                 &rewritten,
-                                &StructuredRefRewrite::RenameTable {
-                                    old_table: old_t,
-                                    new_table: new_t,
-                                },
-                            );
+                                &table_names,
+                                Some(sheet),
+                                &wb.own_functions,
+                            ))?;
                         }
-                        w.write_escaped_text(&encode_formula(
-                            &rewritten,
-                            &table_names,
-                            Some(sheet),
-                            &wb.own_functions,
-                        ))?;
+                        w.push_str("</f>")?;
                     }
-                    w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
                             w.push_str(&format!("<v>{}</v>", number(*n)))?;
@@ -2376,6 +2379,25 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         if let Some(raw) = &sheet.protected_ranges {
             w.charge_nodes(raw.matches('<').count())?;
             w.push_str(raw)?;
+        }
+        if !sheet.scenarios.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str("<scenarios>")?;
+            for scenario in &sheet.scenarios {
+                w.charge_nodes(1 + scenario.inputs.len())?;
+                w.push_str(r#"<scenario name=""#)?;
+                w.write_escaped_attr(&scenario.name)?;
+                w.push_str(&format!(r#"" count="{}" comment=""#, scenario.inputs.len()))?;
+                w.write_escaped_attr(&scenario.comment)?;
+                w.push_str(r#"">"#)?;
+                for &((r, c), ref val) in &scenario.inputs {
+                    w.push_str(&format!(r#"<inputCells r="{}" val=""#, cell_ref_a1(r, c)))?;
+                    w.write_escaped_attr(val)?;
+                    w.push_str(r#""/>"#)?;
+                }
+                w.push_str("</scenario>")?;
+            }
+            w.push_str("</scenarios>")?;
         }
         if let Some(raw) = &sheet.filter_parts.filter {
             w.charge_nodes(raw.matches('<').count())?;
@@ -2510,12 +2532,33 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
             let mut cw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
             cw.charge_nodes(5)?;
-            cw.push_str(&format!(r#"<comments xmlns="{SS_NS}"><authors><author>Jadawel</author></authors><commentList>"#))?;
+            cw.push_str(&format!(
+                r#"<comments xmlns="{SS_NS}"><authors><author>Jadawel</author>"#
+            ))?;
+            let mut authors = std::collections::BTreeMap::new();
+            authors.insert("Jadawel", 0usize);
+            for name in sheet.note_authors.values() {
+                let next = authors.len();
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    authors.entry(name.as_ref())
+                {
+                    cw.charge_nodes(2)?;
+                    slot.insert(next);
+                    cw.push_str("<author>")?;
+                    cw.write_escaped_text(name)?;
+                    cw.push_str("</author>")?;
+                }
+            }
+            cw.push_str("</authors><commentList>")?;
             for (&(row, col), text) in &sheet.comments {
                 cw.charge_nodes(4)?;
                 let cell = cell_ref_a1(row, col);
+                let author = sheet
+                    .note_authors
+                    .get(&(row, col))
+                    .map_or(0, |name| authors[name.as_ref()]);
                 cw.push_str(&format!(
-                    r#"<comment ref="{cell}" authorId="0"><text><t xml:space="preserve">"#
+                    r#"<comment ref="{cell}" authorId="{author}"><text><t xml:space="preserve">"#
                 ))?;
                 cw.write_escaped_text(text)?;
                 cw.push_str("</t></text></comment>")?;

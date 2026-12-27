@@ -38,13 +38,13 @@ A sheet with some kinds of styled charts or diagrams cannot be duplicated, and n
 
 ### Type on several sheets
 
-On January, press <kbd>Ctrl+K</kbd> and choose **Toggle sheet for group typing**. Open February and repeat. A check mark identifies each selected sheet. The status bar and screen reader tell you when typing affects more than one sheet.
+On January, press <kbd>Ctrl+Shift+K</kbd> and choose **Toggle sheet for group typing**. Open February and repeat. A check mark identifies each selected sheet. The status bar and screen reader tell you when typing affects more than one sheet.
 
 Type a value or formula on a selected sheet and press <kbd>Enter</kbd>. The same address changes on every selected sheet. On an unselected sheet you type there alone. Choose **Ungroup sheets** to finish. Undo reverses the whole entry together and clears the group.
 
 ### Copy or move to another workbook
 
-1. Press <kbd>Ctrl+K</kbd> and choose **Copy sheet to another workbook**. This replaces the system clipboard with a single-sheet workbook.
+1. Press <kbd>Ctrl+Shift+K</kbd> and choose **Copy sheet to another workbook**. This replaces the system clipboard with a single-sheet workbook.
 2. Switch to the other Jadawel window and run **Paste sheet**. Check formulas that refer to other sheets. Those sheets stay in the source workbook.
 3. To move the sheet, delete the original after checking the pasted copy. **Cut sheet to another workbook** also lets you confirm deletion immediately after copying. Paste before replacing the clipboard. Undo works separately in each window.
 
@@ -156,7 +156,7 @@ You can also run **Freeze or unfreeze panes** from the command field.
 
 ## Change the sheet view
 
-Press <kbd>Ctrl+K</kbd>, type a command name and press <kbd>Enter</kbd>. **Gridlines**, **Row and column headings**, **Zero values** and **Show Formulas** affect the current sheet. Hiding zeros leaves the numbers in calculations. Press <kbd>Ctrl+Backtick</kbd> to switch between formulas and their results.
+Press <kbd>Ctrl+Shift+K</kbd>, type a command name and press <kbd>Enter</kbd>. **Gridlines**, **Row and column headings**, **Zero values** and **Show Formulas** affect the current sheet. Hiding zeros leaves the numbers in calculations. Press <kbd>Ctrl+Backtick</kbd> to switch between formulas and their results.
 
 Choose **Split horizontally**, **Split vertically** or **Split into four panes**. Click a pane or run **Next pane** to work in it. Panes in the same column scroll sideways together. Panes in the same row scroll up and down together. Drag a divider or run **Move split left**, **Move split right**, **Move split up** or **Move split down**. On a right-to-left sheet the first column starts at the right. Splitting replaces frozen panes. Choose **Remove split** to go back to one pane.
 
