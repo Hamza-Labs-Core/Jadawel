@@ -22,6 +22,7 @@ import { NameManager } from "name-manager.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
+import { CleanupDialog } from "cleanup-dialog.slint";
 import { FilterForm, FilterDialog } from "filter-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
@@ -59,6 +60,7 @@ export enum EditAction {
     insert-cells, delete-cells, clear-all, clear-formats, clear-comments, clear-hyperlinks,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
+    prepare-cleanup, preview-split, remove-duplicates, split-columns, flash-fill,
     prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, custom-sort, insert-chart, sparkline, checkboxes, activate-control,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, fill-series, cut,
@@ -1752,6 +1754,9 @@ export component JadawelEditor inherits Window {
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
+        { id: 310, ar: "إزالة التكرارات", en: "Remove Duplicates", keys: "" },
+        { id: 311, ar: "تقسيم النص إلى أعمدة", en: "Text to Columns", keys: "" },
+        { id: 312, ar: "تعبئة سريعة", en: "Flash Fill", keys: "Ctrl+E" },
         { id: 121, ar: "إعادة تطبيق التصفية", en: "Reapply filter", keys: "" },
         { id: 122, ar: "نسخ الصفوف المطابقة", en: "Copy matching rows", keys: "" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
@@ -2007,6 +2012,14 @@ export component JadawelEditor inherits Window {
             return;
         }
         if id == 35 { root.show-chart(); return; }
+        if id >= 310 && id <= 312 {
+            if root.read-only || root.update-installing || root.dialog != "" { return; }
+            if id == 312 { root.run-action(EditAction.flash-fill,0); return; }
+            if root.action(EditAction.prepare-cleanup,id - 310) {
+                root.dialog = id == 310 ? "dedup" : "split";
+            } else { root.leave-command(false); }
+            return;
+        }
         if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
         if id == 155 { root.pivot-index = 0; root.prepare-pivot(); root.open-dialog("pivot", root.pivot-initial); return; }
@@ -2341,6 +2354,10 @@ export component JadawelEditor inherits Window {
             // On a Mac, Option with this key is an ellipsis.
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
+            if root.dialog == "dedup" || root.dialog == "split" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                return reject;
+            }
             if root.dialog == "custom-sort" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Return && ev.modifiers.control { root.sort-step(9); return accept; }
@@ -2610,6 +2627,7 @@ export component JadawelEditor inherits Window {
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if grid-keys.has-focus && !ev.modifiers.alt {
+                    if !ev.modifiers.shift && Keyboard.is(ev.text,"e","ث") { root.run-command(312); return accept; }
                     if ev.text == "+" || (ev.text == "=" && ev.modifiers.shift) { root.run-command(260); return accept; }
                     if ev.text == "-" && !ev.modifiers.shift { root.run-command(261); return accept; }
                 }
@@ -2777,8 +2795,8 @@ export component JadawelEditor inherits Window {
                 if tools.width >= 1100px: IconButton { x: tools.start(886px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
-                if tools.width >= 1100px: IconButton {
-                    x: tools.start(886px,28px); y: 8px; icon: JadawelIcons.fill-down;
+                if tools.width >= 1136px: IconButton {
+                    x: tools.start(920px,28px); y: 8px; icon: JadawelIcons.fill-down;
                     text: root.ui-rtl ? "تعبئة سلسلة" : "Fill Series";
                     enabled: !root.update-installing && !root.read-only;
                     clicked => { root.open-series(); }
@@ -3823,6 +3841,13 @@ export component JadawelEditor inherits Window {
                 cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 432px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
+        if root.dialog == "dedup" || root.dialog == "split": CleanupDialog {
+            width: 100%; height: 100%;
+            splitting: root.dialog == "split"; sheet-rtl: root.sheet-rtl; message: root.message;
+            preview => { root.action(EditAction.preview-split,0); }
+            apply => { root.apply-data(root.dialog == "split" ? EditAction.split-columns : EditAction.remove-duplicates,0); }
+            cancel => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "custom-sort"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
@@ -4047,7 +4072,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: !root.shifting && root.dialog != "" && root.dialog != "names" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "series" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: !root.shifting && root.dialog != "" && root.dialog != "names" && root.dialog != "templates" && !root.picture-question && root.dialog != "large-edit" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "dedup" && root.dialog != "split" && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry" && root.dialog != "series"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

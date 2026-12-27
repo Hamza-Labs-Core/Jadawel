@@ -8,6 +8,7 @@ mod axis;
 mod cells;
 pub use cells::ClearKind;
 mod cell_change;
+pub mod cleanup;
 pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;

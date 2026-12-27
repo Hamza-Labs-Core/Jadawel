@@ -62,6 +62,7 @@
 | <kbd>Ctrl+X</kbd> | قص الخلايا المحددة |
 | <kbd>Ctrl+V</kbd> | لصق |
 | <kbd>Ctrl+Shift+V</kbd> | لصق القيم فقط |
+| <kbd>Ctrl+E</kbd> | تعبئة سريعة |
 | <kbd>Ctrl+D</kbd> | تعبئة إلى الأسفل |
 | <kbd>Ctrl+Shift+D</kbd> | تعبئة سلسلة |
 | <kbd>Ctrl+R</kbd> | تعبئة إلى اليسار، أو إلى اليمين في الورقة التي تبدأ من اليسار |

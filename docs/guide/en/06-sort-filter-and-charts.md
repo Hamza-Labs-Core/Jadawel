@@ -1,5 +1,13 @@
 # Sort, filter, tables and charts
 
+## Clean up a list
+
+Open the command field with <kbd>Ctrl+K</kbd>. Each command changes ordinary cells. Use <kbd>Ctrl+Z</kbd> to undo the whole operation or <kbd>Ctrl+Y</kbd> to redo it.
+
+- **Remove Duplicates** keeps the first matching row. Select the full rectangle so related columns move together. Check the columns to compare and turn off **My data has headers** if the first row contains data. Ignore Arabic vowel marks and kashida to match عَلِي and عـلي without changing the spelling you keep. The result counts exclude the header.
+- **Text to Columns** starts in the selected column. Pick a delimiter or enter a custom character. Choose the text qualifier for quoted fields and whether repeated delimiters count as one. Switch to **Fixed width** to enter character positions such as 3, 8. Check the preview and cycle each column through General, Text, DMY, MDY, YMD or Skip. Choose Text for 007. Output goes right on left-to-right sheets and left on right-to-left sheets. Confirm before replacing existing data.
+- **Flash Fill** uses a nearby example. Next to Ada Lane, enter Ada, select that example and press <kbd>Ctrl+E</kbd>. For more examples select the output range including examples and blanks. Try joining names, changing case, extracting digits or reformatting dates. Check the inferred values before saving.
+
 ## Sort and filter
 
 1. Select the cells to sort or filter. Include the header row. One click in a column is enough: Jadawel uses the block of filled cells around it.

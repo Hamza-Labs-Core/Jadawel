@@ -2455,6 +2455,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (310, "Remove Duplicates"),
+        (311, "Text to Columns"),
+        (312, "Flash Fill"),
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
@@ -2615,6 +2618,9 @@ fn every_command_has_an_id_of_its_own() {
         (216, "Format Cells"),
         (220, "Trace Precedents"),
         (228, "Show Formulas"),
+        (229, "New from Template"),
+        (230, "Insert Picture"),
+        (231, "Edit Picture Alt Text"),
         (240, "Fill Series"),
         (260, "Insert cells"),
         (261, "Delete cells"),
@@ -2622,6 +2628,9 @@ fn every_command_has_an_id_of_its_own() {
         (263, "Clear formats"),
         (264, "Clear comments and notes"),
         (265, "Clear hyperlinks"),
+        (310, "Remove Duplicates"),
+        (311, "Text to Columns"),
+        (312, "Flash Fill"),
     ] {
         assert_eq!(names[&id].as_str(), label);
     }
@@ -3486,4 +3495,96 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         act(&w, A::Redo, 0);
         assert_eq!(w.get_draft(), "");
     }
+}
+
+#[test]
+fn cleanup_keyboard_and_result_announcements() {
+    use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+    init_platform(true);
+    for arabic in [false, true] {
+        let mut s = EditSession::new_blank(false);
+        for (r, name) in ["Name", "علي", "علي", "هند"].iter().enumerate() {
+            s.set_cell_input(0, r as u32, 0, name).unwrap();
+        }
+        let w = editor(s);
+        w.set_ui_rtl(arabic);
+        assert!(w.invoke_navigate(3, 0, true));
+        w.invoke_run_command(310);
+        assert_eq!(w.get_dialog(), "dedup");
+        // Render the lazy dialog before sending keys to its first focus stop.
+        w.window().take_snapshot().unwrap();
+        press(&w, Key::Backtab);
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "");
+        let label = if arabic {
+            "عدد الصفوف المكررة المحذوفة 1، وعدد الصفوف الفريدة المتبقية 2."
+        } else {
+            "Duplicate rows removed: 1. Unique rows remaining: 2."
+        };
+        assert_eq!(w.get_info(), label);
+        if jadawel_slint::ui_has_debug_info() {
+            assert!(ElementHandle::find_by_accessible_label(&w, label)
+                .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
+        }
+        act(&w, A::Undo, 0);
+        w.invoke_run_command(311);
+        assert_eq!(w.get_dialog(), "split");
+        w.window().take_snapshot().unwrap();
+        press(&w, Key::Escape);
+        assert_eq!(w.get_dialog(), "");
+    }
+}
+
+#[test]
+fn ctrl_e_fills_adjacent_english_and_arabic_names() {
+    for (first, next, example, want, key) in [
+        ("Ada Lane", "John Doe", "Ada", "John", "e"),
+        ("علي زيد", "هند عمر", "علي", "هند", "ث"),
+    ] {
+        let mut s = EditSession::new_blank(false);
+        s.set_cell_input(0, 0, 0, first).unwrap();
+        s.set_cell_input(0, 1, 0, next).unwrap();
+        s.set_cell_input(0, 0, 1, example).unwrap();
+        let w = editor(s);
+        assert!(w.invoke_navigate(0, 1, false));
+        w.invoke_focus_grid();
+        ctrl(&w, key);
+        assert!(w.invoke_navigate(1, 0, false));
+        assert_eq!(w.get_draft(), want);
+    }
+}
+
+#[test]
+fn split_preview_changes_with_separator_and_waits_for_overwrite() {
+    use jadawel_slint::CleanupForm;
+    let mut s = EditSession::new_blank(true);
+    s.set_cell_input(0, 0, 0, "007؛هند").unwrap();
+    s.set_cell_input(0, 0, 1, "keep").unwrap();
+    let w = editor(s);
+    w.set_ui_rtl(false);
+    w.invoke_run_command(311);
+    let form = w.global::<CleanupForm>();
+    assert_eq!(form.get_columns().row_count(), 1);
+    form.set_separator("؛".into());
+    act(&w, A::PreviewSplit, 0);
+    assert_eq!(form.get_columns().row_count(), 2);
+    assert_eq!(
+        form.get_columns()
+            .row_data(1)
+            .unwrap()
+            .samples
+            .row_data(0)
+            .unwrap(),
+        "هند"
+    );
+    form.invoke_choose(0, 3);
+    assert!(!w.invoke_action(A::SplitColumns, 0));
+    assert!(form.get_confirming());
+    assert_eq!(w.get_draft(), "007؛هند");
+    act(&w, A::SplitColumns, 0);
+    w.invoke_dismiss();
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_draft(), "هند");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_draft(), "007؛هند");
 }
