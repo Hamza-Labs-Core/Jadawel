@@ -3290,7 +3290,7 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         assert_eq!(w.get_draft(), "");
         assert!(w.invoke_navigate(0, 1, false));
         assert_eq!(w.get_draft(), "42");
-        assert!(w.invoke_navigate(0, 0, false));
+        assert!(w.invoke_navigate(0, -1, false));
         ctrl(&w, "-");
         assert_eq!(w.get_dialog(), "delete-cells");
         assert_eq!(

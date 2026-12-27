@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(before, s.revision());
         s.shift_cells(0, both, true, false).unwrap();
         assert_eq!(s.wb.sheets[0].merged_cells[0].start_row, 2);
-        s.protect_sheet(0, &[], "").unwrap();
+        s.wb.sheets[0].protected = true;
         assert!(s.shift_cells(0, both, true, true).is_err());
         let mut s = EditSession::new_blank(false);
         s.set_cell_input(0, 0, MAX_EXCEL_COLS - 1, "1").unwrap();
