@@ -197,6 +197,35 @@ fn goal_preview_cancel_failure_and_acceptance_preserve_history() {
 }
 
 #[test]
+fn scenario_inputs_follow_only_the_shifted_cells() {
+    let mut e = book(&[("A1", "2"), ("A2", "3")]);
+    let plan = Scenario {
+        name: "Trial".into(),
+        comment: String::new(),
+        inputs: vec![((0, 0), "5".into()), ((1, 0), "6".into())],
+    };
+    e.save_scenario(0, None, plan.clone()).unwrap();
+    let mut e = open(&write_xlsx(e.workbook()).unwrap(), "plan.xlsx");
+    let first = parse_range_ref("A1").unwrap();
+    e.shift_cells(0, first, false, false).unwrap();
+    assert!(e.undo());
+    assert_eq!(e.workbook().sheets[0].scenarios[0], plan);
+    assert!(e.redo());
+    e.shift_cells(0, first, true, false).unwrap();
+    let mut saved = open(&write_xlsx(e.workbook()).unwrap(), "shifted.xlsx");
+    for edit in [&mut e, &mut saved] {
+        edit.apply_scenario(0, 0).unwrap();
+        assert_eq!(number(edit, 0, "B1"), 5.);
+        assert_eq!(number(edit, 0, "A3"), 6.);
+        edit.shift_cells(0, parse_range_ref("A3").unwrap(), true, true)
+            .unwrap();
+        assert!(edit.workbook().sheets[0].scenarios.is_empty());
+        assert!(edit.undo());
+        assert_eq!(edit.workbook().sheets[0].scenarios[0].inputs.len(), 2);
+    }
+}
+
+#[test]
 fn scenario_edit_apply_summary_and_delete_round_trip() {
     let mut e = book(&[("A1", "2"), ("A2", "3"), ("B1", "=A1*A2")]);
     let plan = |name: &str, n: &str| Scenario {

@@ -289,28 +289,26 @@ pub(crate) fn set_value(sheet: &mut Sheet, (r, c): Address, value: CellValue) {
 
 impl Sheet {
     pub(crate) fn shift_scenarios(&mut self, at: u32, count: u32, rows: bool, delete: bool) {
-        self.scenarios.retain_mut(|s| {
-            for ((r, c), _) in &mut s.inputs {
-                let x = if rows { r } else { c };
-                if *x >= at {
-                    if delete && *x - at < count {
-                        return false;
-                    }
-                    *x = if delete {
-                        *x - count
-                    } else {
-                        x.saturating_add(count)
-                    };
-                    if *x
-                        >= if rows {
-                            crate::model::MAX_EXCEL_ROWS
-                        } else {
-                            crate::model::MAX_EXCEL_COLS
-                        }
-                    {
-                        return false;
-                    }
-                }
+        let delta = if delete {
+            -i64::from(count)
+        } else {
+            i64::from(count)
+        };
+        self.remap_scenarios(|(r, c)| {
+            let cell = MergedRange::clamped(r, c, r, c);
+            let moved = crate::keep::shift_range(cell, at, delta, rows)?;
+            Some((moved.start_row, moved.start_col))
+        });
+    }
+
+    /// A scenario missing even one of its inputs would give different results.
+    pub(crate) fn remap_scenarios(&mut self, place: impl Fn(Address) -> Option<Address>) {
+        self.scenarios.retain_mut(|scenario| {
+            for (at, _) in &mut scenario.inputs {
+                let Some(to) = place(*at) else {
+                    return false;
+                };
+                *at = to;
             }
             true
         });
