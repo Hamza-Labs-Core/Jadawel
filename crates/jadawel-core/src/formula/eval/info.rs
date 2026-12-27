@@ -122,7 +122,7 @@ impl EvalCtx<'_, '_> {
             }
             ("ISREF", [arg]) => {
                 let arg = self.whole(wb, at, name, arg, false);
-                let is_cells = self.resolve_range_bounds(wb, at.0, &arg).is_some();
+                let is_cells = self.resolve_range_bounds(wb, at, &arg).is_some();
                 Ok(CellValue::Bool(is_cells))
             }
             ("N", [arg]) => Ok(match self.one_value(wb, at, arg)? {
@@ -140,7 +140,7 @@ impl EvalCtx<'_, '_> {
                 let index = match self.whole(wb, at, name, arg, false) {
                     Expr::Error(error) => return Err(error),
                     Expr::Text(name) => wb.sheet_index_by_name(&name).ok_or(CellError::Na)?,
-                    arg => self.range_arg(wb, at.0, &arg).ok_or(CellError::Ref)?.0,
+                    arg => self.range_arg(wb, at, &arg).ok_or(CellError::Ref)?.0,
                 };
                 Ok(number(index + 1))
             }
@@ -191,7 +191,7 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<RangeKey> {
         match self.whole(wb, at, name, arg, false) {
             Expr::Error(error) => Err(error),
-            arg => self.range_arg(wb, at.0, &arg).ok_or(CellError::Ref),
+            arg => self.range_arg(wb, at, &arg).ok_or(CellError::Ref),
         }
     }
 

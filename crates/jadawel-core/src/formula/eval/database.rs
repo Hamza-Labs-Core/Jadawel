@@ -52,10 +52,10 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         };
         let data = self
-            .resolve_range_bounds(wb, sheet, database)
+            .resolve_range_bounds(wb, (sheet, row, col), database)
             .ok_or(CellError::Value)?;
         let filter = self
-            .resolve_range_bounds(wb, sheet, criteria)
+            .resolve_range_bounds(wb, (sheet, row, col), criteria)
             .ok_or(CellError::Value)?;
         let (s, top, left, bottom, right) = data;
         let (cs, head, first, last, end) = filter;

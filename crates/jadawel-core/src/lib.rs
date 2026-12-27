@@ -84,7 +84,8 @@ pub use formula::{
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
 pub use go_to::{
-    find_places, named_places, names_for_formulas, search_key, shown_part, NoPlace, Place,
+    find_places, find_places_at, named_places, named_places_at, names_for_formulas, search_key,
+    shown_part, NoPlace, Place,
 };
 pub use layout::{
     DisplayCommand, DisplayList, GridLayout, LongText, Rect, SelectionRange, Viewport,

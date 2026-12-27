@@ -361,6 +361,11 @@ enum Sheet {
 /// The cells that a formula names, in the order in which they stand there. Those of other
 /// files and of several sheets are not among them.
 pub fn references(text: &str) -> Vec<Reference> {
+    reference_spans(text, false)
+}
+
+/// The ODS writer also needs spans of 3-D references to serialize their sheet endpoints.
+pub(crate) fn reference_spans(text: &str, include_3d: bool) -> Vec<Reference> {
     let mut found = Vec::new();
     if !text.starts_with('=') {
         return found;
@@ -387,7 +392,8 @@ pub fn references(text: &str) -> Vec<Reference> {
                 if text[at..].starts_with('!') {
                     let name = text[start + 1..end - 1].replace("''", "'");
                     at += 1;
-                    let is_plain = !name.contains([':', '[', ']']);
+                    let is_plain =
+                        !name.contains(['[', ']']) && (include_3d || !name.contains(':'));
                     sheet = Some(if is_plain {
                         Sheet::Named(start, name)
                     } else {
@@ -419,7 +425,11 @@ pub fn references(text: &str) -> Vec<Reference> {
                 if let Some((second, end)) = second.filter(|(word, _)| !word.is_empty()) {
                     if text[end..].starts_with('!') {
                         at = end + 1;
-                        sheet = Some(Sheet::Other);
+                        sheet = Some(if include_3d && !after_brackets {
+                            Sheet::Named(start, text[start..end].to_owned())
+                        } else {
+                            Sheet::Other
+                        });
                         continue;
                     }
                     let both = both_ends(first, second).filter(|_| !of_name(end));

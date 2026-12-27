@@ -9,7 +9,7 @@ use jadawel_core::{
         CellCoord,
     },
     model::BorderLineStyle,
-    named_places, CellError, DisplayCommand, DisplayList, Workbook,
+    named_places_at, CellError, DisplayCommand, DisplayList, Workbook,
 };
 
 const PRECEDENTS: i32 = 220;
@@ -381,7 +381,7 @@ fn watch(wb: &Workbook, (s, r, c): CellCoord, source: Option<&Path>, ar: bool) -
         .and_then(|n| n.to_str())
         .unwrap_or(&wb.title);
     let target = Target::cell((s, r, c));
-    let name = named_places(wb, s)
+    let name = named_places_at(wb, s, (r,c))
         .into_iter()
         .find(|(_, places)| {
             matches!(places.as_slice(), [p] if p.sheet == s && p.cells == Some(target.area))

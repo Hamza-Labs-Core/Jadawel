@@ -5,6 +5,8 @@
 mod advanced_filter;
 mod auto_sum;
 mod axis;
+mod cells;
+pub use cells::ClearKind;
 mod cell_change;
 pub(crate) mod copy_rules;
 mod cut;
@@ -4751,7 +4753,7 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
         }
         let inherits = sheet.empty_style(key.0, key.1).is_some();
         if let Some(cell) = sheet.cells.get_mut(&key) {
-            if cell.style_id == 0 && !inherits {
+            if cell.style_id == 0 && !inherits && cell.hyperlink.is_none() {
                 sheet.cells.remove(&key);
             } else {
                 cell.value = CellValue::Empty;
@@ -5644,7 +5646,7 @@ fn parse_single_a1(slice: &str) -> Option<(usize, ParsedA1)> {
             || next == '!'
             || next == '['
             || next.is_alphanumeric()
-            || matches!(next, '_' | '.' | '$')
+            || matches!(next, '_' | '.' | '$' | '\\')
         {
             return None;
         }
@@ -5863,35 +5865,78 @@ fn shift_formula_refs_scoped(
     out
 }
 
-fn shift_a1_relative(a: ParsedA1, d_row: i64, d_col: i64) -> Option<ParsedA1> {
-    let row = if a.abs_row {
-        a.row
-    } else {
-        let nr = i64::from(a.row) + d_row;
-        if nr < 0 || nr >= i64::from(MAX_EXCEL_ROWS) {
-            return None;
-        }
-        nr as u32
-    };
-    let col = if a.abs_col {
-        a.col
-    } else {
-        let nc = i64::from(a.col) + d_col;
-        if nc < 0 || nc >= i64::from(MAX_EXCEL_COLS) {
-            return None;
-        }
-        nc as u32
-    };
-    Some(ParsedA1 {
-        abs_col: a.abs_col,
-        col,
-        abs_row: a.abs_row,
-        row,
-    })
+/// Copying a formula can leave the sheet. Relative coordinates in a defined name
+/// instead encode signed offsets modulo the sheet dimensions, measured from A1.
+#[derive(Clone, Copy)]
+struct ReferenceShift {
+    rows: i64,
+    cols: i64,
+    wrap: bool,
 }
 
-pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
-    if d_row == 0 && d_col == 0 {
+impl ReferenceShift {
+    fn index(self, value: u32, fixed: bool, rows: bool) -> Option<u32> {
+        if fixed {
+            return Some(value);
+        }
+        let (delta, limit) = if rows {
+            (self.rows, MAX_EXCEL_ROWS)
+        } else {
+            (self.cols, MAX_EXCEL_COLS)
+        };
+        let shifted = i64::from(value).checked_add(delta)?;
+        if self.wrap {
+            Some(shifted.rem_euclid(i64::from(limit)) as u32)
+        } else {
+            (0..i64::from(limit))
+                .contains(&shifted)
+                .then_some(shifted as u32)
+        }
+    }
+
+    fn cell(self, a: ParsedA1) -> Option<ParsedA1> {
+        Some(ParsedA1 {
+            row: self.index(a.row, a.abs_row, true)?,
+            col: self.index(a.col, a.abs_col, false)?,
+            ..a
+        })
+    }
+
+    fn range(self, a: ParsedA1, b: Option<ParsedA1>) -> Option<String> {
+        let first = self.cell(a)?.format();
+        match b {
+            Some(b) => Some(format!("{first}:{}", self.cell(b)?.format())),
+            None => Some(first),
+        }
+    }
+}
+
+pub(crate) fn shift_formula_relative(formula: &str, rows: i64, cols: i64) -> String {
+    shift_references(
+        formula,
+        ReferenceShift {
+            rows,
+            cols,
+            wrap: false,
+        },
+    )
+}
+
+/// Positive offsets resolve an A1-based name at its caller. Negative offsets
+/// normalize an OpenDocument name from its base cell back to A1.
+pub(crate) fn shift_defined_name(formula: &str, rows: i64, cols: i64) -> String {
+    shift_references(
+        formula,
+        ReferenceShift {
+            rows,
+            cols,
+            wrap: true,
+        },
+    )
+}
+
+fn shift_references(formula: &str, shift: ReferenceShift) -> String {
+    if shift.rows == 0 && shift.cols == 0 {
         return formula.to_string();
     }
     let bytes = formula.as_bytes();
@@ -5925,65 +5970,26 @@ pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> S
 
         let prev_ok = match formula[..i].chars().next_back() {
             None => true,
-            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$' | '\\')),
         };
         if prev_ok {
-            if let Some((prefix_len, _)) = parse_sheet_prefix(&formula[i..]) {
-                let rest = &formula[i + prefix_len..];
-                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(rest) {
-                    let shifted = match b_opt {
-                        Some(b) => shift_a1_relative(a, d_row, d_col)
-                            .zip(shift_a1_relative(b, d_row, d_col))
-                            .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
-                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
-                    };
-                    out.push_str(&formula[i..i + prefix_len]);
-                    match shifted {
-                        Some(s) => out.push_str(&s),
-                        None => out.push_str("#REF!"),
-                    }
-                    i += prefix_len + ref_len;
-                    continue;
-                }
-                if let Some((ref_len, shifted)) =
-                    parse_and_shift_whole_axis_range(rest, d_row, d_col)
-                {
-                    out.push_str(&formula[i..i + prefix_len]);
-                    match shifted {
-                        Some(s) => out.push_str(&s),
-                        None => out.push_str("#REF!"),
-                    }
-                    i += prefix_len + ref_len;
-                    continue;
-                }
+            // A quoted sheet qualifier can itself contain text like A1. Leave
+            // the whole qualifier alone even when it precedes a local name.
+            let prefix = parse_sheet_prefix(&formula[i..]).map_or(0, |(len, _)| len);
+            let rest = &formula[i + prefix..];
+            let reference = parse_a1_cell_or_range(rest)
+                .map(|(len, (a, b))| (len, shift.range(a, b)))
+                .or_else(|| shift_whole_axis(rest, shift));
+            if let Some((len, shifted)) = reference {
+                out.push_str(&formula[i..i + prefix]);
+                out.push_str(shifted.as_deref().unwrap_or("#REF!"));
+                i += prefix + len;
+                continue;
             }
-            if bytes[i] == b'$' || bytes[i].is_ascii_alphabetic() {
-                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(&formula[i..]) {
-                    let shifted = match b_opt {
-                        Some(b) => shift_a1_relative(a, d_row, d_col)
-                            .zip(shift_a1_relative(b, d_row, d_col))
-                            .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
-                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
-                    };
-                    match shifted {
-                        Some(s) => out.push_str(&s),
-                        None => out.push_str("#REF!"),
-                    }
-                    i += ref_len;
-                    continue;
-                }
-            }
-            if bytes[i] == b'$' || bytes[i].is_ascii_alphabetic() || bytes[i].is_ascii_digit() {
-                if let Some((ref_len, shifted)) =
-                    parse_and_shift_whole_axis_range(&formula[i..], d_row, d_col)
-                {
-                    match shifted {
-                        Some(s) => out.push_str(&s),
-                        None => out.push_str("#REF!"),
-                    }
-                    i += ref_len;
-                    continue;
-                }
+            if prefix != 0 {
+                out.push_str(&formula[i..i + prefix]);
+                i += prefix;
+                continue;
             }
         }
 
@@ -6274,17 +6280,20 @@ pub(crate) fn parse_and_shift_whole_axis_range(
     d_row: i64,
     d_col: i64,
 ) -> Option<(usize, Option<String>)> {
+    shift_whole_axis(
+        slice,
+        ReferenceShift {
+            rows: d_row,
+            cols: d_col,
+            wrap: false,
+        },
+    )
+}
+
+fn shift_whole_axis(slice: &str, shift: ReferenceShift) -> Option<(usize, Option<String>)> {
     if let Some((len, c1, c2)) = parse_whole_col_range(slice) {
         let shift_col = |ep: AxisEndpoint| -> Option<String> {
-            let nc = if ep.abs {
-                ep.index
-            } else {
-                let s = i64::from(ep.index) + d_col;
-                if s < 0 || s >= i64::from(MAX_EXCEL_COLS) {
-                    return None;
-                }
-                s as u32
-            };
+            let nc = shift.index(ep.index, ep.abs, false)?;
             let mut out = String::new();
             if ep.abs {
                 out.push('$');
@@ -6299,15 +6308,7 @@ pub(crate) fn parse_and_shift_whole_axis_range(
     }
     if let Some((len, r1, r2)) = parse_whole_row_range(slice) {
         let shift_row = |ep: AxisEndpoint| -> Option<String> {
-            let nr = if ep.abs {
-                ep.index
-            } else {
-                let s = i64::from(ep.index) + d_row;
-                if s < 0 || s >= i64::from(MAX_EXCEL_ROWS) {
-                    return None;
-                }
-                s as u32
-            };
+            let nr = shift.index(ep.index, ep.abs, true)?;
             let mut out = String::new();
             if ep.abs {
                 out.push('$');
@@ -6361,7 +6362,11 @@ fn parse_whole_col_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoi
     let (len2, c2) = parse_col_endpoint(&slice[p..])?;
     let end = p + len2;
     if let Some(next) = slice[end..].chars().next() {
-        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$' | '\\')
+        {
             return None;
         }
     }
@@ -6415,7 +6420,11 @@ fn parse_whole_row_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoi
     let (len2, r2) = parse_row_endpoint(&slice[p..])?;
     let end = p + len2;
     if let Some(next) = slice[end..].chars().next() {
-        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$' | '\\')
+        {
             return None;
         }
     }

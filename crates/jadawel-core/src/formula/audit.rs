@@ -78,14 +78,9 @@ pub fn precedents(wb: &Workbook, at: CellCoord) -> Vec<Target> {
             Expr::Call { args, .. } => {
                 pending.extend(args.into_iter().rev().map(|arg| (scope, arg)))
             }
-            Expr::Name(name) if names.len() < 256 => {
-                if let Some((s, def)) = wb.resolve_name(scope, &name) {
-                    if names.insert((s, name)) {
-                        if let Ok(mut sub) = wb.parse_formula(def, 64) {
-                            tables::resolve(wb, (s, at.1, at.2), &mut sub);
-                            pending.push((s, sub));
-                        }
-                    }
+            Expr::Name(name) if names.len() < 256 && names.insert((scope, name.clone())) => {
+                if let Some(sub) = tables::definition(wb, (scope, at.1, at.2), &name, 64) {
+                    pending.push(sub);
                 }
             }
             _ => {}
