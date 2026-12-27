@@ -224,6 +224,8 @@ const WITH_GAPS: &[&str] = &[
     "ACCRINTM",
     "ADDRESS",
     "CHOOSE",
+    "DCOUNT",
+    "DCOUNTA",
     "FILTER",
     "HLOOKUP",
     "IF",
@@ -289,6 +291,7 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         | "COLUMNS" | "SINGLE" => true,
         "SUBTOTAL" => index > 0,
         "COUNTIF" | "INDEX" => index == 0,
+        name if database::handles(name) => index != 1,
         "SUMIF" | "AVERAGEIF" => index != 1,
         "COUNTIFS" => index.is_multiple_of(2),
         "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index == 0 || index % 2 == 1,
@@ -305,19 +308,20 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
 
 /// Whether a function reads cells where they are, and no block that was worked out.
 fn needs_cells(name: &str) -> bool {
-    matches!(
-        name,
-        "COUNTBLANK"
-            | "SUBTOTAL"
-            | "COUNTIF"
-            | "SUMIF"
-            | "AVERAGEIF"
-            | "COUNTIFS"
-            | "SUMIFS"
-            | "AVERAGEIFS"
-            | "MAXIFS"
-            | "MINIFS"
-    )
+    database::handles(name)
+        || matches!(
+            name,
+            "COUNTBLANK"
+                | "SUBTOTAL"
+                | "COUNTIF"
+                | "SUMIF"
+                | "AVERAGEIF"
+                | "COUNTIFS"
+                | "SUMIFS"
+                | "AVERAGEIFS"
+                | "MAXIFS"
+                | "MINIFS"
+        )
 }
 
 /// Whether `SUMPRODUCT` in a formula without Ctrl+Shift+Enter calls a function for each
@@ -523,19 +527,21 @@ pub(super) fn is_total(name: &str) -> bool {
 
 /// Functions that have a value for each one that they are asked for.
 fn needs_one(name: &str) -> bool {
-    matches!(
-        name,
-        "INDEX"
-            | "SINGLE"
-            | "COUNTIF"
-            | "SUMIF"
-            | "AVERAGEIF"
-            | "COUNTIFS"
-            | "SUMIFS"
-            | "AVERAGEIFS"
-            | "MAXIFS"
-            | "MINIFS"
-    ) || statistics::has_several(name)
+    database::handles(name)
+        || matches!(
+            name,
+            "INDEX"
+                | "SINGLE"
+                | "COUNTIF"
+                | "SUMIF"
+                | "AVERAGEIF"
+                | "COUNTIFS"
+                | "SUMIFS"
+                | "AVERAGEIFS"
+                | "MAXIFS"
+                | "MINIFS"
+        )
+        || statistics::has_several(name)
 }
 
 fn has_spilling_call(expr: &Expr) -> bool {
@@ -1196,7 +1202,8 @@ impl EvalCtx<'_, '_> {
             given.push(literal(&grid.first()));
             if !grid.is_one() {
                 // What other functions do with a block is not known here.
-                let known = EACH.contains(&name)
+                let known = database::handles(name)
+                    || EACH.contains(&name)
                     || name.starts_with("HIJRI")
                     || name.starts_with("GREGORIAN");
                 self.unsupported |= !known;

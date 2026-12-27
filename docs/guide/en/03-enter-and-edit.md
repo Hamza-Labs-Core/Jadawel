@@ -210,6 +210,16 @@ A condition can be:
 
 All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
 
+## Filter records with database functions
+
+Put **City** and **Amount** in A1 and B1 and five records below. Copy the headings to D1 and E1. Type `Riyadh` in D2 and `>=100` in E2. Type `=DSUM(A1:B6,"Amount",D1:E2)` in a free cell and press <kbd>Enter</kbd>. This adds amounts of at least 100 for Riyadh. You can use `2` instead of `"Amount"` for the second column.
+
+- Conditions on one row must all hold. To include Cairo at any amount, put `Cairo` in D3, leave E3 empty and use `D1:E3`. A blank criteria row includes all records.
+- Repeat a heading for two limits. Use `>`, `>=`, `<`, `<=`, `<>` or `=`. Text matches the start of a value. Type `="=Riyadh"` for an exact match. Use `?` for one character, `*` for any number and `~` to escape a wildcard.
+- For a formula, leave G1 blank, enter `=B2>$H$1` in G2 and use `G1:G2` as criteria. B2 advances with each record and H1 stays fixed.
+
+`DCOUNT` counts numbers and `DCOUNTA` counts nonempty values. Omit the middle argument to count records. `DGET` returns one value, `#VALUE!` for no match or `#NUM!` for several. Use `DAVERAGE`, `DMIN`, `DMAX` and `DPRODUCT` for average, minimum, maximum and product. For standard deviation and variance use `DSTDEV` and `DVAR` for a sample or `DSTDEVP` and `DVARP` for a population. Too few numbers for these statistics or the average give `#DIV/0!`.
+
 ## Ranks, averages and trends
 
 - `=LARGE(B2:B20,3)`: the third largest number. `=SMALL(B2:B20,3)` gives the third smallest.

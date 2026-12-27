@@ -21,6 +21,7 @@ use crate::numfmt;
 
 mod arrays;
 mod conditions;
+mod database;
 mod dates;
 mod info;
 mod inputs;
@@ -2405,6 +2406,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(sum)
                 }
             }
+            name if database::handles(name) => self
+                .database(wb, (sheet_idx, cur_row, cur_col), name, args)
+                .unwrap_or_else(CellValue::Error),
             "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
                 self.with_conditions(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
