@@ -2293,7 +2293,7 @@ fn toolbar_preserves_quick_commands() {
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
-        (155, "Cell styles and workbook themes"),
+        (157, "Cell styles and workbook themes"),
         (4, "Bold"),
         (5, "Italic"),
         (6, "Align left"),
@@ -2889,7 +2889,7 @@ fn style_dialog_works_in_both_directions() {
     let format = w.global::<jadawel_slint::CellFormat>();
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
-        w.invoke_run_command(155);
+        w.invoke_run_command(157);
         assert_eq!(w.get_dialog(), "styles");
         assert_eq!(format.get_gallery().row_data(4).unwrap(), "Input");
         assert_eq!(format.get_gallery_ar().row_data(4).unwrap(), "إدخال");

@@ -1192,7 +1192,7 @@ export component JadawelEditor inherits Window {
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
-        { id: 155, ar: "أنماط الخلايا ونُسق المصنف", en: "Cell styles and workbook themes", keys: "" },
+        { id: 157, ar: "أنماط الخلايا ونُسق المصنف", en: "Cell styles and workbook themes", keys: "" },
         { id: 4, ar: "غامق", en: "Bold", keys: "Ctrl+B" },
         { id: 5, ar: "مائل", en: "Italic", keys: "Ctrl+I" },
         { id: 6, ar: "محاذاة إلى اليسار", en: "Align left", keys: "" },
@@ -1387,7 +1387,7 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
-        if id == 155 {
+        if id == 157 {
             if (!root.read-only && root.dialog == "" && root.action(EditAction.commit,0)) {
                 root.dialog = "styles";
                 styles.enter();
