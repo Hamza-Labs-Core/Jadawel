@@ -500,6 +500,11 @@ impl DependencyGraph {
             .filter_map(|(&k, &d)| if d == 0 { Some(k) } else { None })
             .collect();
 
+        // Start independent formulas in sheet and row order. A random first
+        // prefix can otherwise load the entire column before shorter prefixes
+        // get a chance to reuse the growing COUNTIFS index.
+        queue.make_contiguous().sort_unstable();
+
         let mut order = Vec::with_capacity(nodes.len());
         while let Some(u) = queue.pop_front() {
             order.push(u);
