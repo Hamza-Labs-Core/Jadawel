@@ -2416,9 +2416,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
-        (217, "Remove Duplicates"),
-        (218, "Text to Columns"),
-        (219, "Flash Fill"),
+        (230, "Remove Duplicates"),
+        (231, "Text to Columns"),
+        (232, "Flash Fill"),
         (121, "Reapply filter"),
         (122, "Copy matching rows"),
         (35, "Insert chart"),
@@ -2491,6 +2491,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2538,6 +2540,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2557,10 +2564,20 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
-    assert_eq!(names[&216], "Format Cells");
-    assert_eq!(names[&217], "Remove Duplicates");
-    assert_eq!(names[&218], "Text to Columns");
-    assert_eq!(names[&219], "Flash Fill");
+    // These commands also have direct callers that depend on the numeric ID.
+    for (id, label) in [
+        (143, "Custom sort"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
+        (216, "Format Cells"),
+        (220, "Trace Precedents"),
+        (228, "Show Formulas"),
+        (230, "Remove Duplicates"),
+        (231, "Text to Columns"),
+        (232, "Flash Fill"),
+    ] {
+        assert_eq!(names[&id].as_str(), label);
+    }
 }
 
 #[test]
@@ -3302,7 +3319,7 @@ fn cleanup_keyboard_and_result_announcements() {
         let w = editor(s);
         w.set_ui_rtl(arabic);
         assert!(w.invoke_navigate(3, 0, true));
-        w.invoke_run_command(217);
+        w.invoke_run_command(230);
         assert_eq!(w.get_dialog(), "dedup");
         // Render the lazy dialog before sending keys to its first focus stop.
         w.window().take_snapshot().unwrap();
@@ -3320,7 +3337,7 @@ fn cleanup_keyboard_and_result_announcements() {
                 .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite)));
         }
         act(&w, A::Undo, 0);
-        w.invoke_run_command(218);
+        w.invoke_run_command(231);
         assert_eq!(w.get_dialog(), "split");
         w.window().take_snapshot().unwrap();
         press(&w, Key::Escape);
@@ -3355,7 +3372,7 @@ fn split_preview_changes_with_separator_and_waits_for_overwrite() {
     s.set_cell_input(0, 0, 1, "keep").unwrap();
     let w = editor(s);
     w.set_ui_rtl(false);
-    w.invoke_run_command(218);
+    w.invoke_run_command(231);
     let form = w.global::<CleanupForm>();
     assert_eq!(form.get_columns().row_count(), 1);
     form.set_separator("؛".into());

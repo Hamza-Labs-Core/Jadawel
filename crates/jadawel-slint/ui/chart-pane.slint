@@ -167,7 +167,7 @@ component Choice inherits VerticalLayout {
     callback pick(int);
     private property <bool> choosing;
     private property <string> now: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : root.other;
-    button := DialogButton {
+    choice-trigger := DialogButton {
         width: 216px; ghost: true; available: root.available;
         label: root.now + "   ⌄"; description: root.title + ": " + root.now;
         clicked => { root.choosing = !root.choosing; }
@@ -175,7 +175,7 @@ component Choice inherits VerticalLayout {
     if root.choosing: VerticalLayout {
         for option[i] in root.options: DialogButton {
             width: 216px; list-item: true; label: option; active: i == root.current; available: root.available;
-            clicked => { root.pick(i); if (root.keys) { button.focus(); } root.choosing = false; }
+            clicked => { root.pick(i); if (root.keys) { choice-trigger.focus(); } root.choosing = false; }
         }
     }
 }

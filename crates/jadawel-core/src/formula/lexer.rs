@@ -314,9 +314,11 @@ pub(crate) fn tokenize_with_strings(
         }
 
         // Identifier, cell ref, function name, or unquoted sheet prefix (`Sheet2!`).
-        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+        if ch.is_alphabetic() || matches!(ch, '_' | '$' | '\\') {
             let start = i;
-            while i < len && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$')) {
+            while i < len
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$' | '\\'))
+            {
                 i += 1;
             }
             let ident: String = chars[start..i].iter().collect();
