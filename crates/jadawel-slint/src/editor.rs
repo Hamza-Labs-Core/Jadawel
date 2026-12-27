@@ -18,6 +18,7 @@ mod point;
 mod point_sheets;
 mod replace;
 mod rules;
+mod shapes;
 mod sheets;
 mod size;
 mod sparklines;
@@ -317,6 +318,7 @@ pub(crate) fn bind_editor_inner(
         viewport: Viewport::default(),
         renderer: pictures::renderer(win),
         told_picture: None,
+        selected_shape: None,
         category_hints: Vec::new(),
         cut_numbers: Vec::new(),
         filter: filter::State::default(),
@@ -381,6 +383,7 @@ pub(crate) fn bind_editor_inner(
     brush::bind(win, &editor);
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
+    shapes::bind(win, &editor);
     let model = editor.clone();
     win.on_linked_files(move |rtl| {
         let files = model.borrow().session.workbook().linked_files();
@@ -1270,6 +1273,11 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
             r if charts::in_arabic(r).is_some() => charts::in_arabic(r).unwrap_or_default(),
             pictures::NO_PICTURES => "لا توجد صور في هذه الورقة.",
+            "Choose Next shape first." => "اختر الشكل التالي أولًا.",
+            "Cannot change this shape." => "لا يمكن تعديل هذا الشكل.",
+            "There are no shapes on this sheet." => "لا توجد أشكال في هذه الورقة.",
+            "Enter width and height in pixels." => "أدخل العرض والارتفاع بالبكسل.",
+            "Enter a six-digit RGB color." => "أدخل رمز لون RGB من ست خانات.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -1447,6 +1455,7 @@ struct Editor {
     names: Option<go_to::Names>,
     recent_places: Vec<SharedString>,
     /// The last picture that was told, and the cell in which it begins.
+    selected_shape: Option<(usize, u64, usize)>,
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,

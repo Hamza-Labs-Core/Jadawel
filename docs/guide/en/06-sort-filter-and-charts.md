@@ -229,7 +229,7 @@ Some pictures have a frame in their place, with their name:
 - on paper, some of the drawings, when a print has very many large SVG, EMF or WMF drawings. The print window then says that something is missing.
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 
-An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown, and neither are pictures in a group. A formula that brings a picture from another cell shows `#VALUE!`.
+An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown. A formula that brings a picture from another cell shows `#VALUE!`.
 
 ## Sparklines
 
@@ -239,3 +239,14 @@ Select an empty cell such as D1 and press <kbd>Alt+Shift+F1</kbd>. You can also 
 - Set the series and marker colours with six hex digits such as `376092`. Line weight is in points. Mark the high, low, first, last or negative values, or all points on a line.
 - Choose Line, Column or Win/loss to apply. Win/loss shows the sign only. Right to left places the first value on the right, as on an RTL sheet.
 - To edit, reopen the dialog on a sparkline. Keeping the range applies the style to its group. Clear removes only the active sparkline. Undo and Redo work for both changes.
+
+## Shapes and text boxes
+
+To point to a chart, select the cell where the arrow should start. Press <kbd>Ctrl+K</kbd>, choose **Insert arrow** and press <kbd>Enter</kbd>. Select another cell and use **Insert text box** to add a note. Enter the text and press <kbd>Enter</kbd>. Arabic text starts on the right. You can also insert a rectangle, ellipse or line.
+
+- **Next shape** cycles through the objects. The screen reader announces the kind, position in the list, name, text, cell and size. A new shape is selected automatically.
+- To move the selected object, go to the destination cell and run **Move shape to active cell**. For **Resize shape**, type width and height in pixels separated by a space, such as `180 90`.
+- Use **Edit shape text**, **Shape fill**, **Shape outline** or **Shape text color**. Enter a color like `#205BA0` or type `-` to clear the fill or outline.
+- Use **Delete shape** to remove it. Press <kbd>Esc</kbd> to cancel a dialog, <kbd>Ctrl+Z</kbd> to undo or <kbd>Ctrl+Y</kbd> to redo.
+
+Save as XLSX to keep the drawings. Group members and stored SmartArt previews are read-only. Complex shapes can appear as rectangles. Editing an imported shape replaces its original styling with the supported settings. Unchanged objects keep their original drawing XML.

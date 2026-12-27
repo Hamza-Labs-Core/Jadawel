@@ -2728,7 +2728,8 @@ fn parse_drawing(
                         is_hidden,
                     });
                 }
-                "sp" | "cxnSp" | "grpSp" | "contentPart" | "AlternateContent" => {
+                "sp" if child.attribute("textlink").is_some() => sheet.undrawn = true,
+                "contentPart" => {
                     sheet.undrawn = true;
                 }
                 "graphicFrame" => {
@@ -3779,6 +3780,8 @@ impl PreservedParts {
                 parts.files.insert(name, part.content.bytes.clone());
             }
         }
+        parts.shape_theme = self.theme.clone().into();
+        parts.read_shapes();
         sheet.drawing_parts = Some(Arc::new(parts));
         !lost
     }

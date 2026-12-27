@@ -131,7 +131,7 @@ pub(crate) fn drawing_names(wb: &Workbook) -> Vec<String> {
 
 /// Split before the closing tag of the root, opening a self-closing root.
 /// Also returns the namespace prefix of the root, including its colon.
-fn open_root(xml: &str) -> Option<(String, String, String)> {
+pub(crate) fn open_root(xml: &str) -> Option<(String, String, String)> {
     let doc = roxmltree::Document::parse(xml).ok()?;
     let range = doc.root_element().range();
     let root = &xml[range.clone()];
