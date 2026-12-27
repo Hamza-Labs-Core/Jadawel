@@ -222,6 +222,7 @@ impl EditSession {
         areas: &[MergedRange],
         rule: &EntryRule,
     ) -> Result<()> {
+        self.require_unprotected(sheet)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         self.put_entry(sheet, None, areas, first_cell(areas), rule)
@@ -236,6 +237,7 @@ impl EditSession {
         areas: &[MergedRange],
         rule: &EntryRule,
     ) -> Result<()> {
+        self.require_unprotected(sheet)?;
         let old = self.entry_by_id(sheet, id)?;
         if old.rule.test == EntryTest::Other {
             return Err(refuse(OTHER_ENTRY_MESSAGE));
@@ -273,6 +275,7 @@ impl EditSession {
 
     /// Remove rules from all of their cells.
     pub fn remove_entry_rules(&mut self, sheet: usize, ids: &[usize]) -> Result<()> {
+        self.require_unprotected(sheet)?;
         for id in ids {
             self.entry_by_id(sheet, *id)?;
         }
@@ -287,6 +290,7 @@ impl EditSession {
 
     /// Take these cells out of all rules. Returns whether there were any.
     pub fn clear_entry_rules(&mut self, sheet: usize, areas: &[MergedRange]) -> Result<bool> {
+        self.require_unprotected(sheet)?;
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let old = crate::keep::alone_of(&self.wb, sheet, Family::Entries);

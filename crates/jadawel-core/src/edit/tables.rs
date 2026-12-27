@@ -355,6 +355,7 @@ impl EditSession {
         range: MergedRange,
         setup: &TableSetup,
     ) -> Result<u32> {
+        self.require_unprotected(sheet)?;
         self.ensure_editable()?;
         self.check_coords(sheet, range.end_row, range.end_col)?;
         if setup.header_row && range.start_row == range.end_row {
@@ -387,6 +388,7 @@ impl EditSession {
 
     /// Change what differs from `setup`.
     pub fn change_table(&mut self, sheet: usize, id: u32, setup: &TableSetup) -> Result<()> {
+        self.require_unprotected(sheet)?;
         self.ensure_editable()?;
         self.table(sheet, id)?;
         self.as_one_step(|edit| edit.set_up(sheet, id, setup, &[]))
@@ -712,6 +714,7 @@ impl EditSession {
     /// Take the table away. Its cells keep how they look, and formulas that named the table
     /// name its cells.
     pub fn table_to_range(&mut self, sheet: usize, id: u32) -> Result<()> {
+        self.require_unprotected(sheet)?;
         self.ensure_editable()?;
         let table = self.table(sheet, id)?.clone();
         if !paintable(&table) {

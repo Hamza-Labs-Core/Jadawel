@@ -310,6 +310,7 @@ impl EditSession {
         range: MergedRange,
         kind: ChartKind,
     ) -> Result<()> {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
         self.ensure_editable()?;
         let invalid = || {
             JadawelError::MalformedContent(

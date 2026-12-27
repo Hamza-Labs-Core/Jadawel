@@ -466,8 +466,8 @@ impl EditSession {
         self.ensure_editable()?;
         let book = self.workbook();
         let sheet = book.sheets.get(index).ok_or_else(invalid)?;
-        if sheet.protected || (id != 0 && !sheet.shapes().iter().any(|s| s.editable && s.id == id))
-        {
+        self.check_permission(index, crate::edit::SheetPermission::Objects)?;
+        if id != 0 && !sheet.shapes().iter().any(|s| s.editable && s.id == id) {
             return Err(invalid());
         }
         let mut parts = sheet.drawing_parts.as_deref().cloned().unwrap_or_else(|| {

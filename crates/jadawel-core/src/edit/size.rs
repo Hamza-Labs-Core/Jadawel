@@ -346,12 +346,14 @@ impl EditSession {
     }
 
     fn check_rows(&self, sheet_idx: usize, rows: &RangeInclusive<u32>) -> Result<()> {
+        self.check_permission(sheet_idx, crate::edit::SheetPermission::FormatRows)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, *rows.start(), 0)?;
         self.check_coords(sheet_idx, *rows.end(), 0)
     }
 
     fn check_cols(&self, sheet_idx: usize, cols: &RangeInclusive<u32>) -> Result<()> {
+        self.check_permission(sheet_idx, crate::edit::SheetPermission::FormatColumns)?;
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, *cols.start())?;
         self.check_coords(sheet_idx, 0, *cols.end())
