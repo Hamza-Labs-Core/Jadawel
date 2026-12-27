@@ -614,8 +614,15 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
                     None => None,
                 };
                 let new = rebuilt.text(&new_path)?;
-                let xml =
-                    super::sheet::write(sheet, own, cells.as_deref(), &new, &ids, &mut strings)?;
+                let xml = super::sheet::write(
+                    wb,
+                    sheet,
+                    own,
+                    cells.as_deref(),
+                    &new,
+                    &ids,
+                    &mut strings,
+                )?;
                 Body::New(xml.into_bytes())
             }
         };

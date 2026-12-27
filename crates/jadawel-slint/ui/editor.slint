@@ -510,9 +510,13 @@ export component JadawelEditor inherits Window {
         : root.cell-error == "#NAME?" ? (root.ui-rtl
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
-    /// Why the result in the active cell may be out of date.
+    in property <string> pivot-range;
+    property <string> pivot-note: root.pivot-range == "" ? "" :
+        root.ui-rtl ? "جدول محوري " + root.pivot-range + " للقراءة فقط" :
+        "Pivot table " + root.pivot-range + ", read only";
     in property <string> discussion;
     changed discussion => { comment-scroll.content-y = 0px; }
+    /// Why the result in the active cell may be out of date.
     in property <string> old-note;
     /// Why the active cell shows `####`.
     in property <string> narrow-note;
@@ -554,6 +558,7 @@ export component JadawelEditor inherits Window {
 
     /// What a file with this name will not have, in Arabic or English.
     callback linked-files(bool) -> string;
+    callback pivot(string) -> bool;
     callback update-link(string) -> bool;
     callback file-omissions(string, bool) -> string;
     /// The kind of Excel file that a name belongs to, such as `XLSM`.
@@ -1105,6 +1110,9 @@ export component JadawelEditor inherits Window {
             cancel-button.focus();
         }
         else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
+        else if (root.dialog == "pivot") {
+            if (root.pivot(root.parameter)) { root.dismiss(); }
+        }
         else if (root.dialog == "links") {
             if (root.update-link(root.parameter)) { root.dismiss(); }
         }
@@ -1205,6 +1213,8 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
+        { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
         { id: 128, ar: "المصنفات المرتبطة", en: "Linked workbooks", keys: "" },
         { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
         { id: 125, ar: "نسخ ورقة إلى مصنف آخر", en: "Copy sheet to another workbook", keys: "" },
@@ -1244,8 +1254,8 @@ export component JadawelEditor inherits Window {
         { id: 152, ar: "تحديد خاص: التنسيق الشرطي", en: "Go to special: conditional formats", keys: "" },
         { id: 153, ar: "تحديد خاص: التحقق من صحة البيانات", en: "Go to special: data validation", keys: "" },
         { id: 154, ar: "تحديد خاص: المنطقة الحالية", en: "Go to special: current region", keys: "" },
-        { id: 155, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
-        { id: 156, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
+        { id: 157, ar: "إدراج مربعات اختيار", en: "Insert checkboxes", keys: "" },
+        { id: 158, ar: "إزالة مربعات الاختيار", en: "Remove checkboxes", keys: "" },
         { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
@@ -1379,6 +1389,8 @@ export component JadawelEditor inherits Window {
         if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
+        if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
         if id == 128 { root.open-dialog("links", ""); return; }
         if id == 127 {
             if (root.sheets.length <= 1 || SheetTools.run("copy-sheet","")) { root.request-sheet-deletion(); }
@@ -1425,7 +1437,7 @@ export component JadawelEditor inherits Window {
         }
         if (id == 119) { root.run-chart("next"); return; }
         if (id == 120) { root.open-chart(); return; }
-        if (id == 155 || id == 156) { root.run-action(EditAction.checkboxes,id == 155 ? 1 : 0); return; }
+        if (id == 157 || id == 158) { root.run-action(EditAction.checkboxes,id == 157 ? 1 : 0); return; }
         if (id == 118) { root.go-to-special("picture"); return; }
         if (id >= 90 && id <= 94) {
             root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
@@ -2231,7 +2243,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
+                    accessible-label: (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -2598,7 +2610,7 @@ export component JadawelEditor inherits Window {
                         + (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
                         + (root.pick-note == "" ? "" : "\u{2068}" + root.pick-note + "\u{2069}   ·   ")
-                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.pivot-note == "" ? "" : "   ·   " + root.pivot-note) + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
@@ -2877,6 +2889,7 @@ export component JadawelEditor inherits Window {
                     text: root.dialog == "protect" ? (root.ui-rtl ? "كلمة مرور جديدة للمصنف" : "New workbook password")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
                         : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
@@ -2895,8 +2908,8 @@ export component JadawelEditor inherits Window {
                     }
                     parameter-field := Field {
                         visible: root.dialog != "protect";
-                        accessible-label: root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
-                        accessible-description: root.dialog == "links" ? message-label.text + "\n" + root.omissions : "";
+                        accessible-label: root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options") : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
+                        accessible-description: root.dialog == "links" || root.dialog == "pivot" ? message-label.text + "\n" + root.omissions : "";
                         x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
@@ -2911,7 +2924,10 @@ export component JadawelEditor inherits Window {
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.dialog == "protect"
                         ? (root.ui-rtl ? "تُطبّق كلمة المرور على عمليات الحفظ التالية ويتوقف الاسترداد التلقائي." : "Applies to all subsequent saves. Automatic recovery will turn off.")
-                        : root.message != "" ? root.message : root.dialog == "links"
+                        : root.message != "" ? root.message : root.dialog == "pivot"
+                        ? (root.ui-rtl ? "رقّم الأعمدة من ١. اكتب رقم حقل الصفوف ثم القيمة. المثال يحسب نسبة كل شهر من الإجمالي. أضف hijri للشهور الهجرية أو chart للرسم البياني."
+                        : "Number selected columns from 1. Enter row field then value field. The example shows each month’s share of the total. Replace month with hijri for Hijri months. Add chart for a linked chart.")
+                        : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
@@ -2939,6 +2955,7 @@ export component JadawelEditor inherits Window {
                     label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء" : "Create")
                         : root.dialog == "links" ? (root.ui-rtl ? "تحديث" : "Update")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
