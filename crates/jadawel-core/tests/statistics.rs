@@ -463,3 +463,116 @@ fn trend_uses_each_predictor_in_either_orientation() {
     assert!(is_near(&value(&again, "F1"), 20.));
     assert!(is_near(&value(&again, "F2"), 19.));
 }
+
+#[test]
+fn tails_domains_and_samples() {
+    for (formula, expected) in [
+        ("NORM.S.DIST(-8,TRUE)", 6.220960574271784e-16),
+        ("NORM.S.INV(1E-12)", -7.034483825301131),
+        ("T.INV.2T(0.05,10)", 2.228138851986275),
+        ("CHISQ.DIST.RT(100,2)", 1.928749847963918e-22),
+        ("F.INV.RT(0.05,5,10)", 3.325834530413011),
+        ("BETA.INV(0.25,2,1,2,6)", 4.),
+        ("GAMMA.INV(0.5,1,3)", 2.079441541679836),
+        ("BINOM.DIST(0,20,0,FALSE)", 1.),
+        ("POISSON.DIST(0,0,TRUE)", 1.),
+        ("WEIBULL.DIST(0,1,2,FALSE)", 0.5),
+        ("T.TEST(A1:A3,B1:B3,2,2)", 0.2878641347266908),
+        ("Z.TEST(A1:A3,2)", 0.5),
+    ] {
+        let found = result(&["1 2 3", "2 3 4"], formula);
+        assert!(
+            matches!(found,CellValue::Number(x) if (x-expected).abs()<1e-10*expected.abs()),
+            "{formula} {found:?}"
+        );
+    }
+    for formula in [
+        "NORM.S.INV(0)",
+        "NORMINV(1,0,1)",
+        "BINOM.DIST(5,4,0.5,1)",
+        "GAMMA(-2)",
+        "F.INV.RT(0,1,1)",
+    ] {
+        assert_eq!(
+            result(&[], formula),
+            CellValue::Error(CellError::Num),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn distributions_keep_recalculating_after_save() {
+    let s = session(&[
+        ("A1", "0"),
+        ("B1", "=NORM.S.DIST(A1,TRUE)"),
+        ("C1", "=NORMSDIST(A1)"),
+    ]);
+    for (file, bytes) in [
+        ("copy.xlsx", jadawel_core::write_xlsx(s.workbook()).unwrap()),
+        ("copy.ods", jadawel_core::write_ods(s.workbook()).unwrap()),
+    ] {
+        let book = jadawel_core::parse_bytes(&bytes, Some(file), &Default::default()).unwrap();
+        let mut copy = EditSession::from_workbook(book);
+        put(&mut copy, "A1", "1");
+        for cell in ["B1", "C1"] {
+            assert!(
+                is_near(&value(&copy, cell), 0.8413447460685429),
+                "{file} {cell}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regression_spills_coefficients_and_predictions() {
+    let s = session(&[
+        ("A1", "=LINEST({3,5,7})"),
+        ("A3", "=LOGEST({2,4,8})"),
+        ("A5", "=GROWTH({2,4,8},,{4,5})"),
+    ]);
+    for (cell, n) in [
+        ("A1", 2.),
+        ("B1", 1.),
+        ("A3", 2.),
+        ("B3", 1.),
+        ("A5", 16.),
+        ("B5", 32.),
+    ] {
+        assert!(is_near(&value(&s, cell), n), "{cell}");
+    }
+}
+
+#[test]
+fn seasonal_forecasts_sort_fill_and_aggregate_the_timeline() {
+    for (formula, expected) in [
+        ("FORECAST.ETS.SEASONALITY({2,5,2,5,2,5},{1,2,3,4,5,6})", 2.),
+        ("FORECAST.ETS(7,{2,5,2,5,2,5},{1,2,3,4,5,6},2)", 2.),
+        ("FORECAST.ETS(5,{8,2,6},{4,1,3},0)", 10.),
+        ("FORECAST.ETS(5,{2,1,3,6,8},{1,2,2,3,4},0,1,7)", 10.),
+        ("FORECAST.ETS.STAT({1,2,3},{2,4,6},8)", 2.),
+        ("FORECAST.ETS.CONFINT(4,{1,2,3},{1,2,3},0.95,0)", 0.),
+    ] {
+        assert!(is_near(&result(&[], formula), expected), "{formula}");
+    }
+    assert_eq!(
+        result(&[], "FORECAST.ETS(9,{1,2,3},{1,2,8},0)"),
+        CellValue::Error(CellError::Num)
+    );
+}
+
+#[test]
+fn multiple_regression_returns_coefficients_in_reverse_predictor_order() {
+    let s = session(&[("A1", "=LINEST({1;3;4;6},{0,0;1,0;0,1;1,1},TRUE,TRUE)")]);
+    for (cell, wanted) in [
+        ("A1", 3.),
+        ("B1", 2.),
+        ("C1", 1.),
+        ("A3", 1.),
+        ("B4", 1.),
+        ("A5", 13.),
+    ] {
+        assert!(is_near(&value(&s, cell), wanted), "{cell}");
+    }
+    assert_eq!(value(&s, "C5"), CellValue::Error(CellError::Na));
+}
