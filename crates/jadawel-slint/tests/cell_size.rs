@@ -56,7 +56,7 @@ fn input(w: &JadawelEditor, raw: &str) {
 }
 
 fn command(w: &JadawelEditor, name: &str) {
-    with(w, &[Key::Control], "k");
+    with(w, &[Key::Control, Key::Shift], "k");
     write(w, name);
     press(w, Key::Return);
 }

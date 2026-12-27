@@ -70,11 +70,12 @@ fn comments(
     Some(edits.finish())
 }
 
-fn shapes(xml: &str, changes: &Changes) -> Option<String> {
+// Existing posts (including compatibility copies of threads) need no new
+// shape. Add a shape only for a note appended to the legacy comment list.
+fn shapes(xml: &str, changes: &Changes, seen: &mut HashSet<At>) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
     let mut edits = Edits::new(xml);
-    let mut seen = HashSet::new();
     let mut ids = HashSet::new();
     for shape in elements(root).filter(|n| n.has_tag_name("shape")) {
         ids.extend(shape.attribute("id").map(str::to_owned));
@@ -159,7 +160,7 @@ pub(super) fn update(
             initial
         };
         let xml = if vml {
-            shapes(&xml, changes)?
+            shapes(&xml, changes, &mut seen)?
         } else {
             comments(&xml, changes, thread, &mut seen)?
         };

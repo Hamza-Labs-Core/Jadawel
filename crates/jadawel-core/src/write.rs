@@ -3088,6 +3088,68 @@ pub(crate) fn write_drawing_part(
 
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.
 pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) -> Result<Vec<u8>> {
+    write_text(
+        wb,
+        sheet_idx,
+        opts.delimiter as char,
+        if opts.utf8_bom {
+            crate::parser::csv::Coding::Utf8Bom
+        } else {
+            crate::parser::csv::Coding::Utf8
+        },
+        opts,
+    )
+}
+
+/// Export the active sheet. Refuse lossy conversions before replacing a file.
+pub fn write_text(
+    wb: &Workbook,
+    sheet_idx: usize,
+    delim_ch: char,
+    coding: crate::parser::csv::Coding,
+    opts: CsvExportOptions,
+) -> Result<Vec<u8>> {
+    use crate::parser::csv::Coding;
+    if !crate::parser::csv::valid_separator(delim_ch) {
+        return Err(JadawelError::MalformedContent("Invalid separator".into()));
+    }
+    let finish = |out: Vec<u8>| -> Result<Vec<u8>> {
+        let bytes = match coding {
+            Coding::Utf8 | Coding::Utf8Bom | Coding::Auto => out,
+            _ => {
+                let text = std::str::from_utf8(&out)
+                    .map_err(|_| JadawelError::MalformedContent("Invalid UTF-8".into()))?;
+                match coding {
+                    Coding::Utf16Le | Coding::Utf16Be => std::iter::once(0xfeff)
+                        .chain(text.encode_utf16())
+                        .flat_map(|unit| {
+                            if coding == Coding::Utf16Le {
+                                unit.to_le_bytes()
+                            } else {
+                                unit.to_be_bytes()
+                            }
+                        })
+                        .collect(),
+                    Coding::Windows1256 => {
+                        let (encoded, _, loss) = encoding_rs::WINDOWS_1256.encode(text);
+                        if loss {
+                            return Err(JadawelError::MalformedContent(
+                                "Cannot encode as Windows-1256".into(),
+                            ));
+                        }
+                        encoded.into_owned()
+                    }
+                    _ => return Err(JadawelError::UnsupportedFormat),
+                }
+            }
+        };
+        if bytes.len() > opts.max_output_bytes {
+            return Err(JadawelError::SecurityLimit(
+                "delimited export output exceeds byte budget".into(),
+            ));
+        }
+        Ok(bytes)
+    };
     if !opts.allow_partial
         && (!wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated))
     {
@@ -3105,7 +3167,7 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
         ));
     }
     let mut out: Vec<u8> = Vec::new();
-    if opts.utf8_bom {
+    if coding == Coding::Utf8Bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
     if out.len() > opts.max_output_bytes {
@@ -3114,7 +3176,7 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
         ));
     }
     if sheet.cells.is_empty() {
-        return Ok(out);
+        return finish(out);
     }
     let rows = sheet.max_row + 1;
     let cols = sheet.max_col + 1;
@@ -3128,14 +3190,15 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
         "exporting delimited text"
     );
     let signs = wb.region.for_decimal_csv().signs();
-    let delim_ch = opts.delimiter as char;
+    let mut buffer = [0; 4];
+    let separator = delim_ch.encode_utf8(&mut buffer).as_bytes();
     for r in 0..rows {
         if r > 0 {
             out.extend_from_slice(b"\r\n");
         }
         for c in 0..cols {
             if c > 0 {
-                out.push(opts.delimiter);
+                out.extend_from_slice(separator);
             }
             let raw = if opts.decimal_comma {
                 sheet
@@ -3171,7 +3234,14 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
             } else {
                 raw
             };
-            let needs_quote = field.contains(delim_ch)
+            let id = field.len() >= 16
+                && field.bytes().all(|b| b.is_ascii_digit())
+                && matches!(
+                    sheet.get_cell(r, c).map(|cell| &cell.value),
+                    Some(CellValue::Text(_))
+                );
+            let needs_quote = id
+                || field.contains(delim_ch)
                 || field.contains('"')
                 || field.contains('\n')
                 || field.contains('\r');
@@ -3195,7 +3265,7 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
             }
         }
     }
-    Ok(out)
+    finish(out)
 }
 
 /// Atomically write raw bytes to `target` using exclusive temporary-file creation (`create_new`),

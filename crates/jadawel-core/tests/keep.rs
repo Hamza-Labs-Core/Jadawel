@@ -2739,3 +2739,24 @@ fn cell_note_edits_keep_people_and_replies() {
     assert_eq!(saved.text(PEOPLE), source.text(PEOPLE));
     assert_eq!(saved.text(VML), source.text(VML));
 }
+
+#[test]
+fn only_new_legacy_notes_add_shapes_beside_a_thread() {
+    let source = discussion_with_notes();
+    let mut session = open(&source);
+    session.set_comment(1, 0, 1, Some("Revised")).unwrap();
+    session.set_comment(1, 0, 2, Some("New note")).unwrap();
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let saved = Package::read(&bytes);
+    let drawing = saved.text(VML);
+    assert_eq!(drawing.matches("<v:shape ").count(), 2);
+    assert!(!drawing.contains("<x:Column>1</x:Column>"));
+    assert!(drawing.contains("<x:Column>2</x:Column>"));
+    assert_eq!(
+        open_bytes(&bytes)
+            .workbook()
+            .comment_body(1, 0, 2)
+            .as_deref(),
+        Some("New note")
+    );
+}
