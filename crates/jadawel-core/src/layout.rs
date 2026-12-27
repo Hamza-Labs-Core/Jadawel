@@ -771,6 +771,8 @@ pub struct GridLayout {
     rules: Option<Arc<SheetRules>>,
     /// The results that may be out of date, and which sheet this is.
     old_results: Option<(usize, OldResults)>,
+    /// Force formula display for a temporary layout without editing the sheet.
+    pub show_formulas: bool,
 }
 
 impl GridLayout {
@@ -862,6 +864,7 @@ impl GridLayout {
             header_row_height: 24.0,
             rules: None,
             old_results: None,
+            show_formulas: false,
         }
     }
 
@@ -957,6 +960,25 @@ impl GridLayout {
             size(anchor.width_px, right, x),
             size(anchor.height_px, bottom, y),
         ]
+    }
+
+    /// Apply the same per-axis frozen offsets and RTL mapping as the cell painter.
+    pub fn audit_rect(&self, area: MergedRange, vp: &Viewport) -> Rect {
+        let x = self.col_offset(area.start_col);
+        let y = self.row_offset(area.start_row);
+        let w = self.col_offset(area.end_col + 1) - x;
+        let h = self.row_offset(area.end_row + 1) - y;
+        let sx = if x < self.frozen_width() {
+            0.
+        } else {
+            vp.scroll_x
+        };
+        let sy = if y < self.frozen_height() {
+            0.
+        } else {
+            vp.scroll_y
+        };
+        self.scrolled([x, y, w, h], (sx, sy), vp)
     }
 
     /// Where a chart or a picture with this place on the sheet is in the view.
@@ -1819,7 +1841,21 @@ impl GridLayout {
                     style_id: cell_opt.map_or(0, |cell| cell.style_id),
                     ..Default::default()
                 });
-                let cell_opt = shown_control.as_ref().or(cell_opt);
+                let formula_text = cell_opt
+                    .filter(|cell| {
+                        (self.show_formulas || (!vp.on_paper && sheet.show_formulas()))
+                            && cell.formula.is_some()
+                            && !sheet.hides_formula(wb, cell)
+                    })
+                    .map(|cell| crate::model::Cell {
+                        value: CellValue::text(wb.input_text(cell)),
+                        style_id: cell.style_id,
+                        ..Default::default()
+                    });
+                let cell_opt = formula_text
+                    .as_ref()
+                    .or(shown_control.as_ref())
+                    .or(cell_opt);
                 let table_hit = if row_tables.is_empty() {
                     None
                 } else if anchor_r == r && anchor_c == c && !is_outside {
@@ -1984,15 +2020,7 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
-                        let shown_formula = cell
-                            .formula
-                            .as_deref()
-                            .filter(|_| sheet.show_formulas() && !sheet.hides_formula(wb, cell));
-                        if let Some(formula) = shown_formula {
-                            formatted.text =
-                                format!("={}", wb.shown_formula(formula).trim_start_matches('='));
-                        } else if matches!(cell.value, CellValue::Number(0.)) && !sheet.show_zeros()
-                        {
+                        if matches!(cell.value, CellValue::Number(0.)) && !sheet.show_zeros() {
                             formatted.text.clear();
                         }
                         if !is_outside && self.is_old(sheet, r, c) {
@@ -2042,6 +2070,9 @@ impl GridLayout {
                                 });
                             }
                         }
+                        if let Some(formula) = &formula_text {
+                            formatted.text = formula.value.to_plain_string();
+                        }
                         if !formatted.text.is_empty() {
                             // Cap text length to Excel's 32,767 char limit before display list emission.
                             let mut text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
@@ -2072,9 +2103,7 @@ impl GridLayout {
                             // Compute overflow clip rect into empty neighboring cells when
                             // unwrapped, unrotated, and non-merged. A number stays in its cell.
                             let number = match cell.value {
-                                CellValue::Number(number) if shown_formula.is_none() => {
-                                    Some(number)
-                                }
+                                CellValue::Number(number) => Some(number),
                                 _ => None,
                             };
                             if h_align == HorizontalAlign::CenterContinuous && merge.is_none() {

@@ -113,10 +113,10 @@ impl Editor {
             .map(|c| if ar { c.ar } else { c.en })
             .unwrap_or_default();
         let note = match id {
-            173..=176 => {
+            173..=175 | 228 => {
                 let on = w
                     .get_view_flags()
-                    .row_data((id - 173) as usize)
+                    .row_data(if id == 228 { 3 } else { (id - 173) as usize })
                     .unwrap_or_default();
                 let state = match (ar, on) {
                     (false, true) => "on",
@@ -190,7 +190,7 @@ impl Editor {
             173 => ViewChange::Gridlines,
             174 => ViewChange::Headings,
             175 => ViewChange::Zeros,
-            176 => ViewChange::Formulas,
+            228 => ViewChange::Formulas,
             186 => ViewChange::Mode(SheetMode::Normal),
             187 => ViewChange::Mode(SheetMode::PageBreakPreview),
             188 => ViewChange::Mode(SheetMode::PageLayout),

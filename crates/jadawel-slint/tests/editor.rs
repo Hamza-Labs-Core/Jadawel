@@ -2376,7 +2376,6 @@ fn toolbar_preserves_quick_commands() {
         (173, "Gridlines"),
         (174, "Row and column headings"),
         (175, "Zero values"),
-        (176, "Show formulas"),
         (177, "Split horizontally"),
         (178, "Split vertically"),
         (179, "Split into four panes"),
@@ -2473,6 +2472,15 @@ fn toolbar_preserves_quick_commands() {
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
         (158, "Check accessibility"),
+        (220, "Trace Precedents"),
+        (221, "Trace Dependents"),
+        (222, "Remove Arrows"),
+        (223, "Evaluate Formula"),
+        (224, "Error Checking"),
+        (225, "Circular References"),
+        (226, "Watch Window"),
+        (227, "Add Watch"),
+        (228, "Show Formulas"),
         (81, "Results that may be out of date"),
         (82, "Copy formatting"),
         (83, "Go to a cell or name"),
@@ -3240,7 +3248,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 #[test]
 fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
     let w = editor(EditSession::new_blank(true));
-    for id in 173..=176 {
+    for id in [173, 174, 175, 228] {
         w.invoke_run_command(id);
     }
     assert_eq!(
