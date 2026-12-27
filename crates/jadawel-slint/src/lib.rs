@@ -25,6 +25,7 @@ pub mod region;
 pub mod reopen;
 mod save_text;
 pub mod shared;
+mod text_import;
 use maktab_kit::store;
 pub mod update;
 pub use editor::{
