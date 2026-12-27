@@ -1871,6 +1871,12 @@ fn a_rule_goes_when_the_sheet_of_its_name_is_deleted() {
         )
         .after(ARABIC, "</sheetData>", rule);
     let mut session = open(&package);
+    session
+        .set_name(Some(0), Some("List"), "Choices", "Sales!$A$1:$A$3", "")
+        .unwrap();
+    let renamed = save("renamed-list", &package, &session);
+    assert!(renamed.text(ARABIC).contains("Sales!Choices"));
+    assert!(session.undo());
     session.delete_sheet(0).unwrap();
     assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
     let saved = save("deleted-name", &package, &session);
@@ -2673,6 +2679,43 @@ fn legacy_structure_only_change_survives_preserving_save() {
     assert!(out.text(BOOK).contains(r#"revisionsPassword="1234""#));
     assert!(!out.text(BOOK).contains("workbookPassword"));
     assert!(!open(&out).structure_protected());
+}
+
+#[test]
+fn names_keep_attributes_on_rename_and_comment_only_edits() {
+    let original=Package::new().after(BOOK,"</sheets>",r#"<definedNames><definedName name="Private" hidden="1" comment="keep">2</definedName><definedName name="PublicRate" localSheetId="1" description="rate" comment="old">3</definedName></definedNames>"#);
+    let mut s = open(&original);
+    assert_eq!(s.workbook().managed_names().len(), 1);
+    let mut fresh = s.workbook().clone();
+    fresh.forget_source();
+    let rebuilt = Package::read(&write_xlsx(&fresh).unwrap());
+    let xml = roxmltree::Document::parse(rebuilt.text(BOOK)).unwrap();
+    let private = xml
+        .descendants()
+        .find(|node| node.attribute("name") == Some("Private"))
+        .unwrap();
+    assert_eq!(private.attribute("hidden"), Some("1"));
+    assert_eq!(private.attribute("comment"), Some("keep"));
+    s.set_name(Some(1), Some("PublicRate"), "PublicRate", "3", "A & B")
+        .unwrap();
+    let first = save("name-comment", &original, &s);
+    let mut again = open(&first);
+    assert_eq!(again.workbook().managed_names()[0].comment, "A & B");
+    again
+        .set_name(Some(1), Some("PublicRate"), "سعر", "4", "صافي")
+        .unwrap();
+    let saved = save("name-rename", &first, &again);
+    let doc = roxmltree::Document::parse(saved.text(BOOK)).unwrap();
+    let named = |key: &str| {
+        doc.descendants()
+            .find(|n| n.attribute("name") == Some(key))
+            .unwrap()
+    };
+    assert_eq!(named("Private").attribute("hidden"), Some("1"));
+    assert_eq!(named("Private").attribute("comment"), Some("keep"));
+    assert_eq!(named("سعر").attribute("hidden"), None);
+    assert_eq!(named("سعر").attribute("description"), Some("rate"));
+    assert_eq!(named("سعر").attribute("comment"), Some("صافي"));
 }
 
 #[test]

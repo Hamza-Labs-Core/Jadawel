@@ -2357,12 +2357,12 @@ fn toolbar_preserves_quick_commands() {
         (7, "Align center"),
         (8, "Align right"),
         (9, "Number format"),
-        (230, "Insert cells"),
-        (231, "Delete cells"),
-        (232, "Clear all"),
-        (233, "Clear formats"),
-        (234, "Clear comments and notes"),
-        (235, "Clear hyperlinks"),
+        (260, "Insert cells"),
+        (261, "Delete cells"),
+        (262, "Clear all"),
+        (263, "Clear formats"),
+        (264, "Clear comments and notes"),
+        (265, "Clear hyperlinks"),
         (10, "Insert row"),
         (11, "Delete row"),
         (12, "Insert column"),
@@ -2494,6 +2494,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2541,6 +2543,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2553,7 +2560,7 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    assert!(files > 235);
+    assert!(files > 265);
     let mut names = std::collections::BTreeMap::new();
     for command in w.get_commands().iter() {
         assert!((0..files).contains(&command.id), "{}", command.en);
@@ -2561,7 +2568,23 @@ fn every_command_has_an_id_of_its_own() {
             panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
-    assert_eq!(names[&216], "Format Cells");
+    // These commands also have direct callers that depend on the numeric ID.
+    for (id, label) in [
+        (143, "Custom sort"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
+        (216, "Format Cells"),
+        (220, "Trace Precedents"),
+        (228, "Show Formulas"),
+        (260, "Insert cells"),
+        (261, "Delete cells"),
+        (262, "Clear all"),
+        (263, "Clear formats"),
+        (264, "Clear comments and notes"),
+        (265, "Clear hyperlinks"),
+    ] {
+        assert_eq!(names[&id].as_str(), label);
+    }
 }
 
 #[test]
@@ -3311,7 +3334,7 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         press(&w, Key::Return);
         assert_eq!(w.get_dialog(), "");
         assert_eq!(w.get_draft(), "42");
-        w.invoke_run_command(230);
+        w.invoke_run_command(260);
         press(&w, Key::Tab);
         press(&w, Key::Return);
         assert_eq!(w.get_draft(), "");
@@ -3331,7 +3354,7 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         press(&w, Key::DownArrow);
         press(&w, Key::Return);
         assert_eq!(w.get_draft(), "42");
-        w.invoke_run_command(232);
+        w.invoke_run_command(262);
         assert_eq!(w.get_draft(), "");
         act(&w, A::Undo, 0);
         assert_eq!(w.get_draft(), "42");

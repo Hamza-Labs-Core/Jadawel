@@ -61,6 +61,12 @@ pub(crate) enum Step {
         old: String,
         new: String,
     },
+    Defined {
+        owners: BTreeSet<String>,
+        old: String,
+        new: String,
+        callable: bool,
+    },
     Delete(String),
 }
 
@@ -258,7 +264,10 @@ impl Step {
             | Self::Shift { sheet: name, .. }
             | Self::Sort { sheet: name, .. } => same_name(name, sheet),
             Self::Move { from, to, .. } => same_name(from, sheet) || same_name(to, sheet),
-            Self::ClearNotes { .. } | Self::Rename { .. } | Self::Delete(_) => false,
+            Self::ClearNotes { .. }
+            | Self::Defined { .. }
+            | Self::Rename { .. }
+            | Self::Delete(_) => false,
         }
     }
 
@@ -317,11 +326,20 @@ impl Step {
     fn formula(&self, formula: &str, home: &str) -> Option<String> {
         if formula.contains('!')
             && spans_sheets(formula)
-            && !matches!(self, Self::Sort { .. } | Self::ClearNotes { .. })
+            && !matches!(
+                self,
+                Self::Sort { .. } | Self::ClearNotes { .. } | Self::Defined { .. }
+            )
         {
             return None;
         }
         let new = match self {
+            Self::Defined {
+                owners,
+                old,
+                new,
+                callable,
+            } => crate::edit::names::rename(formula, home, owners, old, new, *callable),
             Self::Rename { old, new } => replace_sheet_refs_in_formula(formula, old, Some(new)),
             Self::Delete(name) => {
                 // Also `Sheet!Name`, which has no cells in it.
@@ -545,7 +563,10 @@ impl Step {
                 }
                 areas.to_vec()
             }
-            Self::ClearNotes { .. } | Self::Rename { .. } | Self::Delete(_) => areas.to_vec(),
+            Self::ClearNotes { .. }
+            | Self::Defined { .. }
+            | Self::Rename { .. }
+            | Self::Delete(_) => areas.to_vec(),
         };
         if new.is_empty() {
             return Fate::Gone;
@@ -949,6 +970,11 @@ impl Track<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.before.is_empty() && self.steps.is_empty()
+    }
+
+    pub fn renamed_definition(&self) -> bool {
+        self.all()
+            .any(|step| matches!(**step, Step::Defined { .. }))
     }
 
     /// Go through all steps, with the name that the sheet has at each of them.
