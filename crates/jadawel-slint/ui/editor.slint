@@ -2795,8 +2795,8 @@ export component JadawelEditor inherits Window {
                 if tools.width >= 1100px: IconButton { x: tools.start(886px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
-                if tools.width >= 1100px: IconButton {
-                    x: tools.start(886px,28px); y: 8px; icon: JadawelIcons.fill-down;
+                if tools.width >= 1136px: IconButton {
+                    x: tools.start(920px,28px); y: 8px; icon: JadawelIcons.fill-down;
                     text: root.ui-rtl ? "تعبئة سلسلة" : "Fill Series";
                     enabled: !root.update-installing && !root.read-only;
                     clicked => { root.open-series(); }
