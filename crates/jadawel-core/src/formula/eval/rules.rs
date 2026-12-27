@@ -248,5 +248,5 @@ pub(crate) fn holds(a: &CellValue, op: BinaryOp, b: &CellValue) -> bool {
     if matches!(a, CellValue::Error(_)) || matches!(b, CellValue::Error(_)) {
         return false;
     }
-    eval_binary(op, a.clone(), b.clone()) == CellValue::Bool(true)
+    compare_binary(op, a, b) == CellValue::Bool(true)
 }

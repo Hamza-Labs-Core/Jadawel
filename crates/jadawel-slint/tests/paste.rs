@@ -743,7 +743,7 @@ fn paste_special_keyboard_changes_mode_and_cancels_in_arabic() {
     press(&w, Key::Return);
     assert_eq!(cell(&w, 1, 0), "5");
     w.set_ui_rtl(true);
-    w.invoke_run_command(217);
+    w.invoke_run_command(250);
     assert_eq!(w.get_dialog(), "paste-special");
     assert_eq!(buttons(&w, "لصق • الكل").len(), 1);
     press(&w, Key::Escape);

@@ -2429,7 +2429,7 @@ fn toolbar_preserves_quick_commands() {
         (41, "Copy selected cells"),
         (43, "Paste"),
         (44, "Paste values only"),
-        (217, "Paste Special"),
+        (250, "Paste Special"),
         (45, "Fill down"),
         (46, "Fill left"),
         (42, "About Jadawel"),
@@ -2489,6 +2489,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2536,6 +2538,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2557,10 +2564,13 @@ fn every_command_has_an_id_of_its_own() {
                 panic!("{} is both {other} and {}", command.id, command.en);
             }
         }
+        // Direct callers also rely on these command IDs.
         for (id, name) in [
             (143, "Custom sort"),
+            (165, "Name Manager"),
+            (166, "Create Names from Selection"),
             (216, "Format Cells"),
-            (217, "Paste Special"),
+            (250, "Paste Special"),
             (220, "Trace Precedents"),
             (228, "Show Formulas"),
         ] {

@@ -53,7 +53,8 @@ impl EvalCtx<'_, '_> {
             ("PERCENTOF", [part, whole]) => {
                 let mut sum =
                     |arg: &Expr| self.call(wb, at, "SUM", std::slice::from_ref(arg)).first();
-                Ok(Grid::one(eval_binary(BinaryOp::Div, sum(part), sum(whole))))
+                let (a, b) = (sum(part), sum(whole));
+                Ok(Grid::one(self.eval_binary(wb, BinaryOp::Div, a, b)))
             }
             ("GROUPBY" | "PIVOTBY", _) => self.summary(wb, at, name == "PIVOTBY", args),
             ("MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY", _) => {
