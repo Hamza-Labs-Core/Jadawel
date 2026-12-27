@@ -1336,12 +1336,12 @@ export component JadawelEditor inherits Window {
         { id: 13, ar: "حذف عمود", en: "Delete column", keys: "" },
         { id: 14, ar: "دمج الخلايا", en: "Merge cells", keys: "" },
         { id: 15, ar: "فك الدمج", en: "Unmerge", keys: "" },
-        { id: 216, ar: "إدراج خلايا", en: "Insert cells", keys: "Ctrl++" },
-        { id: 217, ar: "حذف خلايا", en: "Delete cells", keys: "Ctrl+-" },
-        { id: 218, ar: "مسح الكل", en: "Clear all", keys: "" },
-        { id: 219, ar: "مسح التنسيقات", en: "Clear formats", keys: "" },
-        { id: 220, ar: "مسح التعليقات والملاحظات", en: "Clear comments and notes", keys: "" },
-        { id: 221, ar: "مسح الارتباطات التشعبية", en: "Clear hyperlinks", keys: "" },
+        { id: 230, ar: "إدراج خلايا", en: "Insert cells", keys: "Ctrl++" },
+        { id: 231, ar: "حذف خلايا", en: "Delete cells", keys: "Ctrl+-" },
+        { id: 232, ar: "مسح الكل", en: "Clear all", keys: "" },
+        { id: 233, ar: "مسح التنسيقات", en: "Clear formats", keys: "" },
+        { id: 234, ar: "مسح التعليقات والملاحظات", en: "Clear comments and notes", keys: "" },
+        { id: 235, ar: "مسح الارتباطات التشعبية", en: "Clear hyperlinks", keys: "" },
         { id: 16, ar: "مسح المحتوى", en: "Clear contents", keys: "Delete" },
         { id: 17, ar: "تبديل اتجاه الورقة (RTL ↔ LTR)", en: "Switch sheet direction (RTL ↔ LTR)", keys: "" },
         { id: 18, ar: "تجميد الأجزاء أو إلغاء تجميدها", en: "Freeze or unfreeze panes", keys: "" },
@@ -1565,13 +1565,13 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
-        if id >= 216 && id <= 221 {
+        if id >= 230 && id <= 235 {
             if root.read-only || root.update-installing || root.dialog != "" { return; }
-            if id >= 218 {
-                root.run-action([EditAction.clear-all,EditAction.clear-formats,EditAction.clear-comments,EditAction.clear-hyperlinks][id - 218],0);
+            if id >= 232 {
+                root.run-action([EditAction.clear-all,EditAction.clear-formats,EditAction.clear-comments,EditAction.clear-hyperlinks][id - 232],0);
             } else if root.action(EditAction.commit,0) {
                 root.message = "";
-                root.dialog = id == 216 ? "insert-cells" : "delete-cells";
+                root.dialog = id == 230 ? "insert-cells" : "delete-cells";
                 shift-vertical.focus();
             }
             return;
@@ -2178,8 +2178,8 @@ export component JadawelEditor inherits Window {
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if grid-keys.has-focus && !ev.modifiers.alt {
-                    if ev.text == "+" || (ev.text == "=" && ev.modifiers.shift) { root.run-command(216); return accept; }
-                    if ev.text == "-" && !ev.modifiers.shift { root.run-command(217); return accept; }
+                    if ev.text == "+" || (ev.text == "=" && ev.modifiers.shift) { root.run-command(230); return accept; }
+                    if ev.text == "-" && !ev.modifiers.shift { root.run-command(231); return accept; }
                 }
                 if ev.modifiers.shift && (Keyboard.is(ev.text,"l","م")) { root.show-filter(0); return accept; }
                 if (!ev.modifiers.shift && !ev.modifiers.alt && (Keyboard.is(ev.text,"t","ف") || Keyboard.is(ev.text,"l","م"))) { root.open-table(); return accept; }
@@ -2462,7 +2462,7 @@ export component JadawelEditor inherits Window {
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
                     content-width: self.width; content-height: max(self.height, 520px);
-                    for id[i] in [216,217,218,219,220,221]: DialogButton {
+                    for id[i] in [230,231,232,233,234,235]: DialogButton {
                         x: 0px; y: 280px + i * 40px; width: 204px; ghost: true;
                         label: root.ui-rtl ? ["إدراج خلايا","حذف خلايا","مسح الكل","مسح التنسيقات","مسح التعليقات والملاحظات","مسح الارتباطات التشعبية"][i]
                             : ["Insert cells","Delete cells","Clear all","Clear formats","Clear comments and notes","Clear hyperlinks"][i];

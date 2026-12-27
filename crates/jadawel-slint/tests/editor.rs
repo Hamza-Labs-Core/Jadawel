@@ -2370,12 +2370,12 @@ fn toolbar_preserves_quick_commands() {
         (7, "Align center"),
         (8, "Align right"),
         (9, "Number format"),
-        (216, "Insert cells"),
-        (217, "Delete cells"),
-        (218, "Clear all"),
-        (219, "Clear formats"),
-        (220, "Clear comments and notes"),
-        (221, "Clear hyperlinks"),
+        (230, "Insert cells"),
+        (231, "Delete cells"),
+        (232, "Clear all"),
+        (233, "Clear formats"),
+        (234, "Clear comments and notes"),
+        (235, "Clear hyperlinks"),
         (10, "Insert row"),
         (11, "Delete row"),
         (12, "Insert column"),
@@ -2548,7 +2548,7 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    assert!(files > 221);
+    assert!(files > 235);
     let mut names = std::collections::BTreeMap::new();
     for command in w.get_commands().iter() {
         assert!((0..files).contains(&command.id), "{}", command.en);
@@ -3284,7 +3284,7 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         press(&w, Key::Return);
         assert_eq!(w.get_dialog(), "");
         assert_eq!(w.get_draft(), "42");
-        w.invoke_run_command(216);
+        w.invoke_run_command(230);
         press(&w, Key::Tab);
         press(&w, Key::Return);
         assert_eq!(w.get_draft(), "");
@@ -3304,7 +3304,7 @@ fn cell_dialog_follows_sheet_direction_and_traps_focus() {
         press(&w, Key::DownArrow);
         press(&w, Key::Return);
         assert_eq!(w.get_draft(), "42");
-        w.invoke_run_command(218);
+        w.invoke_run_command(232);
         assert_eq!(w.get_draft(), "");
         act(&w, A::Undo, 0);
         assert_eq!(w.get_draft(), "42");

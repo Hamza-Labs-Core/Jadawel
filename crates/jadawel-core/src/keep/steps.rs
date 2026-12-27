@@ -315,7 +315,10 @@ impl Step {
 
     /// The formula after this, or `None` if it needs cells that are gone.
     fn formula(&self, formula: &str, home: &str) -> Option<String> {
-        if formula.contains('!') && spans_sheets(formula) && !matches!(self, Self::Sort { .. }) {
+        if formula.contains('!')
+            && spans_sheets(formula)
+            && !matches!(self, Self::Sort { .. } | Self::ClearNotes { .. })
+        {
             return None;
         }
         let new = match self {
@@ -719,14 +722,15 @@ impl Step {
     /// new cells pushed only some of the cells down that it compares. The new cells get the
     /// rule as it was written.
     fn split(&self, home: &str, rule: &Rule) -> Option<Vec<Rule>> {
-        let Self::Move {
-            from,
-            source,
-            makes_room: true,
-            ..
-        } = self
-        else {
-            return None;
+        let (from, source, extend) = match self {
+            Self::Move {
+                from,
+                source,
+                makes_room: true,
+                ..
+            } => (from, source, true),
+            Self::Cells { sheet, area, .. } => (sheet, area, false),
+            _ => return None,
         };
         let first = anchor(&rule.areas)?;
         let mut offsets = vec![(0, 0)];
@@ -754,7 +758,8 @@ impl Step {
         let mut parts = Vec::new();
         for area in &rule.areas {
             for (start_col, end_col) in cols(area) {
-                let grows = same_name(from, home)
+                let grows = extend
+                    && same_name(from, home)
                     && start_col >= source.start_col
                     && end_col <= source.end_col
                     && area.end_row >= source.start_row;
@@ -981,10 +986,11 @@ impl Track<'_> {
         let splits = |step: &Arc<Step>| {
             matches!(
                 **step,
-                Step::Move {
-                    makes_room: true,
-                    ..
-                }
+                Step::Cells { .. }
+                    | Step::Move {
+                        makes_room: true,
+                        ..
+                    }
             )
         };
         match one {

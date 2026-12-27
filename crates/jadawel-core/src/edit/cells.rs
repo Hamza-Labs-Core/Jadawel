@@ -29,7 +29,44 @@ impl EditSession {
         self.ensure_editable()?;
         self.require_unprotected(index)?;
         for a in areas {
+            self.check_coords(index, a.start_row, a.start_col)?;
             self.check_coords(index, a.end_row, a.end_col)?;
+            self.check_pivot(&self.wb.sheets[index], *a)?;
+        }
+        // Use the same visible records for contents, rules and imported notes.
+        let sheet = &self.wb.sheets[index];
+        let mut visible = Vec::new();
+        if sheet.auto_filter.is_some()
+            || sheet.table_filter_active
+            || !sheet.filter_hidden_rows.is_empty()
+        {
+            for &area in areas {
+                let mut first = area.start_row;
+                for row in area.start_row..=area.end_row {
+                    if sheet.filtered_out(row) {
+                        if first < row {
+                            visible.push(MergedRange {
+                                start_row: first,
+                                end_row: row - 1,
+                                ..area
+                            });
+                        }
+                        first = row + 1;
+                    }
+                }
+                if first <= area.end_row {
+                    visible.push(MergedRange {
+                        start_row: first,
+                        ..area
+                    });
+                }
+            }
+        } else {
+            visible.extend_from_slice(areas);
+        }
+        let areas = visible.as_slice();
+        if areas.is_empty() {
+            return Ok(());
         }
         self.as_one_step(|edit| {
             if kind == All {
@@ -40,9 +77,7 @@ impl EditSession {
                 edit.clear_format_rules(index, areas)?;
             }
             let sheet = &mut edit.wb.sheets[index];
-            let selected = |r, c| {
-                areas.iter().any(|a| a.contains(r, c)) && !sheet.filter_hidden_rows.contains(&r)
-            };
+            let selected = |r, c| areas.iter().any(|a| a.contains(r, c));
             for (&(r, c), cell) in &mut sheet.cells {
                 if selected(r, c) {
                     if matches!(kind, All | Formats) {
@@ -171,14 +206,15 @@ impl EditSession {
             rows,
             delete,
         };
-        let follow = |r: MergedRange| match step.reference(&name, r) {
-            Moved::Stays(r) => Some(r),
-            _ => None,
-        };
-        let place =
-            |(r, c)| follow(MergedRange::clamped(r, c, r, c)).map(|a| (a.start_row, a.start_col));
         let pass = self.filter_pass(Pass::AFTER_EDIT);
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let follow = |r: MergedRange| match step.reference(&name, r) {
+                Moved::Stays(r) => Some(r),
+                _ => None,
+            };
+            let place = |(r, c)| {
+                follow(MergedRange::clamped(r, c, r, c)).map(|a| (a.start_row, a.start_col))
+            };
             let sheet = &mut wb.sheets[index];
             sheet.moved = true;
             sheet.cells = std::mem::take(&mut sheet.cells)
@@ -235,7 +271,7 @@ impl EditSession {
             rewrite_every_formula(wb, |f, home| {
                 map_references(f, [home, home], &name, &|sheet, r| step.reference(sheet, r))
             });
-            wb.record(step.clone());
+            wb.record(step);
             sort_filter::refresh_visibility(wb, index, pass);
         })
     }
