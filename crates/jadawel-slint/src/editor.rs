@@ -5,6 +5,7 @@ mod areas;
 mod auto_sum;
 mod brush;
 mod charts;
+mod custom_sort;
 mod cut_numbers;
 mod entry_rules;
 mod filter;
@@ -332,6 +333,7 @@ pub(crate) fn bind_editor_inner(
         find_timer: slint::Timer::default(),
         this: Weak::new(),
         copied: None,
+        sort_levels: Vec::new(),
         notice: None,
         info: None,
         told: None,
@@ -1426,7 +1428,8 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve hyperlinks." => {
+            "Invalid sort level." => "تحقق من رقم الحقل والقائمة واللون ونطاق الفرز.",
+ "Sorting cannot preserve hyperlinks." => {
                 "يتعذر الحفاظ على الارتباطات التشعبية عند الفرز."
             }
             r if entry_rules::is_said(r) => return r.to_owned(),
@@ -1626,6 +1629,7 @@ enum Cut {
 }
 
 struct Editor {
+    sort_levels: Vec<custom_sort::Draft>,
     password: Option<crate::password::Password>,
     /// Offered once, until it is answered.
     recovered: Option<crate::store::Recovered>,
@@ -2351,6 +2355,7 @@ impl Editor {
                 | PrepareFilter
                 | ApplyFilter
                 | SortRows
+                | CustomSort
                 | Action::Cut
                 | Paste
                 | FillDown
@@ -2408,6 +2413,25 @@ impl Editor {
                     self.viewport.selection =
                         Some(SelectionRange::single(anchor.to_row, anchor.from_col));
                 }
+            }
+            CustomSort => {
+                if arg != 9 {
+                    return self.edit_level(w, arg);
+                }
+                let b = if r == r2 && c == c2 {
+                    self.filter_range()?
+                } else {
+                    jadawel_core::model::MergedRange::clamped(r, c, r2, c2)
+                };
+                self.sort_selection(w, b)?;
+                self.notice = Some(
+                    if w.get_ui_rtl() {
+                        "تم فرز الخلايا"
+                    } else {
+                        "Cells sorted"
+                    }
+                    .into(),
+                );
             }
             PrepareFilter => return self.prepare_filter(w, arg),
             ClearFilter => self.session.clear_filter(sheet)?,
@@ -2659,6 +2683,7 @@ impl Editor {
                 | ReapplyFilter
                 | CopyMatching
                 | SortRows
+                | CustomSort
                 | InsertRow
                 | DeleteRow
                 | InsertCol
