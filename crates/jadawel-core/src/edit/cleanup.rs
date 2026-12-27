@@ -231,7 +231,7 @@ impl EditSession {
                 let style_id = format::base_style(&self.wb, sheet, r, c);
                 let (value, fmt) = match kind {
                     _ if raw.is_empty() => (CellValue::Empty, None),
-                    Kind::General => crate::typing::typed(&self.wb, 0, raw),
+                    Kind::General => general(&self.wb, raw),
                     Kind::Text => (CellValue::text(raw), Some("@".into())),
                     _ => date(raw, kind)
                         .map(|d| crate::hijri::gregorian_to_excel_serial(d, self.wb.date_1904))
@@ -337,6 +337,22 @@ fn source(sheet: &Sheet, r: u32, c: u32) -> String {
         .map(|x| x.value.to_plain_string())
         .unwrap_or_default()
 }
+// General in Text to Columns converts padded integers. Ordinary typing
+// preserves these identifiers. Keep the same 15-digit precision limit.
+fn general(wb: &Workbook, raw: &str) -> (CellValue, Option<String>) {
+    let text = raw.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.len() > 15 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return (CellValue::text(raw), None);
+    }
+    if digits.starts_with('0') {
+        if let Ok(integer) = text.parse::<i64>() {
+            return (CellValue::Number(integer as f64), None);
+        }
+    }
+    crate::typing::typed(wb, 0, raw)
+}
+
 fn date(raw: &str, kind: Kind) -> Option<chrono::NaiveDate> {
     let format = match kind {
         Kind::Dmy => "%d-%m-%Y",

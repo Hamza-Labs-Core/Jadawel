@@ -116,6 +116,35 @@ fn multi_example_join_and_no_overwrite() {
 }
 
 #[test]
+fn general_converts_short_padded_integers_only_during_split() {
+    use jadawel_core::CellValue;
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 1, 0, "007").unwrap();
+    s.set_cell_input(0, 0, 0, "007|007|-003|0001234567890123")
+        .unwrap();
+    s.split_columns(
+        0,
+        range(0, 0),
+        &Split::Delimited('|', false, None),
+        &[Kind::General, Kind::Text, Kind::General, Kind::General],
+        false,
+    )
+    .unwrap();
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let reopened =
+        EditSession::open(&bytes, Some("codes.xlsx"), &SecurityLimits::default()).unwrap();
+    for book in [&s, &reopened] {
+        let sheet = &book.workbook().sheets[0];
+        let value = |r, c| &sheet.get_cell(r, c).unwrap().value;
+        assert_eq!(value(0, 0), &CellValue::Number(7.0));
+        assert_eq!(value(0, 1), &CellValue::text("007"));
+        assert_eq!(value(0, 2), &CellValue::Number(-3.0));
+        assert_eq!(value(0, 3), &CellValue::text("0001234567890123"));
+        assert_eq!(value(1, 0), &CellValue::text("007"));
+    }
+}
+
+#[test]
 fn separators_and_fixed_width_conversions() {
     for ch in [',', ';', '،', '؛', ' ', '\t', '|'] {
         let raw = format!("a{ch}\"b{ch}c\"\"d\"{ch}");
