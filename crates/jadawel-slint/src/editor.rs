@@ -46,9 +46,9 @@ use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::{
-    write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
-    EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
-    SelectionRange, Sheet, StylePatch, Viewport,
+    write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions, EditSession,
+    ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet,
+    StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -159,13 +159,14 @@ pub struct OpenedFile {
 
 impl OpenedFile {
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_with_csv(path, false, None)?.ok_or(JadawelError::UnsupportedFormat)
+        Self::read_with_csv(path, false, None, false)?.ok_or(JadawelError::UnsupportedFormat)
     }
 
     pub(crate) fn read_with_csv(
         path: &Path,
         decimal_comma: bool,
         prompt: Option<bool>,
+        import_text: bool,
     ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
@@ -190,6 +191,42 @@ impl OpenedFile {
         } else {
             None
         };
+        if import_text
+            && crate::reopen::is_text(path)
+            && unlocked.is_none()
+            && !matches!(bytes.as_slice(), [b'P', b'K', 3 | 5, _, ..])
+            && !bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        {
+            if bytes.len() as u64 > limits.max_input_bytes {
+                return Err(JadawelError::SecurityLimit(
+                    "Text import exceeds byte limit".into(),
+                ));
+            }
+            let data = std::rc::Rc::new(bytes);
+            let Some(options) = crate::text_import::prompt(
+                data.clone(),
+                prompt.unwrap_or_default(),
+                decimal_comma,
+            )?
+            else {
+                return Ok(None);
+            };
+            let book = jadawel_core::parser::csv::parse_options(
+                &data,
+                name.unwrap_or("Sheet1"),
+                jadawel_core::SourceFormat::Csv,
+                &limits,
+                &options,
+            )?;
+            return Ok(Some(Self {
+                session: EditSession::from_workbook(book),
+                document: (
+                    crate::store::Document::from_input(path, std::rc::Rc::unwrap_or_clone(data)),
+                    None,
+                ),
+                path: path.to_owned(),
+            }));
+        }
         let input = unlocked
             .as_ref()
             .map_or(bytes.as_slice(), |(_, plain)| plain.as_slice());
@@ -1321,6 +1358,22 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let MalformedContent(reason) = err {
         match reason.as_str() {
+            "Invalid separator" => {
+                return if arabic {
+                    "اختر حرفًا واحدًا غير علامة الاقتباس."
+                } else {
+                    "Choose one separator other than a double quote."
+                }
+                .into()
+            }
+            "Cannot encode as Windows-1256" => {
+                return if arabic {
+                    "توجد أحرف لا يدعمها Windows-1256. اختر UTF-8."
+                } else {
+                    "Some characters cannot be saved in Windows-1256. Choose UTF-8."
+                }
+                .into()
+            }
             "protected ODS" => {
                 return if arabic {
                     "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من ODS."
@@ -2007,22 +2060,36 @@ impl Editor {
                 let bytes = self.encode(write_excel(book, kind.unwrap_or_default())?)?;
                 self.put(path, &bytes, replace, w)?;
             }
-            "csv" | "tsv" if export && self.password.is_some() => {
+            "csv" | "tsv" | "txt" | "tab" if export && self.password.is_some() => {
                 return Err(JadawelError::MalformedContent("protected export".into()));
             }
-            "csv" | "tsv" if export => {
-                let bytes = write_delimited(
+            "csv" | "tsv" | "txt" | "tab" if export => {
+                use jadawel_core::parser::csv::Coding;
+                let delimiter = match w.get_export_separator() {
+                    -1 if crate::reopen::is_tab(path) => '\t',
+                    -1 if w.get_csv_comma() => ';',
+                    -1 => ',',
+                    index => crate::text_import::separator(index, w.get_export_custom().as_str())
+                        .ok_or_else(|| invalid("Invalid separator"))?,
+                };
+                let coding = match w.get_export_coding() {
+                    0 => Coding::Utf8,
+                    2 => Coding::Utf16Le,
+                    3 => Coding::Windows1256,
+                    _ => Coding::Utf8Bom,
+                };
+                tracing::debug!(
+                    ?coding,
+                    custom = w.get_export_separator() == 5,
+                    "exporting active sheet"
+                );
+                let bytes = jadawel_core::write::write_text(
                     book,
                     self.sheet,
+                    delimiter,
+                    coding,
                     CsvExportOptions {
                         decimal_comma: w.get_csv_comma(),
-                        delimiter: if ext == "tsv" {
-                            b'\t'
-                        } else if w.get_csv_comma() {
-                            b';'
-                        } else {
-                            b','
-                        },
                         neutralize_formula_injection: true,
                         ..Default::default()
                     },
