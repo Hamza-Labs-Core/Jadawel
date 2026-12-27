@@ -1,4 +1,12 @@
 fn main() {
+    // The multi-window integration test relaunches its own executable and
+    // creates the editor on its main thread. Match the desktop app's reserve.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-tests=/STACK:8388608");
+    }
+
     guide_build::embed("../../docs/guide");
     println!("cargo:rerun-if-changed=ui/text-options.slint");
     println!("cargo:rerun-if-changed=ui/editor.slint");
