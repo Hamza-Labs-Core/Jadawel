@@ -45,6 +45,58 @@ impl NewEntries {
     }
 }
 
+/// Range operations allowed during validation. Only reversible edits are exposed.
+pub struct EntryTrial<'a> {
+    owner: &'a mut EditSession,
+    session: Box<EditSession>,
+}
+
+impl Drop for EntryTrial<'_> {
+    fn drop(&mut self) {
+        while let Some(entry) = self.session.undo_stack.pop_back() {
+            let UndoState::Cells(mut change) = entry.state else {
+                unreachable!()
+            };
+            change.swap(&mut self.session.wb);
+        }
+        std::mem::swap(&mut self.owner.wb, &mut self.session.wb);
+    }
+}
+
+impl EntryTrial<'_> {
+    pub fn paste(
+        &mut self,
+        sheet: usize,
+        area: MergedRange,
+        clip: &crate::clipboard::Clip,
+        mode: PasteMode,
+    ) -> Result<PasteReport> {
+        self.session.paste(sheet, area, clip, mode)
+    }
+
+    pub fn fill_range(
+        &mut self,
+        sheet: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        direction: FillDirection,
+    ) -> Result<RecalcReport> {
+        self.session.fill_range(sheet, r1, c1, r2, c2, direction)
+    }
+
+    pub fn set_cell_input(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+    ) -> Result<RecalcReport> {
+        self.session.set_cell_input(sheet, row, col, raw)
+    }
+}
+
 impl EditSession {
     fn local_time(&self) -> Option<NaiveDateTime> {
         match (self.civil_date, self.eval_time) {
@@ -84,33 +136,51 @@ impl EditSession {
         })
     }
 
-    /// The same workbook, to see what an edit does without doing it here.
-    fn trial(&self) -> Self {
-        let mut trial = Self::from_workbook(self.wb.clone());
-        trial.recalc = self.recalc.clone();
-        trial.eval_limits = self.eval_limits.clone();
-        (trial.eval_time, trial.civil_date) = (self.eval_time, self.civil_date);
-        trial.clock = Arc::clone(&self.clock);
-        trial.measurer = self.measurer.clone();
-        trial
+    // Lend the maps to a session with private history. Drop restores the original
+    // cells even on early return, without touching the owner's redo or caches.
+    fn trial(&mut self) -> EntryTrial<'_> {
+        let mut session = Box::new(Self::new_blank(false));
+        session.trial = true;
+        session.recalc = self.recalc.clone();
+        session.eval_limits = self.eval_limits.clone();
+        (session.eval_time, session.civil_date) = (self.eval_time, self.civil_date);
+        session.clock = Arc::clone(&self.clock);
+        session.measurer = self.measurer.clone();
+        std::mem::swap(&mut self.wb, &mut session.wb);
+        EntryTrial {
+            owner: self,
+            session,
+        }
     }
 
-    /// Try an edit on a copy of the workbook, and look whether the cells that it gives still
-    /// fit their rules. Cells that did not fit before, with the same value, are left out.
-    /// Nothing changes here.
+    /// Check only newly entered values, leaving the workbook and history unchanged.
     pub fn try_entries(
         &mut self,
         sheet: usize,
-        edit: impl FnOnce(&mut Self) -> Result<Vec<MergedRange>>,
+        edit: impl FnOnce(&mut EntryTrial<'_>) -> Result<Vec<MergedRange>>,
     ) -> Result<Misfits> {
         let mut trial = self.trial();
         let areas = edit(&mut trial)?;
-        let now = trial.local_time();
-        // Emptying a cell is always allowed.
-        let found = trial
-            .entry_rules(sheet)
-            .map(|entries| entries.misfits(&trial.wb, &areas, now, MAX_MISFITS, Some(&self.wb)));
-        Ok(found.unwrap_or_default())
+        let session = &mut trial.session;
+        let now = session.local_time();
+        let Some(entries) = session.entry_rules(sheet) else {
+            return Ok(Misfits::default());
+        };
+        let mut originals = std::collections::HashMap::new();
+        for entry in &session.undo_stack {
+            if let UndoState::Cells(change) = &entry.state {
+                for (at, cell) in change.originals(sheet) {
+                    originals.entry(at).or_insert(cell);
+                }
+            }
+        }
+        Ok(
+            entries.matching_entries(&session.wb, &areas, now, MAX_MISFITS, false, |at, cell| {
+                originals.get(&at).is_some_and(|old| {
+                    old.is_none_or(|old| old.value != cell.value || old.formula != cell.formula)
+                })
+            }),
+        )
     }
 
     /// Whether what somebody types in a cell fits its rule. Nothing changes yet.
@@ -130,7 +200,9 @@ impl EditSession {
         }
         let mut trial = self.trial();
         trial.set_cell_input(sheet, row, col, raw)?;
-        let found = trial.misfits(sheet, &[MergedRange::clamped(row, col, row, col)]);
+        let found = trial
+            .session
+            .misfits(sheet, &[MergedRange::clamped(row, col, row, col)]);
         Ok(found.cells.first().copied())
     }
 
