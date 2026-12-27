@@ -106,10 +106,10 @@ impl EvalCtx<'_, '_> {
     pub(super) fn range_arg(
         &mut self,
         wb: &Workbook,
-        sheet: usize,
+        at: CellCoord,
         arg: &Expr,
     ) -> Option<RangeKey> {
-        let range = self.resolve_range_bounds(wb, sheet, arg);
+        let range = self.resolve_range_bounds(wb, at, arg);
         let known = matches!(
             arg,
             Expr::RangeRef { .. }
@@ -133,7 +133,7 @@ impl EvalCtx<'_, '_> {
         if let Expr::Error(error) = arg {
             return Err(*error);
         }
-        let range = self.range_arg(wb, at.0, arg).ok_or(CellError::Ref)?;
+        let range = self.range_arg(wb, at, arg).ok_or(CellError::Ref)?;
         Ok(Source::Cells(range))
     }
 

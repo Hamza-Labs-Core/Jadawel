@@ -741,7 +741,7 @@ impl Spills {
                 if let Some((_, size)) = known {
                     return *size;
                 }
-                match lines::definition(wb, at.0, name) {
+                match lines::definition(wb, at, name) {
                     Some(_) if depth >= 8 => ANY_SIZE,
                     Some((scope, def)) => {
                         let at = (scope, at.1, at.2);

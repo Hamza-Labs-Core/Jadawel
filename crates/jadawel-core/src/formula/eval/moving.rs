@@ -34,32 +34,30 @@ fn has_word(text: &str) -> bool {
 }
 
 /// Whether such a function is in a formula, or in a name that it uses.
-pub(super) fn moves(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> bool {
-    fn search(wb: &Workbook, sheet: usize, expr: &Expr, names: usize) -> bool {
+pub(super) fn moves(wb: &Workbook, at: CellCoord, expr: &Expr, in_names: bool) -> bool {
+    fn search(wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) -> bool {
         match expr {
-            Expr::Unary { expr, .. } => search(wb, sheet, expr, names),
+            Expr::Unary { expr, .. } => search(wb, at, expr, names),
             Expr::Binary { left, rest } => {
-                search(wb, sheet, left, names)
-                    || rest
-                        .iter()
-                        .any(|(_, right)| search(wb, sheet, right, names))
+                search(wb, at, left, names)
+                    || rest.iter().any(|(_, right)| search(wb, at, right, names))
             }
             Expr::Call { args, .. } => {
-                is_moving(expr) || args.iter().any(|arg| search(wb, sheet, arg, names))
+                is_moving(expr) || args.iter().any(|arg| search(wb, at, arg, names))
             }
-            Expr::Name(name) if names < MAX_NAMES => lines::definition(wb, sheet, name)
-                .is_some_and(|(scope, def)| search(wb, scope, &def, names + 1)),
+            Expr::Name(name) if names < MAX_NAMES => lines::definition(wb, at, name)
+                .is_some_and(|(scope, def)| search(wb, (scope, at.1, at.2), &def, names + 1)),
             _ => false,
         }
     }
-    search(wb, sheet, expr, if in_names { 0 } else { MAX_NAMES })
+    search(wb, at, expr, if in_names { 0 } else { MAX_NAMES })
 }
 
 /// Functions that only use some of what they are told. The first argument always counts.
 const CHOOSING: &[&str] = &["IF", "IFS", "IFERROR", "IFNA", "CHOOSE", "SWITCH"];
 
 /// Whether such a function is in a branch that a formula may not use.
-fn moves_in_branch(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> bool {
+fn moves_in_branch(wb: &Workbook, at: CellCoord, expr: &Expr, in_names: bool) -> bool {
     fn chooses(expr: &Expr) -> bool {
         match expr {
             Expr::Unary { expr, .. } => chooses(expr),
@@ -70,32 +68,34 @@ fn moves_in_branch(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> 
             _ => false,
         }
     }
-    fn search(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool, names: usize) -> bool {
+    fn search(wb: &Workbook, at: CellCoord, expr: &Expr, in_names: bool, names: usize) -> bool {
         match expr {
-            Expr::Unary { expr, .. } => search(wb, sheet, expr, in_names, names),
+            Expr::Unary { expr, .. } => search(wb, at, expr, in_names, names),
             Expr::Binary { left, rest } => {
-                search(wb, sheet, left, in_names, names)
+                search(wb, at, left, in_names, names)
                     || rest
                         .iter()
-                        .any(|(_, right)| search(wb, sheet, right, in_names, names))
+                        .any(|(_, right)| search(wb, at, right, in_names, names))
             }
             // A name of it can be used anywhere in it.
             Expr::Call { name, .. } if name == "LET" => {
-                chooses(expr) && moves(wb, sheet, expr, in_names)
+                chooses(expr) && moves(wb, at, expr, in_names)
             }
             Expr::Call { name, args } => {
                 let has_branches = CHOOSING.contains(&&**name);
                 args.iter().enumerate().any(|(index, arg)| {
-                    (has_branches && index > 0 && moves(wb, sheet, arg, in_names))
-                        || search(wb, sheet, arg, in_names, names)
+                    (has_branches && index > 0 && moves(wb, at, arg, in_names))
+                        || search(wb, at, arg, in_names, names)
                 })
             }
-            Expr::Name(name) if in_names && names < MAX_NAMES => lines::definition(wb, sheet, name)
-                .is_some_and(|(scope, def)| search(wb, scope, &def, in_names, names + 1)),
+            Expr::Name(name) if in_names && names < MAX_NAMES => lines::definition(wb, at, name)
+                .is_some_and(|(scope, def)| {
+                    search(wb, (scope, at.1, at.2), &def, in_names, names + 1)
+                }),
             _ => false,
         }
     }
-    search(wb, sheet, expr, in_names, 0)
+    search(wb, at, expr, in_names, 0)
 }
 
 fn has_moving_name(wb: &Workbook) -> bool {
@@ -154,7 +154,7 @@ impl Moving {
 
     /// Take note of a formula if it has such a function.
     pub(super) fn hold(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) {
-        if !self.possible || self.held.contains_key(&at) || !moves(wb, at.0, expr, self.in_names) {
+        if !self.possible || self.held.contains_key(&at) || !moves(wb, at, expr, self.in_names) {
             return;
         }
         self.held.insert(
@@ -166,7 +166,7 @@ impl Moving {
                 is_late: false,
                 in_circle: None,
                 is_circle: false,
-                in_branch: moves_in_branch(wb, at.0, expr, self.in_names),
+                in_branch: moves_in_branch(wb, at, expr, self.in_names),
                 is_lost: false,
             },
         );
@@ -357,7 +357,7 @@ impl EvalCtx<'_, '_> {
                 self.place_name(wb, at, expr, is_located, placing);
             }
             Expr::Call { name, .. } if name == "LET" => {
-                if moves(wb, at.0, expr, true) {
+                if moves(wb, at, expr, true) {
                     self.place_let(wb, at, expr, placing);
                 }
             }
@@ -402,10 +402,10 @@ impl EvalCtx<'_, '_> {
         let Expr::Name(name) = &*expr else {
             return;
         };
-        let Some((scope, mut def)) = lines::definition(wb, at.0, name) else {
+        let Some((scope, mut def)) = lines::definition(wb, at, name) else {
             return;
         };
-        if !moves(wb, scope, &def, true) {
+        if !moves(wb, (scope, at.1, at.2), &def, true) {
             return;
         }
         self.unsupported |= !on_sheet(wb, scope, placing.home.0, &mut def);
@@ -443,7 +443,7 @@ impl EvalCtx<'_, '_> {
         }
         match found {
             Ok(cells) => {
-                if let Some(range) = self.read_by(wb, at.0, &cells).filter(|_| !is_located) {
+                if let Some(range) = self.read_by(wb, at, &cells).filter(|_| !is_located) {
                     placing.reads(range);
                 }
                 *expr = cells;
@@ -453,10 +453,10 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The cells that a reference reads. Those of `A1#` come with A1.
-    fn read_by(&mut self, wb: &Workbook, sheet: usize, expr: &Expr) -> Option<RangeKey> {
+    fn read_by(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<RangeKey> {
         match expr {
-            Expr::Spilled(cell) => self.resolve_range_bounds(wb, sheet, cell),
-            _ => self.resolve_range_bounds(wb, sheet, expr),
+            Expr::Spilled(cell) => self.resolve_range_bounds(wb, at, cell),
+            _ => self.resolve_range_bounds(wb, at, expr),
         }
     }
 
@@ -542,7 +542,7 @@ impl EvalCtx<'_, '_> {
                 break;
             };
             is_name = true;
-            let Some((scope, def)) = lines::definition(wb, sheet, name) else {
+            let Some((scope, def)) = lines::definition(wb, (sheet, home.1, home.2), name) else {
                 return Err(CellError::Ref);
             };
             (sheet, expr) = (scope, def);
@@ -552,11 +552,11 @@ impl EvalCtx<'_, '_> {
             // `INDIRECT("A1",FALSE)` is no reference, but a name is one either way.
             _ if !is_a1 && !is_name => Err(CellError::Ref),
             Expr::CellRef { .. } | Expr::RangeRef { .. } => self
-                .resolve_range_bounds(wb, sheet, &expr)
+                .resolve_range_bounds(wb, (sheet, home.1, home.2), &expr)
                 .map(|range| reference(wb, range))
                 .ok_or(CellError::Ref),
             Expr::Spilled(cell) => {
-                let range = self.resolve_range_bounds(wb, sheet, cell);
+                let range = self.resolve_range_bounds(wb, (sheet, home.1, home.2), cell);
                 let cell = reference(wb, range.ok_or(CellError::Ref)?);
                 Ok(Expr::Spilled(Box::new(cell)))
             }
@@ -573,7 +573,7 @@ impl EvalCtx<'_, '_> {
         }
         let from = match &args[0] {
             Expr::Error(error) => return Err(*error),
-            base => match self.resolve_range_bounds(wb, at.0, base) {
+            base => match self.resolve_range_bounds(wb, at, base) {
                 Some(range) => range,
                 // A sheet that is gone.
                 None if is_reference(base) => return Err(CellError::Ref),
