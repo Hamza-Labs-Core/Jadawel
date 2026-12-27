@@ -565,6 +565,17 @@ pub fn parse_xlsx_from_zip(
     wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
+    // Detect workbook-defined functions before removing any Excel prefixes.
+    for sheet in &mut wb.sheets {
+        for formula in sheet
+            .cells
+            .values_mut()
+            .filter_map(|cell| cell.formula.as_mut())
+        {
+            crate::formula::excel_names::import_financial_calls(formula, &wb.own_functions);
+        }
+    }
+
     for index in 0..wb.sheets.len() {
         for ordinal in 0..wb.sheets[index].charts.len() {
             let sheet = &wb.sheets[index];
