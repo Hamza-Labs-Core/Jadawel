@@ -2476,6 +2476,7 @@ fn notes_and_replies_follow_the_same_cells_as_their_vml_boxes() {
     assert!(!gone.text(VML).contains("<v:shape"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn protect_an_open_book_then_remove_both_passwords() {
     use jadawel_core::edit::SheetPermission as P;
@@ -2569,6 +2570,7 @@ fn protect_an_open_book_then_remove_both_passwords() {
     edit.set_cell_input(0, 0, 0, "9").unwrap();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permissions_are_independent_of_editing_cell_locks() {
     use jadawel_core::edit::SheetPermission as P;

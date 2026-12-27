@@ -61,7 +61,6 @@ impl SheetPermission {
     }
 }
 
-type Attributes = Vec<(String, String)>;
 fn value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     attrs
         .iter()
@@ -172,7 +171,7 @@ fn verify(attrs: &[(String, String)], keys: [&str; 5], password: &str) -> Result
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn add_password(attrs: &mut Attributes, keys: [&str; 5], password: &str) -> Result<()> {
+fn add_password(attrs: &mut Vec<(String, String)>, keys: [&str; 5], password: &str) -> Result<()> {
     if password.is_empty() {
         return Ok(());
     }
