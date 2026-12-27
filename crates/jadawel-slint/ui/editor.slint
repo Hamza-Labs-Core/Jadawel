@@ -18,6 +18,7 @@ import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
+import { NameManager } from "name-manager.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { PageForm, PageDialog } from "page-dialog.slint";
 import { Check, TableForm, TableDialog } from "table-dialog.slint";
@@ -535,6 +536,7 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-x-ratio;
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
+    private property <bool> names-from-selection;
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
     /// Save, Keep editing or Discard changes: before the window closes, and before an update.
     private property <bool> asks-to-save: root.dialog == "discard" || root.dialog == "update" || root.dialog == "recover";
@@ -1526,19 +1528,19 @@ export component JadawelEditor inherits Window {
         { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
         { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
         { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
-        { id: 230, ar: "تجميع", en: "Group", keys: "Alt+Shift+→" },
-        { id: 231, ar: "فك التجميع", en: "Ungroup", keys: "Alt+Shift+←" },
-        { id: 232, ar: "إظهار التفاصيل", en: "Show Detail", keys: "" },
-        { id: 233, ar: "إخفاء التفاصيل", en: "Hide Detail", keys: "" },
-        { id: 234, ar: "مسح المخطط التفصيلي", en: "Clear Outline", keys: "" },
-        { id: 235, ar: "مخطط تفصيلي تلقائي", en: "Auto Outline", keys: "" },
-        { id: 236, ar: "إجمالي فرعي", en: "Subtotal", keys: "" },
-        { id: 237, ar: "إزالة كل الإجماليات الفرعية", en: "Remove All Subtotals", keys: "" },
-        { id: 238, ar: "دمج البيانات", en: "Consolidate", keys: "" },
-        { id: 239, ar: "تجميع الأعمدة", en: "Group Columns", keys: "" },
-        { id: 240, ar: "فك تجميع الأعمدة", en: "Ungroup Columns", keys: "" },
-        { id: 241, ar: "إظهار تفاصيل الأعمدة", en: "Show Column Detail", keys: "" },
-        { id: 242, ar: "إخفاء تفاصيل الأعمدة", en: "Hide Column Detail", keys: "" },
+        { id: 270, ar: "تجميع", en: "Group", keys: "Alt+Shift+→" },
+        { id: 271, ar: "فك التجميع", en: "Ungroup", keys: "Alt+Shift+←" },
+        { id: 272, ar: "إظهار التفاصيل", en: "Show Detail", keys: "" },
+        { id: 273, ar: "إخفاء التفاصيل", en: "Hide Detail", keys: "" },
+        { id: 274, ar: "مسح المخطط التفصيلي", en: "Clear Outline", keys: "" },
+        { id: 275, ar: "مخطط تفصيلي تلقائي", en: "Auto Outline", keys: "" },
+        { id: 276, ar: "إجمالي فرعي", en: "Subtotal", keys: "" },
+        { id: 277, ar: "إزالة كل الإجماليات الفرعية", en: "Remove All Subtotals", keys: "" },
+        { id: 278, ar: "دمج البيانات", en: "Consolidate", keys: "" },
+        { id: 279, ar: "تجميع الأعمدة", en: "Group Columns", keys: "" },
+        { id: 280, ar: "فك تجميع الأعمدة", en: "Ungroup Columns", keys: "" },
+        { id: 281, ar: "إظهار تفاصيل الأعمدة", en: "Show Column Detail", keys: "" },
+        { id: 282, ar: "إخفاء تفاصيل الأعمدة", en: "Hide Column Detail", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
         { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
@@ -1626,6 +1628,8 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 165, ar: "إدارة الأسماء", en: "Name Manager", keys: "Ctrl+F3" },
+        { id: 166, ar: "إنشاء أسماء من التحديد", en: "Create Names from Selection", keys: "" },
         { id: 162, ar: "خيارات الحساب", en: "Calculation options", keys: "" },
         { id: 163, ar: "حساب المصنف", en: "Calculate workbook", keys: "F9" },
         { id: 164, ar: "حساب الورقة", en: "Calculate sheet", keys: "Shift+F9" },
@@ -1796,11 +1800,11 @@ export component JadawelEditor inherits Window {
         if id == 35 { root.show-chart(); return; }
         if id == 143 { root.show-custom-sort(); return; }
         if id == 34 { root.show-filter(0); return; }
-        if id >= 230 && id <= 242 {
+        if id >= 270 && id <= 282 {
             if (root.read-only) { return; }
-            if id == 236 { root.open-dialog("subtotal", "1 2 SUM"); return; }
-            if id == 238 { root.open-dialog("consolidate", "SUM position A1:B4; D1:E4"); return; }
-            root.run-size(["group","ungroup","expand","collapse","clear-outline","auto-outline","","remove-totals","","group-cols","ungroup-cols","expand-cols","collapse-cols"][id - 230],"");
+            if id == 276 { root.open-dialog("subtotal", "1 2 SUM"); return; }
+            if id == 278 { root.open-dialog("consolidate", "SUM position A1:B4; D1:E4"); return; }
+            root.run-size(["group","ungroup","expand","collapse","clear-outline","auto-outline","","remove-totals","","group-cols","ungroup-cols","expand-cols","collapse-cols"][id - 270],"");
             return;
         }
         if id == 155 { root.open-dialog("pivot", "1 2 month grand"); return; }
@@ -1831,6 +1835,13 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
         if (id == 40) { root.open-find(); return; }
+        if id == 165 || id == 166 {
+            if !root.read-only && root.no-question && root.action(EditAction.commit,0) {
+                root.names-from-selection = id == 166;
+                root.dialog = "names";
+            }
+            return;
+        }
         if id >= 162 && id <= 164 { root.calculation-command(id); return; }
         if (id == 161) { root.check-spelling(); return; }
         if (id == 77) { root.open-replace(); return; }
@@ -2095,6 +2106,10 @@ export component JadawelEditor inherits Window {
             }
             if (root.dialog == "large-edit") { return reject; }
             if (titlebar.shared-key(ev)) { return accept; }
+            if root.dialog == "names" {
+                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                return reject;
+            }
             if root.dialog == "" && !PrintState.open {
                 if ev.text == Key.F11 || (root.full-view && ev.text == Key.Escape && !root.inline-edit && !root.find-open) { root.run-command(189); return accept; }
             }
@@ -2298,6 +2313,7 @@ export component JadawelEditor inherits Window {
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
+            if (ev.modifiers.control && ev.text == Key.F3) { if !ev.repeat { root.run-command(165); } return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             if (ev.text == Key.F3 && ev.modifiers.shift) { root.open-functions(); return accept; }
             if (grid-keys.has-focus && ev.modifiers.alt && ev.modifiers.shift && !root.read-only
@@ -3314,6 +3330,12 @@ export component JadawelEditor inherits Window {
             }
         }
 
+        if root.dialog == "names": NameManager {
+            width: 100%; height: 100%;
+            rtl: root.ui-rtl;
+            from-selection: root.names-from-selection;
+            close => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "calculation"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
@@ -3728,7 +3750,7 @@ export component JadawelEditor inherits Window {
             cancel => { root.dismiss(); }
         }
         Rectangle {
-            visible: root.dialog != "" && !root.summary-open && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && !root.summary-open && root.dialog != "names" && root.dialog != "text-export" && root.dialog != "styles" && root.dialog != "spelling" && root.dialog != "calculation" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "custom-sort" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "page" && root.dialog != "table" && root.dialog != "functions" && root.dialog != "entry"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

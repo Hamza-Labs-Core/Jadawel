@@ -331,6 +331,32 @@ fn numbers_in_texts_have_the_signs_of_the_region() {
     };
     let unknown = Region::default();
     for (region, formula, wanted) in [
+        (POINT, r#"VALUE(" 1,234.5 ")"#, "1234.5"),
+        (COMMA, r#"VALUE("1.234,5")"#, "1234,5"),
+        (COMMA, r#"VALUE("١٢,٥%")"#, "0,125"),
+        (COMMA, r#""۱,۵"+1"#, "2,5"),
+        (COMMA, r#"--"1,5""#, "1,5"),
+        (COMMA, r#"+"1,5""#, "1,5"),
+        (COMMA, r#"-"1,5""#, "-1,5"),
+        (COMMA, r#""1,5"^2"#, "2,25"),
+        (COMMA, r#"SUM("1,5";2)"#, "3,5"),
+        (COMMA, r#"TEXT("1,5";"0,00")"#, "1,50"),
+        (POINT, r#""1,234.5"*2-1"#, "2468"),
+        (french, "VALUE(\"1\u{202f}234,5\")", "1234,5"),
+        (french, "\"1\u{202f}234,5\"/2", "617,25"),
+        (french, "\"\u{202f}123\"+1", "#UNKNOWN!"),
+        (POINT, "\"1\u{a0}234\"+1", "#UNKNOWN!"),
+        (POINT, "\"12\u{a0}\"+1", "#UNKNOWN!"),
+        (unknown, r#"VALUE("1.5")"#, "#UNKNOWN!"),
+        (unknown, r#"IFERROR("1,5"+1,0)"#, "#UNKNOWN!"),
+        (unknown, r#"--"1.5""#, "#UNKNOWN!"),
+        (unknown, r#"VALUE("15%")"#, "0.15"),
+        (unknown, r#""15"+1.5"#, "16.5"),
+        (POINT, r##"TEXT(1234.5,"#,##0.0")"##, "1,234.5"),
+        (COMMA, r##"TEXT(1234,5;"#.##0,0")"##, "1.234,5"),
+        (french, "TEXT(1234,5;\"#\u{202f}##0,0\")", "1\u{202f}234,5"),
+        (unknown, r##"TEXT(1234.5,"#,##0.0")"##, "#UNKNOWN!"),
+        (unknown, r#"TEXT(12,"000")"#, "012"),
         (POINT, "NUMBERVALUE(\"1,5\")", "15"),
         (COMMA, "NUMBERVALUE(\"1,5\")", "1,5"),
         (COMMA, "NUMBERVALUE(\"1.234,5\")", "1234,5"),
@@ -611,4 +637,14 @@ fn modern_and_legacy_text_calls_survive_xlsx() {
     put(&mut again, "A1", "ج:XYZ");
     assert_eq!(shown(&again, "B1"), "ＸＹＺ");
     assert_eq!(shown(&again, "B3"), "ج:XYZ");
+}
+
+#[test]
+fn regional_arithmetic_on_a_range() {
+    let mut s = session(&[]);
+    s.set_region(COMMA);
+    put(&mut s, "A1", "'1,5");
+    put(&mut s, "A2", "'1.234,5");
+    put(&mut s, "C1", "=--(A1:A2)+1");
+    assert_eq!(region(&s, "C1:C2"), "2,5;1235,5");
 }

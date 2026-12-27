@@ -10,6 +10,8 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+pub(crate) mod names;
+pub use names::{Headings, ManagedName};
 pub mod outline;
 mod paint;
 mod paste;
@@ -3288,6 +3290,9 @@ impl EditSession {
                 {
                     dup.hidden_names.insert(name.to_lowercase());
                 }
+                if let Some(attrs) = foreign.unwrap_or(wb).name_attributes.get(&name) {
+                    dup.name_attributes.insert(name.clone(), attrs.clone());
+                }
                 dup.local_names.insert(name, expr);
             }
             if let Some(other) = foreign {
@@ -3299,6 +3304,9 @@ impl EditSession {
                     if let Some(expr) = other.defined_names.get(&name) {
                         if other.hidden_names.contains(&name.to_lowercase()) {
                             dup.hidden_names.insert(name.to_lowercase());
+                        }
+                        if let Some(attrs) = other.name_attributes.get(&name) {
+                            dup.name_attributes.insert(name.clone(), attrs.clone());
                         }
                         dup.local_names.insert(name, expr.clone());
                     }
@@ -4922,6 +4930,16 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
     }
     for (_, props) in &wb.properties {
         total = total.saturating_add(props.len());
+    }
+    for attrs in
+        std::iter::once(&wb.name_attributes).chain(wb.sheets.iter().map(|s| &s.name_attributes))
+    {
+        for (name, fields) in attrs {
+            total = total.saturating_add(64 + name.len());
+            for (key, value) in fields {
+                total = total.saturating_add(64 + key.len() + value.len());
+            }
+        }
     }
     for (k, v) in &wb.defined_names {
         total = total

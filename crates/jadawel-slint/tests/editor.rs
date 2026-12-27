@@ -2395,19 +2395,19 @@ fn toolbar_preserves_quick_commands() {
         (125, "Copy sheet to another workbook"),
         (126, "Paste sheet"),
         (127, "Cut sheet to another workbook"),
-        (230, "Group"),
-        (231, "Ungroup"),
-        (232, "Show Detail"),
-        (233, "Hide Detail"),
-        (234, "Clear Outline"),
-        (235, "Auto Outline"),
-        (236, "Subtotal"),
-        (237, "Remove All Subtotals"),
-        (238, "Consolidate"),
-        (239, "Group Columns"),
-        (240, "Ungroup Columns"),
-        (241, "Show Column Detail"),
-        (242, "Hide Column Detail"),
+        (270, "Group"),
+        (271, "Ungroup"),
+        (272, "Show Detail"),
+        (273, "Hide Detail"),
+        (274, "Clear Outline"),
+        (275, "Auto Outline"),
+        (276, "Subtotal"),
+        (277, "Remove All Subtotals"),
+        (278, "Consolidate"),
+        (279, "Group Columns"),
+        (280, "Ungroup Columns"),
+        (281, "Show Column Detail"),
+        (282, "Hide Column Detail"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
         (170, "Get Data"),
@@ -2501,6 +2501,8 @@ fn toolbar_preserves_quick_commands() {
         (153, "Go to special: data validation"),
         (154, "Go to special: current region"),
         (161, "Check spelling"),
+        (165, "Name Manager"),
+        (166, "Create Names from Selection"),
         (162, "Calculation options"),
         (163, "Calculate workbook"),
         (164, "Calculate sheet"),
@@ -2548,6 +2550,11 @@ fn toolbar_preserves_quick_commands() {
                     .unwrap_or_else(|| panic!("unexpected or duplicate command id {}", command.id));
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
+                match command.id {
+                    165 => assert_eq!(command.ar.as_str(), "إدارة الأسماء"),
+                    166 => assert_eq!(command.ar.as_str(), "إنشاء أسماء من التحديد"),
+                    _ => {}
+                }
             }
             assert!(remaining.is_empty(), "missing commands: {remaining:?}");
         }
@@ -2569,11 +2576,21 @@ fn every_command_has_an_id_of_its_own() {
                 panic!("{} is both {other} and {}", command.id, command.en);
             }
         }
-        // These command families have separate dispatch paths.
-        assert_eq!(names[&143], "Custom sort");
-        assert_eq!(names[&220], "Trace Precedents");
-        assert_eq!(names[&230], "Group");
-        assert_eq!(names[&216], "Format Cells");
+        // These commands also have direct callers that depend on the numeric ID.
+        for (id, label) in [
+            (143, "Custom sort"),
+            (165, "Name Manager"),
+            (166, "Create Names from Selection"),
+            (216, "Format Cells"),
+            (220, "Trace Precedents"),
+            (228, "Show Formulas"),
+            (270, "Group"),
+            (276, "Subtotal"),
+            (278, "Consolidate"),
+            (282, "Hide Column Detail"),
+        ] {
+            assert_eq!(names[&id].as_str(), label);
+        }
     }
 }
 
@@ -3256,7 +3273,7 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 #[test]
 fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
     let w = editor(EditSession::new_blank(true));
-    w.invoke_run_command(230);
+    w.invoke_run_command(270);
     w.invoke_redraw(0., 0.);
     let fold = w
         .get_outline_buttons()
@@ -3271,11 +3288,11 @@ fn outline_commands_expose_bilingual_fold_controls_and_dialogs() {
         .get_outline_buttons()
         .iter()
         .any(|b| b.action == "expand-rows"));
-    w.invoke_run_command(234);
+    w.invoke_run_command(274);
     assert_eq!(w.get_outline_buttons().row_count(), 0);
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
-        for (id, kind) in [(236, "subtotal"), (238, "consolidate")] {
+        for (id, kind) in [(276, "subtotal"), (278, "consolidate")] {
             w.invoke_run_command(id);
             assert_eq!(w.get_dialog(), kind);
             assert!(!w.get_parameter().is_empty());
