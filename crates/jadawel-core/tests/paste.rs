@@ -983,6 +983,7 @@ fn special_notes_and_snapshots_leave_cells_alone() {
     s.paste(0, at("B2"), &clip, PasteMode::Notes).unwrap();
     s.paste(0, at("C3"), &clip, PasteMode::Picture).unwrap();
     assert_eq!(shown(&s, "B2"), "keep");
+    assert_eq!(s.workbook().cell_comment(0, 1, 1).as_deref(), Some("note"));
     let ods = jadawel_core::write_ods(s.workbook()).unwrap();
     let ods = jadawel_core::parse_bytes(
         &ods,
@@ -990,10 +991,24 @@ fn special_notes_and_snapshots_leave_cells_alone() {
         &jadawel_core::SecurityLimits::default(),
     )
     .unwrap();
-    for wb in [reopened(s.workbook()), ods] {
-        assert_eq!(&*wb.sheets[0].comments[&(1, 1)], "note");
-        assert_eq!(wb.sheets[0].images.len(), 1);
-        assert!(wb.sheets[0].images[0].picture.is_some());
+    for (format, wb) in [("XLSX", reopened(s.workbook())), ("ODS", ods)] {
+        let note = wb.cell_comment(0, 1, 1);
+        assert!(
+            note.as_deref().is_some_and(|text| text.ends_with("note")),
+            "{format} note missing at B2"
+        );
+        assert_eq!(wb.sheets[0].images.len(), 1, "{format}");
+        assert!(wb.sheets[0].images[0].picture.is_some(), "{format}");
+
+        // Recopy the reopened note, excluding XLSX display metadata.
+        let mut again = EditSession::from_workbook(wb);
+        let clip = copy(&again, "B2");
+        again.paste(0, at("D4"), &clip, PasteMode::Notes).unwrap();
+        assert_eq!(
+            again.workbook().cell_comment(0, 3, 3).as_deref(),
+            Some("note"),
+            "{format}"
+        );
     }
     assert!(s.undo());
     assert!(s.workbook().sheets[0].images.is_empty());

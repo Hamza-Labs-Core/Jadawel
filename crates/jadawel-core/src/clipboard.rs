@@ -332,11 +332,43 @@ impl Clip {
             .filter_map(|i| cols.original(i))
             .map(|col| sheet.col_width_px(col))
             .collect();
-        clip.notes = sheet
-            .comments
-            .iter()
-            .filter_map(|(&(r, c), text)| Some(((rows.place(r)?, cols.place(c)?), text.clone())))
-            .collect();
+        // XLSX keeps the original discussion separately. Copy just the bodies,
+        // without turning the display author and timestamp into note text.
+        if let Some(kept) = &sheet.kept {
+            let mut notes = BTreeMap::<_, String>::new();
+            for body in &kept.comments.bodies {
+                let Some((r, c)) = crate::keep::Comments::current(wb, sheet, body.at) else {
+                    continue;
+                };
+                let (Some(row), Some(col)) = (rows.place(r), cols.place(c)) else {
+                    continue;
+                };
+                let Some(content) = kept
+                    .comments
+                    .text
+                    .get(&body.at)
+                    .and_then(|s| s.get(body.range.clone()))
+                else {
+                    continue;
+                };
+                let text = notes.entry((row, col)).or_default();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(content);
+            }
+            clip.notes.extend(
+                notes
+                    .into_iter()
+                    .map(|(at, text)| (at, Arc::<str>::from(text))),
+            );
+        }
+        // Locally edited notes take precedence, as in Workbook::cell_comment.
+        clip.notes.extend(
+            sheet.comments.iter().filter_map(|(&(r, c), text)| {
+                Some(((rows.place(r)?, cols.place(c)?), text.clone()))
+            }),
+        );
         // Where the part of a range that is copied is in the copy.
         let place = |range: &MergedRange| {
             let (start_row, end_row) = rows.places(range.start_row, range.end_row)?;
