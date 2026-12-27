@@ -20,14 +20,12 @@ const ERRORS: i32 = 224;
 const CIRCULAR: i32 = 225;
 const WATCH: i32 = 226;
 const ADD: i32 = 227;
-const SHOW: i32 = 228;
 const PAGE: usize = 50;
 
 #[derive(Default)]
 pub(super) struct State {
     mode: i32,
     watches: Vec<(String, u32, u32)>,
-    shown: std::collections::HashSet<String>,
     trace: Option<(CellCoord, bool, Vec<Target>)>,
     rows: Vec<(Target, String)>,
     page: usize,
@@ -41,18 +39,10 @@ impl State {
                 new.clone_into(name);
             }
         }
-        if self.shown.remove(old) {
-            self.shown.insert(new.to_owned());
-        }
     }
 
     pub(super) fn forget(&mut self, sheet: &str) {
-        self.shown.remove(sheet);
         self.watches.retain(|(name, _, _)| name != sheet);
-    }
-
-    pub(super) fn shows(&self, sheet: &Sheet) -> bool {
-        self.shown.contains(&sheet.name)
     }
 
     pub(super) fn draw(
@@ -204,24 +194,6 @@ impl Editor {
         let pane = w.global::<Audit>();
         let ar = w.get_ui_rtl();
         match id {
-            SHOW => {
-                if !self.audit.shown.remove(&sheet) {
-                    self.audit.shown.insert(sheet);
-                }
-                self.sync_audit(w);
-                pane.set_note(
-                    if pane.get_showing() {
-                        ""
-                    } else if ar {
-                        "إظهار النتائج "
-                    } else {
-                        "Showing results "
-                    }
-                    .into(),
-                );
-                self.paint(w);
-                return;
-            }
             CLEAR => {
                 self.audit.trace = None;
                 pane.set_note(
@@ -292,7 +264,7 @@ impl Editor {
         let wb = self.session.workbook();
         let state = &mut self.audit;
         pane.set_note("".into());
-        pane.set_showing(state.shows(&wb.sheets[self.sheet]));
+        pane.set_showing(wb.sheets[self.sheet].show_formulas());
         if state
             .cached
             .is_some_and(|key| key.0 != self.session.revision())

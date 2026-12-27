@@ -117,7 +117,7 @@ fn invalid_terms() {
 }
 
 #[test]
-fn every_security_has_localized_help_and_a_file_example() {
+fn every_financial_function_has_localized_help_and_a_file_example() {
     use jadawel_core::formula::functions::{choices, functions, Kind};
     let guides = [
         include_str!("../../../docs/guide/en/03-enter-and-edit.md"),
@@ -128,7 +128,7 @@ fn every_security_has_localized_help_and_a_file_example() {
         .iter()
         .filter(|f| f.kind == Kind::Financial)
         .collect();
-    assert_eq!(entries.len(), 31);
+    assert_eq!(entries.len(), 55);
     for (row, f) in (0..).zip(&entries) {
         for guide in guides {
             assert!(guide.contains(f.name), "{}", f.name);
@@ -137,6 +137,7 @@ fn every_security_has_localized_help_and_a_file_example() {
             let expected = match arg.name.as_str() {
                 "basis" => 5,
                 "frequency" => 3,
+                "type" | "no_switch" => 2,
                 _ => continue,
             };
             let options = choices(f.name, index);

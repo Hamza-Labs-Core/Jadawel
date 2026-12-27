@@ -771,7 +771,7 @@ pub struct GridLayout {
     rules: Option<Arc<SheetRules>>,
     /// The results that may be out of date, and which sheet this is.
     old_results: Option<(usize, OldResults)>,
-    /// Editor-only display preference. Never part of the sheet or print settings.
+    /// Force formula display for a temporary layout without editing the sheet.
     pub show_formulas: bool,
 }
 
@@ -1843,7 +1843,7 @@ impl GridLayout {
                 });
                 let formula_text = cell_opt
                     .filter(|cell| {
-                        self.show_formulas
+                        (self.show_formulas || (!vp.on_paper && sheet.show_formulas()))
                             && cell.formula.is_some()
                             && !sheet.hides_formula(wb, cell)
                     })
@@ -2020,6 +2020,9 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
+                        if matches!(cell.value, CellValue::Number(0.)) && !sheet.show_zeros() {
+                            formatted.text.clear();
+                        }
                         if !is_outside && self.is_old(sheet, r, c) {
                             budget.old_cells.push((anchor_r, anchor_c));
                             text_cmds.push(DisplayCommand::DrawMark {

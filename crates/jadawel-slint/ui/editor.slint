@@ -33,6 +33,24 @@ import { Card, Entry, ColourDialog, NumberFormatDialog } from "format-dialogs.sl
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
+export struct PageEdge { left: length, top: length, wide: length, high: length, caption: string }
+export struct OtherPane { index: int, left: length, top: length, wide: length, high: length, frame: image, pages: [PageEdge] }
+
+component PageBoundaries inherits Rectangle {
+    in property <[PageEdge]> pages;
+    in property <bool> layout-mode;
+    clip: true;
+    for page in root.pages: Rectangle {
+        x: page.left; y: page.top; width: page.wide; height: page.high;
+        border-width: root.layout-mode ? 5px : 2px; border-color: root.layout-mode ? Tokens.border-card : #2471dc;
+        Text {
+            width: parent.width; height: parent.height; text: page.caption;
+            horizontal-alignment: center; vertical-alignment: center;
+            color: #2471dc88; font-size: 24px;
+        }
+    }
+}
+
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size, font-family,
@@ -552,13 +570,26 @@ export component JadawelEditor inherits Window {
     in-out property <bool> csv-comma: false;
     // Updates reopen the source with its original separators even after a different export.
     in property <bool> opened-csv-comma: false;
+    callback view-command(int, float);
+    in property <string> view-note;
+    in property <bool> full-view;
+    in property <[bool]> view-flags;
+    in property <[OtherPane]> other-panes;
+    in property <[PageEdge]> page-edges;
+    in property <bool> layout-mode;
+    in property <length> bar-x;
+    in property <length> bar-y;
+    in property <length> pane-left;
+    in property <length> pane-top;
+    in property <length> pane-width;
+    in property <length> pane-height;
     in property <image> grid-image;
     in property <length> cell-x;
     in property <length> cell-y;
     in property <length> cell-width;
     in property <length> cell-height;
-    out property <length> grid-width: stage.width;
-    out property <length> grid-height: stage.height;
+    out property <length> grid-width: surface.width;
+    out property <length> grid-height: surface.height;
     out property <length> grid-x: main.x + stage.x;
     out property <length> grid-y: keys.y + stage.y;
     out property <bool> pending-edit: root.pending;
@@ -1329,6 +1360,23 @@ export component JadawelEditor inherits Window {
         { id: 15, ar: "فك الدمج", en: "Unmerge", keys: "" },
         { id: 16, ar: "مسح المحتوى", en: "Clear contents", keys: "Delete" },
         { id: 17, ar: "تبديل اتجاه الورقة (RTL ↔ LTR)", en: "Switch sheet direction (RTL ↔ LTR)", keys: "" },
+        { id: 173, ar: "خطوط الشبكة", en: "Gridlines", keys: "" },
+        { id: 174, ar: "عناوين الصفوف والأعمدة", en: "Row and column headings", keys: "" },
+        { id: 175, ar: "القيم الصفرية", en: "Zero values", keys: "" },
+        { id: 177, ar: "تقسيم أفقي", en: "Split horizontally", keys: "" },
+        { id: 178, ar: "تقسيم عمودي", en: "Split vertically", keys: "" },
+        { id: 179, ar: "تقسيم إلى أربعة أجزاء", en: "Split into four panes", keys: "" },
+        { id: 180, ar: "إزالة التقسيم", en: "Remove split", keys: "" },
+        { id: 181, ar: "الجزء التالي", en: "Next pane", keys: "" },
+        { id: 182, ar: "نقل الفاصل لليسار", en: "Move split left", keys: "" },
+        { id: 183, ar: "نقل الفاصل لليمين", en: "Move split right", keys: "" },
+        { id: 184, ar: "نقل الفاصل لأعلى", en: "Move split up", keys: "" },
+        { id: 185, ar: "نقل الفاصل لأسفل", en: "Move split down", keys: "" },
+        { id: 186, ar: "العرض العادي", en: "Normal view", keys: "" },
+        { id: 187, ar: "معاينة فواصل الصفحات", en: "Page Break Preview", keys: "" },
+        { id: 188, ar: "تخطيط الصفحة", en: "Page Layout", keys: "" },
+        { id: 189, ar: "ملء الشاشة", en: "Full Screen", keys: "F11" },
+        { id: 190, ar: "نافذة جديدة", en: "New Window", keys: "" },
         { id: 18, ar: "تجميد الأجزاء أو إلغاء تجميدها", en: "Freeze or unfreeze panes", keys: "" },
         { id: 19, ar: "إضافة ورقة", en: "Add sheet", keys: "" },
         { id: 20, ar: "إعادة تسمية الورقة", en: "Rename sheet", keys: "" },
@@ -1551,6 +1599,10 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if ((id >= 173 && id <= 175) || (id >= 177 && id <= 190) || id == 228) {
+            if (!root.update-installing && root.dialog == "") { root.view-command(id,0); root.focus-grid(); }
+            return;
+        }
         if (id >= 210 && id <= 215) {
             if root.read-only || root.update-installing || root.dialog != "" { return; }
             if id <= 211 { root.open-dialog(id == 210 ? "sheet-lock" : "book-lock",""); }
@@ -1632,10 +1684,10 @@ export component JadawelEditor inherits Window {
             checker.enter();
             return;
         }
-        if (id >= 220 && id <= 228) {
+        if (id >= 220 && id <= 227) {
             if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
-            if (id == 222 || id == 228) {
-                if (id == 222 && (Audit.mode == 220 || Audit.mode == 221)) { Audit.open = false; }
+            if (id == 222) {
+                if (Audit.mode == 220 || Audit.mode == 221) { Audit.open = false; }
                 Audit.run(id,0);
                 root.focus-grid();
                 return;
@@ -1880,6 +1932,9 @@ export component JadawelEditor inherits Window {
                 return accept;
             }
             if (titlebar.shared-key(ev)) { return accept; }
+            if root.dialog == "" && !PrintState.open {
+                if ev.text == Key.F11 || (root.full-view && ev.text == Key.Escape && !root.inline-edit && !root.find-open) { root.run-command(189); return accept; }
+            }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
                 if ev.modifiers.alt && ev.text == Key.F1 { spark-range-field.focus(); return accept; }
@@ -2501,6 +2556,16 @@ export component JadawelEditor inherits Window {
                             }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { text: root.ui-rtl ? "عرض" : "View"; }
+                            for option[i] in root.view-flags: Tool {
+                                width: 214px; height: 26px; active: option; tip: self.label; available: !root.update-installing;
+                                label: root.ui-rtl ? ["خطوط الشبكة","عناوين الصفوف والأعمدة","القيم الصفرية","إظهار الصيغ"][i]
+                                    : ["Gridlines","Row and column headings","Zero values","Show Formulas"][i];
+                                clicked => { root.run-command(i == 3 ? 228 : 173 + i); }
+                            }
+                        }
                     }
                     checker := AccessibilityPane {
                         x: 0px; y: 0px; width: 244px; height: Accessibility.open ? self.preferred-height : 0px; visible: Accessibility.open;
@@ -2551,11 +2616,53 @@ export component JadawelEditor inherits Window {
                     }
                 }
             }
-            stage := Rectangle {
+            surface := Rectangle {
                 x: root.ui-rtl ? panel.width : rail.width;
                 y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px - warning-bar.room - comment-panel.height;
                 background: Tokens.canvas; clip: true;
+                for split-pane in root.other-panes: Rectangle {
+                    x: split-pane.left; y: split-pane.top; width: split-pane.wide; height: split-pane.high;
+                    Image { source: split-pane.frame; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+                    PageBoundaries { width: 100%; height: 100%; pages: split-pane.pages; layout-mode: root.layout-mode; }
+                    accessible-role: button;
+                    accessible-label: (root.ui-rtl ? "الجزء " : "Pane ") + (split-pane.index + 1);
+                    accessible-action-default => { root.view-command(191 + split-pane.index,0); }
+                    TouchArea {
+                        clicked => { root.view-command(191 + split-pane.index,0); root.focus-grid(); }
+                        scroll-event(ev) => {
+                            root.view-command(191 + split-pane.index,0);
+                            root.redraw((root.sheet-rtl ? -1 : 1) * ev.delta-x / 1px,ev.delta-y / 1px);
+                            accept
+                        }
+                    }
+                }
+                if root.bar-x > 0px: Rectangle {
+                    x: root.bar-x - 3px; width: 6px; height: parent.height; background: Tokens.ink;
+                    TouchArea {
+                        mouse-cursor: MouseCursor.col-resize;
+                        pointer-event(ev) => { if ev.kind == PointerEventKind.up { root.view-command(195,(parent.x + self.mouse-x) / 1px); } }
+                    }
+                }
+                if root.bar-y > 0px: Rectangle {
+                    y: root.bar-y - 3px; height: 6px; width: parent.width; background: Tokens.ink;
+                    TouchArea {
+                        mouse-cursor: MouseCursor.row-resize;
+                        pointer-event(ev) => { if ev.kind == PointerEventKind.up { root.view-command(196,(parent.y + self.mouse-y) / 1px); } }
+                    }
+                }
+            }
+            stage := Rectangle {
+                x: surface.x + root.pane-left; y: surface.y + root.pane-top;
+                width: root.bar-x > 0px ? root.pane-width : surface.width;
+                height: root.bar-y > 0px ? root.pane-height : surface.height;
+                clip: true;
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+                PageBoundaries { width: 100%; height: 100%; pages: root.page-edges; layout-mode: root.layout-mode; }
+                Rectangle {
+                    width: 1px; height: 1px; accessible-role: text;
+                    accessible-label: root.view-note;
+                    accessible-live-region: root.view-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
                     accessible-label: root.calculation-note + Audit.note + (Audit.showing ? (root.ui-rtl ? " إظهار الصيغ " : " Show Formulas ") + root.original + " " : "") + (SheetTools.group-status == "" ? "" : SheetTools.group-status + " ") + root.address + " " + (root.control-note == "" ? "" : root.control-note + " ") + (CellFormat.style-note == "" ? "" : CellFormat.style-note + " ") + (root.pivot-note == "" ? "" : root.pivot-note + " ") + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.discussion == "" ? "" : root.discussion + " ") + (root.old-note == "" ? "" : root.old-note + " ") + (root.narrow-note == "" ? "" : root.narrow-note + " ") + (root.entry-note == "" ? "" : root.entry-note + " ") + (root.spark-note == "" ? "" : root.spark-note + " ") + root.chart-summary;
@@ -2885,7 +2992,7 @@ export component JadawelEditor inherits Window {
                 }
             }
             comment-panel := Rectangle {
-                x: stage.x; y: stage.y + stage.height; width: stage.width;
+                x: surface.x; y: surface.y + surface.height; width: surface.width;
                 height: root.discussion == "" ? 0px : min(120px, comment-body.preferred-height + 16px);
                 visible: root.discussion != ""; background: Tokens.base; clip: true;
                 Rectangle { width: 100%; height: 1px; background: Tokens.border-stage; }
@@ -2907,7 +3014,7 @@ export component JadawelEditor inherits Window {
                 property <bool> has-list: !self.has-picture && OldResults.count > 0 && !Audit.open && !OldResults.open && !root.shows-info
                     && (root.warning == root.recalc-warning || root.warning == root.old-note);
                 property <length> end: root.message != "" || root.shows-info ? 32px : (self.has-list || self.has-picture) ? 104px : 0px;
-                x: stage.x; y: parent.height - 32px - self.height; width: stage.width;
+                x: surface.x; y: parent.height - 32px - self.height; width: surface.width;
                 height: root.warning == "" ? 0px : max(36px, warning-text.preferred-height + 16px);
                 // A lower grid can show all of its cells. Then this would come and go, so it is
                 // on the grid when only a part of the cells is there.
@@ -2974,6 +3081,7 @@ export component JadawelEditor inherits Window {
                     IconButton { y: 1px; icon: AppIcons.zoom-out; enabled: !root.update-installing && root.zoom > 50;
                         text: root.ui-rtl ? "تصغير العرض" : "Zoom out";
                         clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
+                    if root.full-view: Tool { width: 86px; tip: self.label; label: root.ui-rtl ? "خروج" : "Exit (Esc)"; clicked => { root.run-command(189); } }
                     Tool { width: 48px; label: root.zoom + "%"; size: 11.5px; available: !root.update-installing;
                         description: root.ui-rtl ? "إعادة التكبير إلى 100%" : "Reset zoom to 100%"; tip: self.description;
                         clicked => { root.run-action(EditAction.zoom,100); } }

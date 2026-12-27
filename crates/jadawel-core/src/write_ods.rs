@@ -230,11 +230,13 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
         r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{MIME}" manifest:version="1.3"/>"#
     );
     let mut extra = std::collections::BTreeMap::new();
+    let mut settings = None;
     let mut has_styles = false;
     let mut has_meta = false;
     if let Some(bytes) = &wb.ods_package {
         let mut old = ZipArchive::new(Cursor::new(bytes.as_ref())).map_err(failed)?;
         let mut safe = SafeZip::open(bytes, SecurityLimits::default())?;
+        settings = safe.read_utf8("settings.xml")?;
         if let Some(xml) = safe.read_utf8(MANIFEST)? {
             let doc = crate::security::parse_xml_safe(MANIFEST, &xml, &SecurityLimits::default())?;
             for entry in doc.root_element().children().filter(|n| n.is_element()) {
@@ -255,7 +257,7 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
             let entry = old.by_index_raw(i).map_err(failed)?;
             let Ok(name) = entry.name() else { continue };
             match name.as_ref() {
-                "mimetype" | "content.xml" | MANIFEST => continue,
+                "mimetype" | "content.xml" | "settings.xml" | MANIFEST => continue,
                 "styles.xml" => has_styles = true,
                 "meta.xml" => has_meta = true,
                 path if !path.starts_with("META-INF/") && !path.ends_with('/') => {
@@ -266,6 +268,9 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
             zip.raw_copy_file(entry).map_err(failed)?;
         }
     }
+    extra.insert("settings.xml".into(), "text/xml".into());
+    let settings = view_settings(wb, settings.as_deref())?;
+    crate::write::write_drawing_part(&mut zip, "settings.xml", settings.as_bytes())?;
     for (path, media) in extra {
         write!(
             manifest,
@@ -299,6 +304,136 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
     manifest.push_str("</manifest:manifest>");
     crate::write::write_drawing_part(&mut zip, MANIFEST, manifest.as_bytes())?;
     Ok(zip.finish().map_err(failed)?.into_inner())
+}
+
+fn view_settings(wb: &Workbook, old: Option<&str>) -> Result<String> {
+    const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
+    let mut tables = String::new();
+    let original = old
+        .map(|s| crate::security::parse_xml_safe("settings.xml", s, &SecurityLimits::default()))
+        .transpose()?;
+    let existing = original.as_ref().and_then(|d| {
+        d.descendants().find(|n| {
+            n.tag_name().name() == "config-item-map-named"
+                && n.attribute((CONFIG, "name")) == Some("Tables")
+        })
+    });
+    let entries: std::collections::HashMap<_, _> = existing
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter_map(|n| Some((n.attribute((CONFIG, "name"))?, n)))
+        .collect();
+    for sheet in &wb.sheets {
+        let split = sheet.split();
+        let freeze = sheet.freeze_panes;
+        let mode = |n, px| {
+            if n > 0 {
+                2
+            } else if px > 0. {
+                1
+            } else {
+                0
+            }
+        };
+        let pos = |n, px: f32| if n > 0 { n } else { px.round() as u32 };
+        let page = match sheet.sheet_mode() {
+            crate::SheetMode::Normal => "normal",
+            crate::SheetMode::PageLayout => "pageLayout",
+            crate::SheetMode::PageBreakPreview => "pageBreakPreview",
+        };
+        let values = [
+            ("ShowGrid", "boolean", sheet.show_gridlines.to_string()),
+            (
+                "HasColumnRowHeaders",
+                "boolean",
+                sheet.show_headings().to_string(),
+            ),
+            ("ShowZeroValues", "boolean", sheet.show_zeros().to_string()),
+            ("ShowFormulas", "boolean", sheet.show_formulas().to_string()),
+            (
+                "ShowPageBreakPreview",
+                "boolean",
+                (page == "pageBreakPreview").to_string(),
+            ),
+            ("JadawelPageView", "string", page.to_owned()),
+            (
+                "HorizontalSplitMode",
+                "short",
+                mode(freeze.frozen_cols, split.x).to_string(),
+            ),
+            (
+                "VerticalSplitMode",
+                "short",
+                mode(freeze.frozen_rows, split.y).to_string(),
+            ),
+            (
+                "HorizontalSplitPosition",
+                "int",
+                pos(freeze.frozen_cols, split.x).to_string(),
+            ),
+            (
+                "VerticalSplitPosition",
+                "int",
+                pos(freeze.frozen_rows, split.y).to_string(),
+            ),
+            (
+                "ActiveSplitRange",
+                "short",
+                (u8::from(!split.bottom) * 2 + u8::from(split.trailing)).to_string(),
+            ),
+            ("PositionRight", "int", split.leading.1.to_string()),
+            ("PositionBottom", "int", split.leading.0.to_string()),
+        ];
+        write!(
+            tables,
+            r#"<config:config-item-map-entry config:name="{}">"#,
+            escape(&sheet.name)
+        )
+        .unwrap();
+        if let Some(entry) = entries.get(sheet.name.as_str()) {
+            for node in entry.children().filter(|n| n.is_element()) {
+                if !values
+                    .iter()
+                    .any(|(k, _, _)| node.attribute((CONFIG, "name")) == Some(*k))
+                {
+                    tables.push_str(&node.document().input_text()[node.range()]);
+                }
+            }
+        }
+        for (key, kind, value) in values {
+            write!(tables,r#"<config:config-item config:name="{key}" config:type="{kind}">{value}</config:config-item>"#).unwrap();
+        }
+        tables.push_str("</config:config-item-map-entry>");
+    }
+    let map = format!(
+        r#"<config:config-item-map-named xmlns:config="{CONFIG}" config:name="Tables">{tables}</config:config-item-map-named>"#
+    );
+    if let Some(node) = existing {
+        let mut out = node.document().input_text().to_owned();
+        out.replace_range(node.range(), &map);
+        return Ok(out);
+    }
+    let view = format!(
+        r#"<config:config-item-set xmlns:config="{CONFIG}" config:name="ooo:view-settings"><config:config-item-map-indexed config:name="Views"><config:config-item-map-entry>{map}</config:config-item-map-entry></config:config-item-map-indexed></config:config-item-set>"#
+    );
+    // Keep the root namespaces (including any application-specific prefixes).
+    if let Some(doc) = original.as_ref() {
+        if let Some(settings) = doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "settings")
+        {
+            let xml = doc.input_text();
+            let range = settings.range();
+            if let Some(end) = xml[range.clone()].rfind("</") {
+                let mut out = xml.to_owned();
+                out.insert_str(range.start + end, &view);
+                return Ok(out);
+            }
+        }
+    }
+    Ok(format!(
+        r#"<office:document-settings xmlns:office="{OFFICE}" xmlns:config="{CONFIG}" office:version="1.3"><office:settings>{view}</office:settings></office:document-settings>"#
+    ))
 }
 
 #[cfg(test)]
