@@ -22,6 +22,8 @@ Select the rectangle to rearrange and run **Custom sort** from the command field
 
 Choose **Cell values** or a weekday or month list in English or Arabic. For **Custom list**, type values in order, separated by commas, such as Low,Medium,High. Unlisted values follow the list. Use **Case-sensitive** to distinguish capitals. For Arabic names, **Ignore leading ال** compares الزيتون as زيتون.
 
+In **Custom list**, choose **Next saved list** to cycle through your Fill Series lists. **Save list** adds the current order locally. Edit or delete saved lists in **Fill Series**.
+
 For **Fill colour** or **Font colour**, enter a code such as #FF0000. This includes colours from formatting rules. For **Rule icon**, enter the Excel icon set and its zero-based index, such as 3Arrows:0. Choose whether matches come first or last.
 
 Choose **Add** for a tie-breaker. Use **Previous** and **Next** to inspect levels, **Copy** or **Delete** to change them and **Up** or **Down** to change priority. Use <kbd>Tab</kbd> to move, <kbd>Ctrl+Enter</kbd> to sort or <kbd>Esc</kbd> to cancel. Notes, links, styles and cell rules move with the selection. Press <kbd>Ctrl+Z</kbd> once to undo the sort. Clear filters first and select cells outside tables.

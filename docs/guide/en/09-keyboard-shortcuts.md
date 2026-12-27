@@ -63,6 +63,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+V</kbd> | Paste |
 | <kbd>Ctrl+Shift+V</kbd> | Paste values only |
 | <kbd>Ctrl+D</kbd> | Fill down |
+| <kbd>Ctrl+Shift+D</kbd> | Fill Series |
 | <kbd>Ctrl+R</kbd> | Fill right, or left in a right-to-left sheet |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Clear contents |
 | <kbd>Ctrl+A</kbd> | Select the whole sheet |

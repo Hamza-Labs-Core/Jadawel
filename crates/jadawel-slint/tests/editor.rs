@@ -2469,6 +2469,7 @@ fn toolbar_preserves_quick_commands() {
         (43, "Paste"),
         (44, "Paste values only"),
         (45, "Fill down"),
+        (240, "Fill Series"),
         (46, "Fill left"),
         (42, "About Jadawel"),
         (50, "Underline"),
@@ -2594,7 +2595,12 @@ fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
     assert!(files > 265);
-    let mut names = std::collections::BTreeMap::new();
+    // The caption handles CSV and the Kit adds Settings and Help.
+    let mut names = std::collections::BTreeMap::from([
+        (201, SharedString::from("CSV decimal comma")),
+        (9200, SharedString::from("Settings")),
+        (9201, SharedString::from("Help")),
+    ]);
     for command in w.get_commands().iter() {
         assert!((0..files).contains(&command.id), "{}", command.en);
         if let Some(other) = names.insert(command.id, command.en.clone()) {
@@ -2609,6 +2615,7 @@ fn every_command_has_an_id_of_its_own() {
         (216, "Format Cells"),
         (220, "Trace Precedents"),
         (228, "Show Formulas"),
+        (240, "Fill Series"),
         (260, "Insert cells"),
         (261, "Delete cells"),
         (262, "Clear all"),
@@ -3297,6 +3304,40 @@ fn manual_and_circular_announcements_follow_keyboard_calculation() {
 }
 
 #[test]
+fn fill_series_dialog_and_drag_use_the_same_undoable_action() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "2");
+    assert!(w.invoke_navigate(3, 0, true));
+    w.invoke_run_command(240);
+    assert_eq!(w.get_dialog(), "series");
+    w.set_series_kind(1);
+    w.set_series_step("٣".into());
+    w.set_series_limit("١١".into());
+    w.invoke_apply_series();
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_display_value(), "11");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_display_value(), "");
+    act(&w, A::Redo, 0);
+    assert_eq!(w.get_display_value(), "11");
+    w.set_ui_rtl(true);
+    w.invoke_open_series();
+    press(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
+}
+
+#[test]
+fn drag_fill_months_from_a_single_seed() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "يناير");
+    assert!(w.invoke_drag_series(
+        w.get_series_x() - 8.,
+        w.get_series_y() + (w.get_series_y() - w.get_cell_y()) * 1.5
+    ));
+    assert_eq!(w.get_display_value(), "مارس");
+}
+
+#[test]
 fn sheet_view_commands_are_local_and_mirror_the_vertical_divider() {
     let w = editor(EditSession::new_blank(true));
     for id in [173, 174, 175, 228] {
@@ -3330,13 +3371,18 @@ fn custom_sort_keyboard_and_levels() {
         s.set_cell_input(0, r as u32, 0, v).unwrap();
     }
     let w = editor(s);
+    w.on_next_saved_list(|_| "z،a".into());
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         w.invoke_run_command(143);
         assert_eq!(w.get_dialog(), "custom-sort");
+        w.set_sort_kind(8);
+        w.invoke_choose_saved_list();
+        assert_eq!(w.get_sort_detail(), "z،a");
         w.set_sort_desc(true);
         act(&w, A::CustomSort, 2);
         assert_eq!(w.get_sort_count(), 2);
+        assert_eq!(w.get_sort_detail(), "z،a");
         assert!(w.get_sort_desc());
         act(&w, A::CustomSort, 4);
         assert_eq!(w.get_sort_index(), 0);
