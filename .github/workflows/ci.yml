@@ -89,7 +89,7 @@ jobs:
           - os: windows-2025
             platform: windows-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
@@ -124,6 +124,35 @@ jobs:
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
           JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
         run: cargo test --release --locked -j 4 --no-fail-fast
+      - name: Run release crash & memory check
+        if: ${{ !cancelled() }}
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
+        run: cargo test --release --locked -j 4 -p jadawel --test crash_and_memory -- --nocapture
+      - name: Build and run debug crash & memory check (overflow & assertion checks)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
+        run: |
+          cargo build --locked -j 4 -p jadawel
+          cargo test --locked -j 4 -p jadawel --test crash_and_memory -- --nocapture
+      - name: Publish debug & release memory summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/memory-summary.md" ]; then
+            {
+              echo "### Jadawel Crash & Memory Gate (${{ matrix.platform }})"
+              echo ""
+              echo "| Profile | OS | Baseline RSS | Peak RSS | Final RSS | Cycle Delta | Limit | Status |"
+              echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"
+              cat "$RUNNER_TEMP/memory-summary.md"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       # USB sticks have exFAT or FAT32, which know no hard links and more.
       - name: Make a drive with exFAT and one with FAT32
         if: ${{ !cancelled() }}
@@ -246,7 +275,23 @@ jobs:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
           JADAWEL_KEEP_DIR: ${{ runner.temp }}/saved
           JADAWEL_XLSX_DIR: ${{ runner.temp }}/saved
+          JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
         run: cargo test --workspace --no-fail-fast --locked -j 4
+
+      - name: Publish debug memory summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/memory-summary.md" ]; then
+            {
+              echo "### Jadawel Debug Workspace Memory Gate (linux-x64)"
+              echo ""
+              echo "| Profile | OS | Baseline RSS | Peak RSS | Final RSS | Cycle Delta | Limit | Status |"
+              echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"
+              cat "$RUNNER_TEMP/memory-summary.md"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Check saved workbooks with the Open XML SDK
         if: always()
