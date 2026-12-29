@@ -413,6 +413,62 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    #[test]
+    fn cli_new_and_export_open_document_and_markdown_formats() {
+        let dir = std::env::temp_dir().join(format!("jadawel-openfmt-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (ext, expected_fmt) in [
+            ("ods", SourceFormat::Ods),
+            ("ots", SourceFormat::Ots),
+            ("fods", SourceFormat::Fods),
+            ("xlsx", SourceFormat::Xlsx),
+        ] {
+            let out = dir.join(format!("new.{ext}"));
+            run_cli_new(&["--rtl".into(), out.to_string_lossy().into_owned()]).unwrap();
+            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            assert_eq!(wb.source_format, expected_fmt, "new.{ext}");
+            assert!(wb.sheets[0].right_to_left, "new.{ext}");
+        }
+
+        // Export populated workbook to ods, ots, fods, csv, tsv, and md.
+        let src = dir.join("source.xlsx");
+        let mut s = EditSession::new_blank(true);
+        s.set_cell_input(0, 0, 0, "المنتج").unwrap();
+        s.set_cell_input(0, 0, 1, "الكمية").unwrap();
+        s.set_cell_input(0, 1, 0, "تمر").unwrap();
+        s.set_cell_input(0, 1, 1, "15").unwrap();
+        save_xlsx_atomic(s.workbook(), &src, None, true).unwrap();
+
+        for (fmt, ext, expected_fmt) in [
+            ("ods", "ods", SourceFormat::Ods),
+            ("ots", "ots", SourceFormat::Ots),
+            ("fods", "fods", SourceFormat::Fods),
+            ("csv", "csv", SourceFormat::Csv),
+            ("tsv", "tsv", SourceFormat::Tsv),
+            ("md", "md", SourceFormat::Markdown),
+        ] {
+            let out = dir.join(format!("exported.{ext}"));
+            run_cli_export(&[
+                format!("--format={fmt}"),
+                src.to_string_lossy().into_owned(),
+                "-o".into(),
+                out.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            assert_eq!(wb.source_format, expected_fmt, "export {fmt}");
+            assert_eq!(
+                wb.sheets[0].get_cell(1, 0).unwrap().value.to_plain_string(),
+                "تمر",
+                "export {fmt}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use jadawel_core::{Cell, CellValue, Sheet, SourceFormat, Workbook};
     use jadawel_slint::{EditAction, JadawelEditor, UpdatePhase};
     use slint::platform::WindowEvent;

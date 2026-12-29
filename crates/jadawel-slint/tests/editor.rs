@@ -2378,6 +2378,7 @@ fn toolbar_preserves_quick_commands() {
         (231, "Edit Picture Alt Text"),
         (0, "Save"),
         (101, "Save as"),
+        (202, "Default save format: Excel (.xlsx)"),
         (205, "Save with password"),
         (210, "Protect Sheet"),
         (211, "Protect Workbook Structure"),
@@ -2624,6 +2625,7 @@ fn toolbar_preserves_quick_commands() {
                     291 => assert_eq!(command.ar.as_str(), "إدارة السيناريوهات"),
                     292 => assert_eq!(command.ar.as_str(), "جدول البيانات"),
                     293 => assert_eq!(command.ar.as_str(), "ورقة التنبؤ"),
+                    202 => assert_eq!(command.ar.as_str(), "صيغة الحفظ الافتراضية: Excel (.xlsx)"),
                     320 => assert_eq!(command.ar.as_str(), "بدء تسجيل إجراءات الورقة"),
                     321 => assert_eq!(command.ar.as_str(), "حفظ التسجيل"),
                     322 => assert_eq!(command.ar.as_str(), "مراجعة تسجيل وتشغيله"),
@@ -2663,6 +2665,7 @@ fn every_command_has_an_id_of_its_own() {
             (165, "Name Manager"),
             (166, "Create Names from Selection"),
             (216, "Format Cells"),
+            (202, "Default save format: Excel (.xlsx)"),
             (220, "Trace Precedents"),
             (228, "Show Formulas"),
             (229, "New from Template"),
@@ -2700,17 +2703,29 @@ fn every_command_has_an_id_of_its_own() {
 }
 
 #[test]
-fn csv_save_asks_for_a_new_workbook() {
+fn csv_save_preserves_csv_in_place() {
     init_platform(false);
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data.csv");
     std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
     let ui = JadawelEditor::new().unwrap();
     jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+    assert!(ui.get_can_replace());
+    assert!(ui.get_save_path().ends_with(".csv"));
+    input(&ui, "updated");
     ui.invoke_quick_save(false);
-    assert_eq!(ui.get_dialog(), "save");
-    assert!(ui.get_parameter().ends_with(".xlsx"));
-    assert_eq!(std::fs::read(path).unwrap(), b"a,b\r\n1,2\r\n");
+    assert_eq!(ui.get_dialog(), "");
+    assert!(!ui.get_dirty(), "{}", ui.get_message());
+    let saved = parse_file(&path, &SecurityLimits::default()).unwrap();
+    assert_eq!(saved.source_format, jadawel_core::SourceFormat::Csv);
+    assert_eq!(
+        saved.sheets[0]
+            .get_cell(0, 0)
+            .unwrap()
+            .value
+            .to_plain_string(),
+        "updated"
+    );
 }
 
 /// Real workbooks have formulas. Changing a number behind one is an everyday

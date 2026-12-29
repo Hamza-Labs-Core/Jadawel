@@ -624,19 +624,14 @@ fn a_word_that_is_still_composed_is_asked_about() {
         assert_eq!(ui.get_draft(), draft, "it comes once");
         close(&ui);
         press(&ui, Key::Return);
-        // Only Excel files are written over, so Save asks for a place first.
-        assert_eq!(ui.get_dialog(), "save", "{}", ui.get_message());
-        assert!(ui.window().is_visible());
-        let copy = file.with_file_name("copy.xlsx");
-        ui.set_parameter(copy.to_string_lossy().as_ref().into());
-        ui.invoke_confirm();
+        // Native CSV saves in place cleanly and closes the window.
         assert!(!ui.window().is_visible(), "{}", ui.get_message());
-        let bytes = std::fs::read(&copy).unwrap();
-        let saved = EditSession::open(&bytes, None, &SecurityLimits::default()).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let saved =
+            EditSession::open(&bytes, Some("plan.csv"), &SecurityLimits::default()).unwrap();
         let cell = saved.workbook().sheets[0].get_cell(0, 0).unwrap();
         let text = cell.value.to_plain_string();
         assert_eq!(text.matches('\u{6f22}').count(), 1, "{text}");
-        assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
     }
 }
 

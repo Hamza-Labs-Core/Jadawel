@@ -628,9 +628,11 @@ mod tests {
         assert!(win.get_workbook_path().is_empty() && win.get_dialog().is_empty());
         let save = asked.borrow()[0].clone();
         assert!(save.name.ends_with(".xlsx"), "{}", save.name);
-        assert_eq!(save.kinds[0].1, ["xlsx"]);
-        assert_eq!(save.kinds.len(), 5);
-        assert_eq!(save.kinds[4].1, ["ods"]);
+        let save_exts: Vec<_> = save.kinds.iter().map(|k| k.1[0].as_str()).collect();
+        assert_eq!(
+            save_exts,
+            ["xlsx", "ods", "fods", "ots", "csv", "tsv", "md", "xlsm", "xltx", "xltm"]
+        );
 
         win.invoke_quick_save(false);
         assert!(same(&path(&win), &new), "{}", win.get_message());
@@ -849,7 +851,10 @@ mod tests {
             .iter()
             .map(|k| k.1[0].clone())
             .collect();
-        assert_eq!(kinds, ["xlsx", "csv", "tsv", "xlsm", "xltx", "xltm"]);
+        assert_eq!(
+            kinds,
+            ["xlsx", "ods", "fods", "ots", "csv", "tsv", "md", "xlsm", "xltx", "xltm"]
+        );
         win.invoke_export();
         assert!(jadawel_core::parse_file(&book, &Default::default()).is_ok());
         // An export is not a save, and not a workbook that was opened.
@@ -1018,11 +1023,11 @@ mod tests {
         assert_eq!(*opened.borrow(), ["b.csv"]);
         assert!(win.get_dialog().is_empty() && win.get_message().is_empty());
 
-        // A typed path replaces nothing.
+        // A typed path replaces nothing, and Save As preserves the open CSV extension.
         files::stand_in_save(|_| Answer::Unavailable);
         win.invoke_save_as();
         assert_eq!(win.get_dialog(), "save");
-        assert!(win.get_parameter().ends_with(".xlsx"));
+        assert!(win.get_parameter().ends_with(".csv"));
         let taken = folder.0.join("taken.xlsx");
         std::fs::write(&taken, "another file").unwrap();
         win.set_parameter(taken.to_string_lossy().as_ref().into());
