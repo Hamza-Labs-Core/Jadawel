@@ -3,12 +3,6 @@
 use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
 use jadawel_core::{ExcelKind, Workbook};
 
-/// Content that the ODS sheet writer cannot reproduce.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> String {
-    for_odf(book, missing, "ODS", arabic)
-}
-
 /// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce.
 pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic: bool) -> String {
     let mut items = Vec::new();

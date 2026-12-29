@@ -1190,17 +1190,19 @@ pub(crate) fn bind_editor_inner(
         let e = model.borrow();
         let path = Path::new(name.as_str());
         match SaveFormat::of(path) {
-            Some(fmt) if fmt.is_odf() => {
+            Some(fmt @ (SaveFormat::Ods | SaveFormat::Ots | SaveFormat::Fods)) => {
                 crate::loss_text::for_odf(e.session.workbook(), e.missing(), fmt.label(), arabic)
                     .into()
             }
-            Some(fmt) if fmt.is_flat() => crate::loss_text::for_flat_text(
-                e.session.workbook(),
-                e.missing(),
-                fmt.label(),
-                arabic,
-            )
-            .into(),
+            Some(fmt @ (SaveFormat::Csv | SaveFormat::Tsv | SaveFormat::Markdown)) => {
+                crate::loss_text::for_flat_text(
+                    e.session.workbook(),
+                    e.missing(),
+                    fmt.label(),
+                    arabic,
+                )
+                .into()
+            }
             Some(SaveFormat::Excel(kind)) => {
                 crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
             }
@@ -2263,19 +2265,23 @@ impl Editor {
         self.accepted = AcceptedLosses::of(self.session.workbook(), kind.unwrap_or_default());
         self.accepted_stale = self.session.recalc_report().incomplete();
         self.accepted_ods = match self.source.as_deref().and_then(SaveFormat::of) {
-            Some(fmt) if fmt.is_odf() => crate::loss_text::for_odf(
-                self.session.workbook(),
-                self.missing(),
-                fmt.label(),
-                false,
-            ),
-            Some(fmt) if fmt.is_flat() => crate::loss_text::for_flat_text(
-                self.session.workbook(),
-                self.missing(),
-                fmt.label(),
-                false,
-            ),
-            _ => String::new(),
+            Some(fmt @ (SaveFormat::Ods | SaveFormat::Ots | SaveFormat::Fods)) => {
+                crate::loss_text::for_odf(
+                    self.session.workbook(),
+                    self.missing(),
+                    fmt.label(),
+                    false,
+                )
+            }
+            Some(fmt @ (SaveFormat::Csv | SaveFormat::Tsv | SaveFormat::Markdown)) => {
+                crate::loss_text::for_flat_text(
+                    self.session.workbook(),
+                    self.missing(),
+                    fmt.label(),
+                    false,
+                )
+            }
+            Some(SaveFormat::Excel(_)) | None => String::new(),
         };
     }
 
