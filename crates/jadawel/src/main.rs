@@ -16,9 +16,10 @@ use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
 use jadawel_core::logging::{init_file_logging, WorkerGuard};
 use jadawel_core::write::{
-    save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
+    save_xlsx_atomic, write_bytes_atomic, write_delimited, write_markdown, CsvExportOptions,
+    MarkdownExportOptions,
 };
-use jadawel_core::{parse_file, SecurityLimits};
+use jadawel_core::{parse_file, write_fods, write_ods, write_ots, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::demo_workbook;
 use jadawel_slint::reopen::{start_window, Opening};
@@ -28,34 +29,121 @@ use jadawel_slint::update::default_update_config;
 /// The name of the app, for the title of a message box.
 const APP: &str = "Jadawel · جداول";
 
+const NEW_USAGE: &str =
+    "usage: jadawel new [--format=xlsx|ods|ots|fods|csv|tsv|md] [--rtl|--ltr] [--force] <output>";
+const EXPORT_USAGE: &str =
+    "usage: jadawel export [--format=xlsx|ods|ots|fods|csv|tsv|md|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>";
+
 fn run_cli_new(args: &[String]) -> Result<(), String> {
     let mut rtl = false;
     let mut force = false;
+    let mut format: Option<String> = None;
     let mut out: Option<PathBuf> = None;
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
             "-h" | "--help" => {
-                println!("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>");
+                println!("{NEW_USAGE}");
                 return Ok(());
             }
             "--rtl" => rtl = true,
             "--ltr" => rtl = false,
             "--force" => force = true,
-            s if s.starts_with('-') => {
-                return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string());
+            "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .filter(|s| !s.starts_with('-'))
+                    .cloned()
+                    .ok_or_else(|| {
+                        "missing value for --format (xlsx|ods|ots|fods|csv|tsv|md)".to_string()
+                    })?;
+                format = Some(v);
             }
-            _ if out.is_none() => out = Some(PathBuf::from(arg)),
-            _ => return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string()),
+            s if s.strip_prefix("--format=").is_some() => {
+                if let Some(v) = s.strip_prefix("--format=") {
+                    format = Some(v.to_string());
+                }
+            }
+            s if s.starts_with('-') => return Err(NEW_USAGE.to_string()),
+            other if out.is_none() => out = Some(PathBuf::from(other)),
+            _ => return Err(NEW_USAGE.to_string()),
         }
+        i += 1;
     }
-    let out =
-        out.ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
+    let out = out.ok_or_else(|| NEW_USAGE.to_string())?;
+    let inferred = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let fmt = format
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| match inferred.as_deref() {
+            Some(ext @ ("ods" | "ots" | "fods" | "csv" | "tsv" | "md" | "markdown")) => {
+                ext.to_string()
+            }
+            _ => "xlsx".to_string(),
+        });
     let session = EditSession::new_blank(rtl);
-    save_xlsx_atomic(session.workbook(), &out, None, force).map_err(|e| e.to_string())
+    let wb = session.workbook();
+    let result = match fmt.as_str() {
+        "xlsx" => save_xlsx_atomic(wb, &out, None, force).map_err(|e| e.to_string()),
+        "ods" => {
+            let bytes = write_ods(wb).map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        "ots" => {
+            let bytes = write_ots(wb).map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        "fods" => {
+            let bytes = write_fods(wb).map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        "csv" => {
+            let bytes = write_delimited(
+                wb,
+                0,
+                CsvExportOptions {
+                    delimiter: b',',
+                    utf8_bom: true,
+                    neutralize_formula_injection: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        "tsv" => {
+            let bytes = write_delimited(
+                wb,
+                0,
+                CsvExportOptions {
+                    delimiter: b'\t',
+                    utf8_bom: true,
+                    neutralize_formula_injection: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        "md" | "markdown" => {
+            let bytes = write_markdown(wb, 0, MarkdownExportOptions::default())
+                .map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &out, None, force).map_err(|e| e.to_string())
+        }
+        _ => Err(
+            "unsupported --format value (expected xlsx, ods, ots, fods, csv, tsv, or md)"
+                .to_string(),
+        ),
+    };
+    info!(format = %fmt, rtl, ok = result.is_ok(), "created new spreadsheet via CLI");
+    result
 }
 
 fn run_cli_export(args: &[String]) -> Result<(), String> {
-    let mut format = "csv".to_string();
+    let mut format: Option<String> = None;
     let mut sheet_idx: Option<usize> = None;
     let mut force = false;
     let mut allow_partial = false;
@@ -65,9 +153,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!(
-                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
-                );
+                println!("{EXPORT_USAGE}");
                 return Ok(());
             }
             "--format" => {
@@ -76,12 +162,14 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .filter(|s| !s.starts_with('-'))
                     .cloned()
-                    .ok_or_else(|| "missing value for --format (xlsx|csv|tsv|pdf)".to_string())?;
-                format = v;
+                    .ok_or_else(|| {
+                        "missing value for --format (xlsx|ods|ots|fods|csv|tsv|md|pdf)".to_string()
+                    })?;
+                format = Some(v);
             }
             s if s.strip_prefix("--format=").is_some() => {
                 if let Some(v) = s.strip_prefix("--format=") {
-                    format = v.to_string();
+                    format = Some(v.to_string());
                 }
             }
             "--sheet" => {
@@ -102,40 +190,61 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value for -o/--output".to_string())?;
                 output = Some(PathBuf::from(v));
             }
-            s if s.starts_with('-') => {
-                return Err(
-                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
-                        .to_string(),
-                );
-            }
+            s if s.starts_with('-') => return Err(EXPORT_USAGE.to_string()),
             other if input.is_none() => input = Some(PathBuf::from(other)),
-            _ => {
-                return Err(
-                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
-                        .to_string(),
-                )
-            }
+            _ => return Err(EXPORT_USAGE.to_string()),
         }
         i += 1;
     }
-    let input = input.ok_or_else(|| {
-        "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
-            .to_string()
-    })?;
+    let input = input.ok_or_else(|| EXPORT_USAGE.to_string())?;
     let output = output.ok_or_else(|| "missing required -o <out> path".to_string())?;
+    let inferred = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let fmt = format
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| match inferred.as_deref() {
+            Some(
+                ext @ ("xlsx" | "ods" | "ots" | "fods" | "csv" | "tsv" | "md" | "markdown" | "pdf"),
+            ) => ext.to_string(),
+            _ => "csv".to_string(),
+        });
     let wb = parse_file(&input, &SecurityLimits::default()).map_err(|e| e.to_string())?;
-    match format.to_ascii_lowercase().as_str() {
-        "xlsx" => {
+    let sheets = wb.sheets.len();
+    let result = match fmt.as_str() {
+        "xlsx" | "ods" | "ots" | "fods" => {
             if sheet_idx.is_some() {
-                return Err(
-                    "--sheet is only valid for csv/tsv export (xlsx exports all sheets)"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "--sheet is only valid for csv/tsv/md/pdf export ({fmt} exports all sheets)"
+                ));
             }
             if allow_partial {
-                return Err("--allow-partial is only supported for csv/tsv export (xlsx refuses truncated workbooks)".to_string());
+                return Err(format!(
+                    "--allow-partial is only supported for csv/tsv/md/pdf export ({fmt} refuses truncated workbooks)"
+                ));
             }
-            save_xlsx_atomic(&wb, &output, Some(&input), force).map_err(|e| e.to_string())
+            match fmt.as_str() {
+                "xlsx" => {
+                    save_xlsx_atomic(&wb, &output, Some(&input), force).map_err(|e| e.to_string())
+                }
+                "ods" => {
+                    let bytes = write_ods(&wb).map_err(|e| e.to_string())?;
+                    write_bytes_atomic(&bytes, &output, Some(&input), force)
+                        .map_err(|e| e.to_string())
+                }
+                "ots" => {
+                    let bytes = write_ots(&wb).map_err(|e| e.to_string())?;
+                    write_bytes_atomic(&bytes, &output, Some(&input), force)
+                        .map_err(|e| e.to_string())
+                }
+                "fods" => {
+                    let bytes = write_fods(&wb).map_err(|e| e.to_string())?;
+                    write_bytes_atomic(&bytes, &output, Some(&input), force)
+                        .map_err(|e| e.to_string())
+                }
+                _ => unreachable!(),
+            }
         }
         "pdf" => {
             let title = input.file_stem().unwrap_or_default().to_string_lossy();
@@ -184,8 +293,25 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             write_bytes_atomic(&bytes, &output, Some(&input), force).map_err(|e| e.to_string())
         }
-        _ => Err("unsupported --format value (expected xlsx, csv, tsv, or pdf)".to_string()),
-    }
+        "md" | "markdown" => {
+            let bytes = write_markdown(
+                &wb,
+                sheet_idx.unwrap_or(0),
+                MarkdownExportOptions {
+                    allow_partial,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            write_bytes_atomic(&bytes, &output, Some(&input), force).map_err(|e| e.to_string())
+        }
+        _ => Err(
+            "unsupported --format value (expected xlsx, ods, ots, fods, csv, tsv, md, or pdf)"
+                .to_string(),
+        ),
+    };
+    info!(format = %fmt, sheets, ok = result.is_ok(), "exported spreadsheet via CLI");
+    result
 }
 
 const EDIT_USAGE: &str =
@@ -193,13 +319,14 @@ const EDIT_USAGE: &str =
 const HELP: &str = "Jadawel (جداول) — Arabic-native spreadsheet editor
 
 USAGE:
-  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--rtl|--ltr] [--dark] [--csv-comma] [--sheet N]
+  jadawel [FILE.xlsx|FILE.ods|FILE.fods|FILE.ots|FILE.csv|FILE.tsv|FILE.md] [--rtl|--ltr] [--dark] [--csv-comma] [--sheet N]
   jadawel [FILE] --render-png OUT.png [--sheet N] [--dark]
-  jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
-  jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
+  jadawel new [--format=xlsx|ods|ots|fods|csv|tsv|md] [--rtl|--ltr] [--force] <OUT>
+  jadawel export [--format=xlsx|ods|ots|fods|csv|tsv|md|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
 
---allow-partial writes a CSV, TSV or PDF file also when part of the workbook is
-missing in it: a workbook that is too large to load, or shapes that a PDF cannot show.
+--allow-partial writes a CSV, TSV, Markdown or PDF file also when part of the
+workbook is missing in it: a workbook that is too large to load, or shapes that a
+PDF cannot show.
 
 Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.
 Language and theme are in Settings, for all Maktab apps that use the shared Settings. --rtl (Arabic), --ltr (English)
@@ -353,6 +480,7 @@ fn main() {
         return;
     }
     jadawel_slint::region::use_computer_region();
+    jadawel_slint::format_pref::use_default_store();
     let copies = jadawel_slint::data::data_folder().map(|folder| folder.join("recovery"));
     jadawel_slint::keep_unsaved_work_in(copies);
     shared::start(&start.opening);

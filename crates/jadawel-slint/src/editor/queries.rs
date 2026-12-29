@@ -14,7 +14,7 @@ fn supported(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "csv" | "tsv" | "xlsx" | "ods" | "json"
+                "csv" | "tsv" | "xlsx" | "ods" | "ots" | "fods" | "md" | "markdown" | "json"
             )
         })
 }

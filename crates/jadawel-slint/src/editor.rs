@@ -52,8 +52,9 @@ use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::{
-    write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions, EditSession,
-    ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet,
+    write_excel, write_fods, write_markdown, write_ods, write_ots, AcceptedLosses, CellStyle,
+    CellValue, Clip, CsvExportOptions, EditSession, ExcelKind, FillDirection, GridLayout,
+    JadawelError, MarkdownExportOptions, PasteMode, Result, SelectionRange, Sheet, SourceFormat,
     StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
@@ -411,6 +412,8 @@ pub(crate) fn bind_editor_inner(
         accepted: AcceptedLosses::default(),
         accepted_stale: false,
         accepted_ods: String::new(),
+        saved_as_format: None,
+        default_save_ods: crate::format_pref::current().is_ods(),
         old_page: 0,
         audit: audit::State::default(),
         session,
@@ -464,6 +467,7 @@ pub(crate) fn bind_editor_inner(
     ))));
     maktab_kit::install_unsaved! { ui: win, types: crate }
     crate::chrome::bind_chrome(win);
+    win.set_default_save_ods(state.default_save_ods);
     state.describe_file(win);
     state.sync(win);
     if state.session.workbook().omitted_names {
@@ -486,12 +490,41 @@ pub(crate) fn bind_editor_inner(
         editor.stop_recovery();
         editor.password = Some(crate::password::Password::new(value.as_str()));
         if let Some(w) = window.upgrade() {
-            if is_ods(Path::new(w.get_save_path().as_str())) {
+            if ExcelKind::of(Path::new(w.get_save_path().as_str())).is_none() {
                 w.set_save_path(editor.suggested_path("edited").into());
             }
-            if editor.source.as_deref().is_some_and(is_ods) {
+            if editor
+                .source
+                .as_deref()
+                .is_some_and(|p| ExcelKind::of(p).is_none())
+            {
                 w.set_can_replace(false);
             }
+        }
+    });
+    let model = editor.clone();
+    let window = win.as_weak();
+    win.on_default_save_format_changed(move |ods| {
+        let fmt = if ods {
+            crate::format_pref::DefaultSaveFormat::Ods
+        } else {
+            crate::format_pref::DefaultSaveFormat::Xlsx
+        };
+        crate::format_pref::set(fmt);
+        let mut editor = model.borrow_mut();
+        editor.default_save_ods = ods;
+        if let Some(w) = window.upgrade() {
+            w.set_default_save_ods(ods);
+            w.set_save_path(editor.suggested_path("edited").into());
+            w.set_export_path(editor.suggested_path("export").into());
+            let rtl = w.get_ui_rtl();
+            let note = match (ods, rtl) {
+                (true, false) => "Default save format set to OpenDocument (.ods).",
+                (true, true) => "صيغة الحفظ الافتراضية الآن هي OpenDocument (.ods).",
+                (false, false) => "Default save format set to Excel (.xlsx).",
+                (false, true) => "صيغة الحفظ الافتراضية الآن هي Excel (.xlsx).",
+            };
+            w.set_info(note.into());
         }
     });
     let model = editor.clone();
@@ -1155,18 +1188,37 @@ pub(crate) fn bind_editor_inner(
     let model = editor.clone();
     win.on_file_omissions(move |name, arabic| {
         let e = model.borrow();
-        if is_ods(Path::new(name.as_str())) {
-            return crate::loss_text::for_ods(e.session.workbook(), e.missing(), arabic).into();
+        let path = Path::new(name.as_str());
+        match SaveFormat::of(path) {
+            Some(fmt) if fmt.is_odf() => {
+                crate::loss_text::for_odf(e.session.workbook(), e.missing(), fmt.label(), arabic)
+                    .into()
+            }
+            Some(fmt) if fmt.is_flat() => crate::loss_text::for_flat_text(
+                e.session.workbook(),
+                e.missing(),
+                fmt.label(),
+                arabic,
+            )
+            .into(),
+            Some(SaveFormat::Excel(kind)) => {
+                crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
+            }
+            None => crate::loss_text::for_copy(
+                e.session.workbook(),
+                ExcelKind::default(),
+                e.missing(),
+                arabic,
+            )
+            .into(),
         }
-        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
-        crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
     });
     win.on_excel_kind(|name| {
-        if is_ods(Path::new(name.as_str())) {
-            return "ODS".into();
-        }
-        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
-        kind.extension().to_uppercase().into()
+        let path = Path::new(name.as_str());
+        SaveFormat::of(path)
+            .unwrap_or(SaveFormat::Excel(ExcelKind::default()))
+            .label()
+            .into()
     });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
@@ -1488,12 +1540,102 @@ fn shown_text(book: &jadawel_core::Workbook, sheet: usize, row: u32, col: u32) -
     })
 }
 
-fn is_ods(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ods"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveFormat {
+    Excel(ExcelKind),
+    Ods,
+    Ots,
+    Fods,
+    Csv,
+    Tsv,
+    Markdown,
 }
 
-const SAVE_FORMATS: &str = "Save requires .ods, .xlsx, .xlsm, .xltx or .xltm";
+impl SaveFormat {
+    fn of(path: &Path) -> Option<Self> {
+        if let Some(kind) = ExcelKind::of(path) {
+            return Some(Self::Excel(kind));
+        }
+        let ext = path.extension().and_then(|e| e.to_str())?;
+        if ext.eq_ignore_ascii_case("ods") {
+            Some(Self::Ods)
+        } else if ext.eq_ignore_ascii_case("ots") {
+            Some(Self::Ots)
+        } else if ext.eq_ignore_ascii_case("fods") {
+            Some(Self::Fods)
+        } else if ext.eq_ignore_ascii_case("csv") {
+            Some(Self::Csv)
+        } else if ext.eq_ignore_ascii_case("tsv") || ext.eq_ignore_ascii_case("tab") {
+            Some(Self::Tsv)
+        } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+            Some(Self::Markdown)
+        } else {
+            None
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Excel(kind) => kind.extension(),
+            Self::Ods => "ods",
+            Self::Ots => "ots",
+            Self::Fods => "fods",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Markdown => "md",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Excel(ExcelKind::Xlsx) => "XLSX",
+            Self::Excel(ExcelKind::Xlsm) => "XLSM",
+            Self::Excel(ExcelKind::Xltx) => "XLTX",
+            Self::Excel(ExcelKind::Xltm) => "XLTM",
+            Self::Ods => "ODS",
+            Self::Ots => "OTS",
+            Self::Fods => "FODS",
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Markdown => "MD",
+        }
+    }
+
+    fn is_excel(self) -> bool {
+        matches!(self, Self::Excel(_))
+    }
+
+    fn is_odf(self) -> bool {
+        matches!(self, Self::Ods | Self::Ots | Self::Fods)
+    }
+
+    fn is_flat(self) -> bool {
+        matches!(self, Self::Csv | Self::Tsv | Self::Markdown)
+    }
+
+    fn hint_name(self) -> &'static str {
+        match self {
+            Self::Excel(ExcelKind::Xlsx) => "book.xlsx",
+            Self::Excel(ExcelKind::Xlsm) => "book.xlsm",
+            Self::Excel(ExcelKind::Xltx) => "book.xltx",
+            Self::Excel(ExcelKind::Xltm) => "book.xltm",
+            Self::Ods => "book.ods",
+            Self::Ots => "book.ots",
+            Self::Fods => "book.fods",
+            Self::Csv => "book.csv",
+            Self::Tsv => "book.tsv",
+            Self::Markdown => "book.md",
+        }
+    }
+}
+
+fn is_odf(path: &Path) -> bool {
+    SaveFormat::of(path).is_some_and(SaveFormat::is_odf)
+}
+
+const SAVE_FORMATS: &str =
+    "Save requires .xlsx, .ods, .fods, .ots, .csv, .tsv, .md, .xlsm, .xltx or .xltm";
+const EXPORT_FORMATS: &str = "Expected .xlsx, .ods, .fods, .ots, .csv, .tsv or .md";
 
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
@@ -1547,17 +1689,17 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             "protected ODS" => {
                 return if arabic {
-                    "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من ODS."
+                    "لحفظ المصنف بكلمة مرور، اختر ملف Excel بدلاً من OpenDocument."
                 } else {
-                    "To save with a password, choose an Excel file instead of ODS."
+                    "To save with a password, choose an Excel file instead of OpenDocument."
                 }
                 .into();
             }
             "protected export" => {
                 return if arabic {
-                    "لا يمكن حماية ملفات CSV أو TSV. اختر Excel."
+                    "لا يمكن حماية ملفات CSV أو TSV أو Markdown. اختر Excel."
                 } else {
-                    "CSV and TSV cannot be protected. Choose Excel."
+                    "CSV, TSV and Markdown cannot be protected. Choose Excel."
                 }
                 .into();
             }
@@ -1622,13 +1764,15 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     }
     match err {
         MalformedContent(reason) => match reason.as_str() {
-            "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
+            EXPORT_FORMATS => {
+                "اختر امتداد \u{200e}.xlsx أو \u{200e}.ods أو \u{200e}.fods أو \u{200e}.ots أو \u{200e}.csv أو \u{200e}.tsv أو \u{200e}.md للتصدير."
+            }
             r if r == crate::store::failure(true) => crate::store::failure(true),
             jadawel_core::typing::COMMA_MESSAGE => {
                 "اكتب الكسور بفاصلة، وضع ; بين وسائط الدالة، مثل ‎=ROUND(1,25;1)."
             }
             SAVE_FORMATS => {
-                "يتطلب الحفظ امتداد \u{200e}.ods أو \u{200e}.xlsx أو \u{200e}.xlsm أو \u{200e}.xltx أو \u{200e}.xltm."
+                "يتطلب الحفظ امتداد \u{200e}.xlsx أو \u{200e}.ods أو \u{200e}.fods أو \u{200e}.ots أو \u{200e}.csv أو \u{200e}.tsv أو \u{200e}.md أو \u{200e}.xlsm أو \u{200e}.xltx أو \u{200e}.xltm."
             }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
@@ -1904,6 +2048,11 @@ struct Editor {
     accepted: AcceptedLosses,
     accepted_stale: bool,
     accepted_ods: String,
+    /// Format explicitly written via Save As in this window, so subsequent in-place
+    /// saves recognize the file's real on-disk format.
+    saved_as_format: Option<SaveFormat>,
+    /// User preference for new workbooks (`true` -> `.ods`, `false` -> `.xlsx`).
+    default_save_ods: bool,
     /// Which part of the list of old results is shown.
     old_page: usize,
     audit: audit::State,
@@ -1981,9 +2130,9 @@ impl Editor {
         let source = self.source.as_deref();
         let opened = source.filter(|_| self.document.imported());
         let other = opened.is_some_and(|path| self.other_format(path).is_some());
-        let excel = opened.and_then(ExcelKind::of).is_some();
+        let replaceable = opened.and_then(SaveFormat::of).is_some();
         w.set_other_format(other);
-        w.set_can_replace((excel || opened.is_some_and(is_ods)) && !other);
+        w.set_can_replace(replaceable && !other);
         let path = source.map(|path| path.to_string_lossy().into_owned());
         w.set_workbook_path(path.unwrap_or_default().into());
         // The file was read just now, so its disk answers.
@@ -2001,16 +2150,33 @@ impl Editor {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Jadawel".to_owned());
-        // A workbook with macros stays one, and a template too.
-        let kind = self.source.as_deref().and_then(ExcelKind::of);
-        let extension = if self.password.is_none()
-            && suffix == "edited"
-            && self.source.as_deref().is_some_and(is_ods)
-            && self.session.workbook().has_ods_package()
-        {
+        let default_ext = if self.password.is_none() && self.default_save_ods {
             "ods"
         } else {
-            kind.unwrap_or_default().extension()
+            ExcelKind::default().extension()
+        };
+        // A workbook with macros stays one, templates and native open formats stay
+        // in their own format on Save As when unprotected.
+        let source_fmt = self.source.as_deref().and_then(SaveFormat::of);
+        let extension = if let Some(SaveFormat::Excel(kind)) = source_fmt {
+            kind.extension()
+        } else if self.password.is_none() && suffix == "edited" {
+            match source_fmt {
+                Some(fmt) if self.saved_as_format == Some(fmt) => fmt.extension(),
+                Some(SaveFormat::Ods) if self.session.workbook().has_ods_package() => "ods",
+                Some(SaveFormat::Ots) if self.session.workbook().has_ods_package() => "ots",
+                Some(SaveFormat::Fods)
+                    if self.session.workbook().source_format == SourceFormat::Fods =>
+                {
+                    "fods"
+                }
+                Some(fmt @ (SaveFormat::Csv | SaveFormat::Tsv | SaveFormat::Markdown)) => {
+                    fmt.extension()
+                }
+                _ => default_ext,
+            }
+        } else {
+            default_ext
         };
         let filename = format!("{stem}-{suffix}.{extension}");
         if let Some(src) = self.source.as_deref() {
@@ -2059,7 +2225,6 @@ impl Editor {
 
     /// A mismatched or recovered file that needs a separate copy.
     fn other_format(&self, path: &Path) -> Option<String> {
-        use jadawel_core::SourceFormat;
         let format = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2071,13 +2236,21 @@ impl Editor {
         if !self.document.imported() {
             return None;
         }
+        if self.saved_as_format.is_some() && self.saved_as_format == SaveFormat::of(path) {
+            return None;
+        }
         let book = self.session.workbook();
-        // Only an opened ODS with its original package can be replaced in place.
-        if format == "ods" {
+        // Only an opened ODS/OTS with its original package can be replaced in place.
+        if matches!(format.as_str(), "ods" | "ots") {
             return (!book.has_ods_package()).then_some(format);
+        }
+        if format == "fods" {
+            return (book.source_format != SourceFormat::Fods).then_some(format);
         }
         match book.source_format {
             SourceFormat::Ods => Some("ods".into()),
+            SourceFormat::Ots => Some("ots".into()),
+            SourceFormat::Fods => Some("fods".into()),
             SourceFormat::Xls => Some("xls".into()),
             SourceFormat::Xlsb => Some("xlsb".into()),
             _ => None,
@@ -2089,10 +2262,20 @@ impl Editor {
         let kind = self.source.as_deref().and_then(ExcelKind::of);
         self.accepted = AcceptedLosses::of(self.session.workbook(), kind.unwrap_or_default());
         self.accepted_stale = self.session.recalc_report().incomplete();
-        self.accepted_ods = if self.source.as_deref().is_some_and(is_ods) {
-            crate::loss_text::for_ods(self.session.workbook(), self.missing(), false)
-        } else {
-            String::new()
+        self.accepted_ods = match self.source.as_deref().and_then(SaveFormat::of) {
+            Some(fmt) if fmt.is_odf() => crate::loss_text::for_odf(
+                self.session.workbook(),
+                self.missing(),
+                fmt.label(),
+                false,
+            ),
+            Some(fmt) if fmt.is_flat() => crate::loss_text::for_flat_text(
+                self.session.workbook(),
+                self.missing(),
+                fmt.label(),
+                false,
+            ),
+            _ => String::new(),
         };
     }
 
@@ -2112,12 +2295,7 @@ impl Editor {
             .as_deref()
             .filter(|_| w.get_can_replace())
             .ok_or_else(|| invalid(SAVE_FORMATS))?;
-        let ods = is_ods(path);
-        let kind = if ods {
-            ExcelKind::default()
-        } else {
-            ExcelKind::of(path).ok_or_else(|| invalid(SAVE_FORMATS))?
-        };
+        let fmt = SaveFormat::of(path).ok_or_else(|| invalid(SAVE_FORMATS))?;
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
             return Err(JadawelError::SecurityLimit(
                 "refusing to save inside installation directory".into(),
@@ -2126,20 +2304,36 @@ impl Editor {
         let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
         let mut warning = String::new();
-        if ods {
-            let losses = crate::loss_text::for_ods(book, self.missing(), false);
-            if losses != self.accepted_ods {
-                warning = if rtl {
-                    crate::loss_text::for_ods(book, self.missing(), true)
-                } else {
-                    losses
-                };
+        match fmt {
+            SaveFormat::Ods | SaveFormat::Ots | SaveFormat::Fods => {
+                let losses = crate::loss_text::for_odf(book, self.missing(), fmt.label(), false);
+                if losses != self.accepted_ods {
+                    warning = if rtl {
+                        crate::loss_text::for_odf(book, self.missing(), fmt.label(), true)
+                    } else {
+                        losses
+                    };
+                }
             }
-        } else if !self.accepted.cover(book, kind) {
-            warning = crate::loss_text::for_replacing(book, kind, self.missing(), rtl);
-        } else if !self.missing().is_empty() {
-            let list = crate::loss_text::kinds(self.missing(), rtl);
-            warning = crate::save_text::replacing(&list, rtl);
+            SaveFormat::Csv | SaveFormat::Tsv | SaveFormat::Markdown => {
+                let losses =
+                    crate::loss_text::for_flat_text(book, self.missing(), fmt.label(), false);
+                if losses != self.accepted_ods {
+                    warning = if rtl {
+                        crate::loss_text::for_flat_text(book, self.missing(), fmt.label(), true)
+                    } else {
+                        losses
+                    };
+                }
+            }
+            SaveFormat::Excel(kind) => {
+                if !self.accepted.cover(book, kind) {
+                    warning = crate::loss_text::for_replacing(book, kind, self.missing(), rtl);
+                } else if !self.missing().is_empty() {
+                    let list = crate::loss_text::kinds(self.missing(), rtl);
+                    warning = crate::save_text::replacing(&list, rtl);
+                }
+            }
         }
         let stale = self.session.recalc_report().incomplete();
         if stale && !self.accepted_stale {
@@ -2148,16 +2342,25 @@ impl Editor {
             }
             warning.push_str(crate::save_text::stale(rtl));
         }
-        let bytes = if ods {
-            self.ods_bytes()?
+        let plain = self.serialize_format(fmt, path, w, false)?;
+        let bytes = if fmt.is_excel() {
+            self.encode(plain)?
         } else {
-            self.encode(write_excel(book, kind)?)?
+            plain
         };
+        tracing::info!(
+            format = fmt.extension(),
+            bytes = bytes.len(),
+            sheets = book.sheets.len(),
+            "saving workbook in place"
+        );
         let stamp = maktab_kit::recovery::stamp(&bytes);
         let sheets = book.sheets.len();
+        let hint = fmt.hint_name();
+        let single_sheet = fmt.is_flat();
         let reads_back = |data: &[u8]| match &self.password {
             Some(password) => password.verify(data, sheets),
-            None => crate::password::readable(data, sheets),
+            None => crate::password::readable_as(data, sheets, hint, single_sheet),
         };
         let restored = self.restored_bytes(&bytes);
         let done = self
@@ -2180,11 +2383,92 @@ impl Editor {
         Ok(())
     }
 
-    fn ods_bytes(&self) -> Result<Vec<u8>> {
-        if self.password.is_some() {
-            return Err(invalid("protected ODS"));
+    fn serialize_format(
+        &self,
+        fmt: SaveFormat,
+        path: &Path,
+        w: &Window,
+        export: bool,
+    ) -> Result<Vec<u8>> {
+        let book = self.session.workbook();
+        match fmt {
+            SaveFormat::Excel(kind) => write_excel(book, kind),
+            SaveFormat::Ods => {
+                if self.password.is_some() {
+                    return Err(invalid("protected ODS"));
+                }
+                write_ods(book)
+            }
+            SaveFormat::Ots => {
+                if self.password.is_some() {
+                    return Err(invalid("protected ODS"));
+                }
+                write_ots(book)
+            }
+            SaveFormat::Fods => {
+                if self.password.is_some() {
+                    return Err(invalid("protected ODS"));
+                }
+                write_fods(book)
+            }
+            SaveFormat::Markdown => {
+                if self.password.is_some() {
+                    return Err(JadawelError::MalformedContent("protected export".into()));
+                }
+                write_markdown(book, self.sheet, MarkdownExportOptions::default())
+            }
+            SaveFormat::Csv | SaveFormat::Tsv => {
+                if self.password.is_some() {
+                    return Err(JadawelError::MalformedContent("protected export".into()));
+                }
+                use jadawel_core::parser::csv::Coding;
+                let (delimiter, coding) = if export {
+                    let delimiter = match w.get_export_separator() {
+                        -1 if fmt == SaveFormat::Tsv || crate::reopen::is_tab(path) => '\t',
+                        -1 if w.get_csv_comma() => ';',
+                        -1 => ',',
+                        index => {
+                            crate::text_import::separator(index, w.get_export_custom().as_str())
+                                .ok_or_else(|| invalid("Invalid separator"))?
+                        }
+                    };
+                    let coding = match w.get_export_coding() {
+                        0 => Coding::Utf8,
+                        2 => Coding::Utf16Le,
+                        3 => Coding::Windows1256,
+                        _ => Coding::Utf8Bom,
+                    };
+                    (delimiter, coding)
+                } else {
+                    let delimiter = if fmt == SaveFormat::Tsv || crate::reopen::is_tab(path) {
+                        '\t'
+                    } else if w.get_csv_comma() {
+                        ';'
+                    } else {
+                        ','
+                    };
+                    (delimiter, Coding::Utf8Bom)
+                };
+                tracing::debug!(
+                    ?coding,
+                    format = fmt.extension(),
+                    export,
+                    custom = export && w.get_export_separator() == 5,
+                    "serializing active sheet as delimited text"
+                );
+                jadawel_core::write::write_text(
+                    book,
+                    self.sheet,
+                    delimiter,
+                    coding,
+                    CsvExportOptions {
+                        decimal_comma: w.get_csv_comma(),
+                        neutralize_formula_injection: true,
+                        ..Default::default()
+                    },
+                )
+            }
         }
-        jadawel_core::write_ods(self.session.workbook())
     }
 
     fn encode(&self, plain: Vec<u8>) -> Result<Vec<u8>> {
@@ -2221,75 +2505,68 @@ impl Editor {
             }
             w.set_confirming_stale(false);
         }
-        let kind = ExcelKind::of(path);
         // Only the system's window asks before it replaces a file.
         let replace = !name.is_empty() && w.get_replace_path() == name;
         let book = self.session.workbook();
-        match ext.as_str() {
-            _ if (kind.is_some() || ext == "ods") && !export => {
-                let bytes = if ext == "ods" {
-                    self.ods_bytes()?
+        let fmt = SaveFormat::of(path);
+        match (fmt, export) {
+            (Some(fmt), false) => {
+                let bytes = self.serialize_format(fmt, path, w, false)?;
+                if !(fmt.is_flat() && bytes.is_empty()) {
+                    EditSession::open(&bytes, Some(fmt.hint_name()), &Default::default())?;
+                }
+                let bytes = if fmt.is_excel() {
+                    self.encode(bytes)?
                 } else {
-                    write_excel(book, kind.unwrap_or_default())?
+                    bytes
                 };
-                EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
-                let bytes = self.encode(bytes)?;
+                tracing::info!(
+                    format = fmt.extension(),
+                    bytes = bytes.len(),
+                    sheets = book.sheets.len(),
+                    export = false,
+                    "saving workbook"
+                );
                 self.put(path, &bytes, replace, w)?;
                 let stamp = maktab_kit::recovery::stamp(&bytes);
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
+                self.saved_as_format = Some(fmt);
                 self.is_in_file(stamp);
                 // The dialog has named them.
                 self.accept_losses();
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            _ if kind.is_some() => {
-                let bytes = self.encode(write_excel(book, kind.unwrap_or_default())?)?;
+            (Some(fmt), true) => {
+                let bytes = self.serialize_format(fmt, path, w, true)?;
+                let bytes = if fmt.is_excel() {
+                    self.encode(bytes)?
+                } else {
+                    bytes
+                };
+                tracing::info!(
+                    format = fmt.extension(),
+                    bytes = bytes.len(),
+                    sheets = book.sheets.len(),
+                    export = true,
+                    "exporting workbook"
+                );
                 self.put(path, &bytes, replace, w)?;
             }
-            "csv" | "tsv" | "txt" | "tab" if export && self.password.is_some() => {
-                return Err(JadawelError::MalformedContent("protected export".into()));
-            }
-            "csv" | "tsv" | "txt" | "tab" if export => {
-                use jadawel_core::parser::csv::Coding;
-                let delimiter = match w.get_export_separator() {
-                    -1 if crate::reopen::is_tab(path) => '\t',
-                    -1 if w.get_csv_comma() => ';',
-                    -1 => ',',
-                    index => crate::text_import::separator(index, w.get_export_custom().as_str())
-                        .ok_or_else(|| invalid("Invalid separator"))?,
-                };
-                let coding = match w.get_export_coding() {
-                    0 => Coding::Utf8,
-                    2 => Coding::Utf16Le,
-                    3 => Coding::Windows1256,
-                    _ => Coding::Utf8Bom,
-                };
-                tracing::debug!(
-                    ?coding,
-                    custom = w.get_export_separator() == 5,
-                    "exporting active sheet"
+            (None, true) if ext == "txt" => {
+                let bytes = self.serialize_format(SaveFormat::Csv, path, w, true)?;
+                tracing::info!(
+                    format = "txt",
+                    bytes = bytes.len(),
+                    sheets = book.sheets.len(),
+                    export = true,
+                    "exporting workbook"
                 );
-                let bytes = jadawel_core::write::write_text(
-                    book,
-                    self.sheet,
-                    delimiter,
-                    coding,
-                    CsvExportOptions {
-                        decimal_comma: w.get_csv_comma(),
-                        neutralize_formula_injection: true,
-                        ..Default::default()
-                    },
-                )?;
                 self.put(path, &bytes, replace, w)?;
             }
             _ => {
-                return Err(invalid(if export {
-                    "Expected .xlsx, .csv or .tsv"
-                } else {
-                    SAVE_FORMATS
-                }));
+                return Err(invalid(if export { EXPORT_FORMATS } else { SAVE_FORMATS }));
             }
         }
         if !export {
