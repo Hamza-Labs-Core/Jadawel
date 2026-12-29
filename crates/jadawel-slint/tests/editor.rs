@@ -2458,6 +2458,10 @@ fn toolbar_preserves_quick_commands() {
         (293, "Forecast Sheet"),
         (155, "Create pivot table"),
         (156, "Show pivot details"),
+        (320, "Record sheet actions"),
+        (321, "Save recording"),
+        (322, "Inspect and run recording"),
+        (323, "Cancel recording"),
         (170, "Get Data"),
         (171, "Queries & Connections"),
         (172, "Refresh All"),
@@ -2620,6 +2624,10 @@ fn toolbar_preserves_quick_commands() {
                     291 => assert_eq!(command.ar.as_str(), "إدارة السيناريوهات"),
                     292 => assert_eq!(command.ar.as_str(), "جدول البيانات"),
                     293 => assert_eq!(command.ar.as_str(), "ورقة التنبؤ"),
+                    320 => assert_eq!(command.ar.as_str(), "بدء تسجيل إجراءات الورقة"),
+                    321 => assert_eq!(command.ar.as_str(), "حفظ التسجيل"),
+                    322 => assert_eq!(command.ar.as_str(), "مراجعة تسجيل وتشغيله"),
+                    323 => assert_eq!(command.ar.as_str(), "إلغاء التسجيل"),
                     _ => {}
                 }
             }
@@ -2634,7 +2642,7 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    assert!(files > 312);
+    assert!(files > 323);
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         // The caption handles CSV and the Kit adds Settings and Help.
@@ -2681,6 +2689,10 @@ fn every_command_has_an_id_of_its_own() {
             (310, "Remove Duplicates"),
             (311, "Text to Columns"),
             (312, "Flash Fill"),
+            (320, "Record sheet actions"),
+            (321, "Save recording"),
+            (322, "Inspect and run recording"),
+            (323, "Cancel recording"),
         ] {
             assert_eq!(names[&id].as_str(), label);
         }
