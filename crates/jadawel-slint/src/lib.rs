@@ -19,6 +19,7 @@ mod composing;
 pub mod data;
 mod download_mark;
 mod editor;
+pub mod format_pref;
 #[cfg(feature = "winit")]
 pub mod leaving;
 mod loss_text;

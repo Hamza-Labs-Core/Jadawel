@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use roxmltree::Node;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{JadawelError, Result};
 use crate::filter::{Condition, FilterCompare, FilterRule};
@@ -53,41 +53,172 @@ enum ParsedOdsCellItem {
 struct ParsedOdsFrame {
     name: String,
     description: Option<String>,
-    xml: Arc<str>,
+    xml: Option<Arc<str>>,
     is_chart: bool,
     width_px: Option<f32>,
     height_px: Option<f32>,
     offset: (f32, f32),
     /// The files of the picture, which can be there in two kinds.
     files: Vec<String>,
+    /// Embedded picture decoded from `<office:binary-data>` (used in Flat XML `.fods`).
+    picture: Option<crate::picture::Picture>,
+}
+
+enum Base64Outcome {
+    Ok(Vec<u8>),
+    TooLarge,
+    Invalid,
+}
+
+fn is_svg_payload(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |pos| &bytes[pos..]);
+    if trimmed.starts_with(b"<svg") {
+        return true;
+    }
+    if trimmed.starts_with(b"<?xml") {
+        let head = &trimmed[..trimmed.len().min(512)];
+        return head.windows(4).any(|w| w == b"<svg");
+    }
+    false
+}
+
+/// Decodes base64 text from `<office:binary-data>` while bounding decoded bytes BEFORE
+/// and DURING decoding so oversized embedded images cannot exhaust memory.
+fn decode_binary_data(bin: Node<'_, '_>, max_bytes: u64) -> Base64Outcome {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut b64_len: u64 = 0;
+    for chunk in bin
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+    {
+        b64_len = b64_len
+            .saturating_add(chunk.bytes().filter(|b| !b.is_ascii_whitespace()).count() as u64);
+    }
+    if b64_len == 0 {
+        return Base64Outcome::Invalid;
+    }
+    // Each 4 base64 chars decode to 3 bytes (minus up to 2 padding bytes).
+    if (b64_len / 4).saturating_mul(3) > max_bytes.saturating_add(2) {
+        return Base64Outcome::TooLarge;
+    }
+
+    let reserve = ((b64_len / 4).saturating_mul(3))
+        .min(max_bytes)
+        .min(64 * 1024) as usize;
+    let mut out = Vec::with_capacity(reserve);
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    let mut saw_padding = false;
+
+    for chunk in bin
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+    {
+        for b in chunk.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if saw_padding {
+                return Base64Outcome::Invalid;
+            }
+            buf[filled] = b;
+            filled += 1;
+            if filled == buf.len() {
+                saw_padding = buf[filled - 1] == b'=';
+                if STANDARD.decode_vec(buf, &mut out).is_err() {
+                    return Base64Outcome::Invalid;
+                }
+                if out.len() as u64 > max_bytes {
+                    return Base64Outcome::TooLarge;
+                }
+                filled = 0;
+            }
+        }
+    }
+    if filled > 0 {
+        if STANDARD.decode_vec(&buf[..filled], &mut out).is_err() {
+            return Base64Outcome::Invalid;
+        }
+        if out.len() as u64 > max_bytes {
+            return Base64Outcome::TooLarge;
+        }
+    }
+    if out.is_empty() {
+        return Base64Outcome::Invalid;
+    }
+    Base64Outcome::Ok(out)
 }
 
 // Keep the frame independently of the surrounding content.xml. Its prefixes, including
 // any used only by extensions, can be different from those of our new document.
-fn read_frame(frame: Node<'_, '_>) -> Option<ParsedOdsFrame> {
+fn read_frame(frame: Node<'_, '_>, drawing_bytes_left: &mut u64) -> Option<(ParsedOdsFrame, bool)> {
     let is_chart = frame.children().any(|ch| ch.has_tag_name("object"));
     if !is_chart && !frame.children().any(|ch| ch.has_tag_name("image")) {
         return None;
     }
-    let raw = crate::keep::raw(frame);
-    let head = &raw[..crate::keep::tag_len(raw)];
-    let at = 1 + crate::keep::tag_name(&raw[1..]).len();
-    let mut xml = raw[..at].to_owned();
-    for ns in frame.namespaces() {
-        if ns.name() == Some("xml") {
-            continue;
-        }
-        let name = ns
-            .name()
-            .map_or_else(|| "xmlns".to_owned(), |s| format!("xmlns:{s}"));
-        if !crate::keep::declares(head, &name) {
-            xml.push_str(&format!(
-                r#" {name}="{}""#,
-                crate::table_xml::escape_xml_attr(ns.uri())
-            ));
+    let mut has_binary = false;
+    let mut lost_binary = false;
+    let mut picture: Option<crate::picture::Picture> = None;
+    if !is_chart {
+        for img in frame.children().filter(|n| n.has_tag_name("image")) {
+            let Some(bin) = img
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "binary-data")
+            else {
+                continue;
+            };
+            has_binary = true;
+            match decode_binary_data(bin, *drawing_bytes_left) {
+                Base64Outcome::Ok(decoded) => {
+                    *drawing_bytes_left = drawing_bytes_left.saturating_sub(decoded.len() as u64);
+                    let file: Arc<[u8]> = Arc::from(decoded);
+                    let is_svg = attr_local(img, "mime-type")
+                        .is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
+                        || is_svg_payload(&file);
+                    let kept =
+                        picture.get_or_insert_with(|| crate::picture::Picture::new(file.clone()));
+                    if is_svg {
+                        kept.svg = Some(file);
+                    } else {
+                        kept.bytes = file;
+                    }
+                }
+                Base64Outcome::TooLarge | Base64Outcome::Invalid => {
+                    lost_binary = true;
+                }
+            }
         }
     }
-    xml.push_str(&raw[at..]);
+    let xml = if has_binary {
+        None
+    } else {
+        let raw = crate::keep::raw(frame);
+        let head = &raw[..crate::keep::tag_len(raw)];
+        let at = 1 + crate::keep::tag_name(&raw[1..]).len();
+        let mut xml = raw[..at].to_owned();
+        for ns in frame.namespaces() {
+            if ns.name() == Some("xml") {
+                continue;
+            }
+            let name = ns
+                .name()
+                .map_or_else(|| "xmlns".to_owned(), |s| format!("xmlns:{s}"));
+            if !crate::keep::declares(head, &name) {
+                xml.push_str(&format!(
+                    r#" {name}="{}""#,
+                    crate::table_xml::escape_xml_attr(ns.uri())
+                ));
+            }
+        }
+        xml.push_str(&raw[at..]);
+        Some(Arc::from(xml))
+    };
     let length = |name| {
         let raw = attr_local(frame, name)?;
         parse_ods_length_px_with_limit(raw, 1_000_000.)
@@ -100,25 +231,29 @@ fn read_frame(frame: Node<'_, '_>) -> Option<ParsedOdsFrame> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
     });
-    Some(ParsedOdsFrame {
-        name: attr_local(frame, "name").unwrap_or("Object").to_owned(),
-        description,
-        xml: xml.into(),
-        is_chart,
-        width_px: length("width"),
-        height_px: length("height"),
-        offset: (
-            length("x").unwrap_or_default(),
-            length("y").unwrap_or_default(),
-        ),
-        files: frame
-            .children()
-            .filter(|n| n.has_tag_name("image"))
-            .filter_map(|n| attr_local(n, "href"))
-            .filter(|s| !s.contains(['\r', '\n']))
-            .map(|s| s.strip_prefix("./").unwrap_or(s).to_owned())
-            .collect(),
-    })
+    Some((
+        ParsedOdsFrame {
+            name: attr_local(frame, "name").unwrap_or("Object").to_owned(),
+            description,
+            xml,
+            is_chart,
+            width_px: length("width"),
+            height_px: length("height"),
+            offset: (
+                length("x").unwrap_or_default(),
+                length("y").unwrap_or_default(),
+            ),
+            files: frame
+                .children()
+                .filter(|n| n.has_tag_name("image"))
+                .filter_map(|n| attr_local(n, "href"))
+                .filter(|s| !s.contains(['\r', '\n']))
+                .map(|s| s.strip_prefix("./").unwrap_or(s).to_owned())
+                .collect(),
+            picture,
+        },
+        lost_binary,
+    ))
 }
 
 impl ParsedOdsFrame {
@@ -149,7 +284,8 @@ impl ParsedOdsFrame {
                 name: self.name.clone(),
                 description: self.description.clone(),
                 target_part: Some(self.files.join("\n")).filter(|f| !f.is_empty()),
-                ods_frame: Some(self.xml.clone()),
+                ods_frame: self.xml.clone(),
+                picture: self.picture.clone(),
                 anchor,
                 ..Default::default()
             });
@@ -157,15 +293,152 @@ impl ParsedOdsFrame {
     }
 }
 
+/// Returns `true` when non-ZIP bytes appear to be a Flat XML OpenDocument
+/// Spreadsheet (`.fods`).
+pub(crate) fn looks_like_fods(bytes: &[u8]) -> bool {
+    let sample = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = sample
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |pos| &sample[pos..]);
+    if !trimmed.starts_with(b"<?xml")
+        && !trimmed.starts_with(b"<office:document")
+        && !trimmed.starts_with(b"<document")
+    {
+        return false;
+    }
+    let head = &trimmed[..trimmed.len().min(4096)];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    (text.contains("<office:document") || text.contains("<document"))
+        && (text.contains("urn:oasis:names:tc:opendocument:xmlns:office:1.0")
+            || text.contains("application/vnd.oasis.opendocument.spreadsheet"))
+}
+
+/// Parses a Flat XML OpenDocument Spreadsheet (`.fods`) with strict [`SecurityLimits`].
+#[tracing::instrument(skip_all, fields(bytes_len = bytes.len(), format = "fods"))]
+pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<Workbook> {
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "FODS input {} bytes exceeds max {}",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let xml = std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+        .map_err(|e| JadawelError::MalformedXml {
+            part: "document.fods".to_string(),
+            message: format!("invalid UTF-8: {e}"),
+        })?;
+    let doc = parse_xml_safe("document.fods", xml, limits)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "document" {
+        return Err(JadawelError::MalformedContent(
+            "FODS root element must be <office:document>".into(),
+        ));
+    }
+    if let Some(mime) = attr_local(root, "mimetype") {
+        if mime != "application/vnd.oasis.opendocument.spreadsheet"
+            && mime != "application/vnd.oasis.opendocument.spreadsheet-template"
+        {
+            return Err(JadawelError::MalformedContent(
+                "Flat ODF document is not a spreadsheet".into(),
+            ));
+        }
+    }
+    let has_spreadsheet = root
+        .descendants()
+        .any(|n| n.is_element() && n.tag_name().name() == "spreadsheet");
+    if !has_spreadsheet {
+        return Err(JadawelError::MalformedContent(
+            "FODS document contains no <office:spreadsheet>".into(),
+        ));
+    }
+    let wb = parse_odf_document(
+        root,
+        None,
+        Some(root),
+        title,
+        SourceFormat::Fods,
+        Vec::new(),
+        None,
+        limits,
+    )?;
+    info!(
+        format = "fods",
+        sheets = wb.sheets.len(),
+        "parsed flat OpenDocument spreadsheet"
+    );
+    Ok(wb)
+}
+
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(skip_all, fields(format = "ods"))]
 pub fn parse_ods_from_zip(
     zip: &mut SafeZip,
     title: &str,
     limits: &SecurityLimits,
 ) -> Result<Workbook> {
-    let mut wb = Workbook::new(title, SourceFormat::Ods);
-    wb.ignored_active_parts = zip.ignored_active_parts.clone();
+    parse_ods_from_zip_with_format(zip, title, SourceFormat::Ods, limits)
+}
+
+/// Parses an `.ods` or `.ots` OpenDocument spreadsheet package from an already-validated [`SafeZip`].
+#[tracing::instrument(skip_all, fields(format = ?format))]
+pub fn parse_ods_from_zip_with_format(
+    zip: &mut SafeZip,
+    title: &str,
+    format: SourceFormat,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    let styles_xml = zip.read_utf8("styles.xml")?;
+    let styles_doc = styles_xml
+        .as_deref()
+        .map(|xml| parse_xml_safe("styles.xml", xml, limits))
+        .transpose()?;
+
+    let content_xml = zip
+        .read_utf8("content.xml")?
+        .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
+    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
+
+    let settings_xml = zip.read_utf8("settings.xml")?;
+    let settings_doc = settings_xml
+        .as_deref()
+        .and_then(|xml| parse_xml_safe("settings.xml", xml, limits).ok());
+
+    let ignored = zip.ignored_active_parts.clone();
+    let wb = parse_odf_document(
+        content_doc.root_element(),
+        styles_doc.as_ref().map(roxmltree::Document::root_element),
+        settings_doc.as_ref().map(roxmltree::Document::root_element),
+        title,
+        format,
+        ignored,
+        Some(zip),
+        limits,
+    )?;
+    info!(
+        format = ?format,
+        sheets = wb.sheets.len(),
+        "parsed OpenDocument spreadsheet package"
+    );
+    Ok(wb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_odf_document(
+    content_root: Node<'_, '_>,
+    styles_root: Option<Node<'_, '_>>,
+    settings_root: Option<Node<'_, '_>>,
+    title: &str,
+    format: SourceFormat,
+    ignored_active_parts: Vec<String>,
+    zip: Option<&mut SafeZip>,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    let mut wb = Workbook::new(title, format);
+    wb.ignored_active_parts = ignored_active_parts;
 
     let mut style_map: HashMap<String, usize> = HashMap::new();
     let mut col_styles: HashMap<String, OdsColStyle> = HashMap::new();
@@ -174,10 +447,9 @@ pub fn parse_ods_from_zip(
     let mut data_styles: HashMap<String, Arc<str>> = HashMap::new();
     let mut total_bytes: usize = 0;
 
-    if let Some(styles_xml) = zip.read_utf8("styles.xml")? {
-        let doc = parse_xml_safe("styles.xml", &styles_xml, limits)?;
+    if let Some(styles_node) = styles_root {
         collect_ods_styles(
-            doc.root_element(),
+            styles_node,
             &mut wb,
             &mut style_map,
             &mut col_styles,
@@ -189,12 +461,8 @@ pub fn parse_ods_from_zip(
         )?;
     }
 
-    let content_xml = zip
-        .read_utf8("content.xml")?
-        .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
-    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
     const TABLE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
-    if let Some(n) = content_doc
+    if let Some(n) = content_root
         .descendants()
         .find(|n| n.has_tag_name((TABLE_NS, "calculation-settings")))
     {
@@ -215,7 +483,7 @@ pub fn parse_ods_from_zip(
     }
 
     collect_ods_styles(
-        content_doc.root_element(),
+        content_root,
         &mut wb,
         &mut style_map,
         &mut col_styles,
@@ -226,16 +494,13 @@ pub fn parse_ods_from_zip(
         limits,
     )?;
 
-    let view_map = if let Some(settings_xml) = zip.read_utf8("settings.xml")? {
-        parse_ods_views(&settings_xml, limits).unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
 
     let mut filter_runs = Vec::new();
     let mut total_cells: usize = 0;
     let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
+    let mut drawing_bytes_left: u64 = limits.max_drawing_bytes;
     let date_1904 = wb.date_1904;
     // Dates are serial numbers in the model, even without an explicit ODF style.
     let date_style = wb.add_style(CellStyle {
@@ -243,7 +508,7 @@ pub fn parse_ods_from_zip(
         ..Default::default()
     });
 
-    for table in content_doc
+    for table in content_root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "table")
     {
@@ -299,12 +564,17 @@ pub fn parse_ods_from_zip(
                 }
                 "shapes" => {
                     for node in child.children().filter(Node::is_element) {
-                        if let Some(frame) = node
+                        if let Some((frame, lost)) = node
                             .has_tag_name("frame")
-                            .then(|| read_frame(node))
+                            .then(|| read_frame(node, &mut drawing_bytes_left))
                             .flatten()
                         {
-                            account_bytes(&mut total_bytes, frame.xml.len(), limits)?;
+                            if let Some(xml) = &frame.xml {
+                                account_bytes(&mut total_bytes, xml.len(), limits)?;
+                            }
+                            if lost {
+                                sheet.lost_drawings = true;
+                            }
                             frame.add(&mut sheet, 0, 0, true);
                         } else {
                             sheet.lost_drawings = true;
@@ -385,6 +655,7 @@ pub fn parse_ods_from_zip(
                         &mut styled_cells,
                         &mut total_bytes,
                         &mut repeat_work,
+                        &mut drawing_bytes_left,
                         limits,
                     )?;
                 }
@@ -455,20 +726,12 @@ pub fn parse_ods_from_zip(
         ));
     }
 
-    read_names(
-        content_doc.root_element(),
-        &mut wb,
-        &mut total_bytes,
-        limits,
-    )?;
-    read_pictures(zip, &mut wb, limits);
+    read_names(content_root, &mut wb, &mut total_bytes, limits)?;
+    if let Some(zip) = zip {
+        read_pictures(zip, &mut wb, limits);
+    }
 
-    parse_ods_database_ranges(
-        content_doc.root_element(),
-        &mut wb,
-        &mut total_bytes,
-        limits,
-    )?;
+    parse_ods_database_ranges(content_root, &mut wb, &mut total_bytes, limits)?;
 
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
         own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
@@ -936,6 +1199,7 @@ fn parse_ods_row(
     styled_cells: &mut usize,
     total_bytes: &mut usize,
     repeat_work: &mut usize,
+    drawing_bytes_left: &mut u64,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let repeat_rows = attr_local(row_node, "number-rows-repeated")
@@ -1041,8 +1305,13 @@ fn parse_ods_row(
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "frame")
         {
-            if let Some(frame) = read_frame(frame) {
-                account_bytes(total_bytes, frame.xml.len(), limits)?;
+            if let Some((frame, lost)) = read_frame(frame, drawing_bytes_left) {
+                if let Some(xml) = &frame.xml {
+                    account_bytes(total_bytes, xml.len(), limits)?;
+                }
+                if lost {
+                    sheet.lost_drawings = true;
+                }
                 frames.push(frame);
             } else {
                 sheet.lost_drawings = true;
@@ -1876,10 +2145,9 @@ impl OdsView {
         }
     }
 }
-fn parse_ods_views(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String, OdsView>> {
-    let doc = parse_xml_safe("settings.xml", xml, limits)?;
+fn parse_ods_views_node(root: Node<'_, '_>) -> HashMap<String, OdsView> {
     let mut map = HashMap::new();
-    for entry in doc
+    for entry in root
         .descendants()
         .filter(|n| n.tag_name().name() == "config-item-map-entry")
     {
@@ -1898,7 +2166,7 @@ fn parse_ods_views(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String,
         }
         map.insert(name.to_owned(), view);
     }
-    Ok(map)
+    map
 }
 
 fn attr_local<'a>(node: Node<'a, 'a>, local: &str) -> Option<&'a str> {

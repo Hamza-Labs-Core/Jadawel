@@ -516,9 +516,10 @@ pub fn parse_xml_safe<'a>(
         )));
     }
 
-    // Fast linear pre-check of element nesting depth before building DOM so
-    // deeply nested XML never overflows roxmltree's internal recursion.
-    check_xml_nesting_depth(part, xml, limits.max_xml_depth)?;
+    // Fast linear pre-check of element nesting depth, per-tag attribute count, and
+    // active xmlns declarations before building DOM so deeply nested XML or quadratic
+    // attribute/namespace bombs never overwhelm roxmltree.
+    check_xml_structure(part, xml, limits.max_xml_depth)?;
 
     let opts = ParsingOptions {
         allow_dtd: false,
@@ -533,6 +534,9 @@ pub fn parse_xml_safe<'a>(
 
     Ok(doc)
 }
+
+const MAX_XML_ATTRS_PER_TAG: usize = 4_096;
+const MAX_XML_ACTIVE_NS: usize = 64;
 
 fn contains_dtd_or_entity(xml: &str) -> bool {
     let bytes = xml.as_bytes();
@@ -549,11 +553,13 @@ fn contains_dtd_or_entity(xml: &str) -> bool {
     false
 }
 
-fn check_xml_nesting_depth(part: &str, xml: &str, max_depth: usize) -> Result<()> {
+fn check_xml_structure(part: &str, xml: &str, max_depth: usize) -> Result<()> {
     let bytes = xml.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut depth: usize = 0;
+    let mut active_ns: usize = 0;
+    let mut ns_stack: Vec<usize> = Vec::new();
 
     while i < len {
         if bytes[i] != b'<' {
@@ -593,6 +599,9 @@ fn check_xml_nesting_depth(part: &str, xml: &str, max_depth: usize) -> Result<()
             b'/' => {
                 // Closing tag </...>
                 depth = depth.saturating_sub(1);
+                if let Some(popped) = ns_stack.pop() {
+                    active_ns = active_ns.saturating_sub(popped);
+                }
                 i += 2;
                 while i < len && bytes[i] != b'>' {
                     i += 1;
@@ -600,23 +609,89 @@ fn check_xml_nesting_depth(part: &str, xml: &str, max_depth: usize) -> Result<()
                 i += 1;
             }
             _ => {
-                // Opening or self-closing tag. Scan to matching '>' skipping quoted attrs.
-                let mut quote: Option<u8> = None;
+                // Opening or self-closing tag. Skip tag name, then scan attributes until
+                // unquoted '>' while skipping quoted attribute values (`"..."` / `'...'`).
                 let mut j = i + 1;
-                while j < len {
-                    let b = bytes[j];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = Some(b);
-                    } else if b == b'>' {
-                        break;
-                    }
+                while j < len
+                    && !bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b'>'
+                    && bytes[j] != b'/'
+                {
                     j += 1;
                 }
-                let self_closing = j > i + 1 && bytes[j.saturating_sub(1)] == b'/';
+
+                let mut attr_count: usize = 0;
+                let mut tag_ns_count: usize = 0;
+                while j < len {
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j >= len || bytes[j] == b'>' {
+                        break;
+                    }
+                    if bytes[j] == b'/' {
+                        if j + 1 < len && bytes[j + 1] == b'>' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    let name_start = j;
+                    while j < len
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b'=' | b'>' | b'/' | b'"' | b'\'')
+                    {
+                        j += 1;
+                    }
+                    let attr_name = &bytes[name_start..j];
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'=' {
+                        j += 1;
+                        attr_count += 1;
+                        if attr_count > MAX_XML_ATTRS_PER_TAG {
+                            return Err(JadawelError::SecurityLimit(format!(
+                                "XML element attribute count exceeded {MAX_XML_ATTRS_PER_TAG} in {part}"
+                            )));
+                        }
+                        if attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:") {
+                            tag_ns_count += 1;
+                            if active_ns.saturating_add(tag_ns_count) > MAX_XML_ACTIVE_NS {
+                                return Err(JadawelError::SecurityLimit(format!(
+                                    "XML active namespace declarations exceeded {MAX_XML_ACTIVE_NS} in {part}"
+                                )));
+                            }
+                        }
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                            let quote = bytes[j];
+                            j += 1;
+                            while j < len && bytes[j] != quote {
+                                j += 1;
+                            }
+                            if j < len {
+                                j += 1;
+                            }
+                        }
+                    } else if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        while j < len && bytes[j] != quote {
+                            j += 1;
+                        }
+                        if j < len {
+                            j += 1;
+                        }
+                    } else if j == name_start {
+                        j += 1;
+                    }
+                }
+
+                let self_closing = j > i + 1 && j < len && bytes[j - 1] == b'/';
                 if !self_closing {
                     depth += 1;
                     if depth > max_depth {
@@ -624,6 +699,8 @@ fn check_xml_nesting_depth(part: &str, xml: &str, max_depth: usize) -> Result<()
                             "XML nesting depth exceeded {max_depth} in {part}"
                         )));
                     }
+                    active_ns = active_ns.saturating_add(tag_ns_count);
+                    ns_stack.push(tag_ns_count);
                 }
                 i = (j + 1).min(len);
             }

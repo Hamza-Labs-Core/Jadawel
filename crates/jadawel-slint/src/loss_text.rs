@@ -3,8 +3,8 @@
 use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
 use jadawel_core::{ExcelKind, Workbook};
 
-/// Content that the ODS sheet writer cannot reproduce.
-pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> String {
+/// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce.
+pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic: bool) -> String {
     let mut items = Vec::new();
     let mut add = |en: &'static str, ar: &'static str| items.push(if arabic { ar } else { en });
     let sheets = &book.sheets;
@@ -70,9 +70,95 @@ pub(crate) fn for_ods(book: &Workbook, missing: &[LossKind], arabic: bool) -> St
         return String::new();
     }
     let title = if arabic {
-        "قد تفقد ما يلي عند الحفظ بصيغة \u{2066}ODS\u{2069}"
+        format!("قد تفقد ما يلي عند الحفظ بصيغة \u{2066}{label}\u{2069}")
     } else {
-        "Saving as ODS may lose the following"
+        format!("Saving as {label} may lose the following")
+    };
+    format!("{title}\n• {}", items.join("\n• "))
+}
+
+fn has_unpreserved_flat_style(book: &Workbook, style_id: usize, preserve_halign: bool) -> bool {
+    if style_id == 0 {
+        return false;
+    }
+    let Some(style) = book.styles.get(style_id) else {
+        return false;
+    };
+    let mut normalized = style.clone();
+    if preserve_halign {
+        normalized.alignment.horizontal = jadawel_core::model::HorizontalAlign::General;
+    }
+    normalized != jadawel_core::model::CellStyle::default()
+}
+
+/// Content that a flat single-sheet text/table format (CSV/TSV/Markdown) cannot reproduce.
+pub(crate) fn for_flat_text(
+    book: &Workbook,
+    missing: &[LossKind],
+    label: &str,
+    arabic: bool,
+) -> String {
+    let mut items = Vec::new();
+    let mut add = |en: &'static str, ar: &'static str| items.push(if arabic { ar } else { en });
+    let preserve_halign = label.eq_ignore_ascii_case("MD");
+    if book.sheets.len() > 1 {
+        add("Only the active sheet is saved", "تُحفظ الورقة النشطة فقط");
+    }
+    if book
+        .sheets
+        .iter()
+        .any(|s| s.cells.values().any(|c| c.formula.is_some()))
+    {
+        add("Formulas are saved as their values", "تُحفظ الصيغ كقيم فقط");
+    }
+    if book.sheets.iter().any(|s| {
+        !s.columns.is_empty()
+            || !s.rows.is_empty()
+            || !s.merged_cells.is_empty()
+            || !s.hidden_row_ranges.is_empty()
+            || !s.comments.is_empty()
+            || s.cells.values().any(|c| {
+                has_unpreserved_flat_style(book, c.style_id, preserve_halign)
+                    || matches!(c.value, jadawel_core::model::CellValue::RichText(_))
+                    || c.hyperlink.is_some()
+            })
+    }) {
+        add(
+            "Cell formatting, merged cells, comments, links and layout",
+            "تنسيق الخلايا ودمجها والتعليقات والروابط والتخطيط",
+        );
+    }
+    if book.sheets.iter().any(|s| {
+        !s.charts.is_empty()
+            || !s.images.is_empty()
+            || s.cells.values().any(|c| c.picture.is_some())
+    }) {
+        add("Charts and pictures", "المخططات والصور");
+    }
+    if !book.defined_names.is_empty()
+        || !book.external_references.is_empty()
+        || book
+            .sheets
+            .iter()
+            .any(|s| !s.tables.is_empty() || s.auto_filter.is_some() || s.protected)
+    {
+        add(
+            "Names, tables, filters, protection and external references",
+            "الأسماء والجداول وعوامل التصفية والحماية والمراجع الخارجية",
+        );
+    }
+    let mut features = jadawel_core::losses::ods_omissions(book);
+    features.extend_from_slice(missing);
+    features.sort_unstable();
+    features.dedup();
+    items.extend(names(&features, arabic));
+    if items.is_empty() {
+        return String::new();
+    }
+    let title = if arabic {
+        format!("قد تفقد ما يلي عند الحفظ بصيغة \u{2066}{label}\u{2069}")
+    } else {
+        format!("Saving as {label} may lose the following")
     };
     format!("{title}\n• {}", items.join("\n• "))
 }

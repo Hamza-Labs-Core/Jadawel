@@ -1010,6 +1010,8 @@ export component JadawelEditor inherits Window {
         text-settings.enter(tabs ? 2 : root.csv-comma ? 1 : 0);
     }
     in-out property <bool> csv-comma: false;
+    in-out property <bool> default-save-ods: false;
+    callback default-save-format-changed(bool);
     // Updates reopen the source with its original separators even after a different export.
     in property <bool> opened-csv-comma: false;
     callback view-command(int, float);
@@ -1866,6 +1868,7 @@ export component JadawelEditor inherits Window {
         { id: 214, ar: "إخفاء الصيغ عند الحماية", en: "Hide Formulas When Protected", keys: "" },
         { id: 215, ar: "إظهار الصيغ عند الحماية", en: "Show Formulas When Protected", keys: "" },
         { id: 205, ar: "حفظ بكلمة مرور", en: "Save with password", keys: "Shift+F12" },
+        { id: 202, ar: root.default-save-ods ? "صيغة الحفظ الافتراضية: OpenDocument (.ods)" : "صيغة الحفظ الافتراضية: Excel (.xlsx)", en: root.default-save-ods ? "Default save format: OpenDocument (.ods)" : "Default save format: Excel (.xlsx)", keys: "" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
@@ -2310,6 +2313,11 @@ export component JadawelEditor inherits Window {
         }
         if (root.update-installing) { return; }
         if (id == 201) { root.csv-comma = !root.csv-comma; return; }
+        if (id == 202) {
+            root.default-save-ods = !root.default-save-ods;
+            root.default-save-format-changed(root.default-save-ods);
+            return;
+        }
         if (id == 40) { root.open-find(); return; }
         if id == 165 || id == 166 {
             if !root.read-only && root.no-question && root.action(EditAction.commit,0) {
@@ -2459,6 +2467,7 @@ export component JadawelEditor inherits Window {
             saved: root.on-disk && !root.dirty && !root.pending;
             unsaved: root.dirty || root.pending;
             csv-comma: root.csv-comma;
+            default-save-ods: root.default-save-ods;
             show-save: !root.read-only && !root.update-installing;
             busy: root.update-installing;
             printing: PrintState.open;
@@ -4428,7 +4437,7 @@ export component JadawelEditor inherits Window {
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 // Leave room for the formats below the file name.
-                property <length> message-y: root.dialog == "pivot" ? 158px : root.choosing-rights ? 342px : root.file-dialog ? 122px : 86px;
+                property <length> message-y: root.dialog == "pivot" ? 158px : root.choosing-rights ? 342px : root.file-dialog ? 156px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -4493,19 +4502,28 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     text: "\u{2066}" + root.online-address + "\u{2069}";
                 }
-                if root.dialog == "save": HorizontalLayout {
+                if root.file-dialog: HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
-                    for ext in ["xlsx","ods"]: Tool {
-                        width: 218px; ghost: true; available: !root.confirming-stale;
-                        label: ext == "xlsx" ? "Excel (.xlsx)" : (root.ui-rtl ? "جدول بيانات \u{2066}OpenDocument\u{2069}" : "OpenDocument Spreadsheet");
+                    for ext in ["xlsx","ods","fods","ots"]: Tool {
+                        width: 107px; ghost: true; available: !root.confirming-stale;
+                        label: ext == "xlsx" ? "XLSX" : ext == "ods" ? "ODS" : ext == "fods" ? "FODS" : "OTS";
+                        tip: ext == "xlsx" ? "Excel (.xlsx)"
+                            : ext == "ods" ? (root.ui-rtl ? "جدول بيانات OpenDocument (.ods)" : "OpenDocument Spreadsheet (.ods)")
+                            : ext == "fods" ? (root.ui-rtl ? "جدول بيانات OpenDocument مسطح (.fods)" : "Flat XML OpenDocument (.fods)")
+                            : (root.ui-rtl ? "قالب جدول بيانات OpenDocument (.ots)" : "OpenDocument Template (.ots)");
                         clicked => { root.change-extension(ext); }
                     }
                 }
-                if root.dialog == "export": HorizontalLayout {
-                    x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
-                    for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
-                        label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
-                        clicked => { root.change-extension(ext); } }
+                if root.file-dialog: HorizontalLayout {
+                    x: 20px; y: 120px; width: 440px; height: 30px; spacing: 4px;
+                    for ext in ["csv","tsv","md"]: Tool {
+                        width: 144px; ghost: true; available: !root.confirming-stale;
+                        label: ext == "csv" ? "CSV" : ext == "tsv" ? "TSV" : "Markdown (.md)";
+                        tip: ext == "csv" ? (root.ui-rtl ? "الورقة النشطة بصيغة CSV" : "Active sheet as CSV")
+                            : ext == "tsv" ? (root.ui-rtl ? "الورقة النشطة بصيغة TSV" : "Active sheet as TSV")
+                            : (root.ui-rtl ? "جدول Markdown (GFM)" : "Markdown Table (GFM)");
+                        clicked => { root.change-extension(ext); }
+                    }
                 }
                 if root.dialog == "pivot": Rectangle {
                     x: 20px; y: 86px; width: 440px; height: 70px;
@@ -4549,7 +4567,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "queries"
                         ? (root.ui-rtl ? "راجع المسارات قبل التحديث. أدخل رقم المصدر أو الكل لقراءة المصادر المرقمة واستبدال بياناتها." : "Review the paths. Enter a number or all to read the numbered sources and replace their data.")
                         : root.dialog == "get-data"
-                        ? (root.ui-rtl ? "أدخل مسار ملف CSV أو TSV أو JSON أو XLSX أو ODS أو مجلد محلي، أو table:Items لجدول في المصنف. أضف | ثم اسم الورقة أو الجدول اختياريًا ثم | وخطوات التحويل بصيغة JSON." : "Enter a local CSV, TSV, JSON, XLSX, ODS or folder path, or table:Items. Optionally append |sheet or table|JSON steps. Use || before steps without a selector.")
+                        ? (root.ui-rtl ? "أدخل مسار ملف CSV أو TSV أو MD أو JSON أو XLSX أو ODS أو FODS أو OTS أو مجلد محلي، أو table:Items لجدول في المصنف. أضف | ثم اسم الورقة أو الجدول اختياريًا ثم | وخطوات التحويل بصيغة JSON." : "Enter a local CSV, TSV, MD, JSON, XLSX, ODS, FODS, OTS or folder path, or table:Items. Optionally append |sheet or table|JSON steps. Use || before steps without a selector.")
                         : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale

@@ -1,5 +1,6 @@
 mod binary;
 pub mod csv;
+pub mod markdown;
 pub mod ods;
 pub mod xlsx;
 
@@ -11,7 +12,7 @@ use crate::model::{SourceFormat, Workbook};
 use crate::security::{SafeZip, SecurityLimits};
 
 /// Parses a spreadsheet from raw bytes with automatic format detection
-/// (`.xls`, `.xlsb`, `.xlsx`, `.ods`, `.csv`, `.tsv`).
+/// (`.xls`, `.xlsb`, `.xlsx`, `.ods`, `.ots`, `.fods`, `.csv`, `.tsv`, `.md`).
 #[tracing::instrument(skip(bytes, filename_hint, limits), fields(bytes_len = bytes.len()))]
 pub fn parse_bytes(
     bytes: &[u8],
@@ -71,8 +72,24 @@ pub fn parse_bytes_with_csv_region(
             return Ok(wb);
         }
         if zip.contains("content.xml") {
-            info!(title_len = title.chars().count(), "detected ODS workbook");
-            let mut wb = ods::parse_ods_from_zip(&mut zip, &title, limits)?;
+            let ext_is_ots = filename_hint
+                .and_then(|n| Path::new(n).extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ots"));
+            let mime_is_ots = zip.read_utf8("mimetype").ok().flatten().is_some_and(|m| {
+                m.trim() == "application/vnd.oasis.opendocument.spreadsheet-template"
+            });
+            let format = if ext_is_ots || mime_is_ots {
+                SourceFormat::Ots
+            } else {
+                SourceFormat::Ods
+            };
+            info!(
+                format = ?format,
+                title_len = title.chars().count(),
+                "detected OpenDocument spreadsheet package"
+            );
+            let mut wb = ods::parse_ods_from_zip_with_format(&mut zip, &title, format, limits)?;
             wb.ods_package = Some(bytes.into());
             return Ok(wb);
         }
@@ -119,8 +136,30 @@ pub fn parse_bytes_with_csv_region(
                 "file has .ods extension but is not a valid ZIP archive".into(),
             ));
         }
+        Some("ots") => {
+            return Err(JadawelError::MalformedArchive(
+                "file has .ots extension but is not a valid ZIP archive".into(),
+            ));
+        }
+        Some("fods") => {
+            info!(
+                format = "fods",
+                title_len = title.chars().count(),
+                "parsing as Flat XML OpenDocument spreadsheet based on extension"
+            );
+            return ods::parse_fods(bytes, &title, limits);
+        }
+        Some("md" | "markdown") => {
+            info!(
+                format = "md",
+                title_len = title.chars().count(),
+                "parsing as GFM Markdown table based on extension"
+            );
+            return markdown::parse_markdown(bytes, &title, limits);
+        }
         Some("tsv" | "tab") => {
             debug!(
+                format = "tsv",
                 title_len = title.chars().count(),
                 "parsing as TSV based on extension"
             );
@@ -129,7 +168,25 @@ pub fn parse_bytes_with_csv_region(
         _ => {}
     }
 
+    if ods::looks_like_fods(bytes) {
+        info!(
+            format = "fods",
+            title_len = title.chars().count(),
+            "detected Flat XML OpenDocument spreadsheet"
+        );
+        return ods::parse_fods(bytes, &title, limits);
+    }
+    if ext_lower.is_none() && markdown::looks_like_markdown_table(bytes) {
+        info!(
+            format = "md",
+            title_len = title.chars().count(),
+            "detected GFM Markdown table"
+        );
+        return markdown::parse_markdown(bytes, &title, limits);
+    }
+
     debug!(
+        format = "csv",
         title_len = title.chars().count(),
         "parsing as CSV/TSV with auto-detected delimiter"
     );

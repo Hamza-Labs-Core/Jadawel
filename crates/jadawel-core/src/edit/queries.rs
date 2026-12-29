@@ -172,11 +172,23 @@ impl Import {
             .ok_or_else(bad)?;
         if self.q.selector.is_empty()
             && !self.q.folder
-            && matches!(book.source_format, SourceFormat::Xlsx | SourceFormat::Ods)
+            && matches!(
+                book.source_format,
+                SourceFormat::Xlsx | SourceFormat::Ods | SourceFormat::Ots | SourceFormat::Fods
+            )
         {
             self.q.selector = sheet.name.clone();
         }
-        self.stage(sheet, area)
+        let res = self.stage(sheet, area);
+        if res.is_ok() {
+            tracing::info!(
+                format = ?book.source_format,
+                rows = self.q.rows,
+                columns = self.q.columns,
+                "staged query source"
+            );
+        }
+        res
     }
 
     /// Read only the cached values of a visible workbook table.

@@ -43,8 +43,22 @@ impl Password {
 }
 
 pub(crate) fn readable(data: &[u8], sheets: usize) -> bool {
-    jadawel_core::edit::EditSession::open(data, Some("book.xlsx"), &Default::default())
-        .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
+    readable_as(data, sheets, "book.xlsx", false)
+}
+
+pub(crate) fn readable_as(data: &[u8], sheets: usize, hint: &str, single_sheet: bool) -> bool {
+    if single_sheet && data.is_empty() {
+        return true;
+    }
+    jadawel_core::edit::EditSession::open(data, Some(hint), &Default::default()).is_ok_and(
+        |saved| {
+            if single_sheet {
+                !saved.workbook().sheets.is_empty()
+            } else {
+                saved.workbook().sheets.len() == sheets
+            }
+        },
+    )
 }
 
 /// Plain BIFF workbooks share the compound-file signature with protected OOXML.

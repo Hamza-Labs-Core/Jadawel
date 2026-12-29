@@ -58,7 +58,7 @@ pub(super) fn write(
     }
     // Workbook packages can carry active parts. Preserve their download mark.
     let none = Mark::default();
-    let mark = if ExcelKind::of(path).is_some() || super::is_ods(path) {
+    let mark = if ExcelKind::of(path).is_some() || super::is_odf(path) {
         mark
     } else {
         &none

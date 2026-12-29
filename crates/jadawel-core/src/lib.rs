@@ -104,5 +104,8 @@ pub use table::{
     TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
 };
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
-pub use write::{col_index_to_letters, write_delimited, write_excel, write_xlsx, CsvExportOptions};
-pub use write_ods::write_ods;
+pub use write::{
+    col_index_to_letters, write_delimited, write_excel, write_markdown, write_xlsx,
+    CsvExportOptions, MarkdownExportOptions,
+};
+pub use write_ods::{write_fods, write_ods, write_ots};

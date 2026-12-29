@@ -15,8 +15,9 @@ use crate::editor::{editor_error, over};
 use crate::JadawelEditor;
 
 /// The endings of the files Jadawel opens.
-const ENDINGS: [&str; 11] = [
-    "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv", "txt", "tab",
+const ENDINGS: [&str; 14] = [
+    "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "ots", "fods", "csv", "tsv", "md", "txt",
+    "tab",
 ];
 
 /// How long the window waits for a disk before it opens a file, or saves one.
@@ -172,33 +173,46 @@ fn ask_save_with(
         win.get_save_path()
     };
     let path = PathBuf::from(suggested.as_str());
-    // The kind of the workbook comes first.
-    let own = ExcelKind::of(&path).unwrap_or_default();
-    let mut kinds = ExcelKind::ALL.to_vec();
-    kinds.sort_by_key(|kind| *kind != own);
-    let mut kinds: Vec<_> = kinds
-        .into_iter()
-        .map(|kind| (kind_name(kind, rtl).into(), vec![kind.extension().into()]))
-        .collect();
-    if export {
-        let sheet = |ar: &str, en: &str| if rtl { ar } else { en }.to_owned();
-        let csv = sheet("الورقة النشطة بصيغة CSV", "Active sheet as CSV");
-        let tsv = sheet("الورقة النشطة بصيغة TSV", "Active sheet as TSV");
-        kinds.insert(1, (csv, vec!["csv".into()]));
-        kinds.insert(2, (tsv, vec!["tsv".into()]));
-    } else {
-        let name = if rtl {
-            "جدول بيانات OpenDocument"
-        } else {
-            "OpenDocument Spreadsheet"
-        };
-        let first = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ods"));
-        kinds.insert(
-            if first { 0 } else { kinds.len() },
-            (name.into(), vec!["ods".into()]),
-        );
+    let label = |ar: &str, en: &str| if rtl { ar } else { en }.to_owned();
+    let mut kinds: Vec<(String, Vec<String>)> = vec![
+        (kind_name(ExcelKind::Xlsx, rtl).into(), vec!["xlsx".into()]),
+        (
+            label("جدول بيانات OpenDocument", "OpenDocument Spreadsheet"),
+            vec!["ods".into()],
+        ),
+        (
+            label(
+                "جدول بيانات OpenDocument مسطح (FODS)",
+                "Flat XML OpenDocument Spreadsheet (FODS)",
+            ),
+            vec!["fods".into()],
+        ),
+        (
+            label(
+                "قالب جدول بيانات OpenDocument",
+                "OpenDocument Spreadsheet Template",
+            ),
+            vec!["ots".into()],
+        ),
+        (
+            label("الورقة النشطة بصيغة CSV", "Active sheet as CSV"),
+            vec!["csv".into()],
+        ),
+        (
+            label("الورقة النشطة بصيغة TSV", "Active sheet as TSV"),
+            vec!["tsv".into()],
+        ),
+        (
+            label("جدول Markdown (GFM)", "Markdown Table (GFM)"),
+            vec!["md".into()],
+        ),
+        (kind_name(ExcelKind::Xlsm, rtl).into(), vec!["xlsm".into()]),
+        (kind_name(ExcelKind::Xltx, rtl).into(), vec!["xltx".into()]),
+        (kind_name(ExcelKind::Xltm, rtl).into(), vec!["xltm".into()]),
+    ];
+    // The kind of the suggested file comes first.
+    if let Some(own) = path.extension().and_then(|ext| ext.to_str()) {
+        kinds.sort_by_key(|(_, exts)| !exts.iter().any(|ext| ext.eq_ignore_ascii_case(own)));
     }
     let title = match (export, rtl) {
         (false, false) => "Save as",
@@ -628,9 +642,11 @@ mod tests {
         assert!(win.get_workbook_path().is_empty() && win.get_dialog().is_empty());
         let save = asked.borrow()[0].clone();
         assert!(save.name.ends_with(".xlsx"), "{}", save.name);
-        assert_eq!(save.kinds[0].1, ["xlsx"]);
-        assert_eq!(save.kinds.len(), 5);
-        assert_eq!(save.kinds[4].1, ["ods"]);
+        let save_exts: Vec<_> = save.kinds.iter().map(|k| k.1[0].as_str()).collect();
+        assert_eq!(
+            save_exts,
+            ["xlsx", "ods", "fods", "ots", "csv", "tsv", "md", "xlsm", "xltx", "xltm"]
+        );
 
         win.invoke_quick_save(false);
         assert!(same(&path(&win), &new), "{}", win.get_message());
@@ -849,7 +865,10 @@ mod tests {
             .iter()
             .map(|k| k.1[0].clone())
             .collect();
-        assert_eq!(kinds, ["xlsx", "csv", "tsv", "xlsm", "xltx", "xltm"]);
+        assert_eq!(
+            kinds,
+            ["xlsx", "ods", "fods", "ots", "csv", "tsv", "md", "xlsm", "xltx", "xltm"]
+        );
         win.invoke_export();
         assert!(jadawel_core::parse_file(&book, &Default::default()).is_ok());
         // An export is not a save, and not a workbook that was opened.
@@ -1018,11 +1037,11 @@ mod tests {
         assert_eq!(*opened.borrow(), ["b.csv"]);
         assert!(win.get_dialog().is_empty() && win.get_message().is_empty());
 
-        // A typed path replaces nothing.
+        // A typed path replaces nothing, and Save As preserves the open CSV extension.
         files::stand_in_save(|_| Answer::Unavailable);
         win.invoke_save_as();
         assert_eq!(win.get_dialog(), "save");
-        assert!(win.get_parameter().ends_with(".xlsx"));
+        assert!(win.get_parameter().ends_with(".csv"));
         let taken = folder.0.join("taken.xlsx");
         std::fs::write(&taken, "another file").unwrap();
         win.set_parameter(taken.to_string_lossy().as_ref().into());

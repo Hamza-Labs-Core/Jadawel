@@ -259,7 +259,8 @@ fn log_opening(path: &Path) {
 fn file_kind(path: &Path) -> &'static str {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     [
-        "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "csv", "tsv",
+        "xlsx", "xls", "xlsb", "xlsm", "xltx", "xltm", "ods", "ots", "fods", "csv", "tsv", "md",
+        "markdown",
     ]
     .into_iter()
     .find(|kind| extension.eq_ignore_ascii_case(kind))

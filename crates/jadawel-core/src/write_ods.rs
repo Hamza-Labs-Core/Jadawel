@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OpenDocument spreadsheet package writer.
+//! OpenDocument spreadsheet package (`.ods`, `.ots`) and Flat XML (`.fods`) writer.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::chart_edit::worksheet_pictures::media;
-use crate::model::{Cell, CellValue, ImagePlaceholder, Workbook};
+use crate::model::{
+    BorderEdge, BorderLineStyle, Cell, CellValue, HorizontalAlign, ImagePlaceholder, VerticalAlign,
+    Workbook,
+};
 use crate::security::{SafeZip, SecurityLimits};
 use crate::{JadawelError, Result};
-use std::collections::{BTreeMap, HashMap};
 
-const MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
+const MIME_ODS: &str = "application/vnd.oasis.opendocument.spreadsheet";
+const MIME_OTS: &str = "application/vnd.oasis.opendocument.spreadsheet-template";
 const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const MANIFEST: &str = "META-INF/manifest.xml";
+const MAX_COVERED_MERGE_ROWS: usize = 100_000;
 
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -157,8 +163,171 @@ fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
     ))
 }
 
-fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell, operation: Option<&str>) {
+fn write_data_style(out: &mut String, id: usize, code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("General") || trimmed == "@" {
+        return None;
+    }
+    if crate::numfmt::is_calendar_date(trimmed) {
+        return Some("iso".to_owned());
+    }
+    let section = first_format_section(trimmed);
+    let (decimals, grouping, has_percent, currency) = analyze_number_section(section);
+    if has_percent {
+        write!(
+            out,
+            r#"<number:percentage-style style:name="nf{id}"><number:number number:decimal-places="{decimals}"/><number:text>%</number:text></number:percentage-style>"#
+        )
+        .unwrap();
+        return Some(format!("nf{id}"));
+    }
+    if let Some(symbol) = currency {
+        write!(
+            out,
+            r#"<number:currency-style style:name="nf{id}"><number:currency-symbol>{}</number:currency-symbol><number:number number:decimal-places="{decimals}" number:grouping="{grouping}"/></number:currency-style>"#,
+            escape(&symbol)
+        )
+        .unwrap();
+        return Some(format!("nf{id}"));
+    }
+    if decimals > 0 || grouping {
+        write!(
+            out,
+            r#"<number:number-style style:name="nf{id}"><number:number number:decimal-places="{decimals}" number:grouping="{grouping}"/></number:number-style>"#
+        )
+        .unwrap();
+        return Some(format!("nf{id}"));
+    }
+    None
+}
+
+fn first_format_section(code: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in code.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            return &code[..idx];
+        }
+    }
+    code
+}
+
+fn analyze_number_section(section: &str) -> (usize, bool, bool, Option<String>) {
+    let mut in_quotes = false;
+    let mut in_brackets = false;
+    let mut after_dot = false;
+    let mut decimals = 0usize;
+    let mut grouping = false;
+    let mut has_percent = false;
+    let mut quoted_literal = String::new();
+    let mut bracket_literal = String::new();
+    let mut currency: Option<String> = None;
+
+    for ch in section.chars() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+                let sym = quoted_literal.trim();
+                if !sym.is_empty() && currency.is_none() {
+                    currency = Some(sym.to_owned());
+                }
+                quoted_literal.clear();
+            } else {
+                quoted_literal.push(ch);
+            }
+            continue;
+        }
+        if in_brackets {
+            if ch == ']' {
+                in_brackets = false;
+                if let Some(rest) = bracket_literal.strip_prefix('$') {
+                    let sym = rest.split('-').next().unwrap_or("").trim();
+                    if !sym.is_empty() && currency.is_none() {
+                        currency = Some(sym.to_owned());
+                    }
+                }
+                bracket_literal.clear();
+            } else {
+                bracket_literal.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '[' => in_brackets = true,
+            '%' => has_percent = true,
+            '.' => after_dot = true,
+            ',' if !after_dot => grouping = true,
+            '0' | '#' if after_dot => decimals = (decimals + 1).min(8),
+            '$' | '€' | '£' | '¥' | '﷼' if currency.is_none() => {
+                currency = Some(ch.to_string());
+            }
+            _ => {}
+        }
+    }
+    (decimals, grouping, has_percent, currency)
+}
+
+fn write_border_attr(out: &mut String, attr: &str, edge: BorderEdge) {
+    if edge.style == BorderLineStyle::None {
+        return;
+    }
+    let kind = match edge.style {
+        BorderLineStyle::Dashed
+        | BorderLineStyle::MediumDashed
+        | BorderLineStyle::DashDot
+        | BorderLineStyle::DashDotDot
+        | BorderLineStyle::MediumDashDot
+        | BorderLineStyle::MediumDashDotDot
+        | BorderLineStyle::SlantDashDot => "dashed",
+        BorderLineStyle::Dotted => "dotted",
+        BorderLineStyle::Double => "double",
+        _ => "solid",
+    };
+    let width = match edge.style {
+        BorderLineStyle::Medium
+        | BorderLineStyle::MediumDashed
+        | BorderLineStyle::MediumDashDot
+        | BorderLineStyle::MediumDashDotDot
+        | BorderLineStyle::SlantDashDot => "1.5pt",
+        BorderLineStyle::Thick => "2.25pt",
+        BorderLineStyle::Double => "2pt",
+        BorderLineStyle::Hair => "0.5pt",
+        _ => "0.75pt",
+    };
+    let color = edge
+        .color
+        .map(crate::chart_parts::rgb)
+        .unwrap_or_else(|| "000000".to_owned());
+    write!(out, r##" fo:{attr}="{width} {kind} #{color}""##).unwrap();
+}
+
+fn cell_xml(
+    out: &mut String,
+    wb: &Workbook,
+    cell: &Cell,
+    operation: Option<&str>,
+    span: Option<(u32, u32)>,
+) {
     out.push_str("<table:table-cell");
+    if let Some((rows, cols)) = span {
+        if cols > 1 {
+            write!(out, r#" table:number-columns-spanned="{cols}""#).unwrap();
+        }
+        if rows > 1 {
+            write!(out, r#" table:number-rows-spanned="{rows}""#).unwrap();
+        }
+    }
     if let Some(operation) = operation {
         write!(out, r#" table:formula="{operation}""#).unwrap();
     } else if let Some(f) = &cell.formula {
@@ -174,7 +343,7 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell, operation: Option<&str
         _ => None,
     };
     let prefix = if date.is_some() { "date" } else { "cell" };
-    if date.is_none() && cell.style_id > 0 && cell.style_id < wb.styles.len() {
+    if cell.style_id > 0 && cell.style_id < wb.styles.len() {
         write!(out, r#" table:style-name="cell{}""#, cell.style_id).unwrap();
     } else if date.is_some() || !direction.is_empty() {
         write!(out, r#" table:style-name="{prefix}{direction}""#).unwrap();
@@ -220,11 +389,68 @@ fn cell_xml(out: &mut String, wb: &Workbook, cell: &Cell, operation: Option<&str
     }
 }
 
+fn is_col_covered(intervals: &[(u32, u32)], col: u32) -> bool {
+    intervals
+        .iter()
+        .any(|&(start, end)| col >= start && col <= end)
+}
+
+fn emit_gap_with_covered(out: &mut String, from_col: u32, to_col: u32, covered: &[(u32, u32)]) {
+    let mut cur = from_col;
+    for &(start, end) in covered {
+        if end < cur {
+            continue;
+        }
+        if start >= to_col {
+            break;
+        }
+        if start > cur {
+            write!(
+                out,
+                r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
+                start - cur
+            )
+            .unwrap();
+            cur = start;
+        }
+        let cov_end = end.min(to_col.saturating_sub(1));
+        let count = cov_end - cur + 1;
+        if count == 1 {
+            out.push_str("<table:covered-table-cell/>");
+        } else {
+            write!(
+                out,
+                r#"<table:covered-table-cell table:number-columns-repeated="{count}"/>"#
+            )
+            .unwrap();
+        }
+        cur = cov_end + 1;
+    }
+    if cur < to_col {
+        write!(
+            out,
+            r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
+            to_col - cur
+        )
+        .unwrap();
+    }
+}
+
+fn emit_trailing_covered(out: &mut String, from_col: u32, covered: &[(u32, u32)]) {
+    let Some(&(_, last_end)) = covered.last() else {
+        return;
+    };
+    if last_end < from_col {
+        return;
+    }
+    emit_gap_with_covered(out, from_col, last_end.saturating_add(1), covered);
+}
+
 /// Open and close nested groups at sparse row and column boundaries.
 struct Groups {
     kind: &'static str,
     depth: u8,
-    folded: std::collections::BTreeSet<(u32, u8)>,
+    folded: BTreeSet<(u32, u8)>,
 }
 impl Groups {
     fn new(sheet: &crate::Sheet, cols: bool) -> Self {
@@ -319,11 +545,22 @@ pub(crate) fn edit_frame(xml: &str, image: &ImagePlaceholder, place: bool) -> Re
 type MediaPaths = HashMap<*const u8, String>;
 type CellFrames = BTreeMap<(u32, u32), String>;
 
-fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, CellFrames)> {
+fn frames(
+    sheet: &crate::model::Sheet,
+    paths: &MediaPaths,
+    embed_binary: bool,
+) -> Result<(String, CellFrames)> {
+    use base64::Engine as _;
+
     let mut cells = CellFrames::new();
     let mut absolute = String::new();
     let mut bytes = 0u64;
     let layout = crate::layout::GridLayout::for_sheet(sheet);
+    let max_frame_bytes = if embed_binary {
+        SecurityLimits::default().max_input_bytes
+    } else {
+        SecurityLimits::default().max_entry_uncompressed_bytes
+    };
     for image in &sheet.images {
         let anchor = &image.anchor;
         let out = if anchor.is_absolute {
@@ -332,7 +569,51 @@ fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, Ce
             cells.entry((anchor.from_row, anchor.from_col)).or_default()
         };
         let start = out.len();
-        if let Some(path) = image
+        if embed_binary {
+            if let Some(picture) = &image.picture {
+                let mut image = image.clone();
+                let [_, _, w, h] = layout.place_of(anchor);
+                image.anchor.width_px = Some(w as f32);
+                image.anchor.height_px = Some(h as f32);
+                write!(out, r#"<draw:frame draw:name="{}""#, escape(&image.name)).unwrap();
+                for (name, value) in dimensions(&image) {
+                    write!(out, r#" svg:{name}="{value}""#).unwrap();
+                }
+                out.push('>');
+                if let Some(svg) = &picture.svg {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(svg);
+                    write!(
+                        out,
+                        r#"<draw:image draw:mime-type="image/svg+xml"><office:binary-data>{encoded}</office:binary-data></draw:image>"#
+                    )
+                    .unwrap();
+                }
+                if !picture.bytes.is_empty()
+                    && picture.svg.as_deref() != Some(picture.bytes.as_ref())
+                {
+                    let mime = media(&image)
+                        .map(|(_, kind)| kind)
+                        .unwrap_or("application/octet-stream");
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&picture.bytes);
+                    write!(
+                        out,
+                        r#"<draw:image draw:mime-type="{}"><office:binary-data>{encoded}</office:binary-data></draw:image>"#,
+                        escape(mime)
+                    )
+                    .unwrap();
+                }
+                if let Some(desc) = &image.description {
+                    write!(out, "<svg:desc>{}</svg:desc>", escape(desc)).unwrap();
+                }
+                out.push_str("</draw:frame>");
+            } else if let Some(raw) = image
+                .ods_frame
+                .as_deref()
+                .filter(|r| r.contains("binary-data"))
+            {
+                out.push_str(raw);
+            }
+        } else if let Some(path) = image
             .picture
             .as_ref()
             .and_then(|p| paths.get(&p.bytes.as_ptr()))
@@ -354,111 +635,246 @@ fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, Ce
             out.push_str(raw);
         }
         bytes += (out.len() - start) as u64;
-        if bytes > SecurityLimits::default().max_entry_uncompressed_bytes {
+        if bytes > max_frame_bytes {
             return Err(JadawelError::SecurityLimit("ODS pictures too large".into()));
         }
     }
     Ok((absolute, cells))
 }
 
-fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
-    let mut out = format!(
-        r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
-xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
-xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
-xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
-xmlns:dc="http://purl.org/dc/elements/1.1/"
-xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
-xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
-xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
-xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
-xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
-<office:automatic-styles>
+fn write_automatic_styles(out: &mut String, wb: &Workbook) {
+    out.push_str(
+        r#"<office:automatic-styles>
 <style:style style:name="rtl" style:family="table"><style:table-properties style:writing-mode="rl-tb"/></style:style>
 <style:style style:name="ltr" style:family="table"><style:table-properties style:writing-mode="lr-tb"/></style:style>
 <number:date-style style:name="iso"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style>
 <style:style style:name="date" style:family="table-cell" style:data-style-name="iso"/>
-"#
+"#,
     );
     for (id, style) in wb.styles.iter().enumerate().skip(1) {
+        let data_style = wb
+            .format_code_for(id)
+            .and_then(|code| write_data_style(out, id, code));
         let weight = if style.font.bold { "bold" } else { "normal" };
         let slope = if style.font.italic {
             "italic"
         } else {
             "normal"
         };
-        write!(out,r#"<style:style style:name="cell{id}" style:family="table-cell"><style:text-properties fo:font-weight="{weight}" fo:font-style="{slope}" fo:font-size="{}pt""#,style.font.size_pt).unwrap();
+        write!(
+            out,
+            r#"<style:style style:name="cell{id}" style:family="table-cell""#
+        )
+        .unwrap();
+        if let Some(ds) = &data_style {
+            write!(out, r#" style:data-style-name="{ds}""#).unwrap();
+        }
+        write!(
+            out,
+            r#"><style:text-properties fo:font-weight="{weight}" fo:font-style="{slope}" fo:font-size="{}pt""#,
+            style.font.size_pt
+        )
+        .unwrap();
+        if !style.font.family.is_empty() {
+            write!(out, r#" fo:font-family="{}""#, escape(&style.font.family)).unwrap();
+        }
         if let Some(color) = style.font.color {
             write!(out, r##" fo:color="#{}""##, crate::chart_parts::rgb(color)).unwrap();
         }
         out.push_str("/>");
-        if let Some(color) = style.fill.background {
-            write!(
-                out,
-                r##"<style:table-cell-properties fo:background-color="#{}"/>"##,
-                crate::chart_parts::rgb(color)
-            )
-            .unwrap();
+
+        let has_borders = style.borders.left.style != BorderLineStyle::None
+            || style.borders.right.style != BorderLineStyle::None
+            || style.borders.top.style != BorderLineStyle::None
+            || style.borders.bottom.style != BorderLineStyle::None;
+        let has_cell_props = style.fill.background.is_some()
+            || has_borders
+            || style.alignment.wrap_text
+            || matches!(
+                style.alignment.vertical,
+                VerticalAlign::Top | VerticalAlign::Center
+            );
+        if has_cell_props {
+            out.push_str("<style:table-cell-properties");
+            if let Some(color) = style.fill.background {
+                write!(
+                    out,
+                    r##" fo:background-color="#{}""##,
+                    crate::chart_parts::rgb(color)
+                )
+                .unwrap();
+            }
+            write_border_attr(out, "border-left", style.borders.left);
+            write_border_attr(out, "border-right", style.borders.right);
+            write_border_attr(out, "border-top", style.borders.top);
+            write_border_attr(out, "border-bottom", style.borders.bottom);
+            if style.alignment.wrap_text {
+                out.push_str(r#" fo:wrap-option="wrap""#);
+            }
+            match style.alignment.vertical {
+                VerticalAlign::Top => out.push_str(r#" style:vertical-align="top""#),
+                VerticalAlign::Center => out.push_str(r#" style:vertical-align="middle""#),
+                _ => {}
+            }
+            out.push_str("/>");
         }
-        if let Some(mode) = match style.alignment.reading_order {
+
+        let mode = match style.alignment.reading_order {
             1 => Some("lr-tb"),
             2 => Some("rl-tb"),
             _ => None,
-        } {
-            write!(
-                out,
-                r#"<style:paragraph-properties style:writing-mode="{mode}"/>"#
-            )
-            .unwrap();
+        };
+        let text_align = match style.alignment.horizontal {
+            HorizontalAlign::Left => Some("left"),
+            HorizontalAlign::Center => Some("center"),
+            HorizontalAlign::Right => Some("right"),
+            HorizontalAlign::Justify => Some("justify"),
+            _ => None,
+        };
+        if mode.is_some() || text_align.is_some() {
+            out.push_str("<style:paragraph-properties");
+            if let Some(m) = mode {
+                write!(out, r#" style:writing-mode="{m}""#).unwrap();
+            }
+            if let Some(ta) = text_align {
+                write!(out, r#" fo:text-align="{ta}""#).unwrap();
+            }
+            out.push_str("/>");
         }
         out.push_str("</style:style>");
     }
     for (index, sheet) in wb.sheets.iter().enumerate() {
         for (&col, spec) in sheet.columns.iter() {
             if let Some(px) = spec.width_px {
-                write!(out,r#"<style:style style:name="col{index}_{col}" style:family="table-column"><style:table-column-properties style:column-width="{}in"/></style:style>"#,px/96.).unwrap();
+                write!(
+                    out,
+                    r#"<style:style style:name="col{index}_{col}" style:family="table-column"><style:table-column-properties style:column-width="{}in"/></style:style>"#,
+                    px / 96.
+                )
+                .unwrap();
+            }
+        }
+        for (&row, spec) in sheet.rows.iter() {
+            if let Some(px) = spec.height_px {
+                write!(
+                    out,
+                    r#"<style:style style:name="row{index}_{row}" style:family="table-row"><style:table-row-properties style:row-height="{}in"/></style:style>"#,
+                    px / 96.
+                )
+                .unwrap();
             }
         }
     }
     for (suffix, mode) in [("Left", "lr-tb"), ("Right", "rl-tb")] {
         for (prefix, extra) in [("cell", ""), ("date", r#" style:data-style-name="iso""#)] {
-            write!(out,r#"<style:style style:name="{prefix}{suffix}" style:family="table-cell"{extra}><style:paragraph-properties style:writing-mode="{mode}"/></style:style>"#).unwrap();
+            write!(
+                out,
+                r#"<style:style style:name="{prefix}{suffix}" style:family="table-cell"{extra}><style:paragraph-properties style:writing-mode="{mode}"/></style:style>"#
+            )
+            .unwrap();
         }
     }
-    out.push_str("</office:automatic-styles><office:body><office:spreadsheet>");
+    out.push_str("</office:automatic-styles>");
+}
+
+fn write_spreadsheet_body(
+    out: &mut String,
+    wb: &Workbook,
+    paths: &MediaPaths,
+    embed_binary: bool,
+    limit: u64,
+) -> Result<()> {
+    out.push_str("<office:body><office:spreadsheet>");
     let c = wb.calculation;
-    write!(out,r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,!c.full_precision,if c.iterate{"enable"}else{"disable"},c.count,c.delta).unwrap();
-    let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+    write!(
+        out,
+        r#"<table:calculation-settings table:precision-as-shown="{}"><table:iteration table:status="{}" table:steps="{}" table:maximum-difference="{}"/></table:calculation-settings>"#,
+        !c.full_precision,
+        if c.iterate { "enable" } else { "disable" },
+        c.count,
+        c.delta
+    )
+    .unwrap();
     for (index, sheet) in wb.sheets.iter().enumerate() {
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
-        let (absolute, pictures) = frames(sheet, paths)?;
+        let (absolute, pictures) = frames(sheet, paths, embed_binary)?;
+
+        // Collect merge spans and per-row covered column intervals.
+        let mut merge_anchors: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+        let mut covered_by_row: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut covered_row_budget = MAX_COVERED_MERGE_ROWS;
+        for m in &sheet.merged_cells {
+            let span_rows = m.end_row.saturating_sub(m.start_row).saturating_add(1);
+            let span_cols = m.end_col.saturating_sub(m.start_col).saturating_add(1);
+            if span_rows <= 1 && span_cols <= 1 {
+                continue;
+            }
+            merge_anchors.insert((m.start_row, m.start_col), (span_rows, span_cols));
+            if span_cols > 1 {
+                covered_by_row
+                    .entry(m.start_row)
+                    .or_default()
+                    .push((m.start_col + 1, m.end_col));
+            }
+            for r in m.start_row.saturating_add(1)..=m.end_row {
+                if covered_row_budget == 0 {
+                    break;
+                }
+                covered_row_budget -= 1;
+                covered_by_row
+                    .entry(r)
+                    .or_default()
+                    .push((m.start_col, m.end_col));
+            }
+        }
+        for intervals in covered_by_row.values_mut() {
+            intervals.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+            for (start, end) in intervals.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    if start <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                merged.push((start, end));
+            }
+            *intervals = merged;
+        }
+
         let width = sheet
             .cells
             .keys()
             .chain(pictures.keys())
             .chain(notes.keys())
             .map(|&(_, c)| c + 1)
+            .chain(sheet.merged_cells.iter().map(|m| m.end_col + 1))
             .max()
             .unwrap_or(1);
         write!(
             out,
-            r#"<table:table table:name="{}" table:style-name="{direction}">"#,
+            r#"<table:table table:name="{}" table:style-name="{direction}""#,
             escape(&sheet.name)
         )
         .unwrap();
+        if sheet.protected {
+            out.push_str(r#" table:protected="true""#);
+        }
+        out.push('>');
         if !absolute.is_empty() {
             write!(out, "<table:shapes>{absolute}</table:shapes>").unwrap();
         }
-        // Columns carry a width, an outline level or both. The rest need no style.
+        // Columns carry a width, visibility, an outline level, or a combination.
         let mut columns = Groups::new(sheet, true);
         let mut start = 0;
         for (&col, spec) in sheet.columns.iter() {
-            if spec.width_px.is_none() && spec.outline == 0 {
+            let manually_hidden = spec.hidden && (spec.outline == 0 || spec.hidden_before_fold);
+            if spec.width_px.is_none() && spec.outline == 0 && !manually_hidden {
                 continue;
             }
             if col > start {
-                columns.change(&mut out, start, 0);
+                columns.change(out, start, 0);
                 write!(
                     out,
                     r#"<table:table-column table:number-columns-repeated="{}"/>"#,
@@ -466,19 +882,18 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                 )
                 .unwrap();
             }
-            columns.change(&mut out, col, spec.outline);
+            columns.change(out, col, spec.outline);
+            out.push_str("<table:table-column");
             if spec.width_px.is_some() {
-                write!(
-                    out,
-                    r#"<table:table-column table:style-name="col{index}_{col}"/>"#
-                )
-                .unwrap();
-            } else {
-                out.push_str("<table:table-column/>");
+                write!(out, r#" table:style-name="col{index}_{col}""#).unwrap();
             }
+            if manually_hidden {
+                out.push_str(r#" table:visibility="collapse""#);
+            }
+            out.push_str("/>");
             start = col + 1;
         }
-        columns.change(&mut out, start, 0);
+        columns.change(out, start, 0);
         if width > start {
             write!(
                 out,
@@ -493,12 +908,19 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         let mut next_col = 0;
         // A note or picture can be the only content at a coordinate.
         let mut notes = notes.into_iter().peekable();
-        // Pictures and outlined rows can exist without any populated cells.
-        let mut details = sheet
+        // Rows with outlines, explicit heights, manual hiding, merge anchors, or covered merges.
+        let mut detail_coords: BTreeSet<(u32, u32)> = sheet
             .rows
             .iter()
-            .filter_map(|(&row, spec)| (spec.outline > 0).then_some((row, 0)))
-            .peekable();
+            .filter_map(|(&row, spec)| {
+                let manually_hidden = spec.hidden && (spec.outline == 0 || spec.hidden_before_fold);
+                (spec.outline > 0 || spec.height_px.is_some() || manually_hidden)
+                    .then_some((row, 0))
+            })
+            .collect();
+        detail_coords.extend(merge_anchors.keys().copied());
+        detail_coords.extend(covered_by_row.keys().map(|&r| (r, 0)));
+        let mut details = detail_coords.into_iter().peekable();
         let mut cells = sheet.cells.iter().peekable();
         let mut frames = pictures.into_iter().peekable();
         let empty = Cell::default();
@@ -521,30 +943,55 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
             } else {
                 &empty
             };
+            let note = (note_at == Some(pos)).then(|| notes.next().unwrap().1);
+            let picture = (frame_at == Some(pos)).then(|| frames.next().unwrap().1);
+
             if row >= next_row {
                 if next_row != 0 {
+                    let prev_row = next_row - 1;
+                    if let Some(prev_cov) = covered_by_row.get(&prev_row) {
+                        emit_trailing_covered(out, next_col, prev_cov);
+                    }
                     out.push_str("</table:table-row>");
                 }
                 if row > next_row {
-                    rows.change(&mut out, next_row, 0);
-                    write!(out,r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,row-next_row).unwrap();
+                    rows.change(out, next_row, 0);
+                    write!(
+                        out,
+                        r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,
+                        row - next_row
+                    )
+                    .unwrap();
                 }
-                rows.change(&mut out, row, sheet.outline_line(false, row).0);
-                out.push_str("<table:table-row>");
+                rows.change(out, row, sheet.outline_line(false, row).0);
+                out.push_str("<table:table-row");
+                if let Some(spec) = sheet.rows.get(&row) {
+                    if spec.height_px.is_some() {
+                        write!(out, r#" table:style-name="row{index}_{row}""#).unwrap();
+                    }
+                    if spec.hidden && (spec.outline == 0 || spec.hidden_before_fold) {
+                        out.push_str(r#" table:visibility="collapse""#);
+                    }
+                }
+                out.push('>');
                 next_row = row + 1;
                 next_col = 0;
             }
+            let covered_here = covered_by_row.get(&row).map_or(&[][..], Vec::as_slice);
+            if is_col_covered(covered_here, col) && !merge_anchors.contains_key(&pos) {
+                continue;
+            }
             if col > next_col {
-                write!(
-                    out,
-                    r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
-                    col - next_col
-                )
-                .unwrap();
+                emit_gap_with_covered(out, next_col, col, covered_here);
             }
             let start = out.len();
-            cell_xml(&mut out, wb, cell, operations.get(&pos).map(String::as_str));
-            let note = (note_at == Some(pos)).then(|| notes.next().unwrap().1);
+            cell_xml(
+                out,
+                wb,
+                cell,
+                operations.get(&pos).map(String::as_str),
+                merge_anchors.get(&pos).copied(),
+            );
             if note.is_some() || cell.hyperlink.is_some() {
                 let tag = start + out[start..].find('>').unwrap();
                 let inside = if out.as_bytes()[tag - 1] == b'/' {
@@ -593,11 +1040,16 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
                         .split('\n')
                         .map(|line| format!("<text:p>{}</text:p>", escape(line)))
                         .collect::<String>();
-                    out.insert_str(inside,&format!("<office:annotation><dc:creator>{}</dc:creator>{body}</office:annotation>",escape(author)));
+                    out.insert_str(
+                        inside,
+                        &format!(
+                            "<office:annotation><dc:creator>{}</dc:creator>{body}</office:annotation>",
+                            escape(author)
+                        ),
+                    );
                 }
             }
-            if frame_at == Some(pos) {
-                let picture = frames.next().unwrap().1;
+            if let Some(picture) = picture {
                 if out.ends_with("/>") {
                     out.truncate(out.len() - 2);
                     out.push('>');
@@ -614,16 +1066,42 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
         }
         if next_row == 0 {
             out.push_str("<table:table-row><table:table-cell/>");
+        } else {
+            let last_row = next_row - 1;
+            if let Some(last_cov) = covered_by_row.get(&last_row) {
+                emit_trailing_covered(out, next_col, last_cov);
+            }
         }
         out.push_str("</table:table-row>");
-        rows.change(&mut out, 0, 0);
-        write_names(&mut out, &sheet.name, sheet.local_names.iter(), limit)?;
+        rows.change(out, 0, 0);
+        write_names(out, &sheet.name, sheet.local_names.iter(), limit)?;
         out.push_str("</table:table>");
     }
     if let Some(sheet) = wb.sheets.first() {
-        write_names(&mut out, &sheet.name, wb.defined_names.iter(), limit)?;
+        write_names(out, &sheet.name, wb.defined_names.iter(), limit)?;
     }
-    out.push_str("</office:spreadsheet></office:body></office:document-content>");
+    out.push_str("</office:spreadsheet></office:body>");
+    Ok(())
+}
+
+fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
+    let mut out = format!(
+        r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
+xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
+xmlns:dc="http://purl.org/dc/elements/1.1/"
+xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
+xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
+"#
+    );
+    write_automatic_styles(&mut out, wb);
+    let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+    write_spreadsheet_body(&mut out, wb, paths, false, limit)?;
+    out.push_str("</office:document-content>");
     Ok(out)
 }
 
@@ -631,20 +1109,75 @@ fn failed(e: zip::result::ZipError) -> JadawelError {
     JadawelError::MalformedArchive(e.to_string())
 }
 
-/// Write an ODS file, retaining the original package's unrelated parts.
-#[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), preserving = wb.ods_package.is_some()))]
+/// Write an `.ods` OpenDocument Spreadsheet package, retaining the original package's unrelated parts.
+#[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), format = "ods", preserving = wb.ods_package.is_some()))]
 pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
+    write_odf_package(wb, MIME_ODS, "ods")
+}
+
+/// Write an `.ots` OpenDocument Spreadsheet Template package.
+#[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), format = "ots", preserving = wb.ods_package.is_some()))]
+pub fn write_ots(wb: &Workbook) -> Result<Vec<u8>> {
+    write_odf_package(wb, MIME_OTS, "ots")
+}
+
+/// Write a Flat XML OpenDocument Spreadsheet (`.fods`) as a single self-contained UTF-8 XML document.
+#[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), format = "fods"))]
+pub fn write_fods(wb: &Workbook) -> Result<Vec<u8>> {
+    if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
+        return Err(JadawelError::SecurityLimit(
+            "refusing to serialize truncated workbook".into(),
+        ));
+    }
+    let mut out = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document office:version="1.3" office:mimetype="{MIME_ODS}"
+xmlns:office="{OFFICE}"
+xmlns:config="{CONFIG}"
+xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink"
+xmlns:dc="http://purl.org/dc/elements/1.1/"
+xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
+xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
+"#
+    );
+    let view = view_settings_set(wb, None)?;
+    write!(out, "<office:settings>{view}</office:settings>").unwrap();
+    write_automatic_styles(&mut out, wb);
+    let limit = SecurityLimits::default().max_input_bytes;
+    let empty_paths = MediaPaths::new();
+    write_spreadsheet_body(&mut out, wb, &empty_paths, true, limit)?;
+    out.push_str("</office:document>");
+    if out.len() as u64 > limit {
+        return Err(JadawelError::SecurityLimit(
+            "FODS document exceeds size limit".into(),
+        ));
+    }
+    tracing::info!(
+        format = "fods",
+        sheets = wb.sheets.len(),
+        bytes = out.len(),
+        "serialized flat OpenDocument spreadsheet"
+    );
+    Ok(out.into_bytes())
+}
+
+fn write_odf_package(wb: &Workbook, mime: &str, label: &'static str) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file(
         "mimetype",
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
     )
     .map_err(failed)?;
-    zip.write_all(MIME.as_bytes())?;
+    zip.write_all(mime.as_bytes())?;
     let mut manifest = format!(
-        r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{MIME}" manifest:version="1.3"/>"#
+        r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:media-type="{mime}" manifest:version="1.3"/>"#
     );
-    let mut extra = std::collections::BTreeMap::new();
+    let mut extra = BTreeMap::new();
     let mut settings = None;
     let mut has_styles = false;
     let mut has_meta = false;
@@ -745,22 +1278,19 @@ pub fn write_ods(wb: &Workbook) -> Result<Vec<u8>> {
     }
     manifest.push_str("</manifest:manifest>");
     crate::write::write_drawing_part(&mut zip, MANIFEST, manifest.as_bytes())?;
-    Ok(zip.finish().map_err(failed)?.into_inner())
+    let bytes = zip.finish().map_err(failed)?.into_inner();
+    tracing::info!(
+        format = label,
+        sheets = wb.sheets.len(),
+        bytes = bytes.len(),
+        "serialized OpenDocument spreadsheet package"
+    );
+    Ok(bytes)
 }
 
-fn view_settings(wb: &Workbook, old: Option<&str>) -> Result<String> {
-    const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
+fn view_tables_map(wb: &Workbook, existing: Option<roxmltree::Node<'_, '_>>) -> String {
     let mut tables = String::new();
-    let original = old
-        .map(|s| crate::security::parse_xml_safe("settings.xml", s, &SecurityLimits::default()))
-        .transpose()?;
-    let existing = original.as_ref().and_then(|d| {
-        d.descendants().find(|n| {
-            n.tag_name().name() == "config-item-map-named"
-                && n.attribute((CONFIG, "name")) == Some("Tables")
-        })
-    });
-    let entries: std::collections::HashMap<_, _> = existing
+    let entries: HashMap<_, _> = existing
         .into_iter()
         .flat_map(|n| n.children())
         .filter_map(|n| Some((n.attribute((CONFIG, "name"))?, n)))
@@ -843,21 +1373,43 @@ fn view_settings(wb: &Workbook, old: Option<&str>) -> Result<String> {
             }
         }
         for (key, kind, value) in values {
-            write!(tables,r#"<config:config-item config:name="{key}" config:type="{kind}">{value}</config:config-item>"#).unwrap();
+            write!(
+                tables,
+                r#"<config:config-item config:name="{key}" config:type="{kind}">{value}</config:config-item>"#
+            )
+            .unwrap();
         }
         tables.push_str("</config:config-item-map-entry>");
     }
-    let map = format!(
+    format!(
         r#"<config:config-item-map-named xmlns:config="{CONFIG}" config:name="Tables">{tables}</config:config-item-map-named>"#
-    );
+    )
+}
+
+fn view_settings_set(wb: &Workbook, existing: Option<roxmltree::Node<'_, '_>>) -> Result<String> {
+    let map = view_tables_map(wb, existing);
+    Ok(format!(
+        r#"<config:config-item-set xmlns:config="{CONFIG}" config:name="ooo:view-settings"><config:config-item-map-indexed config:name="Views"><config:config-item-map-entry>{map}</config:config-item-map-entry></config:config-item-map-indexed></config:config-item-set>"#
+    ))
+}
+
+fn view_settings(wb: &Workbook, old: Option<&str>) -> Result<String> {
+    let original = old
+        .map(|s| crate::security::parse_xml_safe("settings.xml", s, &SecurityLimits::default()))
+        .transpose()?;
+    let existing = original.as_ref().and_then(|d| {
+        d.descendants().find(|n| {
+            n.tag_name().name() == "config-item-map-named"
+                && n.attribute((CONFIG, "name")) == Some("Tables")
+        })
+    });
     if let Some(node) = existing {
+        let map = view_tables_map(wb, Some(node));
         let mut out = node.document().input_text().to_owned();
         out.replace_range(node.range(), &map);
         return Ok(out);
     }
-    let view = format!(
-        r#"<config:config-item-set xmlns:config="{CONFIG}" config:name="ooo:view-settings"><config:config-item-map-indexed config:name="Views"><config:config-item-map-entry>{map}</config:config-item-map-entry></config:config-item-map-indexed></config:config-item-set>"#
-    );
+    let view = view_settings_set(wb, None)?;
     // Keep the root namespaces (including any application-specific prefixes).
     if let Some(doc) = original.as_ref() {
         if let Some(settings) = doc
