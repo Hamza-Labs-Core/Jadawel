@@ -392,6 +392,7 @@ impl Renderer {
                         *strikethrough,
                         *rotation_deg,
                         scale,
+                        Default::default(),
                     );
                 }
                 DisplayCommand::DrawHeaderCell {
@@ -676,7 +677,7 @@ impl Renderer {
         picture: &Picture,
         scale: f32,
     ) -> Seen {
-        let whole = pictures::whole(rect, picture.crop);
+        let whole = pictures::screen_rect(rect, picture);
         let seen = (self.pictures).get(picture, whole.map_or(1., |r| r.w.max(r.h)) * scale);
         let (Seen::Ready(levels), Some(mut whole)) = (&seen, whole) else {
             return seen;

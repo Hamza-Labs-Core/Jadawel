@@ -661,6 +661,7 @@ impl EditSession {
             c_hi: target.end_col,
             net_added,
         };
+        let mut numbers = Vec::new();
         self.run_recalc_transaction(projection, |wb| {
             wb.styles = all_styles;
             if notes {
@@ -685,6 +686,13 @@ impl EditSession {
                     continue;
                 };
                 cell.style_id = styles[&format];
+                if !metadata
+                    && mode != PasteMode::Formats
+                    && cell.formula.is_none()
+                    && matches!(cell.value, CellValue::Number(_))
+                {
+                    numbers.push(key);
+                }
                 if mode != PasteMode::Formats && (!cell.value.is_empty() || cell.formula.is_some())
                 {
                     last_content = Some(key.0);
@@ -722,6 +730,9 @@ impl EditSession {
                 entries.put(wb, sheet_idx);
             }
         })?;
+        if !numbers.is_empty() {
+            self.widen_numbers(sheet_idx, numbers);
+        }
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
         let last_col = (cols.len() as u32 - 1) / clip.cols * clip.cols + filled_cols - 1;

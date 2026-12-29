@@ -816,3 +816,20 @@ fn validation_borrows_the_large_sheet_and_reverts_each_trial() {
         }
     }
 }
+
+#[test]
+fn a_structural_edit_reports_a_validation_formula_that_no_longer_fits() {
+    for rows in [true, false] {
+        let mut s = book();
+        add(&mut s, "D1", &formula(&long_formula(249)));
+        if rows {
+            s.insert_rows(0, 0, 9).unwrap();
+        } else {
+            s.insert_cols(0, 0, 23).unwrap();
+        }
+        assert!(!losses_on_save(s.workbook()).is_empty());
+        assert!(told(&mut s, 0).is_empty());
+        assert!(s.undo());
+        assert_eq!(told(&mut s, 0).len(), 1);
+    }
+}

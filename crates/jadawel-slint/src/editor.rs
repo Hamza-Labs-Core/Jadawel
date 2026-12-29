@@ -419,6 +419,7 @@ pub(crate) fn bind_editor_inner(
         views: views::State::default(),
         viewport: Viewport::default(),
         renderer: pictures::renderer(win),
+        picture_readings: Default::default(),
         told_picture: None,
         selected_shape: None,
         category_hints: Vec::new(),
@@ -1314,7 +1315,7 @@ fn bring_in(w: &Window, model: &Rc<RefCell<Editor>>) -> bool {
 /// Whether the workbook takes changes: not during an update, and not behind the
 /// print window, which shows it as it was.
 fn can_change(w: &Window) -> bool {
-    !w.get_update_installing() && !w.global::<crate::PrintState>().get_open()
+    !w.get_restoring() && !w.get_update_installing() && !w.global::<crate::PrintState>().get_open()
 }
 
 /// A blank page that stands in for a workbook whose sheets are all hidden. It
@@ -1953,6 +1954,7 @@ struct Editor {
     recent_places: Vec<SharedString>,
     /// The last picture that was told, and the cell in which it begins.
     selected_shape: Option<(usize, u64, usize)>,
+    picture_readings: pictures::ReadingCache,
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,

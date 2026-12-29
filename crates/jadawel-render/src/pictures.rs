@@ -100,11 +100,15 @@ pub(crate) struct Pictures {
 
 /// Where the bytes are says which picture it is. They are kept with it, so that no other
 /// picture can be there.
-type Key = (usize, usize);
+type Key = (usize, usize, [u32; 4]);
 
 fn key(picture: &Picture) -> Key {
     let at = |bytes: &Arc<[u8]>| bytes.as_ptr() as usize;
-    (at(&picture.bytes), picture.svg.as_ref().map_or(0, at))
+    (
+        at(&picture.bytes),
+        picture.svg.as_ref().map_or(0, at),
+        raster_crop(picture).map(f32::to_bits),
+    )
 }
 
 struct Held {
@@ -493,7 +497,7 @@ fn read(
                 let size = (pixels.width(), pixels.height());
                 shrink(pixels.take(), size, edge)
             }
-            false => read_pixels(&picture.bytes, edge, limits),
+            false => read_pixels(&picture.bytes, edge, limits, raster_crop(picture)),
         })
     };
     catch_unwind(AssertUnwindSafe(read)).ok().flatten()
@@ -558,7 +562,28 @@ fn decoder(bytes: &[u8]) -> Option<impl ImageDecoder + '_> {
     reader(bytes)?.into_decoder().ok()
 }
 
-fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits) -> Option<Read> {
+// The screen cache for a raster holds just the visible source pixels. Keep
+// negative crop (space around the image) in the destination transform.
+fn raster_crop(picture: &Picture) -> [f32; 4] {
+    if is_drawing(picture) {
+        [0.; 4]
+    } else {
+        picture.crop.map(|v| v.clamp(0., 1.))
+    }
+}
+
+pub(crate) fn screen_rect(rect: Rect, picture: &Picture) -> Option<Rect> {
+    let full = whole(rect, picture.crop)?;
+    let [l, t, r, b] = raster_crop(picture);
+    Some(Rect::new(
+        full.x + l * full.w,
+        full.y + t * full.h,
+        full.w * (1. - l - r),
+        full.h * (1. - t - b),
+    ))
+}
+
+fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits, crop: [f32; 4]) -> Option<Read> {
     let decoder = decoder(bytes)?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || limits.is_above(&decoder) {
@@ -566,6 +591,23 @@ fn read_pixels(bytes: &[u8], edge: u32, limits: PictureLimits) -> Option<Read> {
     }
     drop(decoder);
     let mut pixels = reader(bytes)?.decode().ok()?.into_rgba8();
+    if crop != [0.; 4] {
+        let [l, t, r, b] = crop;
+        if l + r >= 1. || t + b >= 1. {
+            return None;
+        }
+        let x = (l * w as f32).floor() as u32;
+        let y = (t * h as f32).floor() as u32;
+        let width = (((1. - r) * w as f32).ceil() as u32)
+            .min(w)
+            .checked_sub(x)?;
+        let height = (((1. - b) * h as f32).ceil() as u32)
+            .min(h)
+            .checked_sub(y)?;
+        tracing::trace!(width, height, "sampling cropped raster");
+        pixels = image::imageops::crop_imm(&pixels, x, y, width, height).to_image();
+    }
+    let (w, h) = pixels.dimensions();
     for pixel in pixels.pixels_mut() {
         let [r, g, b, a] = pixel.0;
         if a < 255 {
@@ -931,6 +973,18 @@ mod tests {
         shelf.now = 1;
         assert!(shelf.next().is_some_and(|w| key(&w.picture) == key(&new)));
         assert!(shelf.next().is_none());
+    }
+
+    #[test]
+    fn a_narrow_crop_is_taken_before_downsampling_and_has_its_own_cache_entry() {
+        let cache = Pictures::default();
+        let mut cropped = picture(4096, 64);
+        let full = cropped.clone();
+        cropped.crop = [0.75, 0., 0.1875, 0.];
+        assert_eq!(size(cache.get(&cropped, 256.)), (256, 64));
+        assert_ne!(size(cache.get(&full, 256.)), (256, 64));
+        cropped.crop = [0., 0., 0.96875, 0.];
+        assert_eq!(size(cache.get(&cropped, 256.)), (128, 64));
     }
 
     #[test]

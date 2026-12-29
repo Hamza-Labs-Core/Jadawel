@@ -40,6 +40,15 @@ struct RunVisual {
     strikethrough: bool,
 }
 
+/// Optional metafile advances. Position clusters only after shaping the entire
+/// run so ligatures, marks and Arabic joining forms survive.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Spacing<'a> {
+    pub origins: &'a [(f32, f32)],
+    pub width: f32,
+    pub relative: bool,
+}
+
 /// Pure-Rust text shaper backed by `nosos-text` with bounded shaped-run caching.
 pub struct NososShaper {
     cache: Mutex<HashMap<u64, Arc<Vec<Line>>>>,
@@ -247,6 +256,7 @@ impl NososShaper {
             strikethrough,
             rotation_deg,
             scale,
+            Spacing::default(),
         );
     }
 
@@ -271,6 +281,7 @@ impl NososShaper {
         strikethrough: bool,
         rotation_deg: i16,
         scale: f32,
+        spacing: Spacing<'_>,
     ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
@@ -442,6 +453,28 @@ impl NososShaper {
         };
 
         let mut lines = self.shape_cached(shaped_slice, &spans, options, !wrap);
+        if !spacing.origins.is_empty() {
+            for line in Arc::make_mut(&mut lines) {
+                let mut cluster = None;
+                let mut shift = 0.;
+                for glyph in &mut line.glyphs {
+                    let Some(&(start, end)) = spacing.origins.get(glyph.byte) else {
+                        continue;
+                    };
+                    if cluster != Some(glyph.byte) {
+                        cluster = Some(glyph.byte);
+                        shift = match (spacing.relative, style.rtl) {
+                            (true, false) => start,
+                            (true, true) => spacing.width - line.width - end,
+                            (false, false) => start - glyph.x,
+                            (false, true) => spacing.width - end - glyph.x,
+                        };
+                    }
+                    glyph.x += shift;
+                }
+                line.width = spacing.width;
+            }
+        }
         if h_align == HorizontalAlign::Distributed
             || visuals
                 .iter()

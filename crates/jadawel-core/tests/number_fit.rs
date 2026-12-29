@@ -232,3 +232,23 @@ fn a_column_grows_for_a_long_number_that_is_typed() {
     assert_eq!(width(&s, 1), usual);
     assert!(texts(&mut s, 1.0)[0].starts_with("3.14"));
 }
+
+#[test]
+fn pasted_numbers_grow_only_automatic_columns_in_the_paste_step() {
+    use jadawel_core::{model::MergedRange, Clip, PasteMode};
+    let mut s = session(false);
+    let width = |s: &EditSession, col: u32| s.workbook().sheets[0].col_width_px(col);
+    let usual = width(&s, 0);
+    s.set_col_width(0, 1, 40.).unwrap();
+    let clip =
+        Clip::from_text("1\t12345678901\tlong text that overflows\n12345678901\t2\tmore").unwrap();
+    s.paste(0, MergedRange::clamped(0, 0, 0, 0), &clip, PasteMode::All)
+        .unwrap();
+    assert!(width(&s, 0) > usual);
+    assert_eq!((width(&s, 1), width(&s, 2)), (40., usual));
+    assert!(s.undo());
+    assert_eq!(width(&s, 0), usual);
+    assert!(s.workbook().sheets[0].get_cell(1, 0).is_none());
+    assert!(s.redo());
+    assert!(width(&s, 0) > usual);
+}

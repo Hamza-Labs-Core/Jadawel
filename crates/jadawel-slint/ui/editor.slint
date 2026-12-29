@@ -641,6 +641,7 @@ export component JadawelEditor inherits Window {
     in property <string> offer-name;
     in property <string> offer-when;
     in property <string> offer-note;
+    in property <bool> restoring;
     out property <bool> offer-open: recovered.open;
     // Says what is on offer, in the language that the window has now.
     callback tell-offer();
@@ -3233,7 +3234,8 @@ export component JadawelEditor inherits Window {
                 }
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
-                    width: 100%; height: parent.height - foot.height; content-width: self.width;
+                    x: 0px; y: 0px; clip: true;
+                    width: 100%; height: max(0px, parent.height - foot.height); content-width: self.width;
                     content-height: max(self.height,sections.height + checker.height + rules.height + audit-pane.height + old-results.height + validation.height + chart-pane.height);
                     sections := VerticalLayout {
                         x: 0px; y: 0px; width: 244px; height: RuleForm.open || Accessibility.open || Audit.open || OldResults.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !Accessibility.open && !Audit.open && !OldResults.open && !EntryForm.open && !ChartForm.open;
@@ -3326,6 +3328,9 @@ export component JadawelEditor inherits Window {
                             panel.reveal(top,bottom);
                         }
                     }
+                }
+                Rectangle {
+                    x: foot.x; y: foot.y; width: foot.width; height: foot.height; background: Tokens.panel;
                 }
                 foot := VerticalLayout {
                     x: 0px; y: parent.height - self.height; width: 244px; height: self.preferred-height;

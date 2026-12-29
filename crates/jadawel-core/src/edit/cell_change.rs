@@ -288,13 +288,13 @@ impl EditSession {
         let before = self
             .retained_parts(std::iter::once(&change.shell))
             .saturating_add(approx_bytes);
-        std::mem::swap(&mut self.wb, &mut change.shell);
+        std::mem::swap(&mut *self.wb, &mut change.shell);
         let after = self
             .retained_parts(std::iter::once(&change.shell))
             .saturating_add(change.size());
         let fits = before.max(after) <= MAX_HISTORY_BYTES;
         if fits {
-            std::mem::swap(&mut self.wb, &mut change.shell);
+            std::mem::swap(&mut *self.wb, &mut change.shell);
         }
         for (sheet, map) in self.wb.sheets.iter_mut().zip(maps) {
             sheet.cells = map;

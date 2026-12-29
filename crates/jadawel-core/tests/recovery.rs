@@ -105,3 +105,34 @@ fn losses_keep_their_names() {
     assert_eq!(loss_named("Signature"), LossKind::Signature);
     assert_eq!(loss_named("SomethingNew"), LossKind::Other);
 }
+
+#[test]
+fn a_large_recovery_snapshot_shares_the_current_revision_and_survives_edits() {
+    let mut book = jadawel_core::EditSession::new_blank(false)
+        .workbook()
+        .clone();
+    for row in 0..100_000 {
+        book.sheets[0].set_cell(
+            row,
+            0,
+            jadawel_core::model::Cell {
+                value: jadawel_core::model::CellValue::Number(row as f64),
+                ..Default::default()
+            },
+        );
+    }
+    let mut s = jadawel_core::EditSession::from_workbook(book);
+    let start = std::time::Instant::now();
+    let snapshot = s.snapshot();
+    eprintln!("100k cell snapshot {:?}", start.elapsed());
+    assert!(std::ptr::eq(s.workbook(), snapshot.as_ref()));
+    s.set_cell_input(0, 1, 0, "42").unwrap();
+    assert_eq!(
+        snapshot.sheets[0]
+            .get_cell(1, 0)
+            .unwrap()
+            .value
+            .to_plain_string(),
+        "1"
+    );
+}

@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn references_to_a_moved_sheet_stay_as_they_were_written() {
-        let mut wb = book().wb;
+        let mut wb = book().workbook().clone();
         wb.sheets[3].name = "يناير".into();
         let written = [
             "'Jan'!B2",
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn a_name_without_a_sheet_stays_with_the_sheet_that_was_first() {
-        let mut wb = book().wb;
+        let mut wb = book().workbook().clone();
         let names = [("Start", "$B$2"), ("Rate", "Jan!$B$2*2")];
         wb.defined_names = names.map(|(n, e)| (n.into(), e.into())).into();
         let mut s = EditSession::from_workbook(wb);
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_copy_comes_after_its_sheet_and_has_its_own_names() {
-        let mut wb = book().wb;
+        let mut wb = book().workbook().clone();
         let global = [("Rate", "Jan!$B$2"), ("Other", "Feb!$B$2")];
         wb.defined_names = global.map(|(n, e)| (n.into(), e.into())).into();
         let area = ("_xlnm.Print_Area".to_owned(), "Jan!$A$1:$B$9".to_owned());

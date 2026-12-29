@@ -19,7 +19,7 @@ use crate::typing::typed;
 mod spec;
 mod xml;
 pub use spec::*;
-pub(crate) use xml::{copied, Copied, Draft};
+pub(crate) use xml::{copied, is_long, Copied, Draft};
 
 /// More items than this are not listed. They may still be typed.
 pub const MAX_LISTED: usize = 10_000;
