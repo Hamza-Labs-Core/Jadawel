@@ -123,8 +123,15 @@ fn a_large_recovery_snapshot_shares_the_current_revision_and_survives_edits() {
     }
     let mut s = jadawel_core::EditSession::from_workbook(book);
     let start = std::time::Instant::now();
+    let baseline = s.workbook().clone();
+    let clone_time = start.elapsed();
+    std::hint::black_box(&baseline);
+    let start = std::time::Instant::now();
     let snapshot = s.snapshot();
-    eprintln!("100k cell snapshot {:?}", start.elapsed());
+    eprintln!(
+        "100k cell clone {clone_time:?}, snapshot {:?}",
+        start.elapsed()
+    );
     assert!(std::ptr::eq(s.workbook(), snapshot.as_ref()));
     s.set_cell_input(0, 1, 0, "42").unwrap();
     assert_eq!(

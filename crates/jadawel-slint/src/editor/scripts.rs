@@ -201,15 +201,19 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     });
     let weak = win.as_weak();
     let model = editor.clone();
-    win.on_sheet_script(move|kind,name|{
-        let Some(w)=weak.upgrade().filter(can_change) else{return false;};
-        if w.get_read_only(){return false;}
+    win.on_sheet_script(move |kind, name| {
+        let Some(w) = weak.upgrade().filter(can_change) else { return false; };
+        if w.get_read_only() { return false; }
         let mut e=model.borrow_mut();
         let ar=w.get_ui_rtl();
-        let result=e.commit_here(&w).and_then(|()|e.script_command(kind.as_str(),name.trim(),ar));
-        if result.is_err(){
-            e.told=Some(if ar {"تعذر تنفيذ الأمر. تحقق من اسم التسجيل والورقة والحدود. احفظ التسجيل الحالي أو ألغِه قبل التشغيل."}
-                else {"Check the recording name, sheet and limits. Save or cancel an active recording before replay."}.into());
+        let result=e.commit_here(&w).and_then(|()| e.script_command(kind.as_str(),name.trim(),ar));
+        if result.is_err() {
+            let message=if ar {
+                "تعذر تنفيذ الأمر. تحقق من اسم التسجيل والورقة والحدود. احفظ التسجيل الحالي أو ألغِه قبل التشغيل."
+            } else {
+                "Check the recording name, sheet and limits. Save or cancel an active recording before replay."
+            };
+            e.told=Some(message.into());
         }
         e.finish(&w,result)
     });

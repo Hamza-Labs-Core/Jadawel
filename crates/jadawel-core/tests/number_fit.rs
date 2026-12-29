@@ -252,3 +252,25 @@ fn pasted_numbers_grow_only_automatic_columns_in_the_paste_step() {
     assert!(s.redo());
     assert!(width(&s, 0) > usual);
 }
+
+#[test]
+fn pasted_formulas_and_merged_numbers_leave_the_column_alone() {
+    use jadawel_core::{Clip, PasteMode};
+    let mut s = session(false);
+    let width = s.workbook().sheets[0].col_width_px(0);
+    s.merge_cells(0, 0, 0, 0, 1).unwrap();
+    s.paste(
+        0,
+        MergedRange::clamped(0, 0, 0, 0),
+        &Clip::from_text("12345678901").unwrap(),
+        PasteMode::All,
+    )
+    .unwrap();
+    assert_eq!(s.workbook().sheets[0].col_width_px(0), width);
+    s.set_cell_input(0, 1, 1, "=12345678901").unwrap();
+    let wb = s.workbook();
+    let clip = Clip::copy(wb, &wb.sheets[0], MergedRange::clamped(1, 1, 1, 1));
+    s.paste(0, MergedRange::clamped(1, 0, 1, 0), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(s.workbook().sheets[0].col_width_px(0), width);
+}

@@ -139,6 +139,43 @@ fn compare(left: &Value, right: &Value) -> Ordering {
     }
 }
 
+// Deserializing straight into a map silently discards all but the last
+// occurrence of a duplicate key. Treat that as an ambiguous header.
+struct Record(BTreeMap<String, serde_json::Value>);
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Record;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object with distinct column names")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Record, M::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((name, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if fields.len() >= MAX_EXCEL_COLS as usize
+                        || value.is_array()
+                        || value.is_object()
+                        || fields.insert(name, value).is_some()
+                    {
+                        return Err(serde::de::Error::custom("invalid query row"));
+                    }
+                }
+                if fields.is_empty() {
+                    return Err(serde::de::Error::custom("empty query row"));
+                }
+                Ok(Record(fields))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
 struct Data {
     headers: Vec<String>,
     rows: Vec<Vec<Value>>,
@@ -174,11 +211,17 @@ impl Data {
         if names.is_empty() || names.len() > self.headers.len() {
             return Err(bad());
         }
+        let by_name: BTreeMap<_, _> = self
+            .headers
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.trim().to_lowercase(), i))
+            .collect();
         let mut seen = BTreeSet::new();
         names
             .iter()
             .map(|n| {
-                let i = self.index(n)?;
+                let i = *by_name.get(&n.trim().to_lowercase()).ok_or_else(bad)?;
                 seen.insert(i).then_some(i).ok_or_else(bad)
             })
             .collect()
@@ -199,6 +242,15 @@ impl Data {
                 let i = self.index(column)?;
                 let needle = text(value)?;
                 let number = convert(value, &DataType::Number).ok();
+                if matches!(op, Comparison::Greater | Comparison::Less)
+                    && number.is_none()
+                    && self
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row[i], Value::Number(_)))
+                {
+                    return Err(bad());
+                }
                 self.rows.retain(|row| {
                     let v = &row[i];
                     let target = if matches!(v, Value::Number(_)) {
@@ -411,14 +463,13 @@ impl Import {
         {
             return Err(bad());
         }
-        let records: Vec<BTreeMap<String, Json>> =
-            serde_json::from_slice(bytes).map_err(|_| bad())?;
-        let headers: Vec<_> = records.first().ok_or_else(bad)?.keys().cloned().collect();
+        let records: Vec<Record> = serde_json::from_slice(bytes).map_err(|_| bad())?;
+        let headers: Vec<_> = records.first().ok_or_else(bad)?.0.keys().cloned().collect();
         if headers.is_empty() || records.len() + 1 > MAX_EDIT_WORKBOOK_CELLS / headers.len() {
             return Err(bad());
         }
         let mut rows = Vec::with_capacity(records.len());
-        for record in records {
+        for Record(record) in records {
             if !record.keys().eq(headers.iter()) {
                 return Err(bad());
             }

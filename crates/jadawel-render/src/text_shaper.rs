@@ -453,16 +453,59 @@ impl NososShaper {
         };
 
         let mut lines = self.shape_cached(shaped_slice, &spans, options, !wrap);
+        let mut stretch = Vec::new();
         if !spacing.origins.is_empty() {
+            if style.rtl {
+                stretch.resize(spacing.origins.len(), 1.);
+            }
             for line in Arc::make_mut(&mut lines) {
+                // The end of a ligature is the start of the next cluster, not
+                // necessarily the next code point. Include combining marks.
+                let mut ends = Vec::new();
+                if style.rtl {
+                    ends.resize(spacing.origins.len(), 0);
+                    let mut next = ends.len();
+                    for g in &line.glyphs {
+                        if let Some(end) = ends.get_mut(g.byte) {
+                            *end = 1;
+                        }
+                    }
+                    for (byte, end) in ends.iter_mut().enumerate().rev() {
+                        if *end != 0 {
+                            *end = next;
+                            next = byte;
+                        }
+                    }
+                }
                 let mut cluster = None;
                 let mut shift = 0.;
+                let mut anchor = 0.;
                 for glyph in &mut line.glyphs {
                     let Some(&(start, end)) = spacing.origins.get(glyph.byte) else {
                         continue;
                     };
                     if cluster != Some(glyph.byte) {
                         cluster = Some(glyph.byte);
+                        anchor = glyph.x;
+                        let end = ends
+                            .get(glyph.byte)
+                            .and_then(|n| n.checked_sub(1))
+                            .map_or(end, |i| spacing.origins[i].1);
+                        // Repositioning alone pulls joined Arabic strokes apart.
+                        // Fit the outline to the requested advance as well.
+                        if style.rtl
+                            && glyph.advance > 0.
+                            && matches!(
+                                shaped_slice
+                                    .get(glyph.byte..)
+                                    .and_then(|s| s.chars().next()),
+                                Some('\u{0600}'..='\u{06ff}')
+                            )
+                        {
+                            let extra = if spacing.relative { 1. } else { 0. };
+                            stretch[glyph.byte] =
+                                (extra + (end - start) / glyph.advance).clamp(0.1, 16.);
+                        }
                         shift = match (spacing.relative, style.rtl) {
                             (true, false) => start,
                             (true, true) => spacing.width - line.width - end,
@@ -470,7 +513,9 @@ impl NososShaper {
                             (false, true) => spacing.width - end - glyph.x,
                         };
                     }
-                    glyph.x += shift;
+                    let factor = stretch.get(glyph.byte).copied().unwrap_or(1.);
+                    glyph.x = anchor + shift + (glyph.x - anchor) * factor;
+                    glyph.advance *= factor;
                 }
                 line.width = spacing.width;
             }
@@ -620,6 +665,7 @@ impl NososShaper {
                 0.0,
                 0.0,
                 eff_clip,
+                &stretch,
             );
         } else {
             // Render into a tiny cell-sized scratch pixmap positioned at `eff_clip`'s integer origin.
@@ -637,6 +683,7 @@ impl NososShaper {
                     -bx,
                     -by,
                     eff_clip,
+                    &stretch,
                 );
                 pixmap.draw_pixmap(
                     bx as i32,
@@ -720,6 +767,7 @@ impl NososShaper {
             0.0,
             0.0,
             text_clip,
+            &[],
         );
 
         // Blit rotated text into a cell-sized clipped scratch pixmap, then into `pixmap`.
@@ -819,6 +867,7 @@ fn render_lines_direct(
     dx: f32,
     dy: f32,
     eff_clip: Rect,
+    stretch: &[f32],
 ) {
     let mut paint = Paint {
         anti_alias: true,
@@ -889,7 +938,8 @@ fn render_lines_direct(
                         vis.color.b,
                         vis.color.a,
                     ));
-                    let tf = Transform::from_row(k, 0.0, 0.0, -k, gx + dx, baseline_y + g.y + dy);
+                    let kx = k * stretch.get(g.byte).copied().unwrap_or(1.);
+                    let tf = Transform::from_row(kx, 0.0, 0.0, -k, gx + dx, baseline_y + g.y + dy);
                     if vis.shadow {
                         pixmap.fill_path(
                             &path,

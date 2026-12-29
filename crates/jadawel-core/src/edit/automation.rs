@@ -109,6 +109,14 @@ pub enum SheetAction {
 
 impl SheetAction {
     fn work(&self) -> Result<u64> {
+        let (row, col) = match self {
+            Self::Set { row, col, .. } => (*row, *col),
+            Self::Clear { area } | Self::Format { area, .. } => (area[2], area[3]),
+            Self::SortRows { last, key, .. } => (*last, *key),
+        };
+        if row >= MAX_EXCEL_ROWS || col >= MAX_EXCEL_COLS {
+            return Err(invalid());
+        }
         match self {
             Self::Set { value, .. } => {
                 match value {

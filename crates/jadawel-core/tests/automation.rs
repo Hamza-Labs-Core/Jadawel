@@ -158,3 +158,30 @@ fn scripts_are_bounded_literal_and_atomic_even_on_late_failure() {
     }
     assert!(many.record(write).is_err());
 }
+
+#[test]
+fn a_plan_cannot_hide_duplicate_keys_or_ignore_invalid_numeric_filters() {
+    let mut data = Import::new("a.json".into(), String::new(), false);
+    assert!(data
+        .append("a.json", br#"[{"amount":2,"amount":5}]"#)
+        .is_err());
+    let data = staged("a.json", br#"[{"amount":2}]"#);
+    let steps =
+        Transform::parse(r#"[{"FilterRows":{"column":"amount","op":"Less","value":"abc"}}]"#)
+            .unwrap();
+    assert!(data.transform(steps).is_err());
+    let plan = vec![r#"{"TrimClean":{"column":"a"}}"#; 65].join(",");
+    assert!(Transform::parse(&format!("[{plan}]")).is_err());
+}
+
+#[test]
+fn recordings_reject_out_of_grid_addresses_and_oversized_work_before_replay() {
+    for plan in [
+        r#"[{"Set":{"row":1048576,"col":0,"value":{"Bool":true}}}]"#,
+        r#"[{"Clear":{"area":[0,0,1,16384]}}]"#,
+        r#"[{"Format":{"area":[0,0,999,999],"bold":true}}]"#,
+        r#"[{"SortRows":{"first":0,"last":1,"key":16384,"descending":true}}]"#,
+    ] {
+        assert!(Script::parse(plan).is_err());
+    }
+}

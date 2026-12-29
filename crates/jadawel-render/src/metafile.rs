@@ -1947,7 +1947,6 @@ mod tests {
         assert_eq!(at(&pixels, 120, 75), [0; 4]);
     }
 
-    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn indexed_brush_colors_use_the_selected_palette_or_leave_the_frame() {
         let mut palette = shorts(&[0x300, 2]);
@@ -1973,6 +1972,7 @@ mod tests {
         assert_eq!(at(&draw(&wmf(&records), 200).unwrap(), 50, 50), FULL_RED);
     }
 
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn text_records_honor_distances_between_glyph_origins() {
         let mut wide = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 20, 2, 76, 0, 0, 0, 0, 0, 80]);
@@ -1993,6 +1993,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn an_arabic_word_keeps_its_join_when_the_record_stretches_it() {
+        let mut text = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 20, 2, 76, 0, 0, 0, 0, 0, 80]);
+        text.extend("بب".encode_utf16().flat_map(u16::to_le_bytes));
+        text.extend(longs(&[48, 48]));
+        let file = emf(&[(18, longs(&[1])), (84, text)]);
+        let image = draw(&file, 200).unwrap();
+        // The joined stroke passes across the boundary between both slots.
+        let ink = |x| (0..100).any(|y| at(&image, x, y)[3] > 0);
+        assert!((64..68).any(ink) && (68..72).any(ink));
+    }
+
+    #[cfg(feature = "bundled-fonts")]
     #[test]
     fn text_stands_on_its_line() {
         let mut font = longs(&[1, -40, 0, 0, 0, 400, 0, 0]);
