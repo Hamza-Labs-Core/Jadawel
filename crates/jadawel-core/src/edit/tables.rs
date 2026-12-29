@@ -289,7 +289,7 @@ impl EditSession {
         let (wb, recalc, revision) = before;
         if result.is_err() || self.revision == revision {
             if result.is_err() {
-                self.wb = wb;
+                *self.wb = wb;
                 self.recalc = recalc;
                 self.revision = revision;
             }

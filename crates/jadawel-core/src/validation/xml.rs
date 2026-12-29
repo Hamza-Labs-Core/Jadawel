@@ -384,7 +384,7 @@ fn parts(wb: &Workbook, sheet: usize, rule: &EntryRule, first: (u32, u32)) -> Re
     })
 }
 
-fn is_long(formula: &str) -> bool {
+pub(crate) fn is_long(formula: &str) -> bool {
     formula.encode_utf16().count() > MAX_FORMULA
 }
 

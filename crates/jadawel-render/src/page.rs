@@ -598,6 +598,7 @@ impl Renderer {
             *strikethrough,
             *rotation_deg,
             1.,
+            Default::default(),
         );
     }
 

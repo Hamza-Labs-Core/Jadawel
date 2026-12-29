@@ -57,6 +57,12 @@ fn press(ui: &JadawelEditor, key: Key) {
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text });
     wait(1);
+    let start = Instant::now();
+    while ui.get_restoring() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+        wait(40);
+    }
 }
 
 /// A folder for copies. The Kit takes only one with this name.

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Staged value-only imports. Only the host can supply source bytes.
 use super::*;
+mod transform;
+pub use transform::{Aggregate, Comparison, DataType, Transform};
+const STEPS: &str = "_JadawelStepsV1_";
 use crate::model::parse_cell_ref;
 use crate::parser::csv;
 
@@ -23,6 +26,7 @@ pub struct Query {
     pub path: String,
     pub selector: String,
     pub folder: bool,
+    pub steps: Vec<Transform>,
     pub rows: u32,
     pub columns: u32,
     pub(crate) page: u32,
@@ -40,9 +44,11 @@ impl Sheet {
             .strip_suffix('"')?
             .replace("\"\"", "\"");
         let mut parts = raw.splitn(5, '|');
-        let folder = match parts.next()? {
-            "file" => false,
-            "folder" => true,
+        let (folder, has_steps) = match parts.next()? {
+            "file" => (false, false),
+            "folder" => (true, false),
+            "transform" => (false, true),
+            "transform-folder" => (true, true),
             _ => return None,
         };
         let page = parts.next()?.parse().ok()?;
@@ -62,7 +68,18 @@ impl Sheet {
             .1
             .replace('$', "");
         let (rows, last) = parse_cell_ref(range.strip_prefix("A1:")?)?;
+        let steps: Vec<Transform> = if has_steps {
+            let steps: Vec<Transform> = automation::read(self, STEPS).ok()??;
+            if steps.is_empty() {
+                return None;
+            }
+            transform::check(&steps).ok()?;
+            steps
+        } else {
+            Vec::new()
+        };
         Some(Query {
+            steps,
             path,
             selector,
             folder,
@@ -87,6 +104,7 @@ impl Import {
                 path,
                 selector,
                 folder,
+                steps: Vec::new(),
                 rows: 0,
                 columns: 0,
                 delimiter: ',',
@@ -107,6 +125,12 @@ impl Import {
         self.bytes += bytes.len() as u64;
         if self.bytes > limits.max_package_bytes() || (!self.q.folder && !self.headers.is_empty()) {
             return Err(bad());
+        }
+        if !self.q.steps.is_empty() {
+            return Err(bad());
+        }
+        if name.to_ascii_lowercase().ends_with(".json") {
+            return self.json(bytes);
         }
         let book = parse_bytes(bytes, Some(name), &limits)?;
         if matches!(book.source_format, SourceFormat::Csv | SourceFormat::Tsv) && !self.q.folder {
@@ -152,6 +176,31 @@ impl Import {
         {
             self.q.selector = sheet.name.clone();
         }
+        self.stage(sheet, area)
+    }
+
+    /// Read only the cached values of a visible workbook table.
+    pub fn table(book: &Workbook, name: &str) -> Result<Self> {
+        let (sheet, table) = book
+            .sheets
+            .iter()
+            .filter(|s| s.is_visible())
+            .find_map(|s| s.table_by_name(name).map(|t| (s, t)))
+            .ok_or_else(bad)?;
+        if !table.header_row {
+            return Err(bad());
+        }
+        let mut area = table.range;
+        if table.total_row {
+            area.end_row = area.end_row.checked_sub(1).ok_or_else(bad)?;
+        }
+        let mut data = Self::new(format!("table:{name}"), String::new(), false);
+        data.stage(sheet, area)?;
+        Ok(data)
+    }
+
+    fn stage(&mut self, sheet: &Sheet, area: MergedRange) -> Result<()> {
+        let limits = SecurityLimits::default();
         if sheet.truncated || sheet.is_unread || area.end_row < area.start_row {
             return Err(bad());
         }
@@ -221,7 +270,15 @@ impl Import {
         {
             return Err(bad());
         }
-        let kind = if q.folder { "folder" } else { "file" };
+        let kind = match (q.folder, q.steps.is_empty()) {
+            (true, true) => "folder",
+            (false, true) => "file",
+            (true, false) => "transform-folder",
+            (false, false) => "transform",
+        };
+        if !q.steps.is_empty() {
+            automation::store(&mut self.sheet, STEPS, &automation::encode(&q.steps)?);
+        }
         let raw = format!(
             "{kind}|{}|{}|{}|{}",
             q.page, q.delimiter as u32, q.selector, q.path
@@ -274,6 +331,7 @@ impl EditSession {
             if old.path != data.q.path
                 || old.folder != data.q.folder
                 || old.selector != data.q.selector
+                || old.steps != data.q.steps
                 || old.columns != data.q.columns
                 || !s.is_visible()
                 || s.protected
@@ -311,6 +369,7 @@ impl EditSession {
                     cell.style_id != 0
                 });
                 s.local_names.extend(fresh.local_names);
+                s.hidden_names.extend(fresh.hidden_names);
                 for ((r, c), mut cell) in fresh.cells {
                     if let Some(previous) = s.get_cell(r, c) {
                         cell.style_id = previous.style_id;
@@ -321,4 +380,44 @@ impl EditSession {
         })?;
         Ok(())
     }
+}
+
+/// Reject UNC, device paths, mapped remote drives, alternate data streams
+/// and reparse points before a user-confirmed local query is opened.
+#[cfg(windows)]
+pub fn local_drive(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return false;
+    };
+    if !path.is_absolute()
+        || path
+            .to_string_lossy()
+            .get(2..)
+            .is_none_or(|s| s.contains(':'))
+    {
+        return false;
+    }
+    let root = [u16::from(letter), 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root valid throughout this call.
+    if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6) {
+        return false;
+    }
+    let mut part = std::path::PathBuf::new();
+    for component in path.components() {
+        part.push(component);
+        if matches!(component, Component::Normal(_))
+            && !part
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+        {
+            return false;
+        }
+    }
+    true
 }

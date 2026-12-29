@@ -625,5 +625,17 @@ fn pictures_of_the_rules() {
         let form = w.global::<EntryForm>();
         assert!(form.invoke_run("edit".into(), 1, "".into()));
         save("form");
+        // The gap between the buttons must be the same panel color all the
+        // way down, even with a field scrolled behind the fixed controls.
+        let image = w.window().take_snapshot().unwrap();
+        let center = if rtl { 122 } else { 1440 - 122 };
+        let pixel = |y: usize| {
+            let at = (y * image.width() as usize + center * 2) * 4;
+            &image.as_bytes()[at..at + 4]
+        };
+        let end = (900 - 32 - 10) * 2;
+        for y in end - 56..end - 4 {
+            assert_eq!(pixel(y), pixel(end - 2), "{name} at {y}");
+        }
     }
 }

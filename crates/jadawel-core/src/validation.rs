@@ -19,7 +19,7 @@ use crate::typing::typed;
 mod spec;
 mod xml;
 pub use spec::*;
-pub(crate) use xml::{copied, Copied, Draft};
+pub(crate) use xml::{copied, is_long, Copied, Draft};
 
 /// More items than this are not listed. They may still be typed.
 pub const MAX_LISTED: usize = 10_000;
@@ -77,7 +77,10 @@ enum Test {
     Limit(Kind, Compare, Operand, Option<Operand>),
     Items(Vec<String>),
     /// The formula that gives the cells of a list.
-    Cells(String),
+    Cells {
+        formula: String,
+        named: bool,
+    },
     Formula(String),
 }
 
@@ -159,7 +162,7 @@ impl SheetEntries {
 
     pub fn has_list(&self, at: (u32, u32)) -> bool {
         let test = self.entry(at).map(|entry| &entry.test);
-        matches!(test, Some(Test::Items(_) | Test::Cells(_)))
+        matches!(test, Some(Test::Items(_) | Test::Cells { .. }))
     }
 
     pub(crate) fn touches(&self, areas: &[MergedRange]) -> bool {
@@ -190,7 +193,7 @@ impl SheetEntries {
                     ..EntryList::default()
                 });
             }
-            Test::Cells(formula) => formula,
+            Test::Cells { formula, .. } => formula,
             _ => return None,
         };
         let mut list = EntryList::default();
@@ -393,8 +396,15 @@ impl SheetEntries {
                     }
                 }))
             }
-            Test::Cells(formula) => {
+            Test::Cells { formula, named } => {
                 let grid = checks.grid(place, &entry.moved(formula, at)?)?;
+                if *named
+                    && entry.info.rule.allows_blank
+                    && grid.cells.iter().any(CellValue::is_empty)
+                {
+                    tracing::trace!("named validation source contains a blank");
+                    return Some(true);
+                }
                 let text = value.to_plain_string().to_lowercase();
                 for item in grid.cells.iter().filter(|item| !item.is_empty()) {
                     if !checks.look() {
@@ -491,7 +501,13 @@ fn entry(wb: &Workbook, id: usize, node: Node<'_, '_>) -> Entry {
             Test::Limit(*kind, *compare, low, high)
         }),
         EntryTest::List(ListSource::Items(items)) => Some(Test::Items(items.clone())),
-        EntryTest::List(ListSource::Cells(_)) => one().map(Test::Cells),
+        EntryTest::List(ListSource::Cells(_)) => one().map(|formula| {
+            let named = matches!(
+                wb.parse_formula(&formula, 32),
+                Ok(crate::formula::ast::Expr::Name(_))
+            );
+            Test::Cells { formula, named }
+        }),
         EntryTest::Formula(_) => one().map(Test::Formula),
     };
     let areas = xml::areas_of(node);

@@ -63,9 +63,31 @@ impl<'a> Bytes<'a> {
         let number = self.array(at).map(f32::from_le_bytes)?;
         number.is_finite().then_some(number)
     }
-    fn color(self, at: usize) -> Option<Color> {
-        let [r, g, b, _] = self.array(at)?;
-        Some(Color::rgb(r, g, b))
+    fn color(self, at: usize, palette: &[Color]) -> Option<Color> {
+        let [r, g, b, kind] = self.array(at)?;
+        match kind {
+            0 | 2 => Some(Color::rgb(r, g, b)),
+            1 if b == 0 => palette
+                .get(usize::from(u16::from_le_bytes([r, g])))
+                .copied(),
+            _ => None,
+        }
+    }
+    fn palette(self, at: usize) -> Option<Object> {
+        if self.u16(at)? != 0x300 {
+            return None;
+        }
+        let count = usize::from(self.u16(at + 2)?);
+        let entries = self.part(at + 4, count * 4)?.as_chunks::<4>().0;
+        let colors = entries
+            .iter()
+            .map(|&[r, g, b, flags]| {
+                // PC_EXPLICIT names a physical device entry, unavailable here.
+                (flags & 2 == 0).then(|| Color::rgb(r, g, b))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        tracing::trace!(count, "read logical palette");
+        Some(Object::Palette(colors.into()))
     }
     fn long_points(self, at: usize, count: usize) -> Option<Vec<Point>> {
         self.part(at, count.checked_mul(8)?)?;
@@ -204,7 +226,8 @@ enum Object {
     Pen(Option<Pen>),
     Brush(Brush),
     Font(Font),
-    /// A palette or a region. It takes up a number.
+    Palette(Arc<[Color]>),
+    /// A region takes up a number.
     Other,
 }
 
@@ -225,10 +248,12 @@ struct State {
     pen: Option<Pen>,
     brush: Brush,
     font: Font,
+    palette: Arc<[Color]>,
     ink: Color,
     paper: Color,
     has_paper: bool,
     align: u32,
+    extra: f32,
     rule: FillRule,
     /// How new pixels are put over the old ones.
     mix: u32,
@@ -306,10 +331,12 @@ impl Painter {
                 pen: Some(Pen::solid(Color::rgb(0, 0, 0))),
                 brush: Brush::Solid(Color::rgb(255, 255, 255)),
                 font: Font::default(),
+                palette: Arc::default(),
                 ink: Color::rgb(0, 0, 0),
                 paper: Color::rgb(255, 255, 255),
                 has_paper: true,
                 align: 0,
+                extra: 0.,
                 rule: FillRule::EvenOdd,
                 mix: 13,
                 clockwise: false,
@@ -628,6 +655,7 @@ impl Painter {
             Object::Pen(pen) => self.now.pen = pen,
             Object::Brush(brush) => self.now.brush = brush,
             Object::Font(font) => self.now.font = font,
+            Object::Palette(colors) => self.now.palette = colors,
             Object::Other => {}
         }
         Some(())
@@ -646,6 +674,7 @@ impl Painter {
             6 => self.now.pen = Some(Pen::solid(Color::rgb(255, 255, 255))),
             7 | 19 => self.now.pen = Some(Pen::solid(Color::rgb(0, 0, 0))),
             8 => self.now.pen = Pen::read(5, 0., Color::rgb(0, 0, 0)),
+            15 => self.now.palette = Arc::default(),
             10..=17 => self.now.font = Font::default(),
             _ => return None,
         }
@@ -789,7 +818,14 @@ impl Painter {
     }
 
     /// `options` say what the box is for: 2 to fill it, 4 to cut the text off at its edges.
-    fn text(&mut self, text: &str, at: Point, area: Option<[f32; 4]>, options: u32) -> Option<()> {
+    fn text(
+        &mut self,
+        text: &str,
+        at: Point,
+        area: Option<[f32; 4]>,
+        options: u32,
+        dx: &[f32],
+    ) -> Option<()> {
         let place = self.place()?;
         // Many files have the box 0, 0, -1, -1 where there is none. Upside down, it is one only
         // when the numbers grow to the top.
@@ -832,7 +868,39 @@ impl Painter {
             italic: font.italic,
             rtl: align & 0x100 != 0 || is_rtl_text(text),
         };
-        let wide = self.shaper.measure(text, &style, None).width;
+        let natural = self.shaper.measure(text, &style, None).width;
+        let along = place.sx.hypot(place.ky);
+        let extra = self.now.extra * along;
+        let mut wide = natural;
+        let mut origins = Vec::new();
+        if !dx.is_empty() || extra != 0. {
+            // Index by UTF-8 byte, just as the shaper indexes clusters. A
+            // surrogate pair has two distances in an EMR_EXTTEXTOUTW.
+            let mut pos = 0.;
+            let mut unit = 0;
+            for (byte, ch) in text.char_indices() {
+                let next = unit + ch.len_utf16();
+                let advance = if dx.is_empty() {
+                    0.
+                } else {
+                    dx.get(unit..next)?.iter().sum::<f32>() * along
+                };
+                let next_pos = pos + advance + extra;
+                origins.resize(byte + ch.len_utf8(), (pos, next_pos));
+                pos = next_pos;
+                unit = next;
+            }
+            wide = if dx.is_empty() { natural + pos } else { pos };
+            if !(0. ..=1_000_000.).contains(&wide) {
+                return None;
+            }
+            tracing::trace!(units = unit, "positioning metafile text");
+        }
+        let spacing = crate::text_shaper::Spacing {
+            origins: &origins,
+            width: wide,
+            relative: dx.is_empty(),
+        };
         let from = if align & 1 != 0 { self.now.at } else { at };
         let mut start = from;
         place.map_point(&mut start);
@@ -847,7 +915,7 @@ impl Painter {
             8 => -UNDER * height,
             _ => ABOVE * height,
         };
-        self.spend(((wide + height) * height * 4.) as u64)?;
+        self.spend(((wide.max(natural) + height) * height * 4.) as u64)?;
         let turn = place.ky.atan2(place.sx).to_degrees() - font.turn / 10.;
         if place.sx * place.sy - place.kx * place.ky < 0. && place.sx < 0. {
             return None;
@@ -894,6 +962,7 @@ impl Painter {
                 &font,
                 &style,
                 color,
+                spacing,
             );
         } else {
             // On a sheet of its own, which is turned around the place of the text.
@@ -919,6 +988,7 @@ impl Painter {
                 &font,
                 &style,
                 color,
+                spacing,
             );
             let to = Transform::from_translate(start.x, start.y)
                 .pre_rotate(turn)
@@ -990,12 +1060,15 @@ fn write(
     font: &Font,
     style: &TextStyleSpec,
     color: Color,
+    spacing: crate::text_shaper::Spacing<'_>,
 ) {
     // The writer of cells leaves this room on the left and at the top.
     let (left, top) = (5., 2. + 0.95 * height);
     let area = Rect::new(at.x - left, at.y - top, wide + 4. * left, height * 2. + 8.);
-    shaper.draw_target(
+    shaper.draw_cell_text(
+        |_| color,
         &mut Target::Pixels(pixels, None),
+        false,
         area,
         area,
         area,
@@ -1006,10 +1079,12 @@ fn write(
         HorizontalAlign::Left,
         VerticalAlign::Top,
         false,
+        &Default::default(),
         font.underline,
         font.strikeout,
         0,
         1.,
+        spacing,
     );
 }
 
@@ -1232,8 +1307,8 @@ impl Painter {
             19 => self.now.rule = rule(r.u32(8)?),
             20 => self.now.mix = r.u32(8)?,
             22 => self.now.align = r.u32(8)?,
-            24 => self.now.ink = r.color(8)?,
-            25 => self.now.paper = r.color(8)?,
+            24 => self.now.ink = r.color(8, &self.now.palette)?,
+            25 => self.now.paper = r.color(8, &self.now.palette)?,
             27 => self.now.at = point(8)?,
             // The region so far becomes a second one, which has the same effect.
             28 => {}
@@ -1264,11 +1339,11 @@ impl Painter {
                 index => self.select(index as usize)?,
             },
             38 => {
-                let pen = Pen::read(r.u32(12)?, r.long(16)?, r.color(24)?);
+                let pen = Pen::read(r.u32(12)?, r.long(16)?, r.color(24, &self.now.palette)?);
                 self.put(r.size(8)?, Object::Pen(pen))?;
             }
             39 => {
-                let brush = Brush::read(r.u32(12)?, r.color(16)?);
+                let brush = Brush::read(r.u32(12)?, r.color(16, &self.now.palette)?);
                 self.put(r.size(8)?, Object::Brush(brush))?;
             }
             40 => {
@@ -1295,9 +1370,14 @@ impl Painter {
             54 => self.go_on(&[point(8)?], false)?,
             57 => self.now.clockwise = r.u32(8)? == 2,
             // Colors by their number in a list are not used on a screen of today.
-            48 | 52 => {}
-            49 => self.put(r.size(8)?, Object::Other)?,
-            50 | 51 => {}
+            48 => match r.u32(8)? {
+                0x8000_000f => self.now.palette = Arc::default(),
+                i => self.select(i as usize)?,
+            },
+            49 => self.put(r.size(8)?, r.palette(12)?)?,
+            // Do not use stale colors after a palette modification.
+            50 | 51 => return None,
+            52 => {}
             59 => self.path = Some((PathBuilder::new(), true)),
             60 => {
                 if let Some((_, is_open)) = &mut self.path {
@@ -1401,7 +1481,19 @@ impl Painter {
                     _ => letters(r.part(r.size(48)?, count)?, self.now.font.charset)?,
                 };
                 let area = (options & 6 != 0).then(|| r.long_box(56)).flatten();
-                self.text(&text, point(36)?, area, options)?;
+                let offset = r.size(72)?;
+                let mut dx = Vec::new();
+                if offset != 0 {
+                    let stride = if options & 0x2000 != 0 { 8 } else { 4 };
+                    let data = Bytes(r.part(offset, count * stride)?);
+                    for i in 0..count {
+                        if stride == 8 && data.long(i * stride + 4)? != 0. {
+                            return None;
+                        }
+                        dx.push(data.long(i * stride)?);
+                    }
+                }
+                self.text(&text, point(36)?, area, options, &dx)?;
             }
             108 => {
                 let (count, options) = (r.size(16)?, r.u32(20)?);
@@ -1419,13 +1511,14 @@ impl Painter {
                         .map(|b| char::from(*b))
                         .collect(),
                 };
-                self.text(&text, point(8)?, area, options)?;
+                self.text(&text, point(8)?, area, options, &[])?;
             }
             93 | 94 => self.put(r.size(8)?, Object::Brush(Brush::Other))?,
             95 => {
                 let style = r.u32(28)?;
                 let is_plain = r.u32(36)? == 0 || style & 0xf == 5;
-                let pen = is_plain.then(|| Pen::read(style, r.long(32)?, r.color(40)?));
+                let pen = is_plain
+                    .then(|| Pen::read(style, r.long(32)?, r.color(40, &self.now.palette)?));
                 self.put(r.size(8)?, Object::Pen(pen.flatten()))?;
             }
             // From right to left, everything would be mirrored.
@@ -1547,8 +1640,8 @@ impl Painter {
             0x0104 => self.now.mix = r.u16(0)?.into(),
             0x0106 => self.now.rule = rule(r.u16(0)?.into()),
             0x012e => self.now.align = r.u16(0)?.into(),
-            0x0201 => self.now.paper = r.color(0)?,
-            0x0209 => self.now.ink = r.color(0)?,
+            0x0201 => self.now.paper = r.color(0, &self.now.palette)?,
+            0x0209 => self.now.ink = r.color(0, &self.now.palette)?,
             0x0214 => self.now.at = point(0)?,
             0x0213 => self.go_on(&[point(0)?], false)?,
             0x0324 | 0x0325 => {
@@ -1576,11 +1669,15 @@ impl Painter {
             }
             0x0416 => self.clip_to_box(r.short_box(0)?)?,
             0x02fa => {
-                let pen = Pen::read(r.u16(0)?.into(), r.short(2)?, r.color(6)?);
+                let pen = Pen::read(
+                    r.u16(0)?.into(),
+                    r.short(2)?,
+                    r.color(6, &self.now.palette)?,
+                );
                 self.add(Object::Pen(pen))?;
             }
             0x02fc => {
-                let brush = Brush::read(r.u16(0)?.into(), r.color(2)?);
+                let brush = Brush::read(r.u16(0)?.into(), r.color(2, &self.now.palette)?);
                 self.add(Object::Brush(brush))?;
             }
             0x02fb => {
@@ -1599,7 +1696,9 @@ impl Painter {
                 };
                 self.add(Object::Font(font))?;
             }
-            0x00f7 | 0x06ff => self.add(Object::Other)?,
+            0x00f7 => self.add(r.palette(0)?)?,
+            0x0234 => self.select(usize::from(r.u16(if r.0.len() >= 4 { 2 } else { 0 })?))?,
+            0x06ff => self.add(Object::Other)?,
             0x01f9 | 0x0142 => self.add(Object::Brush(Brush::Other))?,
             0x012d => self.select(r.u16(0)?.into())?,
             0x01f0 => {
@@ -1621,12 +1720,19 @@ impl Painter {
                     Some([side(0)?, side(1)?, side(2)?, side(3)?])
                 };
                 let area = has_box.then(area).flatten();
-                self.text(&text, point(0)?, area, options.into())?;
+                let off = start + count.next_multiple_of(2);
+                let mut dx = Vec::new();
+                if r.0.len() > off {
+                    for i in 0..count {
+                        dx.push(r.short(off + i * 2)?);
+                    }
+                }
+                self.text(&text, point(0)?, area, options.into(), &dx)?;
             }
             0x0521 => {
                 let count = usize::from(r.u16(0)?);
                 let text = letters(r.part(2, count)?, self.now.font.charset)?;
-                self.text(&text, point(2 + count.next_multiple_of(2))?, None, 0)?;
+                self.text(&text, point(2 + count.next_multiple_of(2))?, None, 0, &[])?;
             }
             0x061d => {
                 let to = [r.short(10)?, r.short(8)?, r.short(6)?, r.short(4)?];
@@ -1661,8 +1767,8 @@ impl Painter {
             0x0149 => (r.u32(0)? == 0).then_some(())?,
             // The mode is always the one that fits the picture into its place. The others are
             // hints for printers, colors and devices.
-            0x0103 | 0x020d | 0x020e | 0x0107 | 0x0108 | 0x020a | 0x0231 | 0x0234 | 0x0035
-            | 0x0037 | 0x0436 | 0x0139 | 0x0626 => {}
+            0x0108 => self.now.extra = r.short(0)?,
+            0x0103 | 0x020d | 0x020e | 0x0107 | 0x020a | 0x0231 | 0x0035 | 0x0626 => {}
             _ => return None,
         }
         Some(())
@@ -1839,6 +1945,65 @@ mod tests {
         assert_eq!(at(&pixels, 155, 75), [0, 255, 0, 255]);
         assert_eq!(at(&pixels, 195, 75), [255; 4]);
         assert_eq!(at(&pixels, 120, 75), [0; 4]);
+    }
+
+    #[test]
+    fn indexed_brush_colors_use_the_selected_palette_or_leave_the_frame() {
+        let mut palette = shorts(&[0x300, 2]);
+        palette.extend(longs(&[0, 255]));
+        let mut entries = longs(&[2]);
+        entries.extend(&palette);
+        let indexed = 0x0100_0001;
+        let mut records = vec![(49, entries), (48, longs(&[2]))];
+        records.extend(brush([indexed]));
+        records.push((43, longs(&[0, 0, 100, 100])));
+        assert_eq!(at(&draw(&emf(&records), 200).unwrap(), 50, 50), FULL_RED);
+        assert!(draw(&emf(&records[2..]), 200).is_none());
+        let mut brush = shorts(&[0]);
+        brush.extend(longs(&[indexed]));
+        brush.extend(shorts(&[0]));
+        let records = [
+            (0x00f7, palette),
+            (0x0234, shorts(&[0, 0])),
+            (0x02fc, brush),
+            (0x012d, shorts(&[1])),
+            (0x041b, shorts(&[100, 100, 0, 0])),
+        ];
+        assert_eq!(at(&draw(&wmf(&records), 200).unwrap(), 50, 50), FULL_RED);
+    }
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn text_records_honor_distances_between_glyph_origins() {
+        let mut wide = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 20, 2, 76, 0, 0, 0, 0, 0, 80]);
+        wide.extend("HH".encode_utf16().flat_map(u16::to_le_bytes));
+        wide.extend(longs(&[80, 16]));
+        let mut old = shorts(&[20, 20, 2, 0]);
+        old.extend(b"HH");
+        old.extend(shorts(&[80, 16]));
+        for file in [
+            emf(&[(18, longs(&[1])), (84, wide)]),
+            wmf(&[(0x0102, shorts(&[1])), (0x0a32, old)]),
+        ] {
+            let pixels = draw(&file, 200).unwrap();
+            let ink = |x| (0..100).any(|y| at(&pixels, x, y)[3] > 128);
+            assert!((20..40).any(ink));
+            assert!(!(45..95).any(ink));
+            assert!((100..120).any(ink));
+        }
+    }
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn an_arabic_word_keeps_its_join_when_the_record_stretches_it() {
+        let mut text = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 20, 2, 76, 0, 0, 0, 0, 0, 80]);
+        text.extend("بب".encode_utf16().flat_map(u16::to_le_bytes));
+        text.extend(longs(&[48, 48]));
+        let file = emf(&[(18, longs(&[1])), (84, text)]);
+        let image = draw(&file, 200).unwrap();
+        // The joined stroke passes across the boundary between both slots.
+        let ink = |x| (0..100).any(|y| at(&image, x, y)[3] > 0);
+        assert!((64..68).any(ink) && (68..72).any(ink));
     }
 
     #[cfg(feature = "bundled-fonts")]

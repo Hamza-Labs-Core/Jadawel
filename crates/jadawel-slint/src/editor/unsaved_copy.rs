@@ -21,7 +21,7 @@ const KIND: Kind = Kind {
 };
 /// Between two looks at whether there is something to copy.
 const ROUND: Duration = Duration::from_secs(2);
-/// The workbook is cloned on the window's thread, so a copy waits for a pause in the work,
+/// Prefer an idle moment so the copy rarely overlaps the next edit,
 /// but not for more than this many rounds.
 const ROUNDS_WITHOUT_PAUSE: u32 = 10;
 /// For the last copy, when the window ended by itself.
@@ -56,6 +56,7 @@ enum Notice {
 #[derive(Default)]
 pub(super) struct Copies {
     folder: Option<PathBuf>,
+    restore_timer: slint::Timer,
     recovery: Option<Recovery>,
     found: Found,
     timer: slint::Timer,
@@ -122,7 +123,15 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let model = editor.clone();
     win.on_answer_offer(move |answer| {
         if let Some(w) = weak.upgrade() {
-            model.borrow_mut().answer_offer(&w, answer);
+            if w.get_restoring() {
+                return;
+            }
+            let mut e = model.borrow_mut();
+            if answer == RecoveredAnswer::Restore {
+                e.restore_work(&w, &model);
+            } else {
+                e.answer_offer(&w, answer);
+            }
         }
     });
     let Some(folder) = FOLDER.with_borrow(Clone::clone) else {
@@ -237,13 +246,19 @@ impl Editor {
 
     /// Everything a copy needs, for another thread to write it.
     fn copy_maker(&self) -> impl FnOnce() -> std::result::Result<Made, String> + Send + 'static {
-        let book = self.session.workbook().clone();
+        let book = self.session.snapshot();
         let accepted = self.accepted.clone();
         let mut lost = self.copies.missing.clone();
         let kind = self.source.as_deref().and_then(ExcelKind::of);
         // A chart that is being moved, or a text in its pane.
         let charts = self.waiting_in_charts();
         move || {
+            let started = std::time::Instant::now();
+            let book = Arc::unwrap_or_clone(book);
+            tracing::info!(
+                ms = started.elapsed().as_millis() as u64,
+                "prepared recovery workbook on writer"
+            );
             let (book, has_charts) = charts.put_in(book);
             let copy = copy::write(book, kind.unwrap_or_default(), &accepted)
                 .map_err(|error| error.to_string())?;
@@ -437,16 +452,7 @@ impl Editor {
             return;
         }
         match answer {
-            RecoveredAnswer::Restore => {
-                if self.restore_work(w) {
-                    // The others wait for the next start.
-                    self.copies.found.offers.clear();
-                    return;
-                }
-                w.set_message(crate::save_text::copy_unread(w.get_ui_rtl()).into());
-                // The copy stays for the next start.
-                self.copies.found.offers.remove(0);
-            }
+            RecoveredAnswer::Restore => return,
             RecoveredAnswer::Later => {
                 self.copies.found.offers.remove(0);
             }
@@ -456,31 +462,97 @@ impl Editor {
     }
 
     /// Show the work on offer in this window, as unsaved changes of its file.
-    fn restore_work(&mut self, w: &Window) -> bool {
-        let Some(found) = self.copies.found.offers.first() else {
-            return false;
-        };
+    fn restore_work(&mut self, w: &Window, model: &Rc<RefCell<Editor>>) {
+        if self.copies.found.offers.is_empty() || self.has_unsaved_work(w) {
+            return;
+        }
+        let found = self.copies.found.offers.remove(0);
         let untitled = if w.get_ui_rtl() {
             "مصنف جديد"
         } else {
             "Untitled"
         };
-        let more = More::read(&found.about.more);
-        let read = found.read().map_err(JadawelError::from);
-        let book = match read.and_then(|bytes| copy::open(&bytes, &found.name(untitled))) {
-            Ok(book) => book,
-            Err(error) => {
-                tracing::warn!(%error, "a copy of unsaved work could not be read");
-                return false;
+        let original = Arc::downgrade(&self.session.snapshot());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        let worker = std::thread::Builder::new()
+            .name("restore".into())
+            .spawn(move || {
+                let book = found
+                    .read()
+                    .ok()
+                    .and_then(|bytes| copy::open(&bytes, &found.name(untitled)).ok());
+                tracing::info!(
+                    ms = start.elapsed().as_millis() as u64,
+                    ok = book.is_some(),
+                    "read recovery workbook"
+                );
+                let _ = sender.send((found, book));
+            });
+        if worker.is_err() {
+            w.set_message(crate::save_text::copy_unread(w.get_ui_rtl()).into());
+            self.offer(w);
+            return;
+        }
+        w.set_restoring(true);
+        w.set_message(
+            if w.get_ui_rtl() {
+                "جارٍ استعادة المصنف…"
+            } else {
+                "Restoring workbook…"
             }
-        };
+            .into(),
+        );
+        let model = Rc::downgrade(model);
+        let weak = w.as_weak();
+        self.copies.restore_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                let (Some(w), Some(model)) = (weak.upgrade(), model.upgrade()) else {
+                    return;
+                };
+                let Ok(mut e) = model.try_borrow_mut() else {
+                    return;
+                };
+                let result = match receiver.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    other => other.ok(),
+                };
+                e.copies.restore_timer.stop();
+                w.set_restoring(false);
+                w.set_message(Default::default());
+                // If another document or draft has arrived, leave the copy for next time.
+                if !original.ptr_eq(&Arc::downgrade(&e.session.snapshot()))
+                    || e.has_unsaved_work(&w)
+                {
+                    return;
+                }
+                if let Some((found, Some(book))) = result {
+                    if e.show_restored(&w, found, book) {
+                        e.copies.found.offers.clear();
+                        return;
+                    }
+                }
+                w.set_message(crate::save_text::copy_unread(w.get_ui_rtl()).into());
+                e.offer(&w);
+            },
+        );
+    }
+
+    fn show_restored(
+        &mut self,
+        w: &Window,
+        found: Recovered,
+        book: jadawel_core::Workbook,
+    ) -> bool {
+        let more = More::read(&found.about.more);
         let mut session = session_for(book, more.is_ods);
         let first = session.workbook().sheets.iter().position(Sheet::is_visible);
         let (Some(first), Ok(())) = (first, session.ensure_editable()) else {
             return false;
         };
         session.mark_unsaved();
-        let found = self.copies.found.offers.remove(0);
         let (path, stamp) = (found.about.path.clone(), found.about.stamp.clone());
         self.document = path.as_deref().map_or_else(Default::default, |path| {
             crate::store::Document::restored(path, stamp.as_deref())
@@ -509,6 +581,8 @@ impl Editor {
     /// Everything that belongs to the workbook starts over with this one.
     fn show_session(&mut self, session: EditSession, sheet: usize) {
         self.session = session;
+        self.recorder = Default::default();
+        self.picture_readings = Default::default();
         self.accepted = AcceptedLosses::default();
         self.accepted_stale = false;
         self.accepted_ods.clear();

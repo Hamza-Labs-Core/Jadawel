@@ -161,6 +161,18 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
     if is_on(node.attribute("pivot")) && !matches!(&new[..], [one] if one.areas == old.areas) {
         return Fate::Lost;
     }
+    // Report this through the existing validation loss warning on save.
+    if node.tag_name().name() == "dataValidation"
+        && new.iter().any(|part| {
+            part.formulas
+                .iter()
+                .zip(&old.formulas)
+                .any(|(after, before)| after != before && crate::validation::is_long(after))
+        })
+    {
+        tracing::debug!("adjusted validation formula exceeds the file limit");
+        return Fate::Lost;
+    }
     put(node, &old, &new, edits);
     Fate::Stays(new.len())
 }

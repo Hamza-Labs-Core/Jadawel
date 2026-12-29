@@ -15,6 +15,7 @@ pub(crate) mod entries;
 mod format;
 pub(crate) mod names;
 pub use names::{Headings, ManagedName};
+pub mod automation;
 pub mod outline;
 mod paint;
 mod paste;
@@ -281,11 +282,28 @@ struct UndoEntry {
     approx_bytes: usize,
 }
 
+/// Cloning the workbook for recovery belongs on the writer thread. Keep the
+/// handle private so every edit, including undo, detaches a live snapshot.
+#[derive(Debug)]
+struct CurrentBook(Arc<Workbook>);
+
+impl std::ops::Deref for CurrentBook {
+    type Target = Workbook;
+    fn deref(&self) -> &Workbook {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for CurrentBook {
+    fn deref_mut(&mut self) -> &mut Workbook {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 /// Interactive spreadsheet editing session wrapping a [`Workbook`] with live recalculation
 /// and bounded undo/redo history.
 pub struct EditSession {
     force_calculation: bool,
-    wb: Workbook,
+    wb: CurrentBook,
     eval_limits: EvalLimits,
     eval_time: Option<NaiveDateTime>,
     civil_date: Option<CivilDate>,
@@ -356,7 +374,7 @@ impl EditSession {
             ..Default::default()
         };
         Self {
-            wb,
+            wb: CurrentBook(Arc::new(wb)),
             force_calculation: false,
             eval_limits: EvalLimits::default(),
             eval_time: None,
@@ -475,11 +493,11 @@ impl EditSession {
                 }
             }
         }
-        std::mem::swap(&mut self.wb, &mut view);
+        std::mem::swap(&mut *self.wb, &mut view);
         self.force_calculation = true;
         let result = self.calculate_now(None);
         self.force_calculation = false;
-        std::mem::swap(&mut self.wb, &mut view);
+        std::mem::swap(&mut *self.wb, &mut view);
         let mut report = result?;
         let old = Arc::make_mut(&mut report.old_results);
         old.retain(|at, _| at.0 == index);
@@ -706,6 +724,11 @@ impl EditSession {
         self.push_undo_checkpoint();
         Ok(&mut self.wb)
     }
+    /// A constant-time, immutable view of this revision for background readers.
+    pub fn snapshot(&self) -> Arc<Workbook> {
+        Arc::clone(&self.wb.0)
+    }
+
     pub fn workbook(&self) -> &Workbook {
         &self.wb
     }
@@ -794,7 +817,7 @@ impl EditSession {
             }
             UndoState::Full(wb) => {
                 entry.approx_bytes = approx_workbook_bytes(&self.wb);
-                std::mem::swap(&mut self.wb, wb);
+                std::mem::swap(&mut *self.wb, wb);
             }
             UndoState::Rows(change) => {
                 change.swap(&mut self.wb);
@@ -1016,7 +1039,7 @@ impl EditSession {
             let _ = mutate(&mut self.wb, false);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
-                self.wb = prev_wb;
+                *self.wb = prev_wb;
                 return Err(drawings_too_large());
             }
             match self.recalculate() {
@@ -1037,13 +1060,13 @@ impl EditSession {
                     Ok(report)
                 }
                 Ok(_) => {
-                    self.wb = prev_wb;
+                    *self.wb = prev_wb;
                     Err(JadawelError::SecurityLimit(
                         "recalculation exceeded session cell budget".to_string(),
                     ))
                 }
                 Err(e) => {
-                    self.wb = prev_wb;
+                    *self.wb = prev_wb;
                     Err(e)
                 }
             }
@@ -2300,8 +2323,9 @@ impl EditSession {
                     staged.undo_stack.clear();
                     staged.history_bytes = 0;
                 }
-                return self
-                    .run_recalc_transaction(ArrayBudgetProjection::None, |wb| *wb = staged.wb);
+                return self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+                    *wb = std::sync::Arc::unwrap_or_clone(staged.wb.0)
+                });
             }
         }
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
@@ -6591,7 +6615,7 @@ mod tests {
 
     #[test]
     fn partial_array_edits_are_atomic_even_for_missing_followers() {
-        let mut wb = EditSession::new_blank(false).wb;
+        let mut wb = EditSession::new_blank(false).workbook().clone();
         wb.sheets[0].set_cell(
             0,
             0,

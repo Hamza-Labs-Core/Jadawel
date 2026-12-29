@@ -66,6 +66,22 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 
 type Reading = ((u32, u32), String, Option<usize>);
 
+type List = Rc<Vec<Reading>>;
+#[derive(Default)]
+pub(super) struct ReadingCache(RefCell<Option<((u64, usize), List)>>);
+impl ReadingCache {
+    fn get(&self, key: (u64, usize), scan: impl FnOnce() -> Vec<Reading>) -> List {
+        let mut slot = self.0.borrow_mut();
+        if let Some((_, items)) = slot.as_ref().filter(|(of, _)| *of == key) {
+            return items.clone();
+        }
+        let items = Rc::new(scan());
+        tracing::trace!(pictures = items.len(), "collected sheet pictures");
+        *slot = Some((key, items.clone()));
+        items
+    }
+}
+
 /// More pictures than this are not told with every cell.
 const TOLD: usize = 16;
 
@@ -138,7 +154,14 @@ impl Editor {
 
     /// The pictures that are not hidden, with the cell in which each one begins and what it
     /// shows, in the order in which somebody reads them.
-    fn pictures(&self) -> Vec<Reading> {
+    fn pictures(&self) -> List {
+        self.picture_readings
+            .get((self.session.revision(), self.sheet), || {
+                self.collect_pictures()
+            })
+    }
+
+    fn collect_pictures(&self) -> Vec<Reading> {
         let sheet = self.current();
         let images = sheet
             .images
@@ -207,5 +230,20 @@ impl Editor {
         self.told_picture = Some((self.active(), next));
         self.info = Some(text);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_reuses_the_list_until_the_sheet_or_revision_changes() {
+        let cache = ReadingCache::default();
+        let first = cache.get((3, 0), Vec::new);
+        let next = cache.get((3, 0), || panic!("scanned twice"));
+        assert!(Rc::ptr_eq(&first, &next));
+        assert!(!Rc::ptr_eq(&first, &cache.get((4, 0), Vec::new)));
+        assert!(!Rc::ptr_eq(&next, &cache.get((4, 1), Vec::new)));
     }
 }

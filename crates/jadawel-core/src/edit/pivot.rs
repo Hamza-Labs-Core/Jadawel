@@ -573,7 +573,9 @@ impl EditSession {
                 ChartKind::Column,
             )?;
         }
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| *wb = staged.wb)?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            *wb = std::sync::Arc::unwrap_or_clone(staged.wb.0)
+        })?;
         tracing::debug!(rows, cols, chart = p.chart, "Created pivot report");
         Ok(dest)
     }

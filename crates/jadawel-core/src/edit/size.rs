@@ -590,42 +590,68 @@ impl EditSession {
     /// Make room for a number, date or time that was typed, as a part of the edit. Without its
     /// first digits it would look like another one. A width that the user chose stays.
     pub(super) fn widen_for_number(&mut self, sheet_idx: usize, row: u32, col: u32) {
-        let sheet = &self.wb.sheets[sheet_idx];
-        let Some(cell) = sheet.get_cell(row, col).filter(|_| self.measurer.is_some()) else {
-            return;
-        };
-        let code = self.wb.format_code_for(cell.style_id);
-        let is_general = code.is_none_or(|code| code.eq_ignore_ascii_case("General"));
-        let is_number = matches!(cell.value, CellValue::Number(_)) && cell.formula.is_none();
-        let can_grow = sheet
-            .columns
-            .get(&col)
-            .is_none_or(|spec| !spec.hidden && (spec.fitted || spec.width_px.is_none()));
-        let is_merged = || sheet.merged_cells.iter().any(|m| m.contains(row, col));
-        if !(is_number && can_grow) {
-            return;
-        }
-        let mut text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
-        if let Some(point) = text.find('.').filter(|_| is_general && !text.contains('E')) {
-            // It is rounded to the width, so only the digits before the point need room.
-            text.truncate(point);
-        }
-        // Most numbers are short, whatever the font is.
-        let size = self.wb.style(cell.style_id).font.size_pt * (96.0 / 72.0);
-        let is_short = text.len() as f32 * size + PADDING_PX <= sheet.col_width_px(col);
-        if is_short || is_merged() {
+        self.widen_numbers(sheet_idx, [(row, col)]);
+    }
+
+    /// Keep only distinct displays (digits have equal advances). Fitter measures
+    /// a bounded sample of the longest strings per column, just as in Best Fit.
+    pub(super) fn widen_numbers(
+        &mut self,
+        sheet_idx: usize,
+        cells: impl IntoIterator<Item = (u32, u32)>,
+    ) {
+        if self.measurer.is_none() {
             return;
         }
         let fitter = self.fitter(sheet_idx);
-        let sample = Sample {
-            text,
-            style_id: cell.style_id,
-            is_header: fitter.is_table_header(row, col),
-            is_number,
-            has_icon: false,
-        };
-        let width = fitter.width(col, HashSet::from([sample]));
-        if width > sheet.col_width_px(col) {
+        let sheet = fitter.sheet;
+        let mut columns: BTreeMap<u32, HashSet<Sample>> = BTreeMap::new();
+        for (row, col) in cells {
+            let Some(cell) = sheet.get_cell(row, col) else {
+                continue;
+            };
+            let code = self.wb.format_code_for(cell.style_id);
+            let is_general = code.is_none_or(|code| code.eq_ignore_ascii_case("General"));
+            let is_number = matches!(cell.value, CellValue::Number(_)) && cell.formula.is_none();
+            let can_grow = sheet
+                .columns
+                .get(&col)
+                .is_none_or(|spec| !spec.hidden && (spec.fitted || spec.width_px.is_none()));
+
+            if !(is_number && can_grow) {
+                continue;
+            }
+            let mut text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
+            if let Some(point) = text.find('.').filter(|_| is_general && !text.contains('E')) {
+                // It is rounded to the width, so only the digits before the point need room.
+                text.truncate(point);
+            }
+            // Most numbers are short, whatever the font is.
+            let size = self.wb.style(cell.style_id).font.size_pt * (96.0 / 72.0);
+            let is_short = text.len() as f32 * size + PADDING_PX <= sheet.col_width_px(col);
+            if is_short || fitter.merges.at(row, col).is_some() {
+                continue;
+            }
+            columns.entry(col).or_default().insert(Sample {
+                text: text
+                    .chars()
+                    .map(|c| if c.is_ascii_digit() { '0' } else { c })
+                    .collect(),
+                style_id: cell.style_id,
+                is_header: fitter.is_table_header(row, col),
+                is_number,
+                has_icon: false,
+            });
+        }
+        let widths: Vec<_> = columns
+            .into_iter()
+            .filter_map(|(col, samples)| {
+                let width = fitter.width(col, samples);
+                (width > sheet.col_width_px(col)).then_some((col, width))
+            })
+            .collect();
+        tracing::trace!(columns = widths.len(), "automatic number widths");
+        for (col, width) in widths {
             let spec = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
             (spec.width_px, spec.fitted) = (Some(width), true);
         }
