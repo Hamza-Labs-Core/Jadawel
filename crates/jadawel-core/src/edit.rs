@@ -2322,8 +2322,9 @@ impl EditSession {
                     staged.undo_stack.clear();
                     staged.history_bytes = 0;
                 }
-                return self
-                    .run_recalc_transaction(ArrayBudgetProjection::None, |wb| *wb = staged.wb);
+                return self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+                    *wb = std::sync::Arc::unwrap_or_clone(staged.wb.0)
+                });
             }
         }
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
