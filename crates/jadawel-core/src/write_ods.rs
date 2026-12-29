@@ -545,11 +545,22 @@ pub(crate) fn edit_frame(xml: &str, image: &ImagePlaceholder, place: bool) -> Re
 type MediaPaths = HashMap<*const u8, String>;
 type CellFrames = BTreeMap<(u32, u32), String>;
 
-fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, CellFrames)> {
+fn frames(
+    sheet: &crate::model::Sheet,
+    paths: &MediaPaths,
+    embed_binary: bool,
+) -> Result<(String, CellFrames)> {
+    use base64::Engine as _;
+
     let mut cells = CellFrames::new();
     let mut absolute = String::new();
     let mut bytes = 0u64;
     let layout = crate::layout::GridLayout::for_sheet(sheet);
+    let max_frame_bytes = if embed_binary {
+        SecurityLimits::default().max_input_bytes
+    } else {
+        SecurityLimits::default().max_entry_uncompressed_bytes
+    };
     for image in &sheet.images {
         let anchor = &image.anchor;
         let out = if anchor.is_absolute {
@@ -558,7 +569,51 @@ fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, Ce
             cells.entry((anchor.from_row, anchor.from_col)).or_default()
         };
         let start = out.len();
-        if let Some(path) = image
+        if embed_binary {
+            if let Some(picture) = &image.picture {
+                let mut image = image.clone();
+                let [_, _, w, h] = layout.place_of(anchor);
+                image.anchor.width_px = Some(w as f32);
+                image.anchor.height_px = Some(h as f32);
+                write!(out, r#"<draw:frame draw:name="{}""#, escape(&image.name)).unwrap();
+                for (name, value) in dimensions(&image) {
+                    write!(out, r#" svg:{name}="{value}""#).unwrap();
+                }
+                out.push('>');
+                if let Some(svg) = &picture.svg {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(svg);
+                    write!(
+                        out,
+                        r#"<draw:image draw:mime-type="image/svg+xml"><office:binary-data>{encoded}</office:binary-data></draw:image>"#
+                    )
+                    .unwrap();
+                }
+                if !picture.bytes.is_empty()
+                    && picture.svg.as_deref() != Some(picture.bytes.as_ref())
+                {
+                    let mime = media(&image)
+                        .map(|(_, kind)| kind)
+                        .unwrap_or("application/octet-stream");
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&picture.bytes);
+                    write!(
+                        out,
+                        r#"<draw:image draw:mime-type="{}"><office:binary-data>{encoded}</office:binary-data></draw:image>"#,
+                        escape(mime)
+                    )
+                    .unwrap();
+                }
+                if let Some(desc) = &image.description {
+                    write!(out, "<svg:desc>{}</svg:desc>", escape(desc)).unwrap();
+                }
+                out.push_str("</draw:frame>");
+            } else if let Some(raw) = image
+                .ods_frame
+                .as_deref()
+                .filter(|r| r.contains("binary-data"))
+            {
+                out.push_str(raw);
+            }
+        } else if let Some(path) = image
             .picture
             .as_ref()
             .and_then(|p| paths.get(&p.bytes.as_ptr()))
@@ -580,7 +635,7 @@ fn frames(sheet: &crate::model::Sheet, paths: &MediaPaths) -> Result<(String, Ce
             out.push_str(raw);
         }
         bytes += (out.len() - start) as u64;
-        if bytes > SecurityLimits::default().max_entry_uncompressed_bytes {
+        if bytes > max_frame_bytes {
             return Err(JadawelError::SecurityLimit("ODS pictures too large".into()));
         }
     }
@@ -726,6 +781,7 @@ fn write_spreadsheet_body(
     out: &mut String,
     wb: &Workbook,
     paths: &MediaPaths,
+    embed_binary: bool,
     limit: u64,
 ) -> Result<()> {
     out.push_str("<office:body><office:spreadsheet>");
@@ -742,7 +798,7 @@ fn write_spreadsheet_body(
     for (index, sheet) in wb.sheets.iter().enumerate() {
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
-        let (absolute, pictures) = frames(sheet, paths)?;
+        let (absolute, pictures) = frames(sheet, paths, embed_binary)?;
 
         // Collect merge spans and per-row covered column intervals.
         let mut merge_anchors: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
@@ -1044,7 +1100,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     );
     write_automatic_styles(&mut out, wb);
     let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
-    write_spreadsheet_body(&mut out, wb, paths, limit)?;
+    write_spreadsheet_body(&mut out, wb, paths, false, limit)?;
     out.push_str("</office:document-content>");
     Ok(out)
 }
@@ -1092,9 +1148,9 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     let view = view_settings_set(wb, None)?;
     write!(out, "<office:settings>{view}</office:settings>").unwrap();
     write_automatic_styles(&mut out, wb);
-    let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+    let limit = SecurityLimits::default().max_input_bytes;
     let empty_paths = MediaPaths::new();
-    write_spreadsheet_body(&mut out, wb, &empty_paths, limit)?;
+    write_spreadsheet_body(&mut out, wb, &empty_paths, true, limit)?;
     out.push_str("</office:document>");
     if out.len() as u64 > limit {
         return Err(JadawelError::SecurityLimit(
