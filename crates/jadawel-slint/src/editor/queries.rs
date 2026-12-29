@@ -251,7 +251,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         }
         let before=e.place();
         let result = run(&mut e, &mut status.borrow_mut(), rtl, import, typed.trim());
-        tracing::debug!(import,ok=result.is_ok(),"query command");
+        tracing::info!(import,ok=result.is_ok(),"query command");
         if result.is_ok(){e.remember_place(before);}
         if result.is_err() {
             let message = if rtl {

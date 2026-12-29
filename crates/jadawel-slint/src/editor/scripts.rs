@@ -14,7 +14,8 @@ fn bad() -> JadawelError {
 
 fn description(script: &Script, ar: bool) -> String {
     let say = |en: &'static str, arabic: &'static str| if ar { arabic } else { en };
-    let area = |[r, c, y, x]| format!("{}:{}", format_cell_ref(r, c), format_cell_ref(y, x));
+    let area =
+        |[r, c, y, x]: [u32; 4]| format!("{}:{}", format_cell_ref(r, c), format_cell_ref(y, x));
     let mut lines = Vec::new();
     for action in script.actions() {
         let line = match action {

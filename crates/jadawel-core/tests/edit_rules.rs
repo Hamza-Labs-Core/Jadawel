@@ -248,7 +248,7 @@ fn a_new_rule_shows_and_can_be_undone() {
     assert_eq!(filled(&mut s, 0), [8, 9, 10]);
     assert!(s.is_dirty());
     assert!(s.undo());
-    assert_eq!(filled(&mut s, 0), []);
+    assert!(filled(&mut s, 0).is_empty());
     assert_eq!(s.format_rules(0), []);
     assert!(s.redo());
     assert_eq!(filled(&mut s, 0), [8, 9, 10]);
@@ -358,7 +358,7 @@ fn cells_can_be_cleared_of_rules() {
     assert_eq!(told(&again("cleared", &s).0), told(&s));
     assert!(s.clear_sheet_format_rules(0).unwrap());
     assert!(!s.clear_sheet_format_rules(0).unwrap());
-    assert_eq!(filled(&mut s, 0), []);
+    assert!(filled(&mut s, 0).is_empty());
     let (_, package) = again("all-cleared", &s);
     let sheet = package.text(SALES);
     assert!(!sheet.contains("conditionalFormatting") && !sheet.contains("extLst"));

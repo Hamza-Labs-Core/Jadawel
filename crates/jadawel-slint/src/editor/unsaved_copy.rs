@@ -255,7 +255,7 @@ impl Editor {
         move || {
             let started = std::time::Instant::now();
             let book = Arc::unwrap_or_clone(book);
-            tracing::debug!(
+            tracing::info!(
                 ms = started.elapsed().as_millis() as u64,
                 "prepared recovery workbook on writer"
             );
@@ -482,7 +482,7 @@ impl Editor {
                     .read()
                     .ok()
                     .and_then(|bytes| copy::open(&bytes, &found.name(untitled)).ok());
-                tracing::debug!(
+                tracing::info!(
                     ms = start.elapsed().as_millis() as u64,
                     ok = book.is_some(),
                     "read recovery workbook"

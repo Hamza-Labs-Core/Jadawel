@@ -390,7 +390,7 @@ impl Import {
             data.apply(step)?;
         }
         data.install(&mut self)?;
-        tracing::debug!(
+        tracing::info!(
             steps = steps.len(),
             rows = self.q.rows,
             columns = self.q.columns,

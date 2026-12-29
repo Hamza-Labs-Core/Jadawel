@@ -833,3 +833,27 @@ fn a_structural_edit_reports_a_validation_formula_that_no_longer_fits() {
         assert_eq!(told(&mut s, 0).len(), 1);
     }
 }
+
+#[test]
+fn ignore_blank_opens_a_named_list_but_not_a_direct_range() {
+    let mut wb = book().workbook().clone();
+    wb.defined_names
+        .insert("Choices".into(), "$F$1:$F$3".into());
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "F1", "Yes");
+    put(&mut s, "F3", "No");
+    let mut named = source("=Choices");
+    named.allows_blank = true;
+    add(&mut s, "D1", &named);
+    named.allows_blank = false;
+    add(&mut s, "D2", &named);
+    let mut direct = source("=$F$1:$F$3");
+    direct.allows_blank = true;
+    add(&mut s, "D3", &direct);
+    assert!(fits(&mut s, "D1", "Other"));
+    assert!(!fits(&mut s, "D2", "Other"));
+    assert!(!fits(&mut s, "D3", "Other"));
+    assert_eq!(listed(&mut s, "D1"), ["Yes", "No"]);
+    put(&mut s, "F2", "Maybe");
+    assert!(!fits(&mut s, "D1", "Other"));
+}

@@ -257,7 +257,7 @@ impl EditSession {
         let encoded = encode(&scripts)?;
         self.push_undo_checkpoint();
         store(&mut self.wb.sheets[sheet], SCRIPTS, &encoded);
-        tracing::debug!(actions = script.0.len(), "saved sheet script");
+        tracing::info!(actions = script.0.len(), "saved sheet script");
         Ok(())
     }
     pub fn replay_script(&mut self, sheet: usize, script: &Script) -> Result<()> {
@@ -280,7 +280,7 @@ impl EditSession {
             }
             Ok(())
         });
-        tracing::debug!(
+        tracing::info!(
             actions = script.0.len(),
             ok = result.is_ok(),
             "replayed sheet script"

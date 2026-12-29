@@ -131,13 +131,13 @@ fn a_formula_is_worked_out_for_each_cell() {
     assert_eq!(filled(&mut s, "A"), [5]);
     // Programs do not agree which one it is here.
     let mut s = rules("A3:A5 B1:B2", &rule("A3&gt;0"));
-    assert_eq!(filled(&mut s, "A"), []);
+    assert!(filled(&mut s, "A").is_empty());
 }
 
 #[test]
 fn an_edit_changes_what_a_rule_shows() {
     let mut s = rules("A1:A10", &cell_is("greaterThan", &["$B$1"]));
-    assert_eq!(filled(&mut s, "A"), []);
+    assert!(filled(&mut s, "A").is_empty());
     put(&mut s, "B1", "7");
     assert_eq!(filled(&mut s, "A"), [8, 9, 10]);
     put(&mut s, "A1", "20");
@@ -165,7 +165,7 @@ fn ranks_and_averages_need_the_whole_range() {
         assert_eq!(filled(&mut s, "A"), expected, "{rule}");
         // An error is somewhere in that order, but nobody knows where.
         put(&mut s, "A5", "=1/0");
-        assert_eq!(filled(&mut s, "A"), [], "{rule}");
+        assert!(filled(&mut s, "A").is_empty(), "{rule}");
     }
     let rule = r#"<cfRule type="top10" rank="1" dxfId="0" priority="1"/>"#;
     let mut s = rules("A1:A10", rule);
@@ -223,7 +223,7 @@ fn the_first_rule_wins_and_can_stop_the_others() {
     assert!(look(&mut s, "A5").unwrap().format.num_fmt_code.is_some());
     // Nobody knows whether an unknown rule would win, so the ones after it draw nothing.
     let mut s = rules("A1:A10", &two("NOSUCHTHING(A1)", "A1&gt;3", ""));
-    assert_eq!(filled(&mut s, "A"), []);
+    assert!(filled(&mut s, "A").is_empty());
     let mut s = rules("A1:A10", &two("A1&gt;8", "NOSUCHTHING(A1)", ""));
     assert_eq!(filled(&mut s, "A"), [9, 10]);
 }
@@ -256,7 +256,7 @@ fn a_color_scale_mixes_its_colors() {
     // The points are the wrong way round.
     let wrong = r#"<cfvo type="num" val="9"/><cfvo type="num" val="2"/>"#;
     let mut s = rules("A1:A10", &scale(wrong, &["000000", "FFFFFF"]));
-    assert_eq!(filled(&mut s, "A"), []);
+    assert!(filled(&mut s, "A").is_empty());
 }
 
 const OLD_BAR: &str = r#"<cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>{11111111-2222-3333-4444-555555555555}</x14:id></ext></extLst></cfRule>"#;
@@ -366,7 +366,7 @@ fn an_unknown_result_has_no_color() {
     let rule = r#"<cfRule type="aboveAverage" dxfId="0" priority="1"/>"#;
     let mut s = rules("A1:A10", rule);
     put(&mut s, "A2", "=NOSUCHTHING(1)");
-    assert_eq!(filled(&mut s, "A"), []);
+    assert!(filled(&mut s, "A").is_empty());
 }
 
 fn commands(s: &mut EditSession, sheet: usize) -> Vec<DisplayCommand> {
