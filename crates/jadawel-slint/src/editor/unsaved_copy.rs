@@ -468,7 +468,7 @@ impl Editor {
         }
         let found = self.copies.found.offers.remove(0);
         let untitled = if w.get_ui_rtl() {
-            "???? ????"
+            "مصنف جديد"
         } else {
             "Untitled"
         };
@@ -497,9 +497,9 @@ impl Editor {
         w.set_restoring(true);
         w.set_message(
             if w.get_ui_rtl() {
-                "???? ??????? ???????"
+                "جارٍ استعادة المصنف…"
             } else {
-                "Restoring workbook?"
+                "Restoring workbook…"
             }
             .into(),
         );
@@ -581,6 +581,7 @@ impl Editor {
     /// Everything that belongs to the workbook starts over with this one.
     fn show_session(&mut self, session: EditSession, sheet: usize) {
         self.session = session;
+        self.recorder = Default::default();
         self.picture_readings = Default::default();
         self.accepted = AcceptedLosses::default();
         self.accepted_stale = false;

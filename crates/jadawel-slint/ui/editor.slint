@@ -1090,6 +1090,8 @@ export component JadawelEditor inherits Window {
     /// What a file with this name will not have, in Arabic or English.
     callback query-list(bool) -> string;
     callback run-query(bool, string) -> bool;
+    callback sheet-script(string, string) -> bool;
+    callback script-list(bool, bool) -> string;
     callback linked-files(bool) -> string;
     in property <[string]> pivot-fields;
     callback prepare-pivot();
@@ -1589,7 +1591,7 @@ export component JadawelEditor inherits Window {
                 return;
             }
             root.dialog = kind;
-            root.omissions = kind == "queries" ? root.query-list(root.ui-rtl) : kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
+            root.omissions = kind == "save-script" || kind == "run-script" ? root.script-list(kind == "save-script",root.ui-rtl) : kind == "queries" ? root.query-list(root.ui-rtl) : kind == "links" ? root.linked-files(root.ui-rtl) : kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
             root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
@@ -1769,6 +1771,9 @@ export component JadawelEditor inherits Window {
         else if (root.dialog == "pivot") {
             if (root.pivot(root.parameter)) { root.dismiss(); }
         }
+        else if (root.dialog == "save-script" || root.dialog == "run-script") {
+            if root.sheet-script(root.dialog == "save-script" ? "save" : "run",root.parameter) { root.dismiss(); }
+        }
         else if (root.dialog == "queries" || root.dialog == "get-data") {
             if root.run-query(root.dialog == "get-data", root.parameter) { root.dismiss(); }
             else if root.dialog == "queries" { root.omissions = root.query-list(root.ui-rtl); }
@@ -1928,6 +1933,10 @@ export component JadawelEditor inherits Window {
         { id: 293, ar: "ورقة التنبؤ", en: "Forecast Sheet", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
+        { id: 320, ar: "بدء تسجيل إجراءات الورقة", en: "Record sheet actions", keys: "" },
+        { id: 321, ar: "حفظ التسجيل", en: "Save recording", keys: "" },
+        { id: 322, ar: "مراجعة تسجيل وتشغيله", en: "Inspect and run recording", keys: "" },
+        { id: 323, ar: "إلغاء التسجيل", en: "Cancel recording", keys: "" },
         { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
         { id: 171, ar: "الاستعلامات والاتصالات", en: "Queries & Connections", keys: "" },
         { id: 172, ar: "تحديث الكل", en: "Refresh All", keys: "" },
@@ -2157,6 +2166,15 @@ export component JadawelEditor inherits Window {
         // The sheet is behind the print window: only the theme and the
         // language change while it is open.
         if (PrintState.open && id != 30 && id != 31) { return; }
+        if id >= 320 && id <= 323 {
+            if root.read-only || root.update-installing || root.dialog != "" { return; }
+            if id == 321 || id == 322 {
+                root.open-dialog(id == 321 ? "save-script" : "run-script", "");
+            } else {
+                root.sheet-script(id == 320 ? "start" : "cancel", "");
+            }
+            return;
+        }
         if id == 235 || id == 236 {
             if root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
             let kind = id == 235 ? "cell-link" : "cell-note";
@@ -4421,6 +4439,8 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء جدول محوري" : "Create pivot table")
+                        : root.dialog == "save-script" ? (root.ui-rtl ? "حفظ التسجيل" : "Save recording")
+                        : root.dialog == "run-script" ? (root.ui-rtl ? "مراجعة تسجيل وتشغيله" : "Inspect and run recording")
                         : root.dialog == "queries" ? (root.ui-rtl ? "الاستعلامات والاتصالات" : "Queries & Connections")
                         : root.dialog == "get-data" ? (root.ui-rtl ? "الحصول على بيانات" : "Get Data")
                         : root.dialog == "links" ? (root.ui-rtl ? "المصنفات المرتبطة" : "Linked workbooks")
@@ -4449,6 +4469,7 @@ export component JadawelEditor inherits Window {
                         accessible-label: root.dialog == "shape" ? root.shape-title
                             : root.file-dialog ? (root.ui-rtl ? "اسم الملف ونوعه " : "File name and type ") + root.file-kind
                             : root.dialog == "pivot" ? (root.ui-rtl ? "حقل الصفوف والقيمة والخيارات" : "Row field, measure and options")
+                            : root.dialog == "save-script" || root.dialog == "run-script" ? (root.ui-rtl ? "اسم التسجيل" : "Recording name")
                             : root.dialog == "queries" ? (root.ui-rtl ? "رقم المصدر أو الكل" : "Source number or all")
                             : root.dialog == "get-data" ? (root.ui-rtl ? "مسار الملف أو المجلد" : "File or folder path")
                             : root.dialog == "links" ? (root.ui-rtl ? "رقم الارتباط ومسار الملف" : "Link number and file path") : root.dialog;
@@ -4521,10 +4542,14 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "pivot"
                         ? (root.ui-rtl ? "اختر الحقل بالسهمين لأعلى ولأسفل ثم اضغط Ctrl+1–4 لإضافته إلى الصفوف أو الأعمدة أو القيم أو عوامل التصفية. مثال rows=1 columns=2 values=3:sum filter=4:East. اكتب refresh عند خلية التقرير الأولى."
                         : "Use Up/Down to choose a field and Ctrl+1–4 to append it to Rows, Columns, Values or Filters. Example rows=1 columns=2 values=3:sum filter=4:East. At the report’s first cell type refresh.")
+                        : root.dialog == "save-script"
+                        ? (root.ui-rtl ? "راجع الإجراءات وأدخل اسمًا جديدًا. يحفظ ملف XLSX هذه الإجراءات وقيمها مع الورقة." : "Review the actions and enter a new name. XLSX saves these actions and their values with the sheet.")
+                        : root.dialog == "run-script"
+                        ? (root.ui-rtl ? "راجع الإجراءات وأدخل اسم التسجيل لتشغيله على الخلايا المذكورة في هذه الورقة." : "Review the actions and enter a recording name to apply it to the listed cells on this sheet.")
                         : root.dialog == "queries"
                         ? (root.ui-rtl ? "راجع المسارات قبل التحديث. أدخل رقم المصدر أو الكل لقراءة المصادر المرقمة واستبدال بياناتها." : "Review the paths. Enter a number or all to read the numbered sources and replace their data.")
                         : root.dialog == "get-data"
-                        ? (root.ui-rtl ? "أدخل المسار الكامل لملف CSV أو TSV أو XLSX أو ODS أو مجلد. أضف | ثم اسم الورقة أو الجدول لاختياره." : "Enter a full CSV, TSV, XLSX, ODS or folder path. Append | and a sheet or table name to select it.")
+                        ? (root.ui-rtl ? "أدخل مسار ملف CSV أو TSV أو JSON أو XLSX أو ODS أو مجلد محلي، أو table:Items لجدول في المصنف. أضف | ثم اسم الورقة أو الجدول اختياريًا ثم | وخطوات التحويل بصيغة JSON." : "Enter a local CSV, TSV, JSON, XLSX, ODS or folder path, or table:Items. Optionally append |sheet or table|JSON steps. Use || before steps without a selector.")
                         : root.dialog == "links"
                         ? (root.ui-rtl ? "للتحديث، اكتب رقم الارتباط ثم مسافة ثم المسار الكامل للملف. لا يُفتح أي ملف تلقائيًا." : "To update, enter the link number, a space and the full file path. No file opens automatically.")
                         : root.confirming-stale
@@ -4558,6 +4583,8 @@ export component JadawelEditor inherits Window {
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
                         : root.dialog == "pivot" ? (root.ui-rtl ? "إنشاء" : "Create")
+                        : root.dialog == "save-script" ? (root.ui-rtl ? "حفظ" : "Save")
+                        : root.dialog == "run-script" ? (root.ui-rtl ? "تشغيل" : "Run")
                         : root.dialog == "queries" ? (root.ui-rtl ? "تحديث" : "Refresh")
                         : root.dialog == "get-data" ? (root.ui-rtl ? "استيراد" : "Import")
                         : root.dialog == "links" ? (root.ui-rtl ? "تحديث" : "Update")

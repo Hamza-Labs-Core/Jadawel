@@ -23,6 +23,8 @@ mod pictures;
 mod point;
 mod point_sheets;
 mod queries;
+mod scripts;
+use jadawel_core::edit::automation::SheetAction;
 mod replace;
 mod rules;
 mod series;
@@ -419,6 +421,7 @@ pub(crate) fn bind_editor_inner(
         views: views::State::default(),
         viewport: Viewport::default(),
         renderer: pictures::renderer(win),
+        recorder: Default::default(),
         picture_readings: Default::default(),
         told_picture: None,
         selected_shape: None,
@@ -586,6 +589,7 @@ pub(crate) fn bind_editor_inner(
     shapes::bind(win, &editor);
     pictures::bind(win, &editor);
     queries::bind(win, &editor);
+    scripts::bind(win, &editor);
     let model = editor.clone();
     win.on_linked_files(move |rtl| {
         let files = model.borrow().session.workbook().linked_files();
@@ -1954,6 +1958,7 @@ struct Editor {
     recent_places: Vec<SharedString>,
     /// The last picture that was told, and the cell in which it begins.
     selected_shape: Option<(usize, u64, usize)>,
+    recorder: scripts::Recorder,
     picture_readings: pictures::ReadingCache,
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
@@ -2473,6 +2478,9 @@ impl Editor {
                 }
                 Ok(())
             })?;
+            if targets.len() == 1 {
+                self.record_cell(row, col, w.get_ui_rtl());
+            }
             tracing::debug!(sheets = targets.len(), "committed cell input");
             self.adds_up = false;
             self.remember_place(before);
@@ -2767,6 +2775,15 @@ impl Editor {
                         col,
                         arg < 0,
                     )?;
+                    self.record_action(
+                        SheetAction::SortRows {
+                            first: range.start_row + 1,
+                            last: range.end_row,
+                            key: col,
+                            descending: arg < 0,
+                        },
+                        w.get_ui_rtl(),
+                    );
                 } else {
                     self.apply_filter(w, range, col, arg)?;
                 }
@@ -2798,6 +2815,15 @@ impl Editor {
                     _ => ClearKind::Contents,
                 };
                 self.session.clear_selected(sheet, &areas, kind)?;
+                if action == Clear {
+                    for &area in &areas {
+                        let (r, c, y, x) = corners(area);
+                        self.record_action(
+                            SheetAction::Clear { area: [r, c, y, x] },
+                            w.get_ui_rtl(),
+                        );
+                    }
+                }
             }
             InsertCells | DeleteCells => {
                 let area = areas[0];
@@ -2999,6 +3025,19 @@ impl Editor {
                     let (r, c, r2, c2) = corners(area);
                     session.set_range_style(sheet, r, c, r2, c2, &patch)
                 })?;
+                if matches!(action, Bold | Italic) {
+                    for &area in &areas {
+                        let (r, c, y, x) = corners(area);
+                        self.record_action(
+                            SheetAction::Format {
+                                area: [r, c, y, x],
+                                bold: patch.bold,
+                                italic: patch.italic,
+                            },
+                            w.get_ui_rtl(),
+                        );
+                    }
+                }
             }
         }
         if matches!(action, DeleteSheet | AddSheet | ShowSheet | Undo | Redo) {
