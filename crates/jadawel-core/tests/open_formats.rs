@@ -8,11 +8,13 @@ use std::io::{Cursor, Read};
 use jadawel_core::edit::{queries::Import, queries::Transform, BorderPatch, StylePatch};
 use jadawel_core::formula::{recalculate_workbook, EvalLimits};
 use jadawel_core::model::{
-    BorderEdge, BorderLineStyle, CellValue, Color, HorizontalAlign, MergedRange,
+    BorderEdge, BorderLineStyle, CellValue, Color, DrawingAnchor, HorizontalAlign,
+    ImagePlaceholder, MergedRange,
 };
+use jadawel_core::picture::Picture;
 use jadawel_core::write::{write_delimited, CsvExportOptions};
 use jadawel_core::{
-    parse_bytes, write_fods, write_markdown, write_ods, write_ots, EditSession,
+    parse_bytes, write_fods, write_markdown, write_ods, write_ots, EditSession, JadawelError,
     MarkdownExportOptions, SecurityLimits, SourceFormat,
 };
 
@@ -538,6 +540,179 @@ fn power_query_ingests_ods_fods_ots_tsv_csv_and_markdown_seamlessly() {
         );
         assert!(sh.get_cell(2, 0).is_none(), "source {name}");
     }
+}
+
+#[test]
+fn xml_attribute_and_namespace_bombs_are_rejected_while_large_formulas_and_base64_pass() {
+    let limits = SecurityLimits::default();
+
+    // 1. A single start/empty tag with 5,000 attributes must be rejected with SecurityLimit
+    //    before roxmltree's quadratic attribute deduplication runs.
+    let mut many_attrs = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+<office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell"#,
+    );
+    for i in 0..5_000 {
+        many_attrs.push_str(&format!(r#" a{i}="1""#));
+    }
+    many_attrs.push_str(
+        "/></table:table-row></table:table></office:spreadsheet></office:body></office:document>",
+    );
+    let err = parse_bytes(many_attrs.as_bytes(), Some("attrs.fods"), &limits).unwrap_err();
+    assert!(
+        matches!(err, JadawelError::SecurityLimit(_)),
+        "expected SecurityLimit for 5,000-attribute tag, got {err:?}"
+    );
+
+    // 2. More than 64 active xmlns prefix declarations must be rejected with SecurityLimit.
+    let mut many_ns = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0""#,
+    );
+    for i in 0..70 {
+        many_ns.push_str(&format!(r#" xmlns:n{i}="urn:example:ns:{i}""#));
+    }
+    many_ns.push_str(
+        r#" office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+<office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell/></table:table-row></table:table></office:spreadsheet></office:body></office:document>"#,
+    );
+    let err = parse_bytes(many_ns.as_bytes(), Some("ns.fods"), &limits).unwrap_err();
+    assert!(
+        matches!(err, JadawelError::SecurityLimit(_)),
+        "expected SecurityLimit for >64 active xmlns declarations, got {err:?}"
+    );
+
+    // 3. Quoted formula values with thousands of `=` characters, XML comments with fake
+    //    attributes, CDATA sections, and large base64 `<office:binary-data>` text must NOT
+    //    be miscounted as attributes and must parse cleanly.
+    let many_equals = "=".repeat(5_000);
+    let fake_comment_attrs = " a=\"1\"".repeat(5_000);
+    let b64_payload = format!("{}AA==", "AAAA".repeat(2_000));
+    let benign_fods = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!--{fake_comment_attrs}-->
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"
+ office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+<office:body><office:spreadsheet><table:table table:name="Safe"><table:table-row>
+<table:table-cell office:value-type="string" table:formula="of:=&quot;{many_equals}&quot;"><text:p><![CDATA[<fake a="1" b="2" c="3"/>]]></text:p>
+<draw:frame draw:name="Blob" svg:width="1cm" svg:height="1cm"><draw:image draw:mime-type="image/png"><office:binary-data>{b64_payload}</office:binary-data></draw:image></draw:frame>
+</table:table-cell>
+</table:table-row></table:table></office:spreadsheet></office:body></office:document>"#
+    );
+    let wb = parse_bytes(benign_fods.as_bytes(), Some("safe.fods"), &limits).unwrap();
+    assert_eq!(wb.source_format, SourceFormat::Fods);
+    assert_eq!(wb.sheets.len(), 1);
+    assert!(wb.sheets[0]
+        .get_cell(0, 0)
+        .unwrap()
+        .formula
+        .as_deref()
+        .is_some_and(|f| f.contains(&many_equals)));
+}
+
+#[test]
+fn fods_embedded_binary_data_images_roundtrip_and_respect_drawing_limit() {
+    // Minimal valid 1x1 RGBA PNG (67 bytes).
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "Report").unwrap();
+    let mut wb = s.workbook().clone();
+    wb.sheets[0].images.push(ImagePlaceholder {
+        name: "Logo".into(),
+        description: Some("Company logo".into()),
+        anchor: DrawingAnchor {
+            from_row: 1,
+            from_col: 1,
+            to_row: 4,
+            to_col: 3,
+            width_px: Some(96.0),
+            height_px: Some(48.0),
+            ..Default::default()
+        },
+        picture: Some(Picture::new(std::sync::Arc::from(TINY_PNG))),
+        ..Default::default()
+    });
+
+    // Write FODS and verify inline `<office:binary-data>` is emitted.
+    let fods_bytes = write_fods(&wb).unwrap();
+    let fods_xml = std::str::from_utf8(&fods_bytes).unwrap();
+    assert!(
+        fods_xml.contains("<office:binary-data>") && fods_xml.contains("image/png"),
+        "expected inline base64 PNG in FODS output"
+    );
+
+    // Round-trip FODS -> Workbook -> FODS and FODS -> ODS.
+    let limits = SecurityLimits::default();
+    let parsed = parse_bytes(&fods_bytes, Some("with-image.fods"), &limits).unwrap();
+    assert_eq!(parsed.source_format, SourceFormat::Fods);
+    assert_eq!(parsed.sheets[0].images.len(), 1);
+    let img = &parsed.sheets[0].images[0];
+    assert_eq!(img.name, "Logo");
+    assert_eq!(img.description.as_deref(), Some("Company logo"));
+    assert_eq!(
+        img.picture
+            .as_ref()
+            .expect("decoded embedded PNG")
+            .bytes
+            .as_ref(),
+        TINY_PNG
+    );
+
+    // Second FODS round-trip preserves the picture.
+    let fods_bytes_2 = write_fods(&parsed).unwrap();
+    let parsed_2 = parse_bytes(&fods_bytes_2, Some("with-image-2.fods"), &limits).unwrap();
+    assert_eq!(
+        parsed_2.sheets[0].images[0]
+            .picture
+            .as_ref()
+            .expect("second round-trip PNG")
+            .bytes
+            .as_ref(),
+        TINY_PNG
+    );
+
+    // FODS -> ODS package conversion also carries the embedded PNG cleanly.
+    let ods_bytes = write_ods(&parsed).unwrap();
+    let parsed_ods = parse_bytes(&ods_bytes, Some("converted.ods"), &limits).unwrap();
+    assert_eq!(
+        parsed_ods.sheets[0].images[0]
+            .picture
+            .as_ref()
+            .expect("converted ODS PNG")
+            .bytes
+            .as_ref(),
+        TINY_PNG
+    );
+
+    // Tight `max_drawing_bytes` skips decoding the oversized embedded image safely
+    // while still opening the sheet's cells and recording lost drawings.
+    let tight = SecurityLimits {
+        max_drawing_bytes: 16,
+        ..Default::default()
+    };
+    let bounded = parse_bytes(&fods_bytes, Some("bounded.fods"), &tight).unwrap();
+    assert_eq!(
+        bounded.sheets[0].get_cell(0, 0).unwrap().value,
+        CellValue::text("Report")
+    );
+    assert!(bounded.sheets[0].loses_drawings());
+    assert!(bounded.sheets[0].images.iter().all(|i| i.picture.is_none()));
 }
 
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
