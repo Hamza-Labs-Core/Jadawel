@@ -139,14 +139,23 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 
 /// Serialize `wb` into an Excel file of this kind. Macros of the opened file stay as they
 /// are if the new file may have them. They are never run or read.
+#[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), format = kind.extension()))]
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     let rebuilt = rebuild(wb, kind, Budget::SAVE)?;
     let saved = crate::keep::save(wb, kind, rebuilt)?;
-    if crate::keep::is_opened(wb, &saved) {
-        return Ok(saved);
-    }
-    let saved = crate::keep::attach(wb, saved)?;
-    Ok(crate::keep::add_results(wb, saved))
+    let out = if crate::keep::is_opened(wb, &saved) {
+        saved
+    } else {
+        let saved = crate::keep::attach(wb, saved)?;
+        crate::keep::add_results(wb, saved)
+    };
+    tracing::info!(
+        format = kind.extension(),
+        sheets = wb.sheets.len(),
+        bytes = out.len(),
+        "serialized Excel workbook"
+    );
+    Ok(out)
 }
 
 /// How large a new file may become, checked before anything is written.
@@ -3423,7 +3432,190 @@ pub(crate) fn write_drawing_part(
     Ok(())
 }
 
+/// Options controlling GitHub Flavored Markdown (GFM) table export.
+#[derive(Debug, Clone, Copy)]
+pub struct MarkdownExportOptions {
+    /// Hard cap on exported cells (`rows * cols`).
+    pub max_cells: usize,
+    /// Hard cap on serialized UTF-8 output bytes (default 32 MiB).
+    pub max_output_bytes: usize,
+    /// Explicitly permit exporting a truncated workbook (default `false`, fail-closed).
+    pub allow_partial: bool,
+}
+
+impl Default for MarkdownExportOptions {
+    fn default() -> Self {
+        Self {
+            max_cells: 1_000_000,
+            max_output_bytes: 32 * 1024 * 1024,
+            allow_partial: false,
+        }
+    }
+}
+
+fn escape_markdown_cell(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '|' => out.push_str(r"\|"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn markdown_column_marker(
+    wb: &Workbook,
+    sheet: &crate::model::Sheet,
+    col: u32,
+    rows: u32,
+) -> &'static str {
+    let mut left_votes = 0usize;
+    let mut center_votes = 0usize;
+    let mut right_votes = 0usize;
+    let mut num_count = 0usize;
+    let mut non_empty_data = 0usize;
+
+    let data_start = if rows > 1 { 1 } else { 0 };
+    for r in data_start..rows {
+        let Some(cell) = sheet.get_cell(r, col) else {
+            continue;
+        };
+        if !cell.value.is_empty() {
+            non_empty_data += 1;
+            if matches!(cell.value, CellValue::Number(_)) {
+                num_count += 1;
+            }
+        }
+        match wb.style(cell.style_id).alignment.horizontal {
+            HorizontalAlign::Left => left_votes += 1,
+            HorizontalAlign::Center | HorizontalAlign::CenterContinuous => center_votes += 1,
+            HorizontalAlign::Right => right_votes += 1,
+            _ => {}
+        }
+    }
+
+    if center_votes > 0 && center_votes >= left_votes && center_votes >= right_votes {
+        return ":---:";
+    }
+    if right_votes > 0 && right_votes >= left_votes {
+        return "---:";
+    }
+    if left_votes > 0 {
+        return ":---";
+    }
+    if rows > 1 {
+        if let Some(header) = sheet.get_cell(0, col) {
+            match wb.style(header.style_id).alignment.horizontal {
+                HorizontalAlign::Center | HorizontalAlign::CenterContinuous => return ":---:",
+                HorizontalAlign::Right => return "---:",
+                HorizontalAlign::Left => return ":---",
+                _ => {}
+            }
+        }
+    }
+    if num_count > 0 && num_count == non_empty_data {
+        "---:"
+    } else {
+        ":---"
+    }
+}
+
+/// Export worksheet `sheet_idx` as a GitHub Flavored Markdown (GFM) pipe table.
+#[tracing::instrument(skip_all, fields(sheet_idx, format = "md"))]
+pub fn write_markdown(
+    wb: &Workbook,
+    sheet_idx: usize,
+    opts: MarkdownExportOptions,
+) -> Result<Vec<u8>> {
+    if !opts.allow_partial
+        && (!wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated))
+    {
+        return Err(JadawelError::SecurityLimit(
+            "refusing to export truncated workbook to Markdown".to_string(),
+        ));
+    }
+    let sheet = wb
+        .sheets
+        .get(sheet_idx)
+        .ok_or_else(|| JadawelError::MalformedContent("sheet index out of bounds".to_string()))?;
+    if !sheet.is_visible() {
+        return Err(JadawelError::MalformedContent(
+            "Show the sheet before exporting it.".into(),
+        ));
+    }
+    if sheet.cells.is_empty() {
+        tracing::info!(
+            format = "md",
+            rows = 0,
+            cols = 0,
+            bytes = 0,
+            "exported markdown table"
+        );
+        return Ok(Vec::new());
+    }
+    let rows = sheet.max_row + 1;
+    let cols = sheet.max_col + 1;
+    if u64::from(rows).saturating_mul(u64::from(cols)) > opts.max_cells as u64 {
+        return Err(JadawelError::SecurityLimit(
+            "markdown export cell count exceeds cap".to_string(),
+        ));
+    }
+
+    let mut out = String::new();
+    let push_row = |out: &mut String, r: u32| -> Result<()> {
+        out.push('|');
+        for c in 0..cols {
+            let text = sheet.formatted_cell_text(r, c, wb);
+            out.push(' ');
+            out.push_str(&escape_markdown_cell(&text));
+            out.push_str(" |");
+            if out.len() > opts.max_output_bytes {
+                return Err(JadawelError::SecurityLimit(
+                    "markdown export output exceeds byte budget".to_string(),
+                ));
+            }
+        }
+        out.push('\n');
+        Ok(())
+    };
+
+    // Header row (row 0).
+    push_row(&mut out, 0)?;
+
+    // Alignment delimiter row.
+    out.push('|');
+    for c in 0..cols {
+        out.push(' ');
+        out.push_str(markdown_column_marker(wb, sheet, c, rows));
+        out.push_str(" |");
+    }
+    out.push('\n');
+    if out.len() > opts.max_output_bytes {
+        return Err(JadawelError::SecurityLimit(
+            "markdown export output exceeds byte budget".to_string(),
+        ));
+    }
+
+    // Body rows (1..rows).
+    for r in 1..rows {
+        push_row(&mut out, r)?;
+    }
+
+    tracing::info!(
+        format = "md",
+        rows,
+        cols,
+        bytes = out.len(),
+        "exported markdown table"
+    );
+    Ok(out.into_bytes())
+}
+
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.
+#[tracing::instrument(skip_all, fields(sheet_idx, format = if opts.delimiter == b'\t' { "tsv" } else { "csv" }))]
 pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) -> Result<Vec<u8>> {
     write_text(
         wb,
@@ -3602,7 +3794,15 @@ pub fn write_text(
             }
         }
     }
-    finish(out)
+    let result = finish(out)?;
+    tracing::info!(
+        format = if delim_ch == '\t' { "tsv" } else { "csv" },
+        rows,
+        cols,
+        bytes = result.len(),
+        "exported delimited text"
+    );
+    Ok(result)
 }
 
 /// Atomically write raw bytes to `target` using exclusive temporary-file creation (`create_new`),

@@ -44,8 +44,11 @@ pub enum SourceFormat {
     Xls,
     Xlsb,
     Ods,
+    Ots,
+    Fods,
     Csv,
     Tsv,
+    Markdown,
 }
 
 /// RGBA color with 8-bit channels.

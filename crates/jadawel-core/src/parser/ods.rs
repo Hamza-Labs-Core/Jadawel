@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use roxmltree::Node;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{JadawelError, Result};
 use crate::filter::{Condition, FilterCompare, FilterRule};
@@ -157,15 +157,152 @@ impl ParsedOdsFrame {
     }
 }
 
+/// Returns `true` when non-ZIP bytes appear to be a Flat XML OpenDocument
+/// Spreadsheet (`.fods`).
+pub(crate) fn looks_like_fods(bytes: &[u8]) -> bool {
+    let sample = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = sample
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |pos| &sample[pos..]);
+    if !trimmed.starts_with(b"<?xml")
+        && !trimmed.starts_with(b"<office:document")
+        && !trimmed.starts_with(b"<document")
+    {
+        return false;
+    }
+    let head = &trimmed[..trimmed.len().min(4096)];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    (text.contains("<office:document") || text.contains("<document"))
+        && (text.contains("urn:oasis:names:tc:opendocument:xmlns:office:1.0")
+            || text.contains("application/vnd.oasis.opendocument.spreadsheet"))
+}
+
+/// Parses a Flat XML OpenDocument Spreadsheet (`.fods`) with strict [`SecurityLimits`].
+#[tracing::instrument(skip_all, fields(bytes_len = bytes.len(), format = "fods"))]
+pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<Workbook> {
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "FODS input {} bytes exceeds max {}",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let xml = std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+        .map_err(|e| JadawelError::MalformedXml {
+            part: "document.fods".to_string(),
+            message: format!("invalid UTF-8: {e}"),
+        })?;
+    let doc = parse_xml_safe("document.fods", xml, limits)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "document" {
+        return Err(JadawelError::MalformedContent(
+            "FODS root element must be <office:document>".into(),
+        ));
+    }
+    if let Some(mime) = attr_local(root, "mimetype") {
+        if mime != "application/vnd.oasis.opendocument.spreadsheet"
+            && mime != "application/vnd.oasis.opendocument.spreadsheet-template"
+        {
+            return Err(JadawelError::MalformedContent(
+                "Flat ODF document is not a spreadsheet".into(),
+            ));
+        }
+    }
+    let has_spreadsheet = root
+        .descendants()
+        .any(|n| n.is_element() && n.tag_name().name() == "spreadsheet");
+    if !has_spreadsheet {
+        return Err(JadawelError::MalformedContent(
+            "FODS document contains no <office:spreadsheet>".into(),
+        ));
+    }
+    let wb = parse_odf_document(
+        root,
+        None,
+        Some(root),
+        title,
+        SourceFormat::Fods,
+        Vec::new(),
+        None,
+        limits,
+    )?;
+    info!(
+        format = "fods",
+        sheets = wb.sheets.len(),
+        "parsed flat OpenDocument spreadsheet"
+    );
+    Ok(wb)
+}
+
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(skip_all, fields(format = "ods"))]
 pub fn parse_ods_from_zip(
     zip: &mut SafeZip,
     title: &str,
     limits: &SecurityLimits,
 ) -> Result<Workbook> {
-    let mut wb = Workbook::new(title, SourceFormat::Ods);
-    wb.ignored_active_parts = zip.ignored_active_parts.clone();
+    parse_ods_from_zip_with_format(zip, title, SourceFormat::Ods, limits)
+}
+
+/// Parses an `.ods` or `.ots` OpenDocument spreadsheet package from an already-validated [`SafeZip`].
+#[tracing::instrument(skip_all, fields(format = ?format))]
+pub fn parse_ods_from_zip_with_format(
+    zip: &mut SafeZip,
+    title: &str,
+    format: SourceFormat,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    let styles_xml = zip.read_utf8("styles.xml")?;
+    let styles_doc = styles_xml
+        .as_deref()
+        .map(|xml| parse_xml_safe("styles.xml", xml, limits))
+        .transpose()?;
+
+    let content_xml = zip
+        .read_utf8("content.xml")?
+        .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
+    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
+
+    let settings_xml = zip.read_utf8("settings.xml")?;
+    let settings_doc = settings_xml
+        .as_deref()
+        .and_then(|xml| parse_xml_safe("settings.xml", xml, limits).ok());
+
+    let ignored = zip.ignored_active_parts.clone();
+    let wb = parse_odf_document(
+        content_doc.root_element(),
+        styles_doc.as_ref().map(roxmltree::Document::root_element),
+        settings_doc.as_ref().map(roxmltree::Document::root_element),
+        title,
+        format,
+        ignored,
+        Some(zip),
+        limits,
+    )?;
+    info!(
+        format = ?format,
+        sheets = wb.sheets.len(),
+        "parsed OpenDocument spreadsheet package"
+    );
+    Ok(wb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_odf_document(
+    content_root: Node<'_, '_>,
+    styles_root: Option<Node<'_, '_>>,
+    settings_root: Option<Node<'_, '_>>,
+    title: &str,
+    format: SourceFormat,
+    ignored_active_parts: Vec<String>,
+    zip: Option<&mut SafeZip>,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    let mut wb = Workbook::new(title, format);
+    wb.ignored_active_parts = ignored_active_parts;
 
     let mut style_map: HashMap<String, usize> = HashMap::new();
     let mut col_styles: HashMap<String, OdsColStyle> = HashMap::new();
@@ -174,10 +311,9 @@ pub fn parse_ods_from_zip(
     let mut data_styles: HashMap<String, Arc<str>> = HashMap::new();
     let mut total_bytes: usize = 0;
 
-    if let Some(styles_xml) = zip.read_utf8("styles.xml")? {
-        let doc = parse_xml_safe("styles.xml", &styles_xml, limits)?;
+    if let Some(styles_node) = styles_root {
         collect_ods_styles(
-            doc.root_element(),
+            styles_node,
             &mut wb,
             &mut style_map,
             &mut col_styles,
@@ -189,12 +325,8 @@ pub fn parse_ods_from_zip(
         )?;
     }
 
-    let content_xml = zip
-        .read_utf8("content.xml")?
-        .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
-    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
     const TABLE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
-    if let Some(n) = content_doc
+    if let Some(n) = content_root
         .descendants()
         .find(|n| n.has_tag_name((TABLE_NS, "calculation-settings")))
     {
@@ -215,7 +347,7 @@ pub fn parse_ods_from_zip(
     }
 
     collect_ods_styles(
-        content_doc.root_element(),
+        content_root,
         &mut wb,
         &mut style_map,
         &mut col_styles,
@@ -226,11 +358,7 @@ pub fn parse_ods_from_zip(
         limits,
     )?;
 
-    let view_map = if let Some(settings_xml) = zip.read_utf8("settings.xml")? {
-        parse_ods_views(&settings_xml, limits).unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
 
     let mut filter_runs = Vec::new();
     let mut total_cells: usize = 0;
@@ -243,7 +371,7 @@ pub fn parse_ods_from_zip(
         ..Default::default()
     });
 
-    for table in content_doc
+    for table in content_root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "table")
     {
@@ -455,20 +583,12 @@ pub fn parse_ods_from_zip(
         ));
     }
 
-    read_names(
-        content_doc.root_element(),
-        &mut wb,
-        &mut total_bytes,
-        limits,
-    )?;
-    read_pictures(zip, &mut wb, limits);
+    read_names(content_root, &mut wb, &mut total_bytes, limits)?;
+    if let Some(zip) = zip {
+        read_pictures(zip, &mut wb, limits);
+    }
 
-    parse_ods_database_ranges(
-        content_doc.root_element(),
-        &mut wb,
-        &mut total_bytes,
-        limits,
-    )?;
+    parse_ods_database_ranges(content_root, &mut wb, &mut total_bytes, limits)?;
 
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
         own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
@@ -1876,10 +1996,9 @@ impl OdsView {
         }
     }
 }
-fn parse_ods_views(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String, OdsView>> {
-    let doc = parse_xml_safe("settings.xml", xml, limits)?;
+fn parse_ods_views_node(root: Node<'_, '_>) -> HashMap<String, OdsView> {
     let mut map = HashMap::new();
-    for entry in doc
+    for entry in root
         .descendants()
         .filter(|n| n.tag_name().name() == "config-item-map-entry")
     {
@@ -1898,7 +2017,7 @@ fn parse_ods_views(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String,
         }
         map.insert(name.to_owned(), view);
     }
-    Ok(map)
+    map
 }
 
 fn attr_local<'a>(node: Node<'a, 'a>, local: &str) -> Option<&'a str> {
