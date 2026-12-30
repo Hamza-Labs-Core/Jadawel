@@ -5,6 +5,7 @@
 mod logs;
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Mutex;
 
 use maktab_kit::console;
@@ -446,7 +447,28 @@ fn fail_window(message: &str) -> ! {
     fail();
 }
 
-fn main() {
+fn main() -> ExitCode {
+    // Attaching the Windows console can replace the inherited Hub pipes.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(mode) = jadawel_core::hub::Mode::from_args(&args) {
+        if !jadawel_core::hub::parent::authenticated() {
+            return ExitCode::FAILURE;
+        }
+        let Some(folder) = jadawel_slint::data::data_folder() else {
+            return ExitCode::FAILURE;
+        };
+        return jadawel_core::hub::run(
+            mode,
+            &folder,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        );
+    }
+    start_app();
+    ExitCode::SUCCESS
+}
+
+fn start_app() {
     console::attach();
     *LOG.lock().unwrap_or_else(|e| e.into_inner()) =
         logs::folder().and_then(|folder| init_file_logging(&folder, logs::FILE).ok());

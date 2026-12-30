@@ -33,6 +33,8 @@ mod fit;
 pub mod formula;
 mod go_to;
 pub mod hijri;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hub;
 mod keep;
 pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
