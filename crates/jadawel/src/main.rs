@@ -542,6 +542,25 @@ mod tests {
     }
 
     #[test]
+    fn cli_exports_more_cells_than_an_attachment_may_have() {
+        let dir = std::env::temp_dir().join(format!("jadawel-large-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("large.csv"), dir.join("large.tsv"));
+        std::fs::write(&from, "7\n".repeat(500_001)).unwrap();
+        run_cli_export(&[
+            "--format=tsv".into(),
+            from.to_string_lossy().into_owned(),
+            "-o".into(),
+            to.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let written = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(written.lines().count(), 500_001);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cli_new_and_export_open_document_and_markdown_formats() {
         let dir = std::env::temp_dir().join(format!("jadawel-openfmt-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

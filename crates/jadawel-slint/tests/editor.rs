@@ -713,20 +713,24 @@ fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
 #[test]
 fn undo_cancels_draft_even_above_history_limit_and_reports_barrier() {
     let mut wb = EditSession::new_blank(false).workbook().clone();
-    let large = Cell {
-        value: CellValue::text("x".repeat(32767)),
-        ..Default::default()
-    };
     for row in 1000..1513 {
-        wb.sheets[0].set_cell(row, 0, large.clone());
+        // Each one is different, so that moving them changes every cell.
+        let large = Cell {
+            value: CellValue::text(format!("{row}{}", "x".repeat(32763))),
+            ..Default::default()
+        };
+        wb.sheets[0].set_cell(row, 0, large);
     }
     let w = editor(EditSession::from_workbook(wb));
     input(&w, "original");
+    assert!(w.get_can_undo() && !w.get_history_limited());
+    // This moves all of the texts, which is more than the history has room for.
+    act(&w, A::InsertRow, 0);
     assert!(!w.get_can_undo() && w.get_history_limited());
     w.invoke_focus_formula();
     w.set_draft("pending".into());
     ctrl(&w, "z");
-    assert_eq!(w.get_draft(), "original");
+    assert_eq!(w.get_draft(), "");
     assert!(w.get_message().is_empty());
     w.set_ui_rtl(false);
     ctrl(&w, "z");
@@ -734,7 +738,7 @@ fn undo_cancels_draft_even_above_history_limit_and_reports_barrier() {
     w.set_ui_rtl(true);
     ctrl(&w, "z");
     assert!(w.get_message().contains("التراجع"));
-    assert_eq!(w.get_display_value(), "original");
+    assert_eq!(w.get_display_value(), "");
 }
 
 #[test]
