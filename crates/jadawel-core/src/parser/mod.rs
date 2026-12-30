@@ -54,8 +54,8 @@ const CHECKED_BYTES: usize = 8 * 1024 * 1024;
 const CHECKED_CELLS: usize = 500_000;
 
 /// Check that what was just written for a workbook with `cells` cells opens again. A large
-/// one is not read a second time, because that takes as long and as much memory as opening
-/// it: only its package and its sizes are looked at.
+/// one does not become a second workbook, because that takes as much memory as opening it:
+/// its cells and their text are only counted, a few rows at a time, by the same rules.
 pub fn check_saved(
     bytes: &[u8],
     filename_hint: &str,
@@ -70,22 +70,44 @@ pub fn check_saved(
     if !is_large {
         return parse_bytes(bytes, Some(filename_hint), limits).map(drop);
     }
-    if !bytes.starts_with(b"PK") {
-        return match bytes.len() as u64 > limits.max_input_bytes {
-            true => Err(JadawelError::SecurityLimit(format!(
-                "saved size {} exceeds max {} bytes",
-                bytes.len(),
-                limits.max_input_bytes
-            ))),
-            false => Ok(()),
-        };
-    }
-    let zip = SafeZip::open(bytes, limits.clone())?;
-    match zip.contains("xl/workbook.xml") || zip.contains("content.xml") {
-        true => Ok(()),
-        false => Err(JadawelError::MalformedArchive(
+    check_large(bytes, filename_hint, limits)
+}
+
+/// The formats are told apart as in [`read_bytes`].
+fn check_large(bytes: &[u8], filename_hint: &str, limits: &SecurityLimits) -> Result<()> {
+    if matches!(bytes, [b'P', b'K', 3 | 5, _, ..]) {
+        let mut zip = SafeZip::open(bytes, limits.clone())?;
+        if zip.contains("xl/workbook.xml") {
+            return crate::keep::again::check(&mut zip, limits);
+        }
+        if zip.contains("content.xml") {
+            return ods::check_package(&mut zip, limits);
+        }
+        return Err(JadawelError::MalformedArchive(
             "the saved package has no workbook".into(),
-        )),
+        ));
+    }
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "saved size {} exceeds max {} bytes",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let extension = Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("xls" | "xlsb" | "xlsx" | "xlsm" | "xltx" | "xltm" | "ods" | "ots") => Err(
+            JadawelError::MalformedArchive("the saved workbook is no package".into()),
+        ),
+        Some("fods") => ods::check_flat(bytes, limits),
+        Some("md" | "markdown") => markdown::check(bytes, limits),
+        Some("tsv" | "tab") => csv::check(bytes, Some(b'\t'), limits),
+        _ if ods::looks_like_fods(bytes) => ods::check_flat(bytes, limits),
+        None if markdown::looks_like_markdown_table(bytes) => markdown::check(bytes, limits),
+        _ => csv::check(bytes, None, limits),
     }
 }
 

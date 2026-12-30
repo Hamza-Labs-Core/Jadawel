@@ -45,17 +45,26 @@ pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
 pub const MAX_HYPERLINK_CELL_VISITS: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
-struct RelEntry {
+pub(crate) struct RelEntry {
     target: String,
     rel_type: String,
     external: bool,
 }
 
 #[derive(Debug, Clone)]
-struct SharedFormulaDef {
+pub(crate) struct SharedFormulaDef {
     anchor_row: u32,
     anchor_col: u32,
     formula: String,
+}
+
+impl SharedFormulaDef {
+    /// The formula as it is in another cell that shares it.
+    pub(crate) fn at(&self, row: u32, col: u32) -> String {
+        let dr = i64::from(row) - i64::from(self.anchor_row);
+        let dc = i64::from(col) - i64::from(self.anchor_col);
+        shift_formula_refs(&self.formula, dr, dc)
+    }
 }
 
 pub(crate) const PROPERTY_PARTS: [(&str, &str, &str); 3] = [
@@ -256,9 +265,7 @@ pub fn parse_xlsx_from_zip(
     }
 
     // 5. Workbook manifest (`xl/workbook.xml`).
-    let wb_xml = zip
-        .read_utf8("xl/workbook.xml")?
-        .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
+    let wb_xml = zip.read_utf8("xl/workbook.xml")?.ok_or_else(no_workbook)?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
     wb.calculation = crate::calculation::Calculation::read(wb_doc.root_element());
     wb.needs_calculation = wb.calculation.mode == crate::calculation::Mode::Manual;
@@ -426,23 +433,8 @@ pub fn parse_xlsx_from_zip(
                 let index = sheet_index;
                 sheet_index += 1;
                 let name = node.attribute("name").unwrap_or("Sheet").to_string();
-                let rid = attr_any_ns(node, "id").unwrap_or("");
-                let target = if let Some(rel) = wb_rels.get(rid) {
-                    if rel.external {
-                        warn!(
-                            sheet_name_len = name.chars().count(),
-                            "skipping external worksheet target"
-                        );
-                        continue;
-                    }
-                    let target = resolve_ooxml_target("xl", &rel.target)?;
-                    // The name that the part has.
-                    let decoded = crate::security::percent_decoded(&target);
-                    decoded
-                        .filter(|name| !zip.has_exactly(&target) && zip.contains(name))
-                        .unwrap_or(target)
-                } else {
-                    format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
+                let Some(target) = sheet_part(zip, &wb_rels, node, sheet_entries.len())? else {
+                    continue;
                 };
                 sheet_entries.push((
                     name,
@@ -451,10 +443,7 @@ pub fn parse_xlsx_from_zip(
                     node.attribute("state").map(str::to_owned),
                 ));
                 if sheet_entries.len() > limits.max_sheets {
-                    return Err(JadawelError::SecurityLimit(format!(
-                        "worksheet count exceeds limit {}",
-                        limits.max_sheets
-                    )));
+                    return Err(too_many_sheets(limits));
                 }
             }
             _ => {}
@@ -462,9 +451,7 @@ pub fn parse_xlsx_from_zip(
     }
 
     if sheet_entries.is_empty() {
-        return Err(JadawelError::MalformedContent(
-            "workbook contains no worksheets".into(),
-        ));
+        return Err(no_sheets());
     }
 
     if local_names.keys().any(|&index| index >= sheet_index) {
@@ -635,6 +622,71 @@ pub fn parse_xlsx_from_zip(
     Ok(wb)
 }
 
+fn no_workbook() -> JadawelError {
+    JadawelError::MalformedArchive("missing xl/workbook.xml".into())
+}
+
+fn no_sheets() -> JadawelError {
+    JadawelError::MalformedContent("workbook contains no worksheets".into())
+}
+
+fn too_many_sheets(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "worksheet count exceeds limit {}",
+        limits.max_sheets
+    ))
+}
+
+/// The part of a sheet in the list of the workbook, which has `before` sheets in front of it.
+/// There is none if the sheet is in another file.
+fn sheet_part(
+    zip: &SafeZip,
+    wb_rels: &HashMap<String, RelEntry>,
+    node: Node<'_, '_>,
+    before: usize,
+) -> Result<Option<String>> {
+    let rid = attr_any_ns(node, "id").unwrap_or("");
+    let Some(rel) = wb_rels.get(rid) else {
+        return Ok(Some(format!("xl/worksheets/sheet{}.xml", before + 1)));
+    };
+    if rel.external {
+        let name = node.attribute("name").unwrap_or("Sheet");
+        warn!(
+            sheet_name_len = name.chars().count(),
+            "skipping external worksheet target"
+        );
+        return Ok(None);
+    }
+    let target = resolve_ooxml_target("xl", &rel.target)?;
+    // The name that the part has.
+    let decoded = crate::security::percent_decoded(&target)
+        .filter(|name| !zip.has_exactly(&target) && zip.contains(name));
+    Ok(Some(decoded.unwrap_or(target)))
+}
+
+/// The parts of all sheets that the reader opens, in the order of the workbook.
+pub(crate) fn sheet_parts(zip: &mut SafeZip, limits: &SecurityLimits) -> Result<Vec<String>> {
+    let wb_rels = match zip.read_utf8("xl/_rels/workbook.xml.rels")? {
+        Some(xml) => parse_rels(&xml, limits)?,
+        None => HashMap::new(),
+    };
+    let xml = zip.read_utf8("xl/workbook.xml")?.ok_or_else(no_workbook)?;
+    let doc = parse_xml_safe("xl/workbook.xml", &xml, limits)?;
+    let mut parts = Vec::new();
+    for node in doc.descendants().filter(|n| n.tag_name().name() == "sheet") {
+        if let Some(part) = sheet_part(zip, &wb_rels, node, parts.len())? {
+            parts.push(part);
+        }
+        if parts.len() > limits.max_sheets {
+            return Err(too_many_sheets(limits));
+        }
+    }
+    if parts.is_empty() {
+        return Err(no_sheets());
+    }
+    Ok(parts)
+}
+
 /// Hidden runs that are kept of a sheet whose missing rows are hidden.
 const MAX_HIDDEN_RUNS: usize = 1_000;
 
@@ -748,7 +800,25 @@ fn normalize_parsed_tables(wb: &mut Workbook) {
     }
 }
 
-fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> Result<()> {
+pub(crate) fn too_many_cells(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "workbook exceeds materialized cell cap {}",
+        limits.max_materialized_cells
+    ))
+}
+
+pub(crate) fn too_many_strings(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "sharedStrings count exceeds limit {}",
+        limits.max_shared_strings
+    ))
+}
+
+pub(crate) fn account_bytes(
+    total_bytes: &mut usize,
+    add: usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
     *total_bytes = total_bytes.saturating_add(add);
     if *total_bytes > limits.max_materialized_bytes {
         return Err(JadawelError::SecurityLimit(format!(
@@ -834,7 +904,7 @@ fn query_destinations(
     }
 }
 
-fn load_part_rels(
+pub(crate) fn load_part_rels(
     zip: &mut SafeZip,
     part_path: &str,
     limits: &SecurityLimits,
@@ -928,10 +998,7 @@ fn parse_shared_strings(
         }
         lost_content.string(list.len(), node);
         if list.len() >= limits.max_shared_strings {
-            return Err(JadawelError::SecurityLimit(format!(
-                "sharedStrings count exceeds limit {}",
-                limits.max_shared_strings
-            )));
+            return Err(too_many_strings(limits));
         }
         let val = parse_si_or_is(
             node,
@@ -947,7 +1014,7 @@ fn parse_shared_strings(
     Ok(list)
 }
 
-fn parse_si_or_is(
+pub(crate) fn parse_si_or_is(
     node: Node<'_, '_>,
     readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
@@ -2313,10 +2380,7 @@ fn parse_worksheet(
                         {
                             *total_cells += 1;
                             if *total_cells > limits.max_materialized_cells {
-                                return Err(JadawelError::SecurityLimit(format!(
-                                    "workbook exceeds materialized cell cap {}",
-                                    limits.max_materialized_cells
-                                )));
+                                return Err(too_many_cells(limits));
                             }
                             sheet.set_cell(r_idx, c_idx, cell);
                         }
@@ -2359,66 +2423,10 @@ fn parse_worksheet(
                     .children()
                     .filter(|n| n.tag_name().name() == "hyperlink")
                 {
-                    // `ref` may name a single cell or a whole range ("A1:B2").
-                    if let Some(link_range) = hl.attribute("ref").and_then(parse_range_ref) {
+                    let link = read_link(hl, rels, &mut rel_target_arcs, total_bytes, limits)?;
+                    if let Some((link_range, link)) = link {
+                        let link = Arc::new(link);
                         let (r, c) = (link_range.start_row, link_range.start_col);
-                        if r > limits.max_row_index || c > limits.max_col_index {
-                            continue;
-                        }
-                        let rid = attr_any_ns(hl, "id");
-                        let location = hl.attribute("location");
-                        let display = hl.attribute("display");
-                        let tooltip = hl.attribute("tooltip");
-
-                        let (target, is_external): (Arc<str>, bool) = if let Some(id) = rid {
-                            if let Some(rel) = rels.get(id) {
-                                let arc = if let Some(existing) = rel_target_arcs.get(id) {
-                                    existing.clone()
-                                } else {
-                                    account_bytes(total_bytes, rel.target.len(), limits)?;
-                                    let a: Arc<str> = Arc::from(rel.target.as_str());
-                                    rel_target_arcs.insert(id.to_string(), a.clone());
-                                    a
-                                };
-                                // Excel stores the part after `#` apart from the address.
-                                let arc = match location.filter(|_| rel.external) {
-                                    Some(place) => {
-                                        let whole = crate::keep::link_target(&arc, Some(place));
-                                        account_bytes(total_bytes, whole.len(), limits)?;
-                                        whole.into()
-                                    }
-                                    None => arc,
-                                };
-                                (arc, rel.external)
-                            } else {
-                                continue;
-                            }
-                        } else if let Some(loc) = location {
-                            account_bytes(total_bytes, loc.len(), limits)?;
-                            (Arc::from(loc), false)
-                        } else {
-                            continue;
-                        };
-
-                        let display_arc = if let Some(d) = display {
-                            account_bytes(total_bytes, d.len(), limits)?;
-                            Some(Arc::from(d))
-                        } else {
-                            None
-                        };
-                        let tooltip_arc = if let Some(t) = tooltip {
-                            account_bytes(total_bytes, t.len(), limits)?;
-                            Some(Arc::from(t))
-                        } else {
-                            None
-                        };
-
-                        let link = Arc::new(Hyperlink {
-                            target,
-                            display: display_arc.clone(),
-                            tooltip: tooltip_arc,
-                            is_external,
-                        });
                         let last_row = link_range.end_row.min(limits.max_row_index);
                         let last_col = link_range.end_col.min(limits.max_col_index);
                         let mut linked = 0usize;
@@ -2453,7 +2461,7 @@ fn parse_worksheet(
                                 let mut cell = Cell::default();
                                 // Only the range's first cell shows the display text.
                                 if lr == r && lc == c {
-                                    if let Some(disp) = display_arc.clone() {
+                                    if let Some(disp) = link.display.clone() {
                                         cell.value = CellValue::Text(disp);
                                     }
                                 }
@@ -2492,9 +2500,7 @@ fn parse_worksheet(
     // Second pass: resolve shared-formula followers that appeared before their anchor.
     for (r, c, si) in pending_followers {
         if let Some(def) = shared_formulas.get(&si) {
-            let dr = r as i64 - def.anchor_row as i64;
-            let dc = c as i64 - def.anchor_col as i64;
-            let shifted = shift_formula_refs(&def.formula, dr, dc);
+            let shifted = def.at(r, c);
             account_bytes(total_bytes, shifted.len(), limits)?;
             if let Some(cell) = sheet.get_cell_mut(r, c) {
                 cell.formula = Some(Arc::from(shifted));
@@ -2702,8 +2708,67 @@ fn parse_worksheet(
     Ok(sheet)
 }
 
+/// A link of a sheet and the cells that it is for. There is none if it leads nowhere.
+/// `targets` has the addresses that were read before, by their relationship.
+pub(crate) fn read_link(
+    hl: Node<'_, '_>,
+    rels: &HashMap<String, RelEntry>,
+    targets: &mut HashMap<String, Arc<str>>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Option<(MergedRange, Hyperlink)>> {
+    // `ref` may name a single cell or a whole range ("A1:B2").
+    let Some(range) = hl.attribute("ref").and_then(parse_range_ref) else {
+        return Ok(None);
+    };
+    if range.start_row > limits.max_row_index || range.start_col > limits.max_col_index {
+        return Ok(None);
+    }
+    let location = hl.attribute("location");
+    let (target, is_external): (Arc<str>, bool) = if let Some(id) = attr_any_ns(hl, "id") {
+        let Some(rel) = rels.get(id) else {
+            return Ok(None);
+        };
+        let arc = if let Some(existing) = targets.get(id) {
+            existing.clone()
+        } else {
+            account_bytes(total_bytes, rel.target.len(), limits)?;
+            let a: Arc<str> = Arc::from(rel.target.as_str());
+            targets.insert(id.to_string(), a.clone());
+            a
+        };
+        // Excel stores the part after `#` apart from the address.
+        let arc = match location.filter(|_| rel.external) {
+            Some(place) => {
+                let whole = crate::keep::link_target(&arc, Some(place));
+                account_bytes(total_bytes, whole.len(), limits)?;
+                whole.into()
+            }
+            None => arc,
+        };
+        (arc, rel.external)
+    } else if let Some(loc) = location {
+        account_bytes(total_bytes, loc.len(), limits)?;
+        (Arc::from(loc), false)
+    } else {
+        return Ok(None);
+    };
+    let mut text = |name: &str| -> Result<Option<Arc<str>>> {
+        let text = hl.attribute(name);
+        account_bytes(total_bytes, text.map_or(0, str::len), limits)?;
+        Ok(text.map(Arc::from))
+    };
+    let link = Hyperlink {
+        target,
+        display: text("display")?,
+        tooltip: text("tooltip")?,
+        is_external,
+    };
+    Ok(Some((range, link)))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn parse_cell_node(
+pub(crate) fn parse_cell_node(
     c_node: Node<'_, '_>,
     row: u32,
     col: u32,
@@ -2748,9 +2813,7 @@ fn parse_cell_node(
                             );
                             formula = Some(Arc::from(f_text));
                         } else if let Some(def) = shared_formulas.get(&idx) {
-                            let dr = row as i64 - def.anchor_row as i64;
-                            let dc = col as i64 - def.anchor_col as i64;
-                            let shifted = shift_formula_refs(&def.formula, dr, dc);
+                            let shifted = def.at(row, col);
                             account_bytes(total_bytes, shifted.len(), limits)?;
                             formula = Some(Arc::from(shifted));
                         } else {

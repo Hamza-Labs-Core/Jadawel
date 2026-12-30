@@ -9,7 +9,7 @@ use crate::error::{JadawelError, Result};
 use crate::model::{
     Alignment, Cell, CellStyle, CellValue, HorizontalAlign, Sheet, SourceFormat, Workbook,
 };
-use crate::parser::csv::decode_text_auto;
+use crate::parser::csv::{decode_auto, Filled};
 use crate::security::SecurityLimits;
 use crate::text::strong_direction;
 
@@ -48,7 +48,7 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
         )));
     }
 
-    let (decoded, encoding_name) = decode_text_auto(bytes);
+    let (decoded, encoding_name) = decode_auto(bytes);
     debug!(
         encoding = encoding_name,
         format = "md",
@@ -84,8 +84,7 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
         base_name.trim()
     };
 
-    let mut total_cells: usize = 0;
-    let mut total_bytes: usize = 0;
+    let mut filled = Filled::new("Markdown");
     let mut last_heading: Option<String> = None;
     let mut i = 0usize;
 
@@ -102,10 +101,7 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
                 let header_cells = split_table_row(trimmed);
                 if !header_cells.is_empty() && header_cells.len() == alignments.len() {
                     if wb.sheets.len() >= limits.max_sheets {
-                        return Err(JadawelError::SecurityLimit(format!(
-                            "Markdown table count exceeds limit {}",
-                            limits.max_sheets
-                        )));
+                        return Err(too_many_tables(limits));
                     }
                     let sheet_name = choose_sheet_name(
                         &wb,
@@ -138,8 +134,7 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
                         row_idx,
                         &header_cells,
                         &col_styles,
-                        &mut total_cells,
-                        &mut total_bytes,
+                        &mut filled,
                         &mut rtl_chars,
                         &mut ltr_chars,
                         limits,
@@ -161,8 +156,7 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
                             row_idx,
                             &row_cells,
                             &col_styles,
-                            &mut total_cells,
-                            &mut total_bytes,
+                            &mut filled,
                             &mut rtl_chars,
                             &mut ltr_chars,
                             limits,
@@ -183,18 +177,76 @@ pub fn parse_markdown(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Res
     }
 
     if wb.sheets.is_empty() {
-        return Err(JadawelError::MalformedContent(
-            "Markdown file contains no GFM table".into(),
-        ));
+        return Err(no_table());
     }
 
     info!(
         format = "md",
         sheets = wb.sheets.len(),
-        cells = total_cells,
+        cells = filled.cells,
         "parsed markdown table workbook"
     );
     Ok(wb)
+}
+
+fn no_table() -> JadawelError {
+    JadawelError::MalformedContent("Markdown file contains no GFM table".into())
+}
+
+fn too_many_tables(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "Markdown table count exceeds limit {}",
+        limits.max_sheets
+    ))
+}
+
+/// Check that [`parse_markdown`] would take this file. Only one row is in memory.
+pub(super) fn check(bytes: &[u8], limits: &SecurityLimits) -> Result<()> {
+    let (text, _) = decode_auto(bytes);
+    let mut lines = text.lines().map(str::trim).peekable();
+    let mut filled = Filled::new("Markdown");
+    let mut add_row = |row: u32, line: &str| -> Result<()> {
+        for (col, cell) in (0..).zip(split_table_row(line)) {
+            filled.check_place(row, col, limits)?;
+            if !cell.is_empty() {
+                filled.add(cell.len(), limits)?;
+            }
+        }
+        Ok(())
+    };
+    let is_row = |line: &str| line.contains('|') && parse_heading(line).is_none();
+    let mut tables = 0;
+    while let Some(header) = lines.next() {
+        if !is_row(header) {
+            continue;
+        }
+        let alignments = lines.peek().and_then(|line| parse_delimiter_row(line));
+        let columns = split_table_row(header).len();
+        if alignments.is_none_or(|alignments| alignments.len() != columns) {
+            continue;
+        }
+        lines.next();
+        if tables >= limits.max_sheets {
+            return Err(too_many_tables(limits));
+        }
+        tables += 1;
+        add_row(0, header)?;
+        let mut row: u32 = 0;
+        while let Some(line) = lines.next_if(|line| is_row(line)) {
+            row = row.saturating_add(1);
+            add_row(row, line)?;
+        }
+    }
+    if tables == 0 {
+        return Err(no_table());
+    }
+    debug!(
+        bytes = bytes.len(),
+        tables,
+        cells = filled.cells,
+        "counted the cells of a saved Markdown file"
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,36 +255,18 @@ fn insert_row(
     row: u32,
     cells: &[String],
     col_styles: &[usize],
-    total_cells: &mut usize,
-    total_bytes: &mut usize,
+    filled: &mut Filled,
     rtl_chars: &mut usize,
     ltr_chars: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     for (col_idx, raw) in cells.iter().enumerate() {
         let col = col_idx as u32;
-        if row > limits.max_row_index || col > limits.max_col_index {
-            return Err(JadawelError::SecurityLimit(format!(
-                "Markdown table coordinates ({row}, {col}) exceed limits"
-            )));
-        }
+        filled.check_place(row, col, limits)?;
         if raw.is_empty() {
             continue;
         }
-        *total_cells += 1;
-        if *total_cells > limits.max_materialized_cells {
-            return Err(JadawelError::SecurityLimit(format!(
-                "Markdown materialized cell count exceeds limit {}",
-                limits.max_materialized_cells
-            )));
-        }
-        *total_bytes = total_bytes.saturating_add(raw.len());
-        if *total_bytes > limits.max_materialized_bytes {
-            return Err(JadawelError::SecurityLimit(format!(
-                "Markdown materialized bytes exceed limit {}",
-                limits.max_materialized_bytes
-            )));
-        }
+        filled.add(raw.len(), limits)?;
         if row < 20 {
             for ch in raw.chars() {
                 match strong_direction(ch) {

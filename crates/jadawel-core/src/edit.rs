@@ -843,8 +843,11 @@ impl EditSession {
                 }
             }
             UndoState::Full(wb) => {
+                // How large the workbook may become is no part of an edit.
+                let limits = self.wb.limits.clone();
                 entry.approx_bytes = approx_workbook_bytes(&self.wb);
                 std::mem::swap(&mut *self.wb, wb);
+                self.wb.limits = limits;
             }
             UndoState::Rows(change) => {
                 change.swap(&mut self.wb);

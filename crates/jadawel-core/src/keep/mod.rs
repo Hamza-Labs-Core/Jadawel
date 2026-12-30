@@ -11,7 +11,7 @@
 //! [`adjust`] follows them. What has no right place any more is left out, and [`losses`]
 //! names it.
 mod adjust;
-mod again;
+pub(crate) mod again;
 mod carry;
 mod metadata;
 mod old_results;

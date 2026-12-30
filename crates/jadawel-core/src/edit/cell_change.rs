@@ -154,7 +154,10 @@ impl CellChange {
             }
             self.shell.sheets[i].cells = cells;
         }
+        // How large the workbook may become is no part of an edit.
+        let limits = wb.limits.clone();
         std::mem::swap(wb, &mut self.shell);
+        wb.limits = limits;
     }
 
     pub(super) fn size(&self) -> usize {

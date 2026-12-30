@@ -1938,7 +1938,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
     fn totals_of(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Option<RangeTotals> {
         let key = self.resolve_range_bounds(wb, at, arg)?;
-        if let Some(totals) = self.totals.as_ref()?.get(&key) {
+        // While arrays are worked out nothing is known for long, so each formula looks again.
+        if let Some(totals) = self.totals.as_ref().and_then(|known| known.get(&key)) {
             let totals = *totals;
             self.unsupported |= totals.unsure;
             return Some(totals);
