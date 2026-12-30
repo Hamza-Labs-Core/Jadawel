@@ -299,3 +299,28 @@ fn ci_builds_are_quick_to_compile() {
         assert!(debug.contains(setting), "{setting}");
     }
 }
+
+/// The jobs of the platforms build for debugging only for the crash and memory
+/// check. To optimize all libraries for it takes longer than it saves; the
+/// debug-tests job, which runs every test, has them optimized.
+#[test]
+fn the_debug_crash_check_does_not_optimize_the_libraries() {
+    let setting = "--config 'profile.dev.package.\"*\".opt-level=0'";
+    let steps = ci_steps(CI);
+    let step = steps
+        .iter()
+        .find(|step| step.contains("- name: Build and run debug crash & memory check"))
+        .expect("the debug crash and memory check");
+    // Other shells may take the inner quotes away.
+    assert!(step.contains("shell: bash"), "{step}");
+    let commands: Vec<&str> = step
+        .lines()
+        .filter(|line| line.trim_start().starts_with("cargo "))
+        .collect();
+    assert!(!commands.is_empty(), "{step}");
+    // All of them: with other settings, cargo compiles everything again.
+    for command in commands {
+        assert!(command.contains(setting), "{command}");
+    }
+    assert!(!ci_job(CI, "debug-tests").contains("opt-level"));
+}
