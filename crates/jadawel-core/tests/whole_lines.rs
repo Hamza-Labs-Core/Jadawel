@@ -743,6 +743,23 @@ fn a_limit_counts_all_that_a_function_would_make() {
             100,
             KEPT,
         ),
+        // No more keys are worked out once there are too many, whatever is wrong with them.
+        (
+            "INDEX(SORTBY(SEQUENCE(60),SEQUENCE(60),1,SEQUENCE(60),1),1)",
+            100,
+            KEPT,
+        ),
+        (
+            "INDEX(SORTBY(SEQUENCE(60),SEQUENCE(60),1,SEQUENCE(50),1),1)",
+            100,
+            KEPT,
+        ),
+        ("INDEX(SORTBY(SEQUENCE(60),SEQUENCE(60),5),1)", 100, KEPT),
+        (
+            "INDEX(SORTBY(SEQUENCE(40),SEQUENCE(40),5),1)",
+            100,
+            "#VALUE!",
+        ),
     ] {
         assert_eq!(limited(wb, formula, max), expected, "{formula} with {max}");
     }
@@ -850,6 +867,39 @@ fn formulas_of_a_file_read_past_a_cell_far_down() {
         assert_eq!(shown(&s, "L2"), expected, "{formula}");
         assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
     }
+}
+
+/// `INDEX` only knows the numbers that are kept. See `BLOCKS`.
+#[test]
+fn a_lookup_finds_the_number_of_any_row_or_column() {
+    let mut s = with_two();
+    s.set_cell_input(1, 0, 11, "12").unwrap();
+    for (cell, input, expected) in [
+        ("N1", "=XLOOKUP(12,Two!A:A,ROW(A:A))", "11"),
+        ("N2", "=XLOOKUP(12,Two!1:1,COLUMN(1:1))", "12"),
+        ("N3", "=XLOOKUP(12,Two!A:A,ROW(A:A),,0,-1)", "11"),
+        ("N4", "=XLOOKUP(99,Two!A:A,ROW(A:A),\"none\")", "none"),
+        ("N5", "=XLOOKUP({10,12},Two!A:A,ROW(A:A))", "9"),
+        ("N6", "=XLOOKUP({2,12},Two!1:1,COLUMN(1:1))", "1"),
+        // All of the rows of the one column that is found.
+        ("N7", "=SUM(TAKE(XLOOKUP(5,D4,ROW(A:A)),30))", "465"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+    assert_eq!(
+        (shown(&s, "O5"), shown(&s, "O6")),
+        ("11".into(), "12".into())
+    );
+
+    // One cell far down, so that only some of the numbers are kept.
+    put(&mut s, "Z300000", "7");
+    s.set_cell_input(1, 2499, 0, "12").unwrap();
+    s.set_cell_input(1, 10, 0, "1").unwrap();
+    for cell in ["N1", "N3", "O5"] {
+        assert_eq!(shown(&s, cell), "2500", "{cell}");
+    }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
 }
 
 /// The workbook with a longer list, from 2 to 12, on another sheet.
