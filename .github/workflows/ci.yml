@@ -138,6 +138,8 @@ jobs:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
         run: cargo test --release --locked -j 4 --workspace --test crash_and_memory -- --nocapture
+      # The libraries are not optimized here: that takes longer than this one
+      # check. The debug-tests job has them optimized.
       - name: Build and run debug crash & memory check (overflow & assertion checks)
         if: ${{ !cancelled() }}
         shell: bash
@@ -145,8 +147,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
         run: |
-          cargo build --locked -j 4 -p jadawel
-          cargo test --locked -j 4 -p jadawel --test crash_and_memory -- --nocapture
+          cargo build --config 'profile.dev.package."*".opt-level=0' --locked -j 4 -p jadawel
+          cargo test --config 'profile.dev.package."*".opt-level=0' --locked -j 4 -p jadawel --test crash_and_memory -- --nocapture
       - name: Publish debug & release memory summary
         if: ${{ always() }}
         shell: bash
