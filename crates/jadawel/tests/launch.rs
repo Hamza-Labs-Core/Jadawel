@@ -196,3 +196,106 @@ fn the_log_has_no_folders() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The steps of the CI workflow, each with its own lines.
+fn ci_steps(workflow: &str) -> Vec<String> {
+    let mut steps = vec![String::new()];
+    for line in workflow.lines() {
+        if line.starts_with("      - ") {
+            steps.push(String::new());
+        }
+        let step = steps.last_mut().unwrap();
+        step.push_str(line);
+        step.push('\n');
+    }
+    steps
+}
+
+/// The lines of one job of the CI workflow.
+fn ci_job(workflow: &str, name: &str) -> String {
+    let start = format!("  {name}:");
+    let lines: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| *line != start)
+        .skip(1)
+        .take_while(|line| !line.starts_with("  ") || line.starts_with("   ") || line.is_empty())
+        .collect();
+    assert!(!lines.is_empty(), "no job {name} in ci.yml");
+    lines.join("\n")
+}
+
+const CI: &str = include_str!("../../../.github/workflows/ci.yml");
+const WORKSPACE: &str = include_str!("../../../Cargo.toml");
+
+/// A pull request reads the cache of main and saves none of its own: those
+/// push the cache of main out of the space that GitHub gives.
+#[test]
+fn only_main_saves_the_ci_cache() {
+    let caches: Vec<String> = ci_steps(CI)
+        .into_iter()
+        .filter(|step| step.contains("uses: Swatinem/rust-cache@"))
+        .collect();
+    assert!(!caches.is_empty());
+    for step in caches {
+        assert!(
+            step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"),
+            "{step}"
+        );
+    }
+}
+
+/// With one package alone, cargo chooses other features and compiles the
+/// windows again for a single test.
+#[test]
+fn ci_runs_single_release_tests_with_the_features_of_the_workspace() {
+    let single: Vec<&str> = CI
+        .lines()
+        .filter(|line| line.contains("cargo test --release") && line.contains(" --test "))
+        .collect();
+    assert!(!single.is_empty());
+    for line in single {
+        assert!(
+            line.contains(" --workspace ") && !line.contains(" -p "),
+            "{line}"
+        );
+    }
+}
+
+/// Libraries of others are optimized in debug builds. Our own code is not, and
+/// nothing turns off its assertions and overflow checks.
+#[test]
+fn debug_builds_optimize_only_the_libraries_of_others() {
+    let workspace = WORKSPACE.replace('\r', "");
+    let (_, profile) = workspace
+        .split_once("[profile.dev.package.\"*\"]\n")
+        .expect("a profile for the libraries of others");
+    let profile = profile.split("\n[").next().unwrap();
+    assert!(
+        profile.lines().any(|line| line == "opt-level = 2"),
+        "{profile}"
+    );
+    assert!(!workspace.contains("[profile.dev]"));
+    assert!(!workspace.contains("[profile.test"));
+    assert!(!workspace.contains("debug-assertions"));
+    assert!(!workspace.contains("overflow-checks"));
+}
+
+#[test]
+fn ci_builds_are_quick_to_compile() {
+    let release = ci_job(CI, "build-and-test");
+    for setting in [
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL: \"2\"",
+        "CARGO_PROFILE_RELEASE_LTO: \"false\"",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS: \"16\"",
+    ] {
+        assert!(release.contains(setting), "{setting}");
+    }
+    let debug = ci_job(CI, "debug-tests");
+    for setting in [
+        "CARGO_PROFILE_DEV_DEBUG: \"0\"",
+        "CARGO_PROFILE_TEST_DEBUG: \"0\"",
+        "CARGO_INCREMENTAL: \"0\"",
+    ] {
+        assert!(debug.contains(setting), "{setting}");
+    }
+}
