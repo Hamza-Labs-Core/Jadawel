@@ -53,6 +53,18 @@ fn the_app_is_a_gui_program_on_windows() {
 }
 
 #[test]
+fn hub_flags_with_more_arguments_still_use_the_normal_cli() {
+    for flag in ["--hub-select", "--hub-request", "--hub-recent"] {
+        let help = run([flag, "--help"]);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("USAGE:"));
+        let edit = run(["edit", flag]);
+        assert!(!edit.status.success());
+        assert!(String::from_utf8_lossy(&edit.stderr).contains("usage: jadawel edit"));
+    }
+}
+
+#[test]
 fn the_command_line_writes_to_its_streams() {
     let help = run(["new", "--help"]);
     assert!(help.status.success());
