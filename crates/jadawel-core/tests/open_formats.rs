@@ -366,6 +366,169 @@ fn an_open_document_only_loses_what_the_writer_leaves_out() {
     );
 }
 
+/// What is under merged cells has no place in an OpenDocument file from here.
+#[test]
+fn what_merged_cells_cover_is_named_before_an_open_document_loses_it() {
+    use jadawel_core::losses::{ods_gaps, ods_omissions, LossKind as K, OdsGaps};
+    // The change comes first: merged cells take no input where they cover others.
+    let lost = |change: &dyn Fn(&mut EditSession)| {
+        let mut s = EditSession::new_blank(false);
+        s.set_cell_input(0, 0, 0, "Title").unwrap();
+        change(&mut s);
+        s.merge_cells(0, 0, 0, 1, 2).unwrap();
+        (ods_omissions(s.workbook()), ods_gaps(s.workbook()))
+    };
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    let formats = OdsGaps {
+        formats: true,
+        ..Default::default()
+    };
+    let nothing = (Vec::new(), OdsGaps::default());
+    assert_eq!(lost(&|_| {}), nothing);
+    assert_eq!(
+        lost(&|s| s.set_range_style(0, 0, 0, 1, 2, &bold).unwrap()),
+        nothing
+    );
+    // Beside the merged cells, and under their note.
+    assert_eq!(
+        lost(&|s| {
+            s.set_cell_input(0, 0, 3, "4").unwrap();
+            s.set_comment(0, 0, 0, Some("seen")).unwrap();
+        }),
+        nothing
+    );
+    assert_eq!(
+        lost(&|s| s.set_range_style(0, 1, 1, 1, 1, &bold).unwrap()),
+        (Vec::new(), formats)
+    );
+    let edge = BorderPatch::all(BorderEdge {
+        style: BorderLineStyle::Thin,
+        color: None,
+    });
+    assert_eq!(
+        lost(&|s| {
+            s.set_range_borders(0, MergedRange::clamped(1, 2, 1, 2), &edge)
+                .unwrap();
+        }),
+        (Vec::new(), formats)
+    );
+    assert_eq!(
+        lost(&|s| s.set_comment(0, 1, 1, Some("hidden")).unwrap()),
+        (vec![K::Comments], OdsGaps::default())
+    );
+    for input in ["7", "=1+1"] {
+        let (kinds, gaps) = lost(&|s| s.set_cell_input(0, 0, 1, input).map(drop).unwrap());
+        assert!(kinds.is_empty(), "{input}");
+        assert_ne!(gaps, OdsGaps::default(), "{input}");
+    }
+    let link = |s: &mut EditSession| {
+        s.set_hyperlink(0, 1, 0, Some("https://example.org"), "")
+            .unwrap();
+    };
+    assert_eq!(lost(&link).0, [K::Links]);
+
+    // A picture is in the first cell that it touches.
+    for (col, expected) in [(0, false), (1, true), (3, false)] {
+        let mut s = EditSession::new_blank(false);
+        s.merge_cells(0, 0, 0, 1, 2).unwrap();
+        let mut wb = s.workbook().clone();
+        wb.sheets[0].images.push(ImagePlaceholder {
+            anchor: DrawingAnchor {
+                from_col: col,
+                to_row: 4,
+                to_col: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(ods_gaps(&wb).charts, expected, "{col}");
+    }
+
+    // The writer stops after this many rows, and nobody looks at the empty ones.
+    let mut s = EditSession::new_blank(false);
+    s.merge_cells(0, 0, 0, 100_000, 0).unwrap();
+    assert!(!ods_gaps(s.workbook()).layout);
+    s.merge_cells(0, 0, 1, 1, 1).unwrap();
+    assert!(ods_gaps(s.workbook()).layout);
+}
+
+/// The password of an OpenDocument file is not kept, and neither is the lock of its sheets.
+#[test]
+fn the_protection_of_an_open_document_is_named_before_it_is_lost() {
+    use jadawel_core::losses::{ods_gaps, ods_omissions, LossKind as K};
+    let opened = |book: &str, sheet: &str| {
+        let xml = format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet {book}><table:table table:name="One" {sheet}><table:table-row><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>"#
+        );
+        parse_bytes(
+            xml.as_bytes(),
+            Some("locked.fods"),
+            &SecurityLimits::default(),
+        )
+        .unwrap()
+    };
+    let key = r#"table:protection-key="c2VjcmV0""#;
+    let locked = r#"table:protected="true""#;
+    for (sheet, expected) in [
+        (String::new(), false),
+        (locked.to_owned(), false),
+        (format!(r#"{locked} table:protection-key="""#), false),
+        (key.to_owned(), false),
+        (format!("{locked} {key}"), true),
+        (
+            format!(
+                r#"{locked} table:protection-key-digest-algorithm="http://www.w3.org/2000/09/xmldsig#sha256""#
+            ),
+            true,
+        ),
+    ] {
+        let wb = opened("", &sheet);
+        assert_eq!(ods_gaps(&wb).protection, expected, "{sheet}");
+        assert!(ods_omissions(&wb).is_empty(), "{sheet}");
+    }
+    for (value, expected) in [("true", true), ("1", true), ("false", false)] {
+        let wb = opened(&format!(r#"table:structure-protected="{value}""#), "");
+        let kinds = ods_omissions(&wb);
+        assert_eq!(kinds == [K::WorkbookProtection], expected, "{value}");
+        assert_eq!(kinds.is_empty(), !expected, "{value}");
+    }
+    // Without a password it can be taken away.
+    let mut s = EditSession::from_workbook(opened(r#"table:structure-protected="true""#, ""));
+    assert!(s.add_sheet("Two", false).is_err());
+    s.unprotect_structure("").unwrap();
+    s.add_sheet("Two", false).unwrap();
+}
+
+/// Only what is allowed by default is in an OpenDocument file from here.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn each_permission_that_is_not_the_usual_one_is_named() {
+    use jadawel_core::edit::SheetPermission as P;
+    use jadawel_core::losses::ods_gaps;
+    let usual = [
+        P::SelectLockedCells,
+        P::SelectUnlockedCells,
+        P::Objects,
+        P::Scenarios,
+    ];
+    let differs = |allowed: &[P]| {
+        let mut s = EditSession::new_blank(false);
+        s.protect_sheet(0, allowed, "").unwrap();
+        ods_gaps(s.workbook()).protection
+    };
+    assert!(!differs(&usual));
+    for left_out in usual {
+        let rest: Vec<_> = usual.into_iter().filter(|&p| p != left_out).collect();
+        assert!(differs(&rest), "{left_out:?}");
+    }
+    let mut more = usual.to_vec();
+    more.push(P::FormatCells);
+    assert!(differs(&more));
+}
+
 #[test]
 fn fods_and_ots_enforce_security_limits_and_reject_invalid_inputs() {
     let limits = SecurityLimits::default();

@@ -532,6 +532,16 @@ mod tests {
                     },
                 )
             }),
+            ("a date format", |s| number_format(s, "yyyy-mm-dd")),
+            ("one format under merged cells", |s| {
+                let bold = Some(true);
+                let patch = StylePatch {
+                    bold,
+                    ..Default::default()
+                };
+                s.set_range_style(0, 4, 0, 5, 2, &patch).unwrap();
+                s.merge_cells(0, 4, 0, 5, 2).unwrap()
+            }),
             ("decimals", |s| number_format(s, "#,##0.00")),
             ("percent", |s| number_format(s, "0.0%")),
             ("riyals", |s| number_format(s, "\"ر.س\"#,##0.00")),
@@ -569,6 +579,54 @@ mod tests {
             ),
             (|s| number_format(s, "0.00E+00"), "formatting", "تنسيقات"),
             (|s| number_format(s, "0"), "formatting", "تنسيقات"),
+            // They all become `yyyy-mm-dd`.
+            (
+                |s| number_format(s, "yyyy-mm-dd hh:mm"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "yyyy-mm-dd hh:mm:ss"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (|s| number_format(s, "dd/mm/yyyy"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "m/d/yyyy"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "hh:mm:ss"), "formatting", "تنسيقات"),
+            (
+                |s| number_format(s, "[~hijri]yyyy-mm-dd"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "B2dd/mm/yyyy"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 5, 1, "7").unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Hidden values or formulas inside merged cells",
+                "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 5, 1, "=1+1").unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Hidden values or formulas inside merged cells",
+                "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+            ),
+            (
+                |s| {
+                    s.set_comment(0, 5, 1, Some("under")).unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Notes",
+                "الملاحظات",
+            ),
             (
                 |s| {
                     s.add_sheet("Two", false).unwrap();

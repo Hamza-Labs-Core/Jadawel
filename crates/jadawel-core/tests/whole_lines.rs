@@ -2,7 +2,7 @@
 //! Formulas with whole columns and rows, which older versions of Jadawel did not read and
 //! left as they were in the file. Each one now has the result of Excel, or still keeps
 //! the one of the file.
-use jadawel_core::model::{Cell, CellValue, MergedRange, Workbook};
+use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, Workbook};
 use jadawel_core::EditSession;
 
 mod cells;
@@ -84,6 +84,15 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("INDEX(goods,0,3)", "10", ONE_CELL),
     ("INDEX(1:1,0)", "L", ONE_CELL),
     ("SINGLE(INDEX(A:C,0,2))", "3", ONE_CELL),
+    // On its way to one value it is that cell as well.
+    ("LEN(INDEX(A:C,3))", "#VALUE!", ONE_CELL),
+    ("LEN(INDEX(goods,3))", "#VALUE!", ONE_CELL),
+    ("LEN(XLOOKUP(\"Date\",A:A,B:C))", "#VALUE!", ONE_CELL),
+    ("LEN(INDEX(A:C,0,3))", "2", ONE_CELL),
+    ("IFERROR(INDEX(A:C,3),\"none\")", "none", ONE_CELL),
+    ("COLUMN(INDEX(A:C,3))", "1", COLUMN),
+    // A total takes all of them, and only an array formula works with each one.
+    ("SUM(INDEX(A:C,3)*2)", KEPT, ARRAYS),
     // A row or column of zero, or none, is all of them.
     ("SUM(INDEX(A:C,0,3))", "60", INDEX),
     ("SUM(INDEX(A:C,,3))", "60", INDEX),
@@ -113,6 +122,10 @@ const TABLE: &[(&str, &str, &str)] = &[
     // in order, is not described: "invalid results will be returned".
     ("XLOOKUP(2,D:D,E:E,,0,2)", KEPT, XLOOKUP),
     ("XLOOKUP(7,G:G,G:G,,0,2)", KEPT, XLOOKUP),
+    // Nor what it does with a header, a gap or a value of another kind.
+    ("XLOOKUP(4,B:B,A:A,,0,2)", KEPT, XLOOKUP),
+    ("XMATCH(1,H:H,0,2)", KEPT, XLOOKUP),
+    ("XMATCH(\"Fig\",A:A,0,2)", KEPT, XLOOKUP),
     ("SUMIF(A:A,\"Date\",B:B)", "4", SUMIF),
     ("SUMIF(A:A,\"Date\",H:H)", "1", SUMIF),
     ("SUMIF(A:A,\"Fig\",H:H)", "#N/A", SUMIF),
@@ -304,6 +317,7 @@ const BLOCKS: &[(&str, &str, &str)] = &[
     ("ROWS(IF(A:A=\"\",1))", "1048576", ROWS),
     ("LET(x,D1:D4,SUM(x)/COUNT(x))", "2.5", LET),
     ("LET(x,A:A,y,D:D,SUM((x=\"Fig\")*y))", "2", LET),
+    ("SUM(LEN(INDEX(A:C,3)))", "7", ARRAYS),
 ];
 
 #[test]
@@ -484,21 +498,18 @@ fn typed_rows_of_whole_columns_fill_their_cells_and_stay_live() {
 #[test]
 fn a_search_by_halves_reads_whole_columns_as_far_as_they_are_used() {
     let mut s = session(&[
-        ("A1", "Id"),
-        ("B1", "Name"),
-        ("C1", "Price"),
-        ("A2", "10"),
-        ("B2", "a"),
-        ("C2", "1"),
-        ("A3", "20"),
-        ("B3", "b"),
-        ("C3", "2"),
-        ("A4", "30"),
-        ("B4", "c"),
-        ("C4", "3"),
-        ("A5", "40"),
-        ("B5", "d"),
-        ("C5", "4"),
+        ("A1", "10"),
+        ("B1", "a"),
+        ("C1", "1"),
+        ("A2", "20"),
+        ("B2", "b"),
+        ("C2", "2"),
+        ("A3", "30"),
+        ("B3", "c"),
+        ("C3", "3"),
+        ("A4", "40"),
+        ("B4", "d"),
+        ("C4", "4"),
         // From large to small.
         ("E1", "9"),
         ("F1", "nine"),
@@ -515,27 +526,299 @@ fn a_search_by_halves_reads_whole_columns_as_far_as_they_are_used() {
         ("J5", "=XLOOKUP(5,E:E,F:F,,0,-2)", ["five", "", ""]),
         ("J6", "=XLOOKUP(6,E:E,F:F,,1,-2)", ["nine", "", ""]),
         ("J7", "=XLOOKUP(6,E:E,F:F,,-1,-2)", ["five", "", ""]),
-        ("J8", "=XMATCH(30,A:A,0,2)", ["4", "", ""]),
+        ("J8", "=XMATCH(30,A:A,0,2)", ["3", "", ""]),
         ("J9", "=XLOOKUP(\"3*\",A:A,B:C,,2,2)", ["#VALUE!", "", ""]),
     ] {
         put(&mut s, cell, input);
         assert_eq!(three(&s, cell), expected, "{input}");
     }
     assert_eq!(s.recalc_report().unsupported_cells, 0);
-    put(&mut s, "B4", "new");
+    put(&mut s, "B3", "new");
     assert_eq!(three(&s, "J1"), ["new", "3", ""]);
     // Two equal ones matter only to a search that ends there.
-    put(&mut s, "A3", "10");
+    put(&mut s, "A2", "10");
     assert_eq!(three(&s, "J1"), ["new", "3", ""]);
-    // In a list that is not in order there is no result that is known.
+    // In a list that is not in order there is no result that is known. A typed formula has
+    // none of a file to keep, and what it filled is gone.
     put(&mut s, "A3", "99");
-    assert!(s.recalc_report().unsupported_cells > 0);
+    for cell in ["J1", "J2", "J3", "J4", "J8"] {
+        assert_eq!(three(&s, cell), ["#UNKNOWN!", "", ""], "{cell}");
+    }
+    assert_eq!(three(&s, "J5"), ["five", "", ""]);
+    assert_eq!(three(&s, "J6"), ["nine", "", ""]);
+    assert_eq!(three(&s, "J7"), ["five", "", ""]);
+    // That only counts results that were kept.
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+    put(&mut s, "A3", "30");
+    assert_eq!(three(&s, "J1"), ["new", "3", ""]);
+}
+
+/// A workbook with a list in column A, and three searches in it that a file has results for.
+fn searched(list: &[&str]) -> EditSession {
+    let mut wb = session(&[("B1", "x"), ("C1", "1")]).workbook().clone();
+    for (row, input) in list.iter().enumerate() {
+        let value = match (input.parse::<f64>(), *input) {
+            (_, "") => continue,
+            (Ok(number), _) => CellValue::Number(number),
+            (_, "#N/A") => CellValue::Error(CellError::Na),
+            (_, "TRUE") => CellValue::Bool(true),
+            (_, text) => CellValue::text(text),
+        };
+        let cell = Cell {
+            value,
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(row as u32, 0, cell);
+    }
+    for (row, formula, cells) in [
+        (0, "XMATCH(30,A:A,0,2)", 1),
+        (1, "SUM(XLOOKUP(30,A:A,B:C,,0,2))", 1),
+        (2, "XLOOKUP(30,A:A,B:C,,0,2)", 2),
+    ] {
+        for more in 0..cells {
+            let cell = Cell {
+                value: CellValue::text(KEPT),
+                formula: (more == 0).then(|| formula.into()),
+                array_range: (more == 0 && cells > 1)
+                    .then(|| MergedRange::clamped(row, 9, row, 9 + cells - 1)),
+                ..Cell::default()
+            };
+            wb.sheets[0].set_cell(row, 9 + more, cell);
+        }
+    }
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "R9", "1");
+    s
+}
+
+/// What `search_mode` 2 needs is a list of one kind, in order and without a gap.
+#[test]
+fn a_search_by_halves_in_another_list_keeps_the_results_of_the_file() {
+    for list in [
+        &["10", "30", "20"][..],
+        &["Id", "10", "20", "30"],
+        &["", "10", "20", "30"],
+        &["10", "", "20", "30"],
+        &["10", "x", "20", "30"],
+        &["10", "TRUE", "20", "30"],
+        &["10", "#N/A", "20", "30"],
+        &["10", "20", "30", "Total"],
+        &["10", "20", "30", "30"],
+    ] {
+        let mut s = searched(list);
+        for edit in ["2", "3"] {
+            for cell in ["J1", "J2", "J3", "K3"] {
+                assert_eq!(shown(&s, cell), KEPT, "{list:?} {cell}");
+            }
+            assert!(s.recalc_report().unsupported_cells > 0, "{list:?}");
+            // The message says which cells have old results.
+            let old = s.workbook().old_results();
+            for row in 0..3 {
+                assert!(old.contains_key(&(0, row, 9)), "{list:?}: {old:?}");
+            }
+            put(&mut s, "R9", edit);
+        }
+
+        // One that is typed has no result to keep.
+        put(&mut s, "M1", "=XMATCH(30,A:A,0,2)");
+        assert_eq!(shown(&s, "M1"), "#UNKNOWN!", "{list:?}");
+    }
+    let s = searched(&["10", "20", "30", "40"]);
+    assert_eq!(shown(&s, "J1"), "3");
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+/// One cell far down does not make a list of 300,000 out of a column.
+fn far() -> EditSession {
+    let mut s = EditSession::from_workbook(book());
+    s.add_sheet("Far", false).unwrap();
+    for (row, input) in [(0, "2"), (2, "10")] {
+        s.set_cell_input(1, row, 0, input).unwrap();
+    }
+    for cell in ["A300000", "Z300000"] {
+        put(&mut s, cell, "7");
+    }
+    s.set_cell_input(1, 299_999, 0, "3").unwrap();
+    s
+}
+
+#[test]
+fn a_cell_far_down_does_not_stop_whole_columns() {
+    let mut s = far();
+    for (cell, input, expected) in [
+        ("N1", "=XLOOKUP(\"Date\",A:A,C:C)", "20"),
+        ("N2", "=XLOOKUP(7,A:A,Z:Z)", "7"),
+        ("N3", "=XLOOKUP(7,A:A,Z:Z,,0,-1)", "7"),
+        ("N4", "=XLOOKUP(\"Kiwi\",A:A,C:C,\"none\")", "none"),
+        ("N5", "=XMATCH(\"Date\",A:A)", "3"),
+        ("N6", "=XMATCH(7,A:A,0,-1)", "300000"),
+        ("N7", "=XMATCH(5,D:D,0,2)", "4"),
+        ("N8", "=MATCH(\"Date\",A:A,0)", "3"),
+        ("N9", "=MATCH(7,A:A,0)", "300000"),
+        ("N10", "=VLOOKUP(\"Date\",A:C,3,FALSE)", "20"),
+        ("N11", "=VLOOKUP(7,A:C,1,FALSE)", "7"),
+        ("N12", "=INDEX(A:C,3,3)", "20"),
+        ("N13", "=SUM(INDEX(A:C,0,3))", "60"),
+        // The cell of C:C in the row of the formula is blank.
+        ("N14", "=SINGLE(INDEX(A:C,0,3))", "0"),
+        ("N15", "=SUMPRODUCT(D:D,G:G)", "21"),
+        ("N16", "=SUMPRODUCT(A:A,Z:Z)", "49"),
+        ("N17", "=SUM((D:D>1)*G:G)", "8"),
+        ("N18", "=MAX((D:D<>\"\")*ROW(D1:D1048576))", "4"),
+        ("N19", "=ROWS(INDEX(A:C,0,3))", "1048576"),
+        ("N20", "=LOOKUP(5,D:D,E:E)", "d"),
+        // What is looked for is blank: the first blank cell, or the last one.
+        ("N21", "=XMATCH(J1,A:A)", "4"),
+        ("N22", "=XMATCH(J1,A:A,0,-1)", "1048576"),
+        ("N23", "=SUM(OFFSET(INDEX(A:C,0,3),0,-1))", "12"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+#[test]
+fn formulas_of_a_file_read_past_a_cell_far_down() {
+    for (formula, expected) in [
+        ("SUMIF(A:A,A:A,B:B)", "3"),
+        ("INDEX(A:C,0,3)", "10"),
+        ("SINGLE(INDEX(A:C,0,3))", "10"),
+        ("SUM(INDEX(A:C,0,3))", "60"),
+        ("SUMPRODUCT(Sheet1!D:D,Far!A:A)", "22"),
+        ("XLOOKUP(10,Far!A:A,D:D)", "2"),
+        ("MATCH(3,Far!A:A,0)", "300000"),
+    ] {
+        let mut wb = far().workbook().clone();
+        let cell = Cell {
+            value: CellValue::text(KEPT),
+            formula: Some(formula.into()),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(1, 11, cell);
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "R9", "1");
+        assert_eq!(shown(&s, "L2"), expected, "{formula}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+    }
+}
+
+/// Columns of one size with data of different lengths, here and on another sheet.
+#[test]
+fn whole_columns_with_more_or_less_data_go_together() {
+    let mut s = EditSession::from_workbook(book());
+    s.add_sheet("Two", false).unwrap();
+    for (row, input) in ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
+        .into_iter()
+        .enumerate()
+    {
+        s.set_cell_input(1, row as u32, 0, input).unwrap();
+    }
+    for (cell, input, expected) in [
+        ("N1", "=SUMPRODUCT(D:D,Two!A:A)", "41"),
+        ("N2", "=SUM(D:D*Two!A:A)", "41"),
+        ("N3", "=SUMPRODUCT(--(D:D>0),Two!A:A)", "14"),
+        ("N4", "=SUM((Two!A:A>3)*(D:D=\"\")*Two!A:A)", "63"),
+        // The numbers of the rows go on where this sheet has no more data.
+        ("N5", "=MAX((Two!A:A<>\"\")*ROW(A:A))", "11"),
+        ("N6", "=SUMXMY2(D:D,Two!A:A)", "6"),
+        ("N7", "=SUM(FILTER(D:D,Two!A:A=3))", "2"),
+        ("N8", "=SUM(FILTER(Two!A:A,D:D=2))", "7"),
+        ("N9", "=INDEX(SORTBY(Two!A:A,D:D,-1),1)", "5"),
+        ("N10", "=INDEX(SORTBY(D:D,Two!A:A),4)", "5"),
+        ("N11", "=ROUND(SLOPE(D:D,Two!A:A),1)", "1.2"),
+        ("N12", "=INDEX(GROUPBY(D:D,Two!A:A,SUM,0,0),2,2)", "7"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+/// `INDEX` that says in numbers which row or column it means only reads that one.
+#[test]
+fn only_the_row_or_column_that_index_means_makes_a_circle() {
+    // The formula of a file in one cell, and one that is typed in another.
+    for (cell, formula, reader, input, expected) in [
+        ("L2", "INDEX(A:C,0,3)", "A9", "=L2+1", ("10", "11")),
+        ("L2", "INDEX(A:C,0,3)", "C9", "=L2+1", ("10", "11")),
+        ("L2", "INDEX(goods,,3)", "A9", "=L2+1", ("10", "11")),
+        ("L2", "INDEX(A:C,0,K1)", "A9", "=L2+1", ("10", "11")),
+        ("L2", "INDEX(A:C,0,K1)", "C9", "=L2+1", ("10", "11")),
+        ("L2", "SINGLE(INDEX(A:C,0,3))", "A9", "=L2+1", ("10", "11")),
+        ("L2", "SINGLE(INDEX(A:C,0,3))", "C9", "=L2+1", ("10", "11")),
+        ("B9", "INDEX(A:C,3)", "A9", "=B9+1", ("4", "5")),
+        ("B9", "INDEX(A1:C5,K1,0)", "A4", "=B9+1", ("4", "5")),
+        ("L2", "SUM(INDEX(A:C,0,3))", "A9", "=L2+1", ("60", "61")),
+        ("L2", "INDEX(A:C,3,3)", "C9", "=L2+1", ("20", "21")),
+        (
+            "L2",
+            "INDEX(A:C,3,9)",
+            "C9",
+            "=IFERROR(L2,1)",
+            ("#REF!", "1"),
+        ),
+    ] {
+        let mut wb = book();
+        let place = at(cell);
+        wb.sheets[0].set_cell(
+            place.start_row,
+            place.start_col,
+            Cell {
+                value: CellValue::text(KEPT),
+                formula: Some(formula.into()),
+                ..Cell::default()
+            },
+        );
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "K1", "3");
+        put(&mut s, reader, input);
+        let what = format!("{formula} in {cell}, {input} in {reader}");
+        assert_eq!(s.recalc_report().circular_cells, 0, "{what}");
+        let found = (shown(&s, cell), shown(&s, reader));
+        assert_eq!((found.0.as_str(), found.1.as_str()), expected, "{what}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{what}");
+    }
+}
+
+/// Where one value is expected, a row of cells is the one in the column of the formula.
+#[test]
+fn a_row_on_the_way_to_one_value_is_the_cell_of_the_formula() {
+    for (formula, first, second) in [
+        ("LEN(INDEX(A:C,3))", "1", "2"),
+        ("LEN(INDEX(goods,3))", "1", "2"),
+        // The whole columns would have the formula itself in them.
+        ("LEN(XLOOKUP(\"Date\",A1:A5,A1:C5))", "1", "2"),
+    ] {
+        for (col, expected) in [(1, first), (2, second)] {
+            let mut wb = book();
+            let cell = Cell {
+                value: CellValue::text(KEPT),
+                formula: Some(formula.into()),
+                ..Cell::default()
+            };
+            wb.sheets[0].set_cell(8, col, cell);
+            let mut s = EditSession::from_workbook(wb);
+            put(&mut s, "R9", "1");
+            let found = s.workbook().sheets[0].formatted_cell_text(8, col, s.workbook());
+            assert_eq!(found, expected, "{formula} in column {col}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            assert_eq!(s.recalc_report().circular_cells, 0, "{formula}");
+        }
+    }
+    let mut s = EditSession::from_workbook(book());
+    put(&mut s, "N20", "=LEN(INDEX(A:C,3))");
+    assert_eq!(three(&s, "N20"), ["4", "1", "2"]);
 }
 
 /// `{=INDEX(A:C,3)}` of an older Excel, over a fixed block of cells.
 #[test]
 fn an_older_array_formula_shows_the_row_in_its_cells() {
-    for formula in ["INDEX(A:C,3)", "XLOOKUP(\"Date\",A:A,A:C)"] {
+    for (formula, expected) in [
+        ("INDEX(A:C,3)", ["Date", "4", "21"]),
+        ("XLOOKUP(\"Date\",A:A,A:C)", ["Date", "4", "21"]),
+        ("LEN(INDEX(A:C,3))", ["4", "1", "2"]),
+    ] {
         let mut wb = book();
         wb.sheets[0].set_cell(
             1,
@@ -549,6 +832,6 @@ fn an_older_array_formula_shows_the_row_in_its_cells() {
         );
         let mut s = EditSession::from_workbook(wb);
         put(&mut s, "C3", "21");
-        assert_eq!(three(&s, "N2"), ["Date", "4", "21"], "{formula}");
+        assert_eq!(three(&s, "N2"), expected, "{formula}");
     }
 }

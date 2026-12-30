@@ -4,7 +4,7 @@
 //! `keep.rs` for the others.
 mod package;
 
-use jadawel_core::losses::{losses_on_save, LossKind as K};
+use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind as K};
 use jadawel_core::{parse_bytes, write_xlsx, EditSession};
 use package::{Package, ARABIC, SALES};
 
@@ -637,6 +637,35 @@ fn a_hidden_name_is_still_hidden_in_a_new_file() {
         assert_eq!(hidden, ["Own", "Secret"]);
         session = reopen(&saved);
     }
+}
+
+/// An OpenDocument file from here only has the names themselves and what they stand for.
+#[test]
+fn an_open_document_has_no_details_of_names() {
+    let lost = |attributes: &str| {
+        let xml = format!(
+            r#"<definedNames><definedName name="Rate" {attributes}>Sales!$A$1</definedName></definedNames>"#
+        );
+        let package = Package::new().after("xl/workbook.xml", "</sheets>", &xml);
+        ods_omissions(open(&package).workbook()).contains(&K::Names)
+    };
+    for scope in ["", r#"localSheetId="0""#] {
+        assert!(!lost(scope), "{scope}");
+        assert!(!lost(&format!(r#"{scope} comment="""#)), "{scope}");
+        for detail in [
+            r#"hidden="1""#,
+            r#"comment="note""#,
+            r#"description="what it is""#,
+            r#"help="topic""#,
+            r#"statusBar="ready""#,
+        ] {
+            assert!(lost(&format!("{scope} {detail}")), "{scope} {detail}");
+        }
+    }
+    // Excel hides this one itself, for a filter that has a line of its own.
+    let filter = r#"<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Sales!$A$1:$B$2</definedName></definedNames>"#;
+    let package = Package::new().after("xl/workbook.xml", "</sheets>", filter);
+    assert!(!ods_omissions(open(&package).workbook()).contains(&K::Names));
 }
 
 #[test]
