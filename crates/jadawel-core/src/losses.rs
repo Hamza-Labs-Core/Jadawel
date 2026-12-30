@@ -6,13 +6,13 @@
 //! and attribute of it. The tables below say what is written back, what means nothing to
 //! people, and what a loss is called. Whatever they do not mention is reported as
 //! [`LossKind::Other`], so that something new can never disappear without a word.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use roxmltree::Node;
 
 use crate::excel_kind::ExcelKind;
 use crate::model::{
-    CellValue, Sheet, SourceFormat, Workbook, DEFAULT_COL_WIDTH_PX, MAX_FONT_SIZE_PT,
+    CellValue, MergedRange, Sheet, SourceFormat, Workbook, DEFAULT_COL_WIDTH_PX, MAX_FONT_SIZE_PT,
     MIN_FONT_SIZE_PT,
 };
 
@@ -144,12 +144,14 @@ pub(crate) struct Unkept {
 /// The ODS writer cannot reuse the Excel package or its sheet rules. See also [`ods_gaps`].
 pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
     let mut lost = wb.unkept.kinds;
-    let has_note = |names: &BTreeMap<String, BTreeMap<String, String>>| {
-        names.values().any(|name| name.contains_key("comment"))
-    };
+    let of_sheets = wb
+        .sheets
+        .iter()
+        .map(|sheet| (&sheet.hidden_names, &sheet.name_attributes));
     if wb.omitted_names
-        || has_note(&wb.name_attributes)
-        || wb.sheets.iter().any(|s| has_note(&s.name_attributes))
+        || std::iter::once((&wb.hidden_names, &wb.name_attributes))
+            .chain(of_sheets)
+            .any(|(hidden, attributes)| has_details(hidden, attributes))
     {
         lost.insert(LossKind::Names);
     }
@@ -209,6 +211,13 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         if sheet.entry_rules.is_some() {
             lost.insert(LossKind::DataValidation);
         }
+        let covered = Covered::of(wb, sheet);
+        if covered.links {
+            lost.insert(LossKind::Links);
+        }
+        if covered.notes {
+            lost.insert(LossKind::Comments);
+        }
     }
     let lost: Vec<_> = lost.iter().collect();
     tracing::debug!(
@@ -217,6 +226,128 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         "checked what an open document leaves out"
     );
     lost
+}
+
+/// Whether names have more than what they stand for: a comment, for example, or that lists
+/// leave them out.
+fn has_details(
+    hidden: &HashSet<String>,
+    attributes: &BTreeMap<String, BTreeMap<String, String>>,
+) -> bool {
+    // Excel and Jadawel hide some of their own, which nobody made or looks for.
+    let is_own = |name: &String| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("_xlnm.") || name.starts_with("_jadawel")
+    };
+    // Some programs write all of these for every name.
+    let is_off = |key: &str, value: &str| {
+        let is_flag = matches!(
+            key,
+            "function" | "vbProcedure" | "xlm" | "publishToServer" | "workbookParameter"
+        );
+        value.is_empty() || (is_flag && OFF.contains(&value))
+    };
+    !hidden.iter().all(is_own)
+        || attributes
+            .values()
+            .flatten()
+            .any(|(key, value)| !is_off(key, value))
+}
+
+/// How many cells, notes and rows of merged cells are looked at on one sheet.
+const MAX_COVERED_VISITS: usize = 5_000_000;
+
+/// What is under merged cells. The OpenDocument writer only writes their first cell.
+#[derive(Default)]
+struct Covered {
+    /// Values and formulas.
+    values: bool,
+    links: bool,
+    notes: bool,
+    pictures: bool,
+    /// Other formats than that of the first cell.
+    formats: bool,
+    /// More rows than the writer goes through, or than were looked at.
+    too_many: bool,
+}
+
+impl Covered {
+    fn of(wb: &Workbook, sheet: &Sheet) -> Self {
+        let mut found = Self::default();
+        let is_merged = |m: &&MergedRange| (m.start_row, m.start_col) != (m.end_row, m.end_col);
+        let merges: Vec<_> = sheet.merged_cells.iter().filter(is_merged).collect();
+        if merges.is_empty() {
+            return found;
+        }
+        let notes = wb.annotations(sheet);
+        // A picture is in the first cell that it touches.
+        let pictures: BTreeMap<(u32, u32), ()> = sheet
+            .images
+            .iter()
+            .filter(|image| !image.anchor.is_absolute)
+            .map(|image| ((image.anchor.from_row, image.anchor.from_col), ()))
+            .collect();
+        let mut rows = 0_usize;
+        let mut left = MAX_COVERED_VISITS;
+        for merge in &merges {
+            rows = rows.saturating_add(merge.end_row.saturating_sub(merge.start_row) as usize);
+            let first = sheet.cells.get(&(merge.start_row, merge.start_col));
+            let style = first.map_or(0, |cell| cell.style_id);
+            let all_seen = each_covered(&sheet.cells, merge, &mut left, |cell| {
+                found.values |= !cell.value.is_empty() || cell.formula.is_some();
+                found.links |= cell.hyperlink.is_some();
+                found.pictures |= cell.picture.is_some();
+                found.formats |= cell.style_id != 0 && cell.style_id != style;
+            }) && each_covered(&notes, merge, &mut left, |_| found.notes = true)
+                && each_covered(&pictures, merge, &mut left, |_| found.pictures = true);
+            if !all_seen {
+                found.too_many = true;
+                break;
+            }
+        }
+        found.too_many |= rows > crate::write_ods::MAX_COVERED_MERGE_ROWS;
+        tracing::debug!(
+            merges = merges.len(),
+            rows,
+            visited = MAX_COVERED_VISITS - left,
+            too_many = found.too_many,
+            "looked under merged cells"
+        );
+        found
+    }
+}
+
+/// Go through what is there under merged cells, without the empty places. `false` if there
+/// is more than `left`.
+fn each_covered<T>(
+    places: &BTreeMap<(u32, u32), T>,
+    merge: &MergedRange,
+    left: &mut usize,
+    mut see: impl FnMut(&T),
+) -> bool {
+    let first = (merge.start_row, merge.start_col);
+    let last = (merge.end_row, merge.end_col);
+    let mut next = first;
+    while next <= last {
+        let Some((&(row, col), value)) = places.range(next..=last).next() else {
+            break;
+        };
+        let Some(less) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = less;
+        next = if col < first.1 {
+            (row, first.1)
+        } else if col > last.1 {
+            (row + 1, first.1)
+        } else {
+            if (row, col) != first {
+                see(value);
+            }
+            (row, col + 1)
+        };
+    }
+    true
 }
 
 /// What the OpenDocument writer leaves out and an Excel file keeps, so that no [`LossKind`]
@@ -235,6 +366,8 @@ pub struct OdsGaps {
     pub protection: bool,
     /// Functions that only Excel has, and formulas in several cells.
     pub formulas: bool,
+    /// Values and formulas under merged cells.
+    pub covered_cells: bool,
 }
 
 /// See [`OdsGaps`].
@@ -263,6 +396,11 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
             || !sheet.opaque_tables.is_empty()
             || sheet.auto_filter.is_some();
         gaps.protection |= sheet.has_protection_details();
+        let covered = Covered::of(wb, sheet);
+        gaps.covered_cells |= covered.values;
+        gaps.charts |= covered.pictures;
+        gaps.formats |= covered.formats;
+        gaps.layout |= covered.too_many;
         for cell in sheet.cells.values() {
             gaps.formats |= matches!(cell.value, CellValue::RichText(_))
                 || kept.get(cell.style_id) == Some(&false);
@@ -282,6 +420,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
         tables = gaps.tables,
         protection = gaps.protection,
         formulas = gaps.formulas,
+        covered_cells = gaps.covered_cells,
         "checked what an open document keeps in part"
     );
     gaps

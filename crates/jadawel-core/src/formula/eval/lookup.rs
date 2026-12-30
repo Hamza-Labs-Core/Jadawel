@@ -1,37 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `VLOOKUP`, `HLOOKUP`, `LOOKUP` and `MATCH`.
 use super::arrays::{unknown, Source};
+use super::sparse::List;
 use super::text_order::TextOrder;
 use super::*;
 
 pub(super) type Attempt<T> = std::result::Result<T, CellError>;
-
-/// One row or column to look in, as far as there is something in it.
-struct Line {
-    from: Source,
-    down: bool,
-    len: usize,
-}
-
-impl Line {
-    fn of(wb: &Workbook, from: Source) -> Option<Self> {
-        let (rows, cols) = from.size();
-        let down = cols == 1;
-        if !down && rows != 1 {
-            return None;
-        }
-        let len = match &from {
-            Source::Cells((_, r1, c1, r2, c2)) => {
-                let (r2, c2) = used_end(wb, *r2, *c2);
-                let (first, last) = if down { (*r1, r2) } else { (*c1, c2) };
-                (last + 1).saturating_sub(first) as usize
-            }
-            Source::Block(grid) if down => grid.rows,
-            Source::Block(grid) => grid.cols,
-        };
-        Some(Self { from, down, len })
-    }
-}
 
 /// Which value counts if the one that is looked for is not there.
 #[derive(Clone, Copy, PartialEq)]
@@ -172,11 +146,9 @@ impl EvalCtx<'_, '_> {
         &mut self,
         wb: &Workbook,
         value: CellValue,
-        line: &Line,
+        list: &List,
         near: Near,
     ) -> Attempt<Option<usize>> {
-        let is_block = matches!(line.from, Source::Block(_));
-        let is_cut = matches!(&line.from, Source::Block(grid) if grid.is_cut());
         self.unsupported |= unknown(&value);
         // A blank cell is looked for as 0, and is never found itself.
         let value = if value.is_empty() {
@@ -202,24 +174,30 @@ impl EvalCtx<'_, '_> {
         let mut passed = false;
         let mut is_there = false;
         let mut sorted = true;
-        for index in 0..line.len {
+        let mut walk = list.walk(false);
+        let mut due = 0;
+        loop {
+            let next = self.next_in(wb, list, &mut walk)?;
+            let place = next.as_ref().map_or(list.len, |(index, _)| *index);
+            // In a block a blank value can be a zero.
+            self.unsupported |=
+                list.is_block && place > due && values_equal(&CellValue::Empty, &value);
+            let Some((index, key)) = next else {
+                break;
+            };
+            due = index + 1;
             if let Some(error) = self.tick() {
                 return Err(error);
             }
-            let place = if line.down { (index, 0) } else { (0, index) };
-            let key = self.entry(wb, &line.from, place);
             self.unsupported |= unknown(&key);
-            if key.is_empty() {
-                // In a block it can be a zero.
-                self.unsupported |= is_block && values_equal(&key, &value);
-                continue;
-            }
             if near == Near::Exact {
                 let found = match &pattern {
                     Some(pattern) => type_rank(&key) == 2 && self.is_like(pattern, &key)?,
                     None => values_equal(&key, &value),
                 };
                 if found {
+                    // What comes after it does not matter.
+                    self.reads_first(list, index + 1);
                     return Ok(Some(index));
                 }
                 continue;
@@ -237,7 +215,7 @@ impl EvalCtx<'_, '_> {
                 continue;
             }
             // Which one of many like it is not known.
-            self.unsupported |= is_cut && index + 1 == line.len;
+            self.unsupported |= list.is_cut && index + 1 == list.len;
             // After the value itself, the list may not go back. Otherwise it may, so that a
             // number above all others finds the last one.
             sorted &= !passed && !(is_there && order != 0);
@@ -247,6 +225,7 @@ impl EvalCtx<'_, '_> {
             }
             best = Some((index, key));
         }
+        self.reads_first(list, list.len);
         // What Excel finds in a list that is not sorted depends on where it looks first.
         self.unsupported |= !sorted;
         Ok(best.map(|(index, _)| index))
@@ -291,8 +270,8 @@ impl EvalCtx<'_, '_> {
             Some(arg) if !coerce_bool(&self.value(wb, at, arg)?)? => Near::Exact,
             _ => Near::Below,
         };
-        let line = Line::of(wb, edge(&table, down, 0)).ok_or(CellError::Ref)?;
-        let index = self.position(wb, value, &line, near)?;
+        let list = List::of(edge(&table, down, 0)).ok_or(CellError::Ref)?;
+        let index = self.position(wb, value, &list, near)?;
         let index = index.ok_or(CellError::Na)?;
         let column = column as usize - 1;
         let place = if down {
@@ -342,8 +321,8 @@ impl EvalCtx<'_, '_> {
                 (edge(&from, down, 0), edge(&from, down, last))
             }
         };
-        let line = Line::of(wb, keys).ok_or(CellError::Na)?;
-        let index = self.position(wb, value, &line, Near::Below)?;
+        let list = List::of(keys).ok_or(CellError::Na)?;
+        let index = self.position(wb, value, &list, Near::Below)?;
         let index = index.ok_or(CellError::Na)?;
         let place = if results.size().1 == 1 {
             (index, 0)
@@ -372,8 +351,8 @@ impl EvalCtx<'_, '_> {
             None => Near::Below,
         };
         let list = self.table_arg(wb, at, list)?;
-        let line = Line::of(wb, list).ok_or(CellError::Na)?;
-        let index = self.position(wb, value, &line, near)?;
+        let list = List::of(list).ok_or(CellError::Na)?;
+        let index = self.position(wb, value, &list, near)?;
         Ok(CellValue::Number(index.ok_or(CellError::Na)? as f64 + 1.))
     }
 }

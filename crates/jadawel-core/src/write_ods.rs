@@ -19,7 +19,8 @@ const MIME_OTS: &str = "application/vnd.oasis.opendocument.spreadsheet-template"
 const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const MANIFEST: &str = "META-INF/manifest.xml";
-const MAX_COVERED_MERGE_ROWS: usize = 100_000;
+/// How many rows of merged cells, after the first of each, are marked as covered.
+pub(crate) const MAX_COVERED_MERGE_ROWS: usize = 100_000;
 
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -207,7 +208,8 @@ fn keeps_number_format(code: &str) -> bool {
     let code = code.trim();
     if code.is_empty()
         || code.eq_ignore_ascii_case("General")
-        || crate::numfmt::is_calendar_date(code)
+        // Every other date and time becomes this one.
+        || code.eq_ignore_ascii_case("yyyy-mm-dd")
     {
         return true;
     }

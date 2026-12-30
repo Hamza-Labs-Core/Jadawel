@@ -80,7 +80,7 @@ If the file cannot be replaced, a message says why. It can be read-only, open in
 
 ### Macros, templates and OpenDocument files
 
-A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel saves OpenDocument files (`.ods`), keeping the sheet direction, values, dates, cell links, notes, names, OpenFormula formulas, merged cells, row and column sizes and common formatting. Extra files in the package stay intact. Underlines and special number formats, charts, tables, filters, pivot tables, sheet passwords, threaded replies and Excel features such as macros can be lost. The warning names what this file would lose. Review it before replacing the original.
+A file with macros (`.xlsm`) keeps them, and a template (`.xltx`, `.xltm`) stays a template. Jadawel saves OpenDocument files (`.ods`), keeping the sheet direction, values, dates, cell links, notes, names, OpenFormula formulas, merged cells, row and column sizes and common formatting. Extra files in the package stay intact. Underlines, special number formats, dates that are not written like 2026-12-30, whatever is hidden under merged cells, charts, tables, filters, pivot tables, sheet passwords, threaded replies and Excel features such as macros can be lost. The warning names what this file would lose. Review it before replacing the original.
 
 Edit the numbers and save as `.xlsm` to keep the macros, buttons, ActiveX controls, embedded objects, sheet backgrounds and custom XML. Jadawel never runs macros or activates objects. When a preview is available, use **Next picture** in the command field to move to it and hear its description. If you choose `.xlsx`, Jadawel warns you before removing macros from the saved copy.
 

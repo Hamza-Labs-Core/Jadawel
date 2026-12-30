@@ -4,6 +4,7 @@
 //! fills them again: around new content, moved rows and other results.
 use super::arrays::{is_total, same_name, takes_whole};
 use super::moving::Moving;
+use super::sparse::used_sheet_end;
 use super::*;
 use crate::model::{MergedRange, Sheet, Spill};
 use std::collections::BTreeMap;
@@ -712,13 +713,18 @@ impl Spills {
         match expr {
             Expr::Array(grid) => (grid.size().0 as u32, grid.size().1 as u32),
             Expr::RangeRef {
+                sheet,
                 start_row,
                 start_col,
                 end_row,
                 end_col,
-                ..
             } => {
-                let end = used_end(wb, *end_row, *end_col);
+                let sheet = sheet
+                    .as_ref()
+                    .map_or(Some(at.0), |name| wb.sheet_index_by_name(name));
+                let end = sheet.map_or((*start_row, *start_col), |sheet| {
+                    used_sheet_end(wb, sheet, *end_row, *end_col)
+                });
                 (
                     end.0.saturating_sub(*start_row) + 1,
                     end.1.saturating_sub(*start_col) + 1,

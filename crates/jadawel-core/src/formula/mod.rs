@@ -7,6 +7,7 @@ pub(crate) mod excel_names;
 pub mod functions;
 pub mod lexer;
 mod missing;
+mod narrow;
 mod over_sheets;
 pub mod parser;
 pub(crate) mod point;

@@ -461,6 +461,7 @@ fn parse_odf_document(
         )?;
     }
 
+    const OFFICE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
     const TABLE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
     if let Some(n) = content_root
         .descendants()
@@ -494,6 +495,24 @@ fn parse_odf_document(
         limits,
     )?;
 
+    if let Some(book) = content_root
+        .descendants()
+        .find(|n| n.has_tag_name((OFFICE_NS, "spreadsheet")))
+    {
+        wb.structure_locked = book
+            .attribute((TABLE_NS, "structure-protected"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let has_key = has_protection_key(book);
+        if wb.structure_locked && !has_key {
+            // Without a password anybody can take it away.
+            wb.workbook_protection = Some(vec![("lockStructure".into(), "1".into())]);
+        }
+        debug!(
+            structure_locked = wb.structure_locked,
+            has_key, "read workbook protection of an open document"
+        );
+    }
+
     let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
 
     let mut filter_runs = Vec::new();
@@ -525,6 +544,8 @@ fn parse_odf_document(
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
         {
             sheet.protected = true;
+            // Only that there is one. Nobody can check it here, or write it again.
+            sheet.ods_protection_key = has_protection_key(table);
         }
 
         if let Some(ts_name) = attr_local(table, "style-name") {
@@ -2167,6 +2188,13 @@ fn parse_ods_views_node(root: Node<'_, '_>) -> HashMap<String, OdsView> {
         map.insert(name.to_owned(), view);
     }
     map
+}
+
+/// Whether a sheet or a workbook is protected with a password.
+fn has_protection_key<'a>(node: Node<'a, 'a>) -> bool {
+    ["protection-key", "protection-key-digest-algorithm"]
+        .iter()
+        .any(|name| attr_local(node, name).is_some_and(|value| !value.is_empty()))
 }
 
 fn attr_local<'a>(node: Node<'a, 'a>, local: &str) -> Option<&'a str> {

@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
+use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
 use crate::model::{CellError, CellValue, MergedRange, Workbook};
@@ -44,6 +45,9 @@ pub struct Grid {
     pub(crate) more_cols: usize,
     /// The cells that these are, if nothing was worked out with them.
     pub(crate) place: Option<RangeKey>,
+    /// The first number of a row or column whose numbers go on in the ones that are not kept,
+    /// as those of `ROW(A:A)` do, and whether it is a column.
+    pub(crate) counts: Option<(bool, u32)>,
 }
 
 impl Grid {
@@ -55,6 +59,7 @@ impl Grid {
             more_rows: 0,
             more_cols: 0,
             place: None,
+            counts: None,
         }
     }
 
@@ -105,6 +110,32 @@ impl Grid {
         }
     }
 
+    /// The same in a block that was put together from this one and longer ones. `cut` says
+    /// whether the row, and the column, stands for others there.
+    pub(crate) fn given(&self, row: usize, col: usize, cut: (bool, bool)) -> CellValue {
+        let Some((down, first)) = self.counts else {
+            return self.repeated(row, col);
+        };
+        let (index, is_cut) = if down { (row, cut.0) } else { (col, cut.1) };
+        // One value for many different ones.
+        CellValue::Number(if is_cut {
+            f64::NAN
+        } else {
+            f64::from(first) + index as f64
+        })
+    }
+
+    /// Keep up to `rows` rows, with those that are like the last one.
+    pub(crate) fn keep_rows(&mut self, rows: usize) {
+        let more = rows.saturating_sub(self.rows).min(self.more_rows);
+        let last = self.cells.len().saturating_sub(self.cols);
+        for _ in 0..more {
+            self.cells.extend_from_within(last..last + self.cols);
+        }
+        self.rows += more;
+        self.more_rows -= more;
+    }
+
     pub(crate) fn transposed(&self) -> Self {
         let cells = (0..self.cols)
             .flat_map(|col| (0..self.rows).map(move |row| self.at(row, col).clone()))
@@ -112,14 +143,21 @@ impl Grid {
         Self {
             more_rows: self.more_cols,
             more_cols: self.more_rows,
+            counts: self.counts.map(|(down, first)| (!down, first)),
             ..Self::new(self.cols, self.rows, cells)
         }
     }
 
+    /// Some of the rows. After the ones that are kept, they are like the last one.
     pub(crate) fn rows_at(&self, rows: &[usize]) -> Self {
+        let kept = |row: usize| match self.more_rows {
+            0 => row,
+            _ => row.min(self.rows - 1),
+        };
         let cells = rows
             .iter()
-            .flat_map(|&row| (0..self.cols).map(move |col| self.at(row, col).clone()))
+            .map(|&row| kept(row))
+            .flat_map(|row| (0..self.cols).map(move |col| self.at(row, col).clone()))
             .collect();
         Self {
             more_cols: self.more_cols,
@@ -538,7 +576,7 @@ impl DependencyGraph {
 /// dependencies (a name that refers to itself must not recurse forever).
 const MAX_NAME_DEPTH: usize = 8;
 /// Parser nesting allowed inside a defined name's definition.
-const NAME_PARSE_DEPTH: usize = 64;
+pub(super) const NAME_PARSE_DEPTH: usize = 64;
 
 /// Whether a function only asks where these cells are, as `COLUMN(B:B)` does, and not what
 /// their values are.
@@ -708,6 +746,26 @@ fn collect_expr_deps_budgeted(
             })
         }
         Expr::Call { name, args } => {
+            if let Some(narrow) = narrowed(wb, at, expr) {
+                // Not the whole range that `INDEX` is told.
+                for part in std::iter::once(&narrow.cells).chain(narrow.asks) {
+                    if collect_expr_deps_budgeted(
+                        wb,
+                        formula_cells,
+                        at,
+                        part,
+                        out,
+                        steps,
+                        max_steps,
+                        start,
+                        max_duration,
+                        name_depth,
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             for (index, a) in args.iter().enumerate() {
                 if is_only_located(wb, at, name, args, index) {
                     continue;
@@ -859,6 +917,26 @@ fn collect_expr_deps_with_deadline(
             Ok(false)
         }
         Expr::Call { name, args } => {
+            if let Some(narrow) = narrowed(wb, at, expr) {
+                // Not the whole range that `INDEX` is told.
+                for part in std::iter::once(&narrow.cells).chain(narrow.asks) {
+                    if collect_expr_deps_with_deadline(
+                        wb,
+                        formula_cells,
+                        at,
+                        part,
+                        out,
+                        shared,
+                        steps,
+                        max_steps,
+                        deadline,
+                        name_depth,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             for (index, a) in args.iter().enumerate() {
                 if is_only_located(wb, at, name, args, index) {
                     continue;

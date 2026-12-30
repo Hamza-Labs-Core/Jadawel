@@ -39,6 +39,11 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
             "Excel-only functions and array formulas may give different results",
             "قد تختلف نتائج دوال Excel الخاصة وصيغ الصفائف",
         ),
+        (
+            gaps.covered_cells,
+            "Hidden values or formulas inside merged cells",
+            "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+        ),
     ];
     let lines = lines.into_iter().filter(|(lost, ..)| *lost);
     let mut items: Vec<_> = lines
