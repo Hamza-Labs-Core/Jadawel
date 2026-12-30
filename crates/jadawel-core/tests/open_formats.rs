@@ -300,6 +300,72 @@ fn ods_fods_and_ots_roundtrip_preserve_full_workbook_features() {
     }
 }
 
+// The browser build cannot protect sheets.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_open_document_only_loses_what_the_writer_leaves_out() {
+    use jadawel_core::edit::SheetPermission as P;
+    use jadawel_core::losses::{ods_omissions, LossKind as K};
+    let none: [K; 0] = [];
+    let mut s = build_rich_odf_session();
+    s.set_name(None, None, "Total", "'الميزانية'!$B$4", "")
+        .unwrap();
+    let usual = [
+        P::SelectLockedCells,
+        P::SelectUnlockedCells,
+        P::Objects,
+        P::Scenarios,
+    ];
+    s.protect_sheet(1, &usual, "").unwrap();
+    assert_eq!(ods_omissions(s.workbook()), none);
+    for bytes in [
+        write_ods(s.workbook()).unwrap(),
+        write_fods(s.workbook()).unwrap(),
+    ] {
+        let again = parse_bytes(&bytes, None, &SecurityLimits::default()).unwrap();
+        assert_rich_odf_roundtrip(&again, again.source_format);
+        assert!(again.sheets[1].protected);
+        assert_eq!(again.defined_names.len(), 1);
+        assert_eq!(ods_omissions(&again), none);
+    }
+
+    // Each of these is gone from the file.
+    let lost = |change: &dyn Fn(&mut EditSession)| {
+        let mut s = build_rich_odf_session();
+        change(&mut s);
+        ods_omissions(s.workbook())
+    };
+    let color = Some(Color::rgb(200, 0, 0));
+    assert_eq!(
+        lost(&|s| s.set_tab_color(0, color).unwrap()),
+        [K::TabColours]
+    );
+    assert_eq!(
+        lost(&|s| s.protect_structure("").unwrap()),
+        [K::WorkbookProtection]
+    );
+    assert_eq!(
+        lost(&|s| s.set_name(None, None, "Vat", "15%", "a note").unwrap()),
+        [K::Names]
+    );
+    let unlocked = StylePatch {
+        unlocked: Some(true),
+        ..Default::default()
+    };
+    // Locks mean something once the sheet is protected.
+    assert_eq!(
+        lost(&|s| s.set_range_style(0, 1, 1, 1, 1, &unlocked).unwrap()),
+        none
+    );
+    assert_eq!(
+        lost(&|s| {
+            s.set_range_style(0, 1, 1, 1, 1, &unlocked).unwrap();
+            s.protect_sheet(0, &[], "").unwrap();
+        }),
+        [K::CellProtection]
+    );
+}
+
 #[test]
 fn fods_and_ots_enforce_security_limits_and_reject_invalid_inputs() {
     let limits = SecurityLimits::default();

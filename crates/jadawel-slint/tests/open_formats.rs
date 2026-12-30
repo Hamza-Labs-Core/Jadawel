@@ -6,6 +6,7 @@
 #[path = "support/platform.rs"]
 mod test_platform;
 
+use jadawel_core::edit::StylePatch;
 use jadawel_core::{
     parse_file, write_fods, write_markdown, write_ods, write_ots, EditSession,
     MarkdownExportOptions, SecurityLimits, SourceFormat,
@@ -176,12 +177,24 @@ fn save_as_and_export_support_all_open_formats_with_bilingual_labels() {
             assert!(warn.contains(label), "expected {label} in {warn:?}");
         }
     }
-    // Bilingual loss warnings for ODF formats when a workbook has a chart/shape/formatting.
-    let styled = new_window(false);
-    assert!(styled.invoke_action(A::Bold, 0));
+    // Bilingual loss warnings for ODF formats, only for what these files do not keep.
+    let bold = new_window(false);
+    assert!(bold.invoke_action(A::Bold, 0));
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input(0, 0, 0, "Total").unwrap();
+    let underline = StylePatch {
+        underline: Some(true),
+        ..Default::default()
+    };
+    session.set_range_style(0, 0, 0, 0, 0, &underline).unwrap();
+    let underlined = JadawelEditor::new().unwrap();
+    bind_editor(&underlined, session, None).unwrap();
     for (ext, label) in [("ods", "ODS"), ("ots", "OTS"), ("fods", "FODS")] {
         for arabic in [false, true] {
-            let warn = styled.invoke_file_omissions(format!("book.{ext}").into(), arabic);
+            let name = format!("book.{ext}");
+            let warn = bold.invoke_file_omissions(name.as_str().into(), arabic);
+            assert!(warn.is_empty(), "bold text is kept: {warn:?}");
+            let warn = underlined.invoke_file_omissions(name.as_str().into(), arabic);
             assert!(warn.contains(label), "expected {label} in {warn:?}");
         }
     }

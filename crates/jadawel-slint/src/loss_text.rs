@@ -479,7 +479,145 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jadawel_core::{Sheet, SourceFormat};
+    use jadawel_core::edit::{SheetPermission, StylePatch};
+    use jadawel_core::model::MergedRange;
+    use jadawel_core::{EditSession, Sheet, SourceFormat};
+
+    /// The lines of the message before a workbook with this change becomes an ODS file.
+    fn lost_in_ods(change: impl Fn(&mut EditSession), arabic: bool) -> Vec<String> {
+        let mut s = EditSession::new_blank(false);
+        for (row, text) in ["Item", "Fig", "Date"].into_iter().enumerate() {
+            s.set_cell_input(0, row as u32, 0, text).unwrap();
+            s.set_cell_input(0, row as u32, 1, "4.5").unwrap();
+        }
+        change(&mut s);
+        let text = for_odf(s.workbook(), &[], "ODS", arabic);
+        let lines = text.lines().skip(1);
+        lines
+            .map(|line| line.trim_start_matches("• ").to_owned())
+            .collect()
+    }
+
+    fn restyle(s: &mut EditSession, patch: StylePatch) {
+        s.set_range_style(0, 1, 1, 1, 1, &patch).unwrap();
+    }
+
+    fn number_format(s: &mut EditSession, code: &str) {
+        let num_fmt_code = Some(Some(code.into()));
+        restyle(
+            s,
+            StylePatch {
+                num_fmt_code,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn what_an_open_document_keeps_is_no_reason_to_warn() {
+        type Change = fn(&mut EditSession);
+        let kept: &[(&str, Change)] = &[
+            ("nothing", |_| {}),
+            ("a name", |s| {
+                s.set_name(None, None, "Prices", "Sheet1!$B$2:$B$3", "")
+                    .unwrap()
+            }),
+            ("protection", |s| {
+                use SheetPermission::*;
+                let usual = [SelectLockedCells, SelectUnlockedCells, Objects, Scenarios];
+                s.protect_sheet(0, &usual, "").unwrap()
+            }),
+            ("merged cells", |s| s.merge_cells(0, 4, 0, 5, 2).unwrap()),
+            ("a width", |s| s.set_col_width(0, 0, 144.).unwrap()),
+            ("a height", |s| s.set_row_height(0, 0, 36.).unwrap()),
+            ("a hidden column", |s| s.hide_cols(0, 3..=3).unwrap()),
+            ("a hidden row", |s| s.hide_rows(0, 7..=7).unwrap()),
+            ("a date", |s| {
+                s.set_cell_input(0, 1, 2, "2026-05-15").unwrap();
+            }),
+            ("bold text", |s| {
+                restyle(
+                    s,
+                    StylePatch {
+                        bold: Some(true),
+                        font_size_pt: Some(14.),
+                        wrap_text: Some(true),
+                        ..Default::default()
+                    },
+                )
+            }),
+            ("decimals", |s| number_format(s, "#,##0.00")),
+            ("percent", |s| number_format(s, "0.0%")),
+            ("riyals", |s| number_format(s, "\"ر.س\"#,##0.00")),
+            ("dollars", |s| number_format(s, "$#,##0")),
+        ];
+        for (what, change) in kept {
+            for arabic in [false, true] {
+                assert_eq!(lost_in_ods(change, arabic), [""; 0], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_an_open_document_loses_is_named_and_nothing_else() {
+        type Change = fn(&mut EditSession);
+        let lost: &[(Change, &str, &str)] = &[
+            (
+                |s| {
+                    let underline = Some(true);
+                    restyle(
+                        s,
+                        StylePatch {
+                            underline,
+                            ..Default::default()
+                        },
+                    )
+                },
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "0.00;[Red](0.00)"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (|s| number_format(s, "0.00E+00"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "0"), "formatting", "تنسيقات"),
+            (
+                |s| {
+                    s.add_sheet("Two", false).unwrap();
+                    s.hide_sheet(1).unwrap()
+                },
+                "Hidden sheets",
+                "المخفية",
+            ),
+            (
+                |s| s.protect_sheet(0, &[], "secret").unwrap(),
+                "protection",
+                "حماية",
+            ),
+        ];
+        for (change, en, ar) in lost {
+            for (arabic, word) in [(false, en), (true, ar)] {
+                let lines = lost_in_ods(change, arabic);
+                assert!(
+                    matches!(&lines[..], [line] if line.contains(word)),
+                    "{word}: {lines:?}"
+                );
+            }
+        }
+        // A report also has columns of its own width.
+        for (arabic, word) in [(false, "Pivot"), (true, "المحورية")] {
+            let lines = lost_in_ods(
+                |s| {
+                    let range = MergedRange::clamped(0, 0, 2, 1);
+                    s.create_pivot(0, range, "rows=1 values=2", false).unwrap();
+                },
+                arabic,
+            );
+            assert!(lines.iter().any(|line| line.contains(word)), "{lines:?}");
+        }
+    }
 
     fn linked_line(names: &[&str], count: usize, arabic: bool) -> String {
         let mut book = Workbook::new("b.xlsx", SourceFormat::Xlsx);
