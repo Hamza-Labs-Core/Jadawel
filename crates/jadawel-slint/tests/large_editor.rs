@@ -54,19 +54,35 @@ fn a_large_workbook_opens_and_is_edited_and_saved() {
     open_editor_file(&ui, csv).unwrap();
     ui.show().unwrap();
     assert!(!ui.get_read_only(), "{}", ui.get_message());
-    ui.set_draft("=SUM(B1:B1000)".into());
+    // More cells than an attachment may have in one range.
+    ui.set_draft(format!("=SUM(B1:E{ROWS})").into());
     assert!(ui.invoke_action(A::Commit, 0), "{}", ui.get_message());
     assert!(ui.get_can_undo());
 
-    let file = folder.join("large.xlsx");
-    let name: slint::SharedString = file.to_str().unwrap().into();
-    ui.invoke_open_dialog("save".into(), name.clone());
-    ui.set_parameter(name);
-    assert!(ui.invoke_action(A::Save, 0), "{}", ui.get_message());
-    assert!(!ui.get_dirty(), "{}", ui.get_message());
-    let saved = parse_file(&file, &SecurityLimits::desktop()).unwrap();
-    assert_eq!(saved.sheets[0].cells.len(), ROWS as usize * 5);
-    let sum = &saved.sheets[0].get_cell(0, 0).unwrap().value;
-    assert_eq!(*sum, CellValue::Number(500_500.));
+    let number = |sheet: &jadawel_core::Sheet, row: u32, col: u32| {
+        let cell = sheet.get_cell(row, col).unwrap();
+        match cell.value {
+            CellValue::Number(number) => number,
+            _ => panic!("({row}, {col}) is {:?}", cell.value),
+        }
+    };
+    let rows = f64::from(ROWS);
+    for name in ["large.xlsx", "large.ods"] {
+        let file = folder.join(name);
+        let name: slint::SharedString = file.to_str().unwrap().into();
+        ui.invoke_open_dialog("save".into(), name.clone());
+        ui.set_parameter(name);
+        assert!(ui.invoke_action(A::Save, 0), "{}", ui.get_message());
+        assert!(!ui.get_dirty(), "{}", ui.get_message());
+        let saved = parse_file(&file, &SecurityLimits::desktop()).unwrap();
+        let sheet = &saved.sheets[0];
+        assert_eq!(sheet.cells.len(), ROWS as usize * 5);
+        assert_eq!(number(sheet, 0, 0), 2. * rows * (rows - 1.) + 10. * rows);
+        for row in [1, 2, ROWS / 2, ROWS - 1] {
+            for col in 0..5 {
+                assert_eq!(number(sheet, row, col), f64::from(row + col));
+            }
+        }
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }

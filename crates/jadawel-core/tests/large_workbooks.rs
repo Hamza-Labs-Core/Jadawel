@@ -77,6 +77,17 @@ fn check_stress_book(bytes: &[u8]) {
     assert_eq!(number(s.workbook(), 0, 0, 6), 4_999_850_011.);
     assert!(s.undo() && s.undo());
     assert_eq!(number(s.workbook(), 0, 0, 6), 4_999_950_000.);
+
+    let saved = write_xlsx(s.workbook()).unwrap();
+    let again = open(&saved, "very-large.xlsx");
+    let (old, new) = (s.workbook(), again.workbook());
+    assert_eq!(count(new), count(old));
+    assert!(new.sheets[0].cells == old.sheets[0].cells);
+    for (col, (r, g, b)) in (1..).zip(fills) {
+        let fill = new.style(new.sheets[0].get_cell(0, col).unwrap().style_id);
+        assert_eq!(fill.fill.background, Some(Color { r, g, b, a: 255 }));
+    }
+    assert_eq!(number(new, 0, 0, 6), 4_999_950_000.);
 }
 
 #[test]
@@ -95,6 +106,161 @@ fn maktab_very_large_opens_all_500003_cells() {
 #[test]
 fn million_numeric_xlsx_round_trip() {
     round_trip(million());
+}
+
+/// More cells than the strict limits allow in one range, one below the other.
+fn long_column(rows: u32) -> Workbook {
+    let mut wb = Workbook::new("long", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Numbers");
+    for row in 0..rows {
+        let value = CellValue::Number(f64::from(row + 1));
+        let cell = Cell {
+            value,
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 0, cell);
+    }
+    wb.sheets.push(sheet);
+    wb.sheets.push(Sheet::new("Totals"));
+    wb.defined_names
+        .insert("Everything".into(), format!("Numbers!$A$1:$A${rows}"));
+    wb
+}
+
+#[test]
+fn million_row_scalar_aggregates_evaluate_without_limit_error() {
+    let rows = if cfg!(debug_assertions) {
+        250_000
+    } else {
+        1_000_000
+    };
+    let n = f64::from(rows);
+    let sum = n * (n + 1.) / 2.;
+    let wb = long_column(rows);
+    let mut s = EditSession::from_workbook_with_limits(wb, &SecurityLimits::desktop());
+    let area = format!("Numbers!A1:A{rows}");
+    let formulas = [
+        (format!("=SUM({area})"), sum),
+        ("=SUM(Numbers!A:A)".to_owned(), sum),
+        ("=SUM(Everything)".to_owned(), sum),
+        (format!("=COUNT({area})"), n),
+        (format!("=COUNTA({area})"), n),
+        (format!("=AVERAGE({area})"), sum / n),
+        (format!("=MIN({area})"), 1.),
+        (format!("=MAX({area})"), n),
+        ("=COUNT(Numbers!A:A)".to_owned(), n),
+        ("=COUNTA(Everything)".to_owned(), n),
+    ];
+    for (row, (formula, expected)) in (0..).zip(&formulas) {
+        s.set_cell_input(1, row, 0, formula).unwrap();
+        assert_eq!(number(s.workbook(), 1, row, 0), *expected, "{formula}");
+    }
+    let check = |s: &EditSession, expected: [f64; 6]| {
+        let [sum, count, filled, average, min, max] = expected;
+        let all = [
+            sum, sum, sum, count, filled, average, min, max, count, filled,
+        ];
+        for (row, expected) in (0..).zip(all) {
+            let formula = &formulas[row as usize].0;
+            assert_eq!(number(s.workbook(), 1, row, 0), expected, "{formula}");
+        }
+    };
+    let middle = rows / 2;
+    let gone = f64::from(middle);
+    s.set_cell_input(0, middle - 1, 0, "-5").unwrap();
+    let less = sum - gone - 5.;
+    check(&s, [less, n, n, less / n, -5., n]);
+    // A text is a filled cell and no number.
+    s.set_cell_input(0, middle - 1, 0, "نص").unwrap();
+    let less = sum - gone;
+    check(&s, [less, n - 1., n, less / (n - 1.), 1., n]);
+    assert!(s.undo() && s.undo());
+    check(&s, [sum, n, n, sum / n, 1., n]);
+    // An error in the last cell is found, and does not keep others from being counted.
+    s.set_cell_input(0, rows - 1, 0, "#N/A").unwrap();
+    let shown = |s: &EditSession, row: u32| {
+        let cell = s.workbook().sheets[1].get_cell(row, 0).unwrap();
+        cell.value.clone()
+    };
+    let missing = CellValue::Error(jadawel_core::model::CellError::Na);
+    assert_eq!(shown(&s, 0), missing);
+    assert_eq!(shown(&s, 5), missing);
+    assert_eq!(shown(&s, 3), CellValue::Number(n - 1.));
+    assert_eq!(shown(&s, 4), CellValue::Number(n));
+}
+
+#[test]
+fn aggregates_of_a_million_cells_in_five_columns() {
+    let rows = million();
+    let mut s = open(&large::packed_numbers(rows), "large.xlsx");
+    // Each row starts with one more than the row above it.
+    let (n, cells) = (f64::from(rows), f64::from(rows) * 5.);
+    let average = (n - 1.) / 2. + 2.;
+    for (row, (name, expected)) in (20..).zip([
+        ("AVERAGE", average),
+        ("SUM", average * cells),
+        ("COUNT", cells),
+        ("COUNTA", cells),
+        ("MIN", 0.),
+        ("MAX", n + 3.),
+    ]) {
+        let formula = format!("={name}(Sales!A1:E{rows})");
+        s.set_cell_input(1, row, 0, &formula).unwrap();
+        assert_eq!(number(s.workbook(), 1, row, 0), expected, "{formula}");
+    }
+    // Two of the columns, with others beside them.
+    let formula = format!("=SUM(Sales!B1:C{rows})");
+    s.set_cell_input(1, 30, 0, &formula).unwrap();
+    let two = n * (n - 1.) + 3. * n;
+    assert_eq!(number(s.workbook(), 1, 30, 0), two);
+}
+
+#[test]
+fn an_aggregate_of_an_attachment_keeps_its_limit() {
+    let limit = CellValue::Error(jadawel_core::model::CellError::Limit);
+    let wb = long_column(200_001);
+    let usual = jadawel_core::EvalLimits::default();
+    let few = jadawel_core::EvalLimits {
+        max_range_elements: 10,
+        ..usual.clone()
+    };
+    let work_out = |formula: &str, limits: &jadawel_core::EvalLimits| {
+        jadawel_core::evaluate_formula_str(&wb, 1, 9, 9, formula, limits)
+    };
+    for name in ["SUM", "COUNT", "COUNTA", "AVERAGE", "MIN", "MAX"] {
+        for range in ["Numbers!A1:A200001", "Numbers!A:A", "Everything"] {
+            let formula = format!("={name}({range})");
+            assert_eq!(work_out(&formula, &usual), limit, "{formula}");
+        }
+        for args in ["Numbers!A1:A11", "Numbers!A1:A11,1", "1,Numbers!A1:A11"] {
+            let formula = format!("={name}({args})");
+            assert_eq!(work_out(&formula, &few), limit, "{formula}");
+        }
+        let fits = work_out(&format!("={name}(Numbers!A1:A10)"), &few);
+        assert!(matches!(fits, CellValue::Number(_)), "{name}: {fits:?}");
+        let fits = work_out(&format!("={name}(Numbers!A1:A200000)"), &usual);
+        assert!(matches!(fits, CellValue::Number(_)), "{name}: {fits:?}");
+    }
+    // The same in a workbook that is edited with the strict limits.
+    let mut s = EditSession::from_workbook(wb.clone());
+    s.set_cell_input(1, 0, 0, "=SUM(Numbers!A:A)").unwrap();
+    let shown = |s: &EditSession| s.workbook().sheets[1].get_cell(0, 0).unwrap().value.clone();
+    assert_eq!(shown(&s), limit);
+    // Limits that somebody chose stay when the workbook may become larger.
+    s.set_eval_limits(few.clone());
+    s.set_workbook_limits(&SecurityLimits::desktop());
+    s.set_cell_input(1, 0, 0, "=SUM(Numbers!A1:A11)").unwrap();
+    assert_eq!(shown(&s), limit);
+}
+
+#[test]
+fn desktop_sparse_ods_two_million_cells_round_trip() {
+    // Six cells of each row count, with the empty one in front of the numbers.
+    large::sparse_ods_round_trip(if cfg!(debug_assertions) {
+        140_000
+    } else {
+        400_000
+    });
 }
 
 #[test]
@@ -419,6 +585,38 @@ fn saved_large_workbook_and_recovery_copy_reopen_under_same_policy() {
     let saved = write_xlsx(s.workbook()).unwrap();
     let again = open(&saved, "large.xlsx");
     assert!(again.workbook().sheets[0].cells == s.workbook().sheets[0].cells);
+}
+
+/// Only what changed around the cells is written anew, also behind a byte order mark.
+#[test]
+fn the_cells_of_a_large_sheet_stay_as_they_were_written() {
+    let rows = numbers(1, 60_000, 0);
+    let sheet = format!(
+        "\u{feff}<worksheet xmlns=\"{MAIN}\"><!-- نص --><sheetData>{rows}</sheetData>\
+         <pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0\" footer=\"0\"/>\
+         </worksheet>"
+    );
+    let mut file = package("");
+    file.parts.insert(SALES.into(), sheet.into_bytes());
+    let mut s = open(&stored(&file), "large.xlsx");
+    s.set_col_width(0, 1, 200.).unwrap();
+    let saved = write_xlsx(s.workbook()).unwrap();
+    let parts = Package::read(&saved);
+    let sheet = parts.text(SALES);
+    assert!(sheet.contains(&rows));
+    assert!(sheet.contains("<!-- نص -->") && sheet.contains("<pageMargins left=\"1\""));
+    let again = open(&saved, "large.xlsx");
+    assert_eq!(count(again.workbook()), 60_000 * 5 + 20);
+    assert!(again.workbook().sheets[0].cells == s.workbook().sheets[0].cells);
+    let width = |s: &EditSession| {
+        s.workbook().sheets[0]
+            .columns
+            .get(&1)
+            .unwrap()
+            .width_px
+            .unwrap()
+    };
+    assert!((width(&again) - width(&s)).abs() < 1.);
 }
 
 #[test]
