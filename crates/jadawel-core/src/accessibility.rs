@@ -113,7 +113,7 @@ impl Workbook {
                 add(0, 0, Problem::Name);
             }
             let mut has_arabic = arabic(&s.name);
-            for (&(r, c), cell) in &s.cells {
+            for (&(r, c), cell) in s.cells.scan() {
                 if matches!(cell.value, CellValue::Empty) && cell.formula.is_none() {
                     continue;
                 }

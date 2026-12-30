@@ -5,6 +5,7 @@ mod cells;
 pub mod eval;
 pub(crate) mod excel_names;
 pub mod functions;
+pub(crate) mod known;
 pub mod lexer;
 mod missing;
 mod narrow;

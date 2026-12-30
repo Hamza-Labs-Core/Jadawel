@@ -98,8 +98,8 @@ impl EditSession {
                 .any(|m| ranges_intersect(*m, body))
             || sheet
                 .cells
-                .values()
-                .any(|x| x.array_range.is_some_and(|m| ranges_intersect(m, body)))
+                .busy()
+                .any(|(_, x)| x.array_range.is_some_and(|m| ranges_intersect(m, body)))
             || table.positions().any(|at| {
                 sheet
                     .cells

@@ -279,7 +279,7 @@ impl EditSession {
         if sheet.protected {
             let (left, right) = sheet
                 .cells
-                .range((first, 0)..=(last, u32::MAX))
+                .scan_range((first, 0)..=(last, u32::MAX))
                 .fold((key, key), |(lo, hi), (&(_, col), _)| {
                     (lo.min(col), hi.max(col))
                 });
@@ -308,8 +308,8 @@ impl EditSession {
         if sheet.merged_cells.iter().any(overlaps)
             || sheet
                 .cells
-                .values()
-                .any(|c| c.array_range.as_ref().is_some_and(overlaps))
+                .busy()
+                .any(|(_, c)| c.array_range.as_ref().is_some_and(overlaps))
             || sheet
                 .hidden_row_ranges
                 .iter()

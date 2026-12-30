@@ -100,7 +100,7 @@ impl Strings {
                 }
                 continue;
             }
-            for cell in sheet.cells.values().filter(|c| c.formula.is_none()) {
+            for (_, cell) in sheet.cells.scan().filter(|(_, c)| c.formula.is_none()) {
                 let index = address(&cell.value).and_then(|at| strings.kept.get(&at));
                 let index = index.or_else(|| match &cell.value {
                     CellValue::Text(text) => strings.plain.get(&**text),
@@ -207,18 +207,19 @@ impl Strings {
         Some(Some(edits.finish()))
     }
 
-    /// Move the cells of the rebuilt file to the strings of this one.
+    /// Move the cells of the rebuilt file to the strings of this one, and give them to `out`
+    /// one after the other. The same cells always become the same.
     pub fn translate(
         &mut self,
         cells: &str,
         sheet: &crate::Sheet,
         special: Option<&super::Special>,
-    ) -> Option<String> {
-        let mut out = String::with_capacity(cells.len() + cells.len() / 16);
+        out: &mut dyn FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
         let mut rest = cells;
         while let Some(at) = rest.find("<c r=\"") {
             let (before, cell) = rest.split_at(at);
-            out.push_str(before);
+            out(before)?;
             let tag = super::xml::tag_len(cell);
             let end = if cell[..tag].ends_with("/>") {
                 tag
@@ -229,7 +230,8 @@ impl Strings {
             rest = after;
             let name = &cell[6..6 + cell[6..].find('"')?];
             let place = crate::model::parse_cell_ref(name)?;
-            let model = sheet.cells.get(&place);
+            let model = sheet.cells.look(&place);
+            let model = model.as_deref();
             let extra = special.and_then(|list| list.get(&place));
             let extra = extra.filter(|e| model.is_some_and(|cell| e.fits(cell)));
             let mut cell = cell.to_owned();
@@ -261,10 +263,9 @@ impl Strings {
                 }
                 cell.insert_str(6 + name.len() + 1, &extra.attributes);
             }
-            out.push_str(&cell);
+            out(&cell)?;
         }
-        out.push_str(rest);
-        Some(out)
+        out(rest)
     }
 }
 

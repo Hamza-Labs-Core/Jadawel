@@ -409,7 +409,7 @@ impl EditSession {
 
         let mut cells: Vec<(u32, u32)> = sheet
             .cells
-            .range((range.start_row, 0)..=(range.end_row, u32::MAX))
+            .scan_range((range.start_row, 0)..=(range.end_row, u32::MAX))
             .map(|(&at, _)| at)
             .filter(|(row, col)| cols.contains(col) && !sheet.filtered_out(*row))
             .collect();
@@ -530,7 +530,7 @@ impl EditSession {
         }
         let existing = self.wb.sheets[sheet_idx]
             .cells
-            .range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
+            .scan_range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
             .filter(|(&(r, c), _)| range.contains(r, c))
             .count();
         let new_cells = (area as usize).saturating_sub(existing);

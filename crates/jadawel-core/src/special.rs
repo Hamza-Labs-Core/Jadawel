@@ -159,7 +159,7 @@ fn is_filled(cell: &Cell) -> bool {
 
 /// The last row and the last column with something in them.
 fn filled(sheet: &Sheet) -> Option<(u32, u32)> {
-    let cells = sheet.cells.iter().filter(|(_, cell)| is_filled(cell));
+    let cells = sheet.cells.scan().filter(|(_, cell)| is_filled(cell));
     cells.fold(None, |last, (&(row, col), _)| {
         let (r, c) = last.unwrap_or((0, 0));
         Some((row.max(r), col.max(c)))

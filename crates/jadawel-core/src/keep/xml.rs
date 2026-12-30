@@ -81,10 +81,30 @@ impl<'a> Edits<'a> {
     }
 
     /// Only this part of the text, with the changes in it.
-    pub fn finish_part(mut self, part: Range<usize>) -> String {
+    pub fn finish_part(self, part: Range<usize>) -> String {
+        self.apply(part, None).0
+    }
+
+    /// The text in front of this place and behind it, with the changes there. `None` if the
+    /// place is gone with something around it.
+    pub fn finish_around(mut self, place: Range<usize>) -> Option<(String, String)> {
+        self.replace(place.clone(), "");
+        let all = 0..self.xml.len();
+        let (mut before, at) = self.apply(all, Some(place));
+        let after = before.split_off(at?);
+        Some((before, after))
+    }
+
+    /// The part with the changes, and where in it the change at `wanted` is.
+    fn apply(
+        mut self,
+        part: Range<usize>,
+        wanted: Option<Range<usize>>,
+    ) -> (String, Option<usize>) {
         // What is added in front of an element comes before a change to the element.
         self.list.sort_by_key(|(range, _)| (range.start, range.end));
         let mut out = String::with_capacity(part.len());
+        let mut found = None;
         let mut at = part.start;
         for (range, with) in self.list {
             // Something inside an element that is already gone.
@@ -92,11 +112,14 @@ impl<'a> Edits<'a> {
                 continue;
             }
             out.push_str(&self.xml[at..range.start]);
+            if wanted.as_ref() == Some(&range) {
+                found = Some(out.len());
+            }
             out.push_str(&with);
             at = range.end;
         }
         out.push_str(&self.xml[at..part.end]);
-        out
+        (out, found)
     }
 }
 

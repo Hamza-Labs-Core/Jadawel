@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The XML of a sheet: the one in the file, with what changed in the model.
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use roxmltree::{Document, Node};
 
@@ -9,6 +9,7 @@ use super::plan::SheetPlan;
 use super::strings::Strings;
 use super::xml::{adopt, child, elements, escape, place, raw, Edits};
 use super::{MAIN, R};
+use crate::error::JadawelError;
 use crate::model::{Sheet, MAX_EXCEL_COLS};
 
 /// The order of the parts of a sheet.
@@ -312,28 +313,52 @@ pub(super) struct Ids {
 /// The tags around the cells in a new file.
 const CELLS: (&str, &str) = ("<sheetData>", "</sheetData>");
 
-/// Write one sheet. `cells` is the XML of the cells in the file, if they are the same, and
-/// `rebuilt` the sheet as the model alone would write it.
+/// A sheet as the model alone would write it.
+pub(super) struct Rebuilt {
+    shell: String,
+    /// The text around the cells too, because taking them out of it needs as much again.
+    xml: String,
+    cells: Range<usize>,
+}
+
+impl Rebuilt {
+    /// Without its cells if they are not `needed`, so that they take no room.
+    pub fn new(xml: String, needed: bool) -> Option<Self> {
+        // The cells are only moved, so no tree is made of them. Nothing in a cell looks like
+        // these tags, because a new file has no comments.
+        let cells = xml.find(CELLS.0)? + CELLS.0.len()..xml.rfind(CELLS.1)?;
+        let before = xml.get(..cells.start - CELLS.0.len())?;
+        let after = xml.get(cells.end + CELLS.1.len()..)?;
+        let shell = format!("{before}<sheetData/>{after}");
+        xml.get(cells.clone())?;
+        Some(match needed {
+            true => Self { shell, xml, cells },
+            false => Self {
+                shell,
+                xml: String::new(),
+                cells: 0..0,
+            },
+        })
+    }
+}
+
+/// Write one sheet as a part that is compressed already, see [`crate::write::packed_part`].
+/// `cells` is the XML of the cells in the file, if they are the same.
 pub(super) fn write(
     wb: &crate::model::Workbook,
     sheet: &Sheet,
     own: &SheetPlan<'_>,
     cells: Option<&str>,
-    rebuilt: &str,
+    rebuilt: &Rebuilt,
     ids: &Ids,
     strings: &mut Strings,
-) -> Option<String> {
-    // The cells are only moved, so no tree is made of them. Nothing in a cell looks like
-    // these tags, because a new file has no comments.
-    let (before, rest) = rebuilt.split_once(CELLS.0)?;
-    let (new_cells, after) = rest.rsplit_once(CELLS.1)?;
-    let new_shell = format!("{before}<sheetData/>{after}");
-    let new_doc = Document::parse(&new_shell).ok()?;
+) -> Option<Vec<u8>> {
+    let new_doc = Document::parse(&rebuilt.shell).ok()?;
     let new = new_doc.root_element();
     let kept = own
         .kept
         .and_then(|kept| Some((kept, kept.model.as_deref()?)));
-    let shell = kept.map_or(&*new_shell, |(kept, _)| &kept.shell);
+    let shell = kept.map_or(&*rebuilt.shell, |(kept, _)| &kept.shell);
     let doc = Document::parse(shell).ok()?;
     let root = doc.root_element();
     let mut changes = Changes {
@@ -341,18 +366,31 @@ pub(super) fn write(
         edits: Edits::new(shell),
     };
 
+    // The cells go into the part one by one, in the place of these.
     let data = child(root, "sheetData")?;
-    match cells {
-        Some(cells) => changes.edits.replace(data.range(), cells),
-        None => {
-            let same_places = kept.is_some() && !sheet.moved;
-            let special = own.special.as_ref();
-            let special = special.or(same_places.then_some(&*sheet.special));
-            let new_cells = strings.translate(new_cells, sheet, special)?;
-            let new_cells = [CELLS.0, &new_cells, CELLS.1].concat();
-            changes.edits.replace(data.range(), adopt(&new_cells, root));
-        }
-    }
+    let same_places = kept.is_some() && !sheet.moved;
+    let special = own.special.as_ref();
+    let special = special.or(same_places.then_some(&*sheet.special));
+    let mut finish = |changes: Changes<'_, '_>| {
+        let (before, after) = changes.edits.finish_around(data.range())?;
+        let start = adopt(CELLS.0, root);
+        let mut write = |out: &mut dyn std::io::Write| {
+            let mut put = |xml: &str| out.write_all(xml.as_bytes()).ok();
+            put(&before)?;
+            match cells {
+                Some(cells) => put(cells)?,
+                None => {
+                    put(&start)?;
+                    let cells = &rebuilt.xml[rebuilt.cells.clone()];
+                    strings.translate(cells, sheet, special, &mut put)?;
+                    put(CELLS.1)?;
+                }
+            }
+            put(&after)
+        };
+        let failed = || JadawelError::MalformedContent("a sheet could not be written".into());
+        crate::write::packed_part(&mut |out| write(out).ok_or_else(failed)).ok()
+    };
     let links = changes.link_names();
     let drawing = ids.drawing.as_ref().map(|id| {
         let id = escape(id);
@@ -387,7 +425,7 @@ pub(super) fn write(
             changes.set("legacyDrawingHF", xml);
         }
         changes.set("tableParts", &tables);
-        return Some(changes.edits.finish());
+        return finish(changes);
     };
     let rebuilt_part = |name: &str| child(new, name).map_or("", raw);
     changes.properties(old, sheet);
@@ -516,5 +554,5 @@ pub(super) fn write(
         changes.edits.replace(at..at, list);
     }
     debug_assert_eq!(root.tag_name().namespace(), Some(MAIN));
-    Some(changes.edits.finish())
+    finish(changes)
 }

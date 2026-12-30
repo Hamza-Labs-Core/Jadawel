@@ -506,7 +506,7 @@ fn used(
     };
     let shows =
         |style: &CellStyle| style.fill.background.is_some() || style.borders != Default::default();
-    for (i, (&(row, col), cell)) in sheet.cells.iter().enumerate() {
+    for (i, (&(row, col), cell)) in sheet.cells.scan().enumerate() {
         if i.is_multiple_of(4096) {
             cancel.check()?;
         }
@@ -540,7 +540,7 @@ fn used(
     // Where the last text of each row can end.
     let mut ends: Vec<(f64, u32, u32)> = Vec::new();
     // An empty cell with a format does not stop a text.
-    let cells = sheet.cells.iter().filter(|(_, c)| !c.value.is_empty());
+    let cells = sheet.cells.scan().filter(|(_, c)| !c.value.is_empty());
     let mut cells = cells.peekable();
     while let Some((&(row, col), cell)) = cells.next() {
         let last = cells.peek().is_none_or(|(&(next, _), _)| next != row);
@@ -548,7 +548,7 @@ fn used(
             continue;
         }
         let style = book.style(cell.style_id);
-        let Some(longest) = long.most(book, cell) else {
+        let Some(longest) = long.most(book, &cell) else {
             continue;
         };
         let indent = f64::from(style.alignment.indent) * 9.;
@@ -556,7 +556,7 @@ fn used(
             continue;
         }
         let text = book.format_cell_styled(&cell.value, cell.style_id).text;
-        if let Some(end) = grid.text_end(col, cell, style, &text, longest) {
+        if let Some(end) = grid.text_end(col, &cell, style, &text, longest) {
             if estimate {
                 wide = wide.max(end);
             } else {
@@ -835,7 +835,7 @@ impl<'a> Part<'a> {
 
     /// Finds the rows with links, which the pages look through.
     fn find_links(&mut self) {
-        let linked = self.sheet.cells.iter().filter(|c| c.1.hyperlink.is_some());
+        let linked = self.sheet.cells.busy().filter(|c| c.1.hyperlink.is_some());
         self.links = linked.map(|(&(row, _), _)| row).collect();
     }
 

@@ -64,7 +64,10 @@ fn record_size(cell: Option<&Saved>) -> usize {
         let (value, formula) = cell.input();
         let extra = match cell {
             Saved::Plain(..) => 0,
-            Saved::Full(_) => std::mem::size_of::<Cell>(),
+            Saved::Full(cell) => {
+                let link = cell.hyperlink.as_ref().map_or(0, |link| link.bytes());
+                std::mem::size_of::<Cell>() + link
+            }
         };
         let value = match value {
             CellValue::Text(text) => text.len(),
@@ -81,14 +84,14 @@ fn record_size(cell: Option<&Saved>) -> usize {
 /// than are `left`.
 fn changed(old: &Sheet, new: &Sheet, left: &mut usize) -> Option<Changed> {
     let gone = (old.cells.apart(&new.cells))
-        .filter(|(at, cell)| new.cells.get(at) != Some(*cell))
+        .filter(|(at, cell)| new.cells.get(at) != Some(&**cell))
         .map(|(&at, cell)| (at, Some(cell)));
     let added = (new.cells.apart(&old.cells))
         .filter(|(at, _)| !old.cells.contains_key(at))
         .map(|(&at, _)| (at, None));
     let mut out = Changed::new();
     for (at, cell) in gone.chain(added) {
-        let cell = cell.map(|cell: &Cell| Saved::pack(cell.clone()));
+        let cell = cell.map(|cell| Saved::pack(cell.into_owned()));
         *left = left.checked_sub(record_size(cell.as_ref()))?;
         out.push((at, cell));
     }
@@ -202,6 +205,7 @@ impl EditSession {
         self.redo_stack.clear();
         self.history_bytes = 0;
         self.revision = self.alloc_revision();
+        self.wb.pack_cells();
         true
     }
 
@@ -317,6 +321,7 @@ impl EditSession {
         }
         self.recalc = report.clone();
         self.revision = self.alloc_revision();
+        self.wb.pack_cells();
         Ok(report)
     }
 }

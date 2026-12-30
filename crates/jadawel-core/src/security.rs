@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 use roxmltree::{Document, ParsingOptions};
 use tracing::{debug, trace, warn};
+use zip::read::ZipFile;
 use zip::ZipArchive;
 
 use crate::error::{JadawelError, Result};
@@ -87,28 +89,47 @@ impl SecurityLimits {
             max_materialized_cells: 4_000_000,
             max_materialized_bytes: 128 * 1024 * 1024,
             max_shared_strings: 4_000_000,
+            max_ods_repeat_work: 16_000_000,
             ..Self::default()
         }
     }
 
-    /// The limits for working with a workbook that was opened with these ones: never stricter
-    /// than the default, because a workbook may grow, and never above [`Self::desktop`], so
-    /// that what is saved opens again.
+    /// The limits for working with a workbook that was opened with these ones. None of them is
+    /// above [`Self::desktop`], so that what is saved opens again. One that somebody chose to
+    /// be small stays like that: a workbook that may only have a few cells gets no more of
+    /// them by editing it.
     pub(crate) fn for_editing(&self) -> Self {
-        let (least, most) = (Self::default(), Self::desktop());
-        macro_rules! between {
-            ($($name:ident),*) => {
-                Self { $($name: self.$name.clamp(least.$name, most.$name),)* ..least }
+        let most = Self::desktop();
+        macro_rules! at_most {
+            ($($name:ident),* $(,)?) => {
+                Self { $($name: self.$name.min(most.$name),)* }
             };
         }
-        between!(
+        at_most!(
             max_input_bytes,
+            max_zip_entries,
             max_entry_uncompressed_bytes,
             max_total_uncompressed_bytes,
+            max_drawing_bytes,
+            max_drawing_input_bytes,
+            max_drawing_links,
+            max_compression_ratio,
+            min_bytes_for_ratio_check,
+            max_xml_depth,
+            max_xml_nodes,
             max_streamed_nodes,
             max_materialized_cells,
             max_materialized_bytes,
-            max_shared_strings
+            max_ods_repeat_work,
+            max_merged_cells,
+            max_sheets,
+            max_row_index,
+            max_col_index,
+            max_shared_strings,
+            max_tables_per_sheet,
+            max_table_columns,
+            max_custom_table_styles,
+            max_dxf_records,
         )
     }
 
@@ -116,6 +137,43 @@ impl SecurityLimits {
     pub fn max_package_bytes(&self) -> u64 {
         self.max_input_bytes
             .saturating_add(self.max_drawing_input_bytes)
+    }
+
+    fn check_package(&self, bytes: usize) -> Result<()> {
+        if bytes as u64 > self.max_package_bytes() {
+            return Err(JadawelError::SecurityLimit(format!(
+                "input size {bytes} exceeds max {} bytes",
+                self.max_package_bytes()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether so many unpacked bytes of a part are still fine. They take `packed` bytes in
+    /// the file, and `remaining` ones may be unpacked of all parts that are left.
+    fn check_unpacked(&self, key: &str, actual: u64, packed: u64, remaining: u64) -> Result<()> {
+        let max_entry = self.max_entry_uncompressed_bytes;
+        if actual > max_entry {
+            return Err(JadawelError::SecurityLimit(format!(
+                "ZIP entry '{key}' actual size exceeds max {max_entry}"
+            )));
+        }
+        if actual > remaining {
+            return Err(JadawelError::SecurityLimit(format!(
+                "ZIP total decompressed bytes exceeds max {}",
+                self.max_total_uncompressed_bytes
+            )));
+        }
+        if actual >= self.min_bytes_for_ratio_check {
+            let ratio = actual as f64 / packed.max(1) as f64;
+            if ratio > self.max_compression_ratio {
+                return Err(JadawelError::SecurityLimit(format!(
+                    "ZIP entry '{key}' actual compression ratio {ratio:.1} exceeds max {:.1}",
+                    self.max_compression_ratio
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -280,10 +338,75 @@ pub(crate) fn is_drawing_part_name(path: &str) -> bool {
         .any(|own| lower.starts_with(own))
 }
 
+/// The bytes of a package, which everybody who reads it shares.
+type Bytes = Cursor<Arc<[u8]>>;
+
+/// A part of a package that is read a little at a time, as often as needed.
+#[derive(Clone)]
+pub(crate) struct Part {
+    archive: ZipArchive<Bytes>,
+    index: usize,
+    key: String,
+    /// The unpacked size, as the file declares it. It may be false.
+    pub size: u64,
+    limits: SecurityLimits,
+    /// How much may still be unpacked of the whole package.
+    remaining: u64,
+}
+
+impl Part {
+    /// Read it from the start.
+    pub fn open(&mut self) -> Result<PartReader<'_>> {
+        let entry = self.archive.by_index(self.index);
+        let entry =
+            entry.map_err(|e| JadawelError::MalformedArchive(format!("{}: {e}", self.key)))?;
+        Ok(PartReader {
+            packed: entry.compressed_size(),
+            entry,
+            read: 0,
+            key: &self.key,
+            limits: &self.limits,
+            remaining: self.remaining,
+        })
+    }
+
+    /// What went wrong when this part was read.
+    pub fn failed(&self, error: std::io::Error) -> JadawelError {
+        let message = format!("{}: {error}", self.key);
+        let own = error.into_inner().map(|own| own.downcast::<JadawelError>());
+        match own {
+            Some(Ok(own)) => *own,
+            _ => JadawelError::MalformedArchive(message),
+        }
+    }
+}
+
+/// Reads one part. What it gives was counted, and is refused like in
+/// [`SafeZip::read_bytes`] as soon as it is too much.
+pub(crate) struct PartReader<'a> {
+    entry: ZipFile<'a, Bytes>,
+    packed: u64,
+    read: u64,
+    key: &'a str,
+    limits: &'a SecurityLimits,
+    remaining: u64,
+}
+
+impl Read for PartReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.entry.read(buf)?;
+        self.read = self.read.saturating_add(count as u64);
+        self.limits
+            .check_unpacked(self.key, self.read, self.packed, self.remaining)
+            .map_err(std::io::Error::other)?;
+        Ok(count)
+    }
+}
+
 /// Safe in-memory view of a validated ZIP archive with zip-bomb and path
 /// traversal protections already checked.
 pub struct SafeZip {
-    archive: ZipArchive<Cursor<Vec<u8>>>,
+    archive: ZipArchive<Bytes>,
     index_by_path: HashMap<String, usize>,
     /// OPC part names are case-insensitive, so an exact match is only preferred.
     index_by_lower: HashMap<String, usize>,
@@ -297,17 +420,16 @@ pub struct SafeZip {
 }
 
 impl SafeZip {
-    #[tracing::instrument(skip(bytes, limits), fields(input_len = bytes.len()))]
     pub fn open(bytes: &[u8], limits: SecurityLimits) -> Result<Self> {
-        if bytes.len() as u64 > limits.max_package_bytes() {
-            return Err(JadawelError::SecurityLimit(format!(
-                "input size {} exceeds max {} bytes",
-                bytes.len(),
-                limits.max_package_bytes()
-            )));
-        }
+        limits.check_package(bytes.len())?;
+        Self::open_shared(bytes.into(), limits)
+    }
 
-        let cursor = Cursor::new(bytes.to_vec());
+    /// The same without a copy of the package.
+    #[tracing::instrument(skip(bytes, limits), fields(input_len = bytes.len()))]
+    pub(crate) fn open_shared(bytes: Arc<[u8]>, limits: SecurityLimits) -> Result<Self> {
+        limits.check_package(bytes.len())?;
+        let cursor = Cursor::new(bytes);
         let mut archive =
             ZipArchive::new(cursor).map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
 
@@ -445,6 +567,32 @@ impl SafeZip {
         Ok(Some(buf))
     }
 
+    /// A part to read a little at a time. Say with [`Self::count`] how much it was.
+    pub(crate) fn part(&mut self, path: &str) -> Result<Option<Part>> {
+        let key = sanitize_zip_path(path)?;
+        let Some(index) = self.find(&key) else {
+            return Ok(None);
+        };
+        let entry = self.archive.by_index_raw(index);
+        let entry = entry.map_err(|e| JadawelError::MalformedArchive(format!("{key}: {e}")))?;
+        let size = entry.size();
+        drop(entry);
+        let most = self.limits.max_total_uncompressed_bytes;
+        Ok(Some(Part {
+            archive: self.archive.clone(),
+            index,
+            key,
+            size,
+            remaining: most.saturating_sub(self.total_read_bytes),
+            limits: self.limits.clone(),
+        }))
+    }
+
+    /// Add the size of a part that was read through [`Self::part`] to the total.
+    pub(crate) fn count(&mut self, bytes: u64) {
+        self.total_read_bytes = self.total_read_bytes.saturating_add(bytes);
+    }
+
     /// Entry number of a part that a drawing refers to.
     pub(crate) fn drawing_part(&self, path: &str) -> Option<usize> {
         is_drawing_part_name(path)
@@ -482,7 +630,7 @@ impl SafeZip {
             .by_index(idx)
             .map_err(|e| JadawelError::MalformedArchive(format!("{key}: {e}")))?;
 
-        let comp = entry.compressed_size().max(1);
+        let packed = entry.compressed_size();
         let max_entry = self.limits.max_entry_uncompressed_bytes;
         let cap = max_entry.min(remaining_total);
 
@@ -492,28 +640,8 @@ impl SafeZip {
             .read_to_end(&mut buf)
             .map_err(|e| JadawelError::MalformedArchive(format!("{key}: {e}")))?;
 
-        let actual = buf.len() as u64;
-        if actual > max_entry {
-            return Err(JadawelError::SecurityLimit(format!(
-                "ZIP entry '{key}' actual size exceeds max {max_entry}"
-            )));
-        }
-        if actual > remaining_total {
-            return Err(JadawelError::SecurityLimit(format!(
-                "ZIP total decompressed bytes exceeds max {}",
-                self.limits.max_total_uncompressed_bytes
-            )));
-        }
-        if actual >= self.limits.min_bytes_for_ratio_check {
-            let ratio = actual as f64 / comp as f64;
-            if ratio > self.limits.max_compression_ratio {
-                return Err(JadawelError::SecurityLimit(format!(
-                    "ZIP entry '{key}' actual compression ratio {ratio:.1} exceeds max {:.1}",
-                    self.limits.max_compression_ratio
-                )));
-            }
-        }
-
+        self.limits
+            .check_unpacked(key, buf.len() as u64, packed, remaining_total)?;
         Ok(buf)
     }
 

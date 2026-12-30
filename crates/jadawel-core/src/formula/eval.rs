@@ -18,6 +18,7 @@ use crate::model::{
     MAX_EXCEL_ROWS,
 };
 use crate::numfmt;
+use crate::security::SecurityLimits;
 
 mod aggregate;
 mod arrays;
@@ -62,6 +63,29 @@ pub struct EvalLimits {
     pub max_duration: Duration,
     /// Maximum materialized range elements inspected in a single range operation.
     pub max_range_elements: usize,
+    /// The same for `SUM`, `COUNT`, `COUNTA`, `AVERAGE`, `MIN` and `MAX` of one range, which
+    /// go through its cells without a copy of them. `None` is [`Self::max_range_elements`].
+    pub max_aggregate_elements: Option<usize>,
+}
+
+impl EvalLimits {
+    /// The limits for a workbook with these ones. If it may have more cells than one that
+    /// nobody chose to open, a total may go through all of them. Everything else that a
+    /// formula does with a range is as limited as in [`Self::default`].
+    pub fn for_security_limits(limits: &SecurityLimits) -> Self {
+        let usual = Self::default();
+        let cells = limits.max_materialized_cells;
+        if cells <= SecurityLimits::default().max_materialized_cells {
+            return usual;
+        }
+        Self {
+            // Several formulas may each need all cells.
+            max_steps: cells.saturating_mul(4).max(usual.max_steps),
+            max_duration: Duration::from_secs(10),
+            max_aggregate_elements: Some(cells),
+            ..usual
+        }
+    }
 }
 
 impl Default for EvalLimits {
@@ -71,6 +95,7 @@ impl Default for EvalLimits {
             max_depth: 64,
             max_duration: Duration::from_secs(2),
             max_range_elements: 200_000,
+            max_aggregate_elements: None,
         }
     }
 }
@@ -1337,7 +1362,7 @@ struct EvalCtx<'a, 'c> {
 }
 
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RangeTotals {
     /// Whether there is a cell with no known result.
     unsure: bool,
@@ -1837,7 +1862,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let mut out = Vec::new();
         self.reads_range((s_idx, *start_row, *start_col, *end_row, *end_col));
         if !include_empty {
-            for (&(r, c), cell) in sh.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
+            for (&(r, c), cell) in sh.cells.scan_range((*start_row, 0)..=(*end_row, u32::MAX)) {
                 if c < *start_col || c > *end_col {
                     if let Some(err) = self.tick_skip() {
                         return vec![CellValue::Error(err)];
@@ -1887,6 +1912,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     fn range_totals(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Option<RangeTotals> {
         match args {
             [arg @ Expr::RangeRef { .. }] => self.totals_of(wb, at, arg),
+            [Expr::Name(name)] => match tables::definition(wb, at, name, self.limits.max_depth)? {
+                (scope, range @ Expr::RangeRef { .. }) => {
+                    self.totals_of(wb, (scope, at.1, at.2), &range)
+                }
+                _ => None,
+            },
             _ if is_one_block(args) => {
                 let mut all = self.totals_of(wb, at, &args[0])?;
                 for arg in &args[1..] {
@@ -1913,28 +1944,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return Some(totals);
         }
         let before = std::mem::take(&mut self.unsupported);
-        let values = self.collect_range_values(wb, at.0, arg, false);
-        let unsure = self.unsupported;
+        let mut totals = self
+            .scan_totals(wb, key)
+            .unwrap_or_else(|error| RangeTotals {
+                error: Some(error),
+                ..RangeTotals::default()
+            });
+        totals.unsure = self.unsupported;
         self.unsupported |= before;
-        let numbers: Vec<f64> = values
-            .iter()
-            .filter_map(|v| match v {
-                CellValue::Number(n) => Some(*n),
-                _ => None,
-            })
-            .collect();
-        let totals = RangeTotals {
-            unsure,
-            error: values.iter().find_map(|v| match v {
-                CellValue::Error(e) => Some(*e),
-                _ => None,
-            }),
-            sum: numbers.iter().sum(),
-            numbers: numbers.len(),
-            filled: values.iter().filter(|v| !v.is_empty()).count(),
-            min: numbers.iter().copied().reduce(f64::min),
-            max: numbers.iter().copied().reduce(f64::max),
-        };
         // A limit has to be met again by each formula that reads the range.
         if !self.limit_hit {
             if let Some(known) = &mut self.totals {
@@ -1942,6 +1959,59 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
         }
         Some(totals)
+    }
+
+    /// Go through the cells of a range. Only one of them is looked at at a time, so this takes
+    /// no more memory for a million cells than for ten.
+    fn scan_totals(
+        &mut self,
+        wb: &Workbook,
+        key: RangeKey,
+    ) -> std::result::Result<RangeTotals, CellError> {
+        let (s, r1, c1, r2, c2) = key;
+        let sheet = wb.sheets.get(s).ok_or(CellError::Ref)?;
+        let most = self.limits.max_aggregate_elements;
+        let most = most.unwrap_or(self.limits.max_range_elements);
+        let mut totals = RangeTotals::default();
+        let mut seen = 0;
+        self.reads_range(key);
+        for (&(row, col), cell) in sheet.cells.scan_range((r1, 0)..=(r2, u32::MAX)) {
+            if col < c1 || col > c2 {
+                if let Some(error) = self.tick_skip() {
+                    return Err(error);
+                }
+                continue;
+            }
+            if let Some(error) = self.tick() {
+                return Err(error);
+            }
+            if seen >= most {
+                tracing::debug!(cells = seen, most, "a range is too long for a total");
+                return Err(self.hit_limit());
+            }
+            seen += 1;
+            if self.circular.contains(&(s, row, col)) {
+                totals.filled += 1;
+                totals.error = totals.error.or(Some(CellError::Circular));
+                continue;
+            }
+            self.reads((s, row, col));
+            match &cell.value {
+                CellValue::Number(number) => {
+                    totals.sum += number;
+                    totals.numbers += 1;
+                    totals.min = Some(totals.min.map_or(*number, |min| min.min(*number)));
+                    totals.max = Some(totals.max.map_or(*number, |max| max.max(*number)));
+                }
+                CellValue::Error(error) => totals.error = totals.error.or(Some(*error)),
+                _ => {}
+            }
+            totals.filled += usize::from(!cell.value.is_empty());
+        }
+        if seen > self.limits.max_range_elements {
+            tracing::debug!(cells = seen, most, "went through a long range for a total");
+        }
+        Ok(totals)
     }
 
     /// The sheet with this name. No sheet can have some names: they mean several sheets, as
@@ -2047,6 +2117,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         if matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
             if let Some(totals) = self.range_totals(wb, at, args) {
                 let number = match (name, totals.error) {
+                    // Only a part of the range was counted.
+                    (_, Some(error @ CellError::Limit)) if self.limit_hit => {
+                        return CellValue::Error(error);
+                    }
                     ("COUNT", _) => totals.numbers as f64,
                     ("COUNTA", _) => totals.filled as f64,
                     (_, Some(error)) => return CellValue::Error(error),
@@ -2102,6 +2176,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut count = 0usize;
                 for arg in args {
                     for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
+                        if self.limit_hit && v == CellValue::Error(CellError::Limit) {
+                            return v;
+                        }
                         if matches!(v, CellValue::Number(_)) {
                             count += 1;
                         }
@@ -2113,6 +2190,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut count = 0usize;
                 for arg in args {
                     for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
+                        if self.limit_hit && v == CellValue::Error(CellError::Limit) {
+                            return v;
+                        }
                         if !v.is_empty() {
                             count += 1;
                         }
@@ -2133,7 +2213,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut scanned = 0usize;
                 self.reads_range((s, r1, c1, r2, c2));
                 if let Some(sh) = wb.sheets.get(s) {
-                    for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                    for (&(r, c), cell) in sh.cells.scan_range((r1, 0)..=(r2, u32::MAX)) {
                         if c < c1 || c > c2 {
                             if let Some(err) = self.tick_skip() {
                                 return CellValue::Error(err);
@@ -2201,7 +2281,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     let circular_value = CellValue::Error(CellError::Circular);
                     self.reads_range((s, r1, c1, r2, c2));
                     if let Some(sh) = wb.sheets.get(s) {
-                        for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                        for (&(r, c), cell) in sh.cells.scan_range((r1, 0)..=(r2, u32::MAX)) {
                             if c < c1 || c > c2 {
                                 if let Some(err) = self.tick_skip() {
                                     return CellValue::Error(err);
@@ -2341,7 +2421,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                         let empty = CellValue::Empty;
                         let sr2 = sr1.saturating_add(cr2.saturating_sub(cr1));
                         let sc2 = sc1.saturating_add(cc2.saturating_sub(cc1));
-                        for (&(r, c), cell) in s_sheet.cells.range((sr1, 0)..=(sr2, u32::MAX)) {
+                        for (&(r, c), cell) in s_sheet.cells.scan_range((sr1, 0)..=(sr2, u32::MAX))
+                        {
                             if c < sc1 || c > sc2 {
                                 if let Some(err) = self.tick_skip() {
                                     return CellValue::Error(err);
@@ -2378,7 +2459,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                             }
                         }
                     } else {
-                        for (&(r, c), cell) in c_sheet.cells.range((cr1, 0)..=(cr2, u32::MAX)) {
+                        for (&(r, c), cell) in c_sheet.cells.scan_range((cr1, 0)..=(cr2, u32::MAX))
+                        {
                             if c < cc1 || c > cc2 {
                                 if let Some(err) = self.tick_skip() {
                                     return CellValue::Error(err);

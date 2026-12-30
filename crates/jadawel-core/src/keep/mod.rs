@@ -11,6 +11,7 @@
 //! [`adjust`] follows them. What has no right place any more is left out, and [`losses`]
 //! names it.
 mod adjust;
+mod again;
 mod carry;
 mod metadata;
 mod old_results;
@@ -450,20 +451,19 @@ impl Kept {
         }
     }
 
-    /// `rows` has the text of the sheet, also what `root` does not hold of it.
+    /// `rows` has what `root` does not hold of the sheet.
     pub fn new(path: &str, root: Node<'_, '_>, rows: &Pieces<'_>) -> Self {
         let mut kept = Self::unread(path, 0);
         let ordinary =
             root.tag_name().name() == "worksheet" && root.tag_name().namespace() == Some(MAIN);
-        if let Some(data) = child(root, "sheetData").filter(|_| ordinary) {
-            let xml = rows.text();
-            kept.cells = rows.origin(data.range());
+        let data = child(root, "sheetData").filter(|_| ordinary);
+        // Rows that are elsewhere are in a damaged file.
+        if let Some(data) = data.filter(|data| rows.are_in(&data.range())) {
+            let xml = data.document().input_text();
+            let place = data.range();
             let name = xml::tag_name(&raw(data)[1..]);
-            kept.shell = format!(
-                "{}<{name}/>{}",
-                &xml[..kept.cells.start],
-                &xml[kept.cells.end..]
-            );
+            kept.shell = format!("{}<{name}/>{}", &xml[..place.start], &xml[place.end..]);
+            kept.cells = rows.origin(place);
         }
         kept
     }
@@ -575,7 +575,7 @@ pub(crate) fn link_target(address: &str, place: Option<&str>) -> String {
 /// A number for the values, formulas and formats of all cells.
 fn print(sheet: &Sheet) -> u64 {
     let mut state = DefaultHasher::new();
-    for (at, cell) in &sheet.cells {
+    for (at, cell) in sheet.cells.scan() {
         at.hash(&mut state);
         cell.style_id.hash(&mut state);
         cell.formula.hash(&mut state);
@@ -621,15 +621,14 @@ pub(crate) fn is_opened(wb: &Workbook, bytes: &[u8]) -> bool {
 }
 
 /// Keep the file that `wb` was read from, so that a save can start from it.
-pub(crate) fn remember(wb: &mut Workbook, bytes: &[u8]) {
+pub(crate) fn remember(wb: &mut Workbook, bytes: Arc<[u8]>) {
     if source(wb, bytes).is_none() {
         // A strict or damaged file. It is written new, and what that loses is named.
         wb.source = None;
     }
 }
 
-fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
-    let bytes: Arc<[u8]> = bytes.into();
+fn source(wb: &mut Workbook, bytes: Arc<[u8]>) -> Option<()> {
     let mut archive = Archive::open(&bytes, &wb.limits)?;
     let formats = match archive.has("xl/styles.xml") {
         // Without any format, cells have a default one.
@@ -657,8 +656,8 @@ fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
         known.print = print(sheet);
         let mut used: Vec<usize> = sheet
             .cells
-            .values()
-            .filter_map(|cell| strings.get(&address(&cell.value)?).copied())
+            .scan()
+            .filter_map(|(_, cell)| strings.get(&address(&cell.value)?).copied())
             .collect();
         used.sort_unstable();
         used.dedup();
@@ -740,7 +739,7 @@ const NOT_KEPT: &str = "the opened workbook could not be kept whole";
 /// The new cells and what is kept may each be small enough, and too large together.
 const TOO_LARGE: &str = "the saved workbook would be too large to open again";
 
-/// Whether the reader takes the file. Only a large one is read to find out.
+/// Whether the reader takes the file. Only a large one that may not fit is read to find out.
 fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
     let Some(sizes) = package::sizes(bytes) else {
         return false;
@@ -753,7 +752,9 @@ fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
             *size <= limits.max_entry_uncompressed_bytes / 2
                 && *size <= limits.max_xml_nodes as u64 * 4
         });
-    is_small || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
+    is_small
+        || again::fits(bytes, limits).unwrap_or(false)
+        || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
 }
 
 /// Whether a part has macros. Buttons on the ribbon may be there without any.

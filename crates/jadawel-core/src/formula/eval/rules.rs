@@ -31,7 +31,7 @@ const ANY_SIZE: (u32, u32) = (1000, 100);
 fn in_doubt(wb: &Workbook) -> Option<BTreeSet<CellCoord>> {
     let mut found = BTreeSet::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
-        for (&(row, col), cell) in &sheet.cells {
+        for (&(row, col), cell) in sheet.cells.scan() {
             let is_unknown = match cell.value {
                 CellValue::Error(CellError::Name) => cell.worked_out.0,
                 CellValue::Error(error) => error.is_ours(),

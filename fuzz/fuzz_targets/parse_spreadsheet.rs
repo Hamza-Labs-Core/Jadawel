@@ -24,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
             max_depth: 32,
             max_duration: std::time::Duration::from_millis(50),
             max_range_elements: 2_000,
+            max_aggregate_elements: None,
         };
         let _ = recalculate_workbook(&mut wb, &eval_limits);
         if let Some(sheet) = wb.sheets.first() {

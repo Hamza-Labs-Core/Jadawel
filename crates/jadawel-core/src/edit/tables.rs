@@ -504,8 +504,8 @@ impl EditSession {
         });
         let shown = !page.filtered_out(row) && !page.is_row_hidden(row);
         if under && shown {
-            let below = || page.cells.range((row, 0)..);
-            let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(cell));
+            let below = || page.cells.scan_range((row, 0)..);
+            let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(&cell));
             if others && self.insert_cells(sheet, row, cols).is_ok() {
                 return Ok(());
             }

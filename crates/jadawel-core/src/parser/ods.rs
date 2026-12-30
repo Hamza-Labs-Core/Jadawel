@@ -400,10 +400,8 @@ pub fn parse_ods_from_zip_with_format(
         .map(|xml| parse_xml_safe("styles.xml", xml, limits))
         .transpose()?;
 
-    let content_xml = zip
-        .read_utf8("content.xml")?
+    let pieces = Pieces::from_zip(zip, "content.xml", pieces::is_table_row, limits)?
         .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
-    let pieces = Pieces::new("content.xml", &content_xml, pieces::is_table_row, limits)?;
     let content_doc = pieces.document()?;
 
     let settings_xml = zip.read_utf8("settings.xml")?;
@@ -464,6 +462,8 @@ fn parse_odf_document(
 ) -> Result<Workbook> {
     let mut wb = Workbook::new(title, format);
     wb.ignored_active_parts = ignored_active_parts;
+    let mut file = pieces.file();
+    let mut rows = pieces.rows(&mut file)?;
 
     let mut style_map: HashMap<String, usize> = HashMap::new();
     let mut col_styles: HashMap<String, OdsColStyle> = HashMap::new();
@@ -704,7 +704,7 @@ fn parse_odf_document(
                 }
                 continue;
             }
-            pieces.visit(child, &mut |row, _| {
+            rows.visit(child, &mut |row, _| {
                 let start = row_cursor;
                 parse_ods_row(
                     row,

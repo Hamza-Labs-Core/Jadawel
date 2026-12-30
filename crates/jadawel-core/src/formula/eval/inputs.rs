@@ -427,7 +427,7 @@ fn columns(wb: &Workbook, sheet: usize, sees_hidden: bool) -> BTreeMap<u32, Colu
         return out;
     };
     let mut now = (0, 1u64, false);
-    for (&(row, col), cell) in &sheet.cells {
+    for (&(row, col), cell) in sheet.cells.scan() {
         if row != now.0 {
             let factor = now.1.wrapping_mul(FACTOR.wrapping_pow(row - now.0));
             now = (row, factor, false);

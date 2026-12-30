@@ -103,7 +103,7 @@ pub(crate) fn for_flat_text(
     if book
         .sheets
         .iter()
-        .any(|s| s.cells.values().any(|c| c.formula.is_some()))
+        .any(|s| s.cells.busy().any(|(_, c)| c.formula.is_some()))
     {
         add("Formulas are saved as their values", "تُحفظ الصيغ كقيم فقط");
     }
@@ -113,7 +113,7 @@ pub(crate) fn for_flat_text(
             || !s.merged_cells.is_empty()
             || !s.hidden_row_ranges.is_empty()
             || !s.comments.is_empty()
-            || s.cells.values().any(|c| {
+            || s.cells.scan().any(|(_, c)| {
                 has_unpreserved_flat_style(book, c.style_id, preserve_halign)
                     || matches!(c.value, jadawel_core::model::CellValue::RichText(_))
                     || c.hyperlink.is_some()
@@ -127,7 +127,7 @@ pub(crate) fn for_flat_text(
     if book.sheets.iter().any(|s| {
         !s.charts.is_empty()
             || !s.images.is_empty()
-            || s.cells.values().any(|c| c.picture.is_some())
+            || s.cells.busy().any(|(_, c)| c.picture.is_some())
     }) {
         add("Charts and pictures", "المخططات والصور");
     }

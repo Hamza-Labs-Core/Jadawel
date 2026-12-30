@@ -228,20 +228,24 @@ pub fn parse_xlsx_from_zip(
     }
     let mut readings = crate::keep::Readings::default();
     // 4. Shared strings (`xl/sharedStrings.xml`).
-    let shared_strings: Vec<CellValue> =
-        if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
-            parse_shared_strings(
-                &ss_xml,
-                &mut readings,
-                &wb.theme_colors,
-                &wb.indexed_colors,
-                &mut lost_content,
-                &mut total_bytes,
-                limits,
-            )?
-        } else {
-            Vec::new()
-        };
+    let strings = Pieces::from_zip(
+        zip,
+        "xl/sharedStrings.xml",
+        pieces::is_shared_string,
+        limits,
+    )?;
+    let shared_strings: Vec<CellValue> = match strings {
+        Some(strings) => parse_shared_strings(
+            &strings,
+            &mut readings,
+            &wb.theme_colors,
+            &wb.indexed_colors,
+            &mut lost_content,
+            &mut total_bytes,
+            limits,
+        )?,
+        None => Vec::new(),
+    };
     if let Ok(Some(metadata)) = zip.read_utf8("xl/metadata.xml") {
         // Without it, or when it is damaged, the formulas keep the cells that they fill now.
         if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
@@ -501,7 +505,8 @@ pub fn parse_xlsx_from_zip(
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
         let hidden = hidden_names.remove(&index).unwrap_or_default();
-        let Some(sheet_xml) = zip.read_utf8(&sheet_path)? else {
+        let pieces = Pieces::from_zip(zip, &sheet_path, pieces::is_sheet_row, limits)?;
+        let Some(pieces) = pieces else {
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
@@ -527,7 +532,7 @@ pub fn parse_xlsx_from_zip(
             zip,
             &sheet_name,
             &sheet_path,
-            &sheet_xml,
+            &pieces,
             &sheet_rels,
             &shared_strings,
             &mut readings,
@@ -907,7 +912,7 @@ fn parse_theme_colors(xml: &str, limits: &SecurityLimits) -> Result<Vec<Color>> 
 }
 
 fn parse_shared_strings(
-    xml: &str,
+    pieces: &Pieces<'_>,
     readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
@@ -915,12 +920,6 @@ fn parse_shared_strings(
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
-    let pieces = Pieces::new(
-        "xl/sharedStrings.xml",
-        xml,
-        pieces::is_shared_string,
-        limits,
-    )?;
     let doc = pieces.document()?;
     let mut list = Vec::new();
     pieces.each(doc.root_element(), &mut |node| {
@@ -1980,7 +1979,7 @@ fn parse_worksheet(
     zip: &mut SafeZip,
     name: &str,
     part_path: &str,
-    xml: &str,
+    pieces: &Pieces<'_>,
     rels: &HashMap<String, RelEntry>,
     shared_strings: &[CellValue],
     readings: &mut crate::keep::Readings,
@@ -1995,11 +1994,12 @@ fn parse_worksheet(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
-    let pieces = Pieces::new(part_path, xml, pieces::is_sheet_row, limits)?;
+    let mut file = pieces.file();
+    let mut rows = pieces.rows(&mut file)?;
     let doc = pieces.document()?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
-    let mut kept = crate::keep::Kept::new(part_path, root, &pieces);
+    let mut kept = crate::keep::Kept::new(part_path, root, pieces);
     // Pivot tables are linked directly by the sheet, without a worksheet element.
     let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let paths: BTreeSet<_> = rels
@@ -2187,7 +2187,7 @@ fn parse_worksheet(
             }
             "sheetData" => {
                 let mut current_row_idx: u32 = 0;
-                pieces.each(section, &mut |row_node| {
+                rows.each(section, &mut |row_node| {
                     if row_node.tag_name().name() != "row" {
                         return Ok(());
                     }
@@ -2525,7 +2525,7 @@ fn parse_worksheet(
     sheet.special = Arc::new(special);
     // Only a successfully attached table survives a save without the source.
     let links = rels.values().map(|r| r.rel_type.as_str());
-    sheet.unkept = Unkept::sheet(root, &pieces, links, lost_content, &sheet)?;
+    sheet.unkept = Unkept::sheet(root, pieces, links, lost_content, &sheet)?;
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
     for rid in drawing_rids {

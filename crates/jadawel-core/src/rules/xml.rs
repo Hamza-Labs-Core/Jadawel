@@ -747,7 +747,7 @@ fn has_dates(wb: &Workbook, sheet: usize, areas: &[MergedRange], left: &mut usiz
     let mut has_date = false;
     for area in areas {
         let rows = (area.start_row, 0)..=(area.end_row, u32::MAX);
-        for (&(_, col), cell) in sheet.cells.range(rows) {
+        for (&(_, col), cell) in sheet.cells.scan_range(rows) {
             if *left == 0 {
                 return false;
             }

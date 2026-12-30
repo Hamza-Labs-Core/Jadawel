@@ -181,15 +181,15 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         let of_lines = sheet.columns.values().map(|line| line.default_style_id);
         let of_lines = of_lines.chain(sheet.rows.values().map(|line| line.default_style_id));
         if sheet.protected
-            && (sheet.cells.values().any(|cell| own_lock(cell.style_id))
+            && (sheet.cells.scan().any(|(_, cell)| own_lock(cell.style_id))
                 || of_lines.flatten().any(own_lock))
         {
             lost.insert(LossKind::CellProtection);
         }
         if sheet
             .cells
-            .values()
-            .any(|cell| wb.style(cell.style_id).checkbox)
+            .scan()
+            .any(|(_, cell)| wb.style(cell.style_id).checkbox)
         {
             lost.insert(LossKind::CellCheckboxes);
         }
@@ -422,7 +422,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
         gaps.charts |= covered.pictures;
         gaps.formats |= covered.formats;
         gaps.layout |= covered.too_many;
-        for cell in sheet.cells.values() {
+        for (_, cell) in sheet.cells.scan() {
             gaps.formats |= matches!(cell.value, CellValue::RichText(_))
                 || kept.get(cell.style_id) == Some(&false);
             gaps.charts |= cell.picture.is_some();

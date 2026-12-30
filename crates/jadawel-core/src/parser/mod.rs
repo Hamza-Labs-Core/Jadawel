@@ -34,6 +34,7 @@ pub fn parse_bytes_with_csv_region(
 ) -> Result<Workbook> {
     let mut wb = read_bytes(bytes, filename_hint, limits, csv_region)?;
     wb.limits = Arc::new(limits.for_editing());
+    wb.pack_cells();
     info!(
         bytes = bytes.len(),
         sheets = wb.sheets.len(),
@@ -46,6 +47,46 @@ pub fn parse_bytes_with_csv_region(
         "opened a workbook"
     );
     Ok(wb)
+}
+
+/// Up to these a saved file is opened again as a whole.
+const CHECKED_BYTES: usize = 8 * 1024 * 1024;
+const CHECKED_CELLS: usize = 500_000;
+
+/// Check that what was just written for a workbook with `cells` cells opens again. A large
+/// one is not read a second time, because that takes as long and as much memory as opening
+/// it: only its package and its sizes are looked at.
+pub fn check_saved(
+    bytes: &[u8],
+    filename_hint: &str,
+    cells: usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let is_large = bytes.len() > CHECKED_BYTES || cells > CHECKED_CELLS;
+    debug!(
+        bytes = bytes.len(),
+        cells, is_large, "checking a saved workbook"
+    );
+    if !is_large {
+        return parse_bytes(bytes, Some(filename_hint), limits).map(drop);
+    }
+    if !bytes.starts_with(b"PK") {
+        return match bytes.len() as u64 > limits.max_input_bytes {
+            true => Err(JadawelError::SecurityLimit(format!(
+                "saved size {} exceeds max {} bytes",
+                bytes.len(),
+                limits.max_input_bytes
+            ))),
+            false => Ok(()),
+        };
+    }
+    let zip = SafeZip::open(bytes, limits.clone())?;
+    match zip.contains("xl/workbook.xml") || zip.contains("content.xml") {
+        true => Ok(()),
+        false => Err(JadawelError::MalformedArchive(
+            "the saved package has no workbook".into(),
+        )),
+    }
 }
 
 fn read_bytes(
@@ -79,7 +120,8 @@ fn read_bytes(
         return binary::read_xls(bytes, &title, limits);
     }
     if is_zip {
-        let mut zip = SafeZip::open(bytes, limits.clone())?;
+        let bytes: Arc<[u8]> = bytes.into();
+        let mut zip = SafeZip::open_shared(Arc::clone(&bytes), limits.clone())?;
         if zip.contains("xl/workbook.bin") {
             if bytes.len() as u64 > limits.max_input_bytes {
                 return Err(JadawelError::SecurityLimit(
@@ -116,7 +158,7 @@ fn read_bytes(
                 "detected OpenDocument spreadsheet package"
             );
             let mut wb = ods::parse_ods_from_zip_with_format(&mut zip, &title, format, limits)?;
-            wb.ods_package = Some(bytes.into());
+            wb.ods_package = Some(bytes);
             return Ok(wb);
         }
         return Err(JadawelError::MalformedArchive(

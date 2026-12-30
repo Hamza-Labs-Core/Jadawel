@@ -6,6 +6,12 @@
 //! compared by the pages that they do not share, so an edit of a million cells costs as much
 //! as one of a thousand. A page holds the cells that are there and no empty places: one in
 //! the last row and column of a sheet takes as much room as any other.
+//!
+//! Most cells of a large sheet are a value and a format. A page of such cells keeps only
+//! these, which is a sixth of the room or less. It makes whole cells when somebody asks for
+//! a reference to one, and keeps them until [`CellStore::pack`]. What goes through a sheet of
+//! any size uses [`CellStore::scan`], which makes one cell at a time.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::{Bound, Index, RangeBounds};
 use std::sync::{Arc, OnceLock};
@@ -29,9 +35,9 @@ fn is_busy(cell: &Cell) -> bool {
         || cell.inputs.0 != 0
 }
 
-/// About how many bytes the history needs for a cell.
-fn approx_bytes(cell: &Cell) -> usize {
-    let value = match &cell.value {
+/// About how many bytes the history needs for a cell with this value and nothing else.
+fn value_bytes(value: &CellValue) -> usize {
+    let value = match value {
         CellValue::Text(text) => text.len(),
         CellValue::RichText(runs) => runs
             .iter()
@@ -39,7 +45,13 @@ fn approx_bytes(cell: &Cell) -> usize {
             .sum(),
         _ => 0,
     };
-    128 + value + cell.formula.as_ref().map_or(0, |formula| formula.len())
+    128 + value
+}
+
+/// About how many bytes the history needs for a cell.
+fn approx_bytes(cell: &Cell) -> usize {
+    let link = cell.hyperlink.as_ref().map_or(0, |link| link.bytes());
+    value_bytes(&cell.value) + link + cell.formula.as_ref().map_or(0, |formula| formula.len())
 }
 
 /// What the cells of a page have in common, so that nobody has to look at all of them.
@@ -51,11 +63,83 @@ struct Summary {
     bytes: usize,
 }
 
-/// Cells next to each other, never none.
+#[derive(Debug)]
+enum Values {
+    Empty,
+    Numbers(Box<[f64]>),
+    Any(Box<[CellValue]>),
+}
+
+#[derive(Debug)]
+enum Styles {
+    Same(usize),
+    Each(Box<[u32]>),
+}
+
+/// Cells that are nothing but a value and a format.
+#[derive(Debug)]
+struct Packed {
+    values: Values,
+    styles: Styles,
+}
+
+impl Packed {
+    /// The cells come back if they have a format with a number that is too large.
+    fn of(cells: Vec<Cell>) -> Result<Self, Vec<Cell>> {
+        let first = cells.first().map_or(0, |cell| cell.style_id);
+        let styles = if cells.iter().all(|cell| cell.style_id == first) {
+            Styles::Same(first)
+        } else {
+            let styles = cells.iter().map(|cell| u32::try_from(cell.style_id).ok());
+            match styles.collect() {
+                Some(styles) => Styles::Each(styles),
+                None => return Err(cells),
+            }
+        };
+        let number = |cell: &Cell| match cell.value {
+            CellValue::Number(number) => Some(number),
+            _ => None,
+        };
+        let values = if cells.iter().all(|cell| cell.value.is_empty()) {
+            Values::Empty
+        } else if let Some(numbers) = cells.iter().map(number).collect() {
+            Values::Numbers(numbers)
+        } else {
+            Values::Any(cells.into_iter().map(|cell| cell.value).collect())
+        };
+        Ok(Self { values, styles })
+    }
+
+    fn cell(&self, at: usize) -> Cell {
+        Cell {
+            value: match &self.values {
+                Values::Empty => CellValue::Empty,
+                Values::Numbers(numbers) => CellValue::Number(numbers[at]),
+                Values::Any(values) => values[at].clone(),
+            },
+            style_id: match &self.styles {
+                Styles::Same(style) => *style,
+                Styles::Each(styles) => styles[at] as usize,
+            },
+            ..Cell::default()
+        }
+    }
+
+    fn bytes(&self, count: usize) -> usize {
+        match &self.values {
+            Values::Any(values) => values.iter().map(value_bytes).sum(),
+            _ => count * value_bytes(&CellValue::Empty),
+        }
+    }
+}
+
+/// Cells next to each other, never none. They are in one of the two forms, or in both if
+/// somebody needed the whole cells of a page that is packed.
 #[derive(Debug)]
 struct Page {
     keys: Vec<CellKey>,
-    cells: Vec<Cell>,
+    packed: Option<Packed>,
+    full: OnceLock<Vec<Cell>>,
     /// Made when it is needed, and gone with the next change.
     summary: OnceLock<Summary>,
 }
@@ -63,22 +147,75 @@ struct Page {
 impl Clone for Page {
     fn clone(&self) -> Self {
         // Only a page that is about to change is copied.
-        Self {
-            keys: self.keys.clone(),
-            cells: self.cells.clone(),
-            summary: OnceLock::new(),
-        }
+        let cells = (0..self.keys.len()).map(|at| self.cell(at).into_owned());
+        Self::new(self.keys.clone(), cells.collect())
     }
 }
 
 impl Page {
+    fn new(keys: Vec<CellKey>, cells: Vec<Cell>) -> Self {
+        Self {
+            keys,
+            packed: None,
+            full: cells.into(),
+            summary: OnceLock::new(),
+        }
+    }
+
+    /// The whole cells, which stay in memory from now on.
+    fn cells(&self) -> &[Cell] {
+        self.full.get_or_init(|| {
+            let packed = self.packed.iter();
+            let cells = packed.flat_map(|page| (0..self.keys.len()).map(move |at| page.cell(at)));
+            cells.collect()
+        })
+    }
+
+    /// One cell, which is made for this if the page is packed.
+    fn cell(&self, at: usize) -> Cow<'_, Cell> {
+        match (self.full.get(), &self.packed) {
+            (None, Some(packed)) => Cow::Owned(packed.cell(at)),
+            _ => Cow::Borrowed(&self.cells()[at]),
+        }
+    }
+
+    /// The places and the whole cells for a change.
+    fn change(&mut self) -> (&mut Vec<CellKey>, &mut Vec<Cell>) {
+        self.summary.take();
+        self.cells();
+        self.packed = None;
+        let cells = self.full.get_mut().expect("the cells were just made");
+        (&mut self.keys, cells)
+    }
+
+    /// Keep only values and formats, if the cells have nothing else.
+    fn pack(&mut self) {
+        if self.packed.is_none() && self.summary().busy.is_empty() {
+            match Packed::of(self.full.take().unwrap_or_default()) {
+                Ok(packed) => self.packed = Some(packed),
+                Err(cells) => self.full = cells.into(),
+            }
+            self.keys.shrink_to_fit();
+        } else if self.packed.is_some() {
+            self.full.take();
+        }
+    }
+
     fn summary(&self) -> &Summary {
         self.summary.get_or_init(|| {
-            let busy = (0..).zip(&self.cells).filter(|(_, cell)| is_busy(cell));
+            let max_col = self.keys.iter().map(|key| key.1).max().unwrap_or(0);
+            if let Some(packed) = &self.packed {
+                return Summary {
+                    busy: Vec::new(),
+                    max_col,
+                    bytes: packed.bytes(self.keys.len()),
+                };
+            }
+            let busy = (0..).zip(self.cells()).filter(|(_, cell)| is_busy(cell));
             Summary {
                 busy: busy.map(|(at, _): (u16, _)| at).collect(),
-                max_col: self.keys.iter().map(|key| key.1).max().unwrap_or(0),
-                bytes: self.cells.iter().map(approx_bytes).sum(),
+                max_col,
+                bytes: self.cells().iter().map(approx_bytes).sum(),
             }
         })
     }
@@ -98,29 +235,32 @@ impl Slot {
     fn new(keys: Vec<CellKey>, cells: Vec<Cell>) -> Self {
         Self {
             first: keys[0],
-            page: Arc::new(Page {
-                keys,
-                cells,
-                summary: OnceLock::new(),
-            }),
+            page: Arc::new(Page::new(keys, cells)),
         }
     }
 
-    /// The page for a change, which no other copy sees.
-    fn change(&mut self) -> &mut Page {
-        let page = Arc::make_mut(&mut self.page);
-        page.summary.take();
-        page
+    /// The places and cells of the page for a change, which no other copy sees.
+    fn change(&mut self) -> (&mut Vec<CellKey>, &mut Vec<Cell>) {
+        Arc::make_mut(&mut self.page).change()
+    }
+
+    /// See [`Page::pack`]. A page that somebody else has too stays as it is.
+    fn pack(&mut self) {
+        if let Some(page) = Arc::get_mut(&mut self.page) {
+            page.pack();
+        }
     }
 
     fn cells_mut(&mut self) -> PageMut<'_> {
-        let page = self.change();
-        page.keys.iter().zip(page.cells.iter_mut())
+        let (keys, cells) = self.change();
+        keys.iter().zip(cells.iter_mut())
     }
 
     fn into_cells(self) -> PageOwned {
-        let page = Arc::unwrap_or_clone(self.page);
-        page.keys.into_iter().zip(page.cells)
+        let mut page = Arc::unwrap_or_clone(self.page);
+        let (keys, cells) = page.change();
+        let (keys, cells) = (std::mem::take(keys), std::mem::take(cells));
+        keys.into_iter().zip(cells)
     }
 }
 
@@ -163,13 +303,20 @@ impl CellStore {
 
     pub fn get(&self, key: &CellKey) -> Option<&Cell> {
         let (page, at) = self.locate(key).ok()?;
-        Some(&self.pages[page].page.cells[at])
+        Some(&self.pages[page].page.cells()[at])
+    }
+
+    /// The same, without whole cells for the rest of its page. This is for what looks at many
+    /// cells in no order.
+    pub fn look(&self, key: &CellKey) -> Option<Cow<'_, Cell>> {
+        let (page, at) = self.locate(key).ok()?;
+        Some(self.pages[page].page.cell(at))
     }
 
     /// The cell for a change, also if nothing changes then.
     pub fn get_mut(&mut self, key: &CellKey) -> Option<&mut Cell> {
         let (page, at) = self.locate(key).ok()?;
-        Some(&mut self.pages[page].change().cells[at])
+        Some(&mut self.pages[page].change().1[at])
     }
 
     pub fn contains_key(&self, key: &CellKey) -> bool {
@@ -180,7 +327,7 @@ impl CellStore {
     pub fn insert(&mut self, key: CellKey, cell: Cell) -> Option<Cell> {
         let (mut page, mut at) = match self.locate(&key) {
             Ok((page, at)) => {
-                let old = &mut self.pages[page].change().cells[at];
+                let old = &mut self.pages[page].change().1[at];
                 return Some(std::mem::replace(old, cell));
             }
             Err(place) => place,
@@ -194,6 +341,7 @@ impl CellStore {
             }
             // Cells that come in order fill one page after the other.
             Some(len) if len >= PAGE_CELLS && at == len => {
+                self.pages[page].pack();
                 page += 1;
                 at = 0;
                 if self
@@ -206,9 +354,9 @@ impl CellStore {
                 }
             }
             Some(len) if len >= PAGE_CELLS => {
-                let full = self.pages[page].change();
+                let (keys, cells) = self.pages[page].change();
                 let half = len / 2;
-                let rest = Slot::new(full.keys.split_off(half), full.cells.split_off(half));
+                let rest = Slot::new(keys.split_off(half), cells.split_off(half));
                 self.pages.insert(page + 1, rest);
                 if at > half {
                     page += 1;
@@ -218,9 +366,9 @@ impl CellStore {
             Some(_) => {}
         }
         let slot = &mut self.pages[page];
-        let changed = slot.change();
-        changed.keys.insert(at, key);
-        changed.cells.insert(at, cell);
+        let (keys, cells) = slot.change();
+        keys.insert(at, key);
+        cells.insert(at, cell);
         slot.first = slot.first.min(key);
         None
     }
@@ -236,10 +384,10 @@ impl CellStore {
                 .next()
                 .map(|(_, cell)| cell);
         }
-        let changed = self.pages[page].change();
-        changed.keys.remove(at);
-        let cell = changed.cells.remove(at);
-        let first = changed.keys[0];
+        let (keys, cells) = self.pages[page].change();
+        keys.remove(at);
+        let cell = cells.remove(at);
+        let first = keys[0];
         self.pages[page].first = first;
         Some(cell)
     }
@@ -252,6 +400,23 @@ impl CellStore {
             .collect();
     }
 
+    /// Take back the room of whole cells that somebody needed, and pack the pages that
+    /// changed. Those that another copy has too stay as they are.
+    pub(crate) fn pack(&mut self) {
+        self.pages.iter_mut().for_each(Slot::pack);
+    }
+
+    /// The same cells as [`Self::iter`], made one after the other where the pages are packed.
+    /// Afterwards a sheet takes no more room than before.
+    pub fn scan(&self) -> CellScan<'_> {
+        self.scan_range(..)
+    }
+
+    /// [`Self::scan`] for the cells of [`Self::range`].
+    pub fn scan_range(&self, range: impl RangeBounds<CellKey>) -> CellScan<'_> {
+        CellScan(self.range(range))
+    }
+
     pub fn iter(&self) -> CellIter<'_> {
         CellIter {
             range: self.range(..),
@@ -259,8 +424,8 @@ impl CellStore {
         }
     }
 
-    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &CellKey> + ExactSizeIterator + Clone {
-        self.iter().map(|(key, _)| key)
+    pub fn keys(&self) -> CellKeys<'_> {
+        CellKeys(self.iter())
     }
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &Cell> + ExactSizeIterator + Clone {
@@ -322,7 +487,7 @@ impl CellStore {
         self.pages.iter().flat_map(|slot| {
             let page = &*slot.page;
             let places = page.summary().busy.iter().map(|&at| usize::from(at));
-            places.map(move |at| (&page.keys[at], &page.cells[at]))
+            places.map(move |at| (&page.keys[at], &page.cells()[at]))
         })
     }
 
@@ -337,7 +502,7 @@ impl CellStore {
 
     /// The last row and the last column with a cell, or zeros.
     pub fn extent(&self) -> (u32, u32) {
-        let row = self.last_key_value().map_or(0, |(key, _)| key.0);
+        let row = self.keys().next_back().map_or(0, |key| key.0);
         let cols = self.pages.iter().map(|slot| slot.page.summary().max_col);
         (row, cols.max().unwrap_or(0))
     }
@@ -366,9 +531,11 @@ impl CellStore {
     pub(crate) fn apart<'a>(
         &'a self,
         other: &Self,
-    ) -> impl Iterator<Item = (&'a CellKey, &'a Cell)> {
-        self.own_pages(other)
-            .flat_map(|page| page.keys.iter().zip(&page.cells))
+    ) -> impl Iterator<Item = (&'a CellKey, Cow<'a, Cell>)> {
+        self.own_pages(other).flat_map(|page| {
+            let keys = page.keys.iter().enumerate();
+            keys.map(move |(at, key)| (key, page.cell(at)))
+        })
     }
 
     /// How many pages of these cells the other one does not share. A copy shares them all
@@ -380,7 +547,7 @@ impl CellStore {
 
 impl std::fmt::Debug for CellStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+        f.debug_map().entries(self.scan()).finish()
     }
 }
 
@@ -390,7 +557,7 @@ impl PartialEq for CellStore {
         self.len == other.len
             && (self.pages.len() == other.pages.len()
                 && self.pages.iter().zip(&other.pages).all(is_shared)
-                || self.iter().eq(other.iter()))
+                || self.scan().eq(other.scan()))
     }
 }
 
@@ -407,7 +574,7 @@ impl Extend<(CellKey, Cell)> for CellStore {
         // Those that come too late for their place are put in order first. Of two for the
         // same place the last one counts.
         let mut late = Vec::new();
-        let mut last = self.last_key_value().map(|(key, _)| *key);
+        let mut last = self.keys().next_back().copied();
         for (key, cell) in cells {
             if last.is_none_or(|last| last < key) {
                 last = Some(key);
@@ -442,22 +609,42 @@ pub struct CellRange<'a> {
     back: (usize, usize),
 }
 
+impl<'a> CellRange<'a> {
+    /// The page of the next cell, and the place of the cell in it.
+    fn step(&mut self) -> Option<(&'a Page, usize)> {
+        if self.front >= self.back {
+            return None;
+        }
+        let (index, at) = self.front;
+        let page = &*self.pages[index].page;
+        self.front = if at + 1 < page.keys.len() {
+            (index, at + 1)
+        } else {
+            (index + 1, 0)
+        };
+        Some((page, at))
+    }
+
+    /// The same from the other end.
+    fn step_back(&mut self) -> Option<(&'a Page, usize)> {
+        if self.front >= self.back {
+            return None;
+        }
+        let (index, at) = match self.back {
+            (index, 0) => (index - 1, self.pages[index - 1].page.keys.len() - 1),
+            (index, at) => (index, at - 1),
+        };
+        self.back = (index, at);
+        Some((&*self.pages[index].page, at))
+    }
+}
+
 impl<'a> Iterator for CellRange<'a> {
     type Item = (&'a CellKey, &'a Cell);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        let pages = self.pages;
-        let (page, at) = self.front;
-        let cells = &pages[page].page;
-        self.front = if at + 1 < cells.keys.len() {
-            (page, at + 1)
-        } else {
-            (page + 1, 0)
-        };
-        Some((&cells.keys[at], &cells.cells[at]))
+        let (page, at) = self.step()?;
+        Some((&page.keys[at], &page.cells()[at]))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -477,19 +664,62 @@ impl<'a> Iterator for CellRange<'a> {
 
 impl DoubleEndedIterator for CellRange<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        let pages = self.pages;
-        let (page, at) = match self.back {
-            (page, 0) => (page - 1, pages[page - 1].page.keys.len() - 1),
-            (page, at) => (page, at - 1),
-        };
-        self.back = (page, at);
-        let cells = &pages[page].page;
-        Some((&cells.keys[at], &cells.cells[at]))
+        let (page, at) = self.step_back()?;
+        Some((&page.keys[at], &page.cells()[at]))
     }
 }
+
+/// Some of the cells in order, see [`CellStore::scan`].
+#[derive(Clone)]
+pub struct CellScan<'a>(CellRange<'a>);
+
+impl<'a> Iterator for CellScan<'a> {
+    type Item = (&'a CellKey, Cow<'a, Cell>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (page, at) = self.0.step()?;
+        Some((&page.keys[at], page.cell(at)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for CellScan<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (page, at) = self.0.step_back()?;
+        Some((&page.keys[at], page.cell(at)))
+    }
+}
+
+/// The places of all cells in order. No cell is made for this.
+#[derive(Clone)]
+pub struct CellKeys<'a>(CellIter<'a>);
+
+impl<'a> Iterator for CellKeys<'a> {
+    type Item = &'a CellKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (page, at) = self.0.range.step()?;
+        self.0.left -= 1;
+        Some(&page.keys[at])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for CellKeys<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (page, at) = self.0.range.step_back()?;
+        self.0.left -= 1;
+        Some(&page.keys[at])
+    }
+}
+
+impl ExactSizeIterator for CellKeys<'_> {}
 
 /// All cells in order.
 #[derive(Clone)]

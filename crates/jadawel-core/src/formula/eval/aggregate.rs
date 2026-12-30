@@ -142,7 +142,10 @@ impl EvalCtx<'_, '_> {
             if let Some(e) = self.charge_work(seen) {
                 return Err(e);
             }
-            for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
+            for (&(r, c), cell) in sh
+                .cells
+                .scan_range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX))
+            {
                 if let Some(e) = self.tick() {
                     return Err(e);
                 }

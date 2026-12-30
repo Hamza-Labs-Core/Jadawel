@@ -588,7 +588,7 @@ impl EditSession {
         {
             for (&(row, col), old) in sheet
                 .cells
-                .range((target.start_row, 0)..=(target.end_row, u32::MAX))
+                .scan_range((target.start_row, 0)..=(target.end_row, u32::MAX))
             {
                 let Ok(i) = rows.binary_search(&row) else {
                     continue;
@@ -601,7 +601,7 @@ impl EditSession {
                 let next = if formatted {
                     None
                 } else {
-                    kept_format(Some(old))
+                    kept_format(Some(&old))
                 };
                 net_added -= isize::from(next.is_none());
                 planned.push(((row, col), next));

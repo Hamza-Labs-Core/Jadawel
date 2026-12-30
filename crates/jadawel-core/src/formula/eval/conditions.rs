@@ -709,7 +709,7 @@ impl EvalCtx<'_, '_> {
         count: &mut usize,
     ) -> Attempt<()> {
         let stored = wb.sheets.get(sheet).ok_or(CellError::Ref)?;
-        let mut rows = stored.cells.range((r1, 0)..=(r2, u32::MAX));
+        let mut rows = stored.cells.scan_range((r1, 0)..=(r2, u32::MAX));
         while let Some((&(row, col), cell)) = match in_front {
             true => rows.next_back(),
             false => rows.next(),

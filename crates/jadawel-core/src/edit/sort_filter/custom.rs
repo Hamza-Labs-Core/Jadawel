@@ -155,8 +155,8 @@ impl EditSession {
         if sheet.merged_cells.iter().any(hits)
             || sheet
                 .cells
-                .values()
-                .any(|c| c.array_range.as_ref().is_some_and(hits))
+                .busy()
+                .any(|(_, c)| c.array_range.as_ref().is_some_and(hits))
             || sheet
                 .hidden_row_ranges
                 .iter()

@@ -9,7 +9,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+use std::sync::Arc;
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{JadawelError, Result};
 use crate::excel_kind::ExcelKind;
@@ -879,37 +880,37 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         sheet_table_renames.push(renames_for_sheet);
     }
 
-    // 2. Borrowed, deduplicated Shared Strings Table (supports plain strings and shared Arc rich text).
-    enum SstEntry<'a> {
-        Plain(&'a str),
-        Rich(&'a [crate::model::RichTextRun]),
+    // 2. Deduplicated Shared Strings Table. It shares the texts of the cells.
+    enum SstEntry {
+        Plain(Arc<str>),
+        Rich(Arc<[crate::model::RichTextRun]>),
     }
     #[derive(Hash, PartialEq, Eq)]
-    struct RichFontKey<'a> {
-        family: &'a str,
+    struct RichFontKey {
+        family: Arc<str>,
         size_bits: u32,
         bold: bool,
         italic: bool,
         underline: bool,
-        effects: &'a crate::model::FontEffects,
+        effects: crate::model::FontEffects,
         strikethrough: bool,
         color: Option<(u8, u8, u8, u8)>,
     }
     #[derive(Hash, PartialEq, Eq)]
-    struct RichRunKey<'a> {
-        text: &'a str,
-        font: Option<RichFontKey<'a>>,
+    struct RichRunKey {
+        text: Arc<str>,
+        font: Option<RichFontKey>,
     }
-    struct SstBuilder<'a> {
-        entries: Vec<SstEntry<'a>>,
-        plain_map: HashMap<&'a str, usize>,
+    struct SstBuilder {
+        entries: Vec<SstEntry>,
+        plain_map: HashMap<Arc<str>, usize>,
         rich_ptr_map: HashMap<(usize, usize), usize>,
-        rich_key_map: HashMap<Vec<RichRunKey<'a>>, usize>,
+        rich_key_map: HashMap<Vec<RichRunKey>, usize>,
         total_count: usize,
         estimated_xml_bytes: usize,
         most_bytes: usize,
     }
-    impl<'a> SstBuilder<'a> {
+    impl SstBuilder {
         fn new(most_bytes: usize) -> Self {
             Self {
                 entries: Vec::new(),
@@ -921,7 +922,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 most_bytes,
             }
         }
-        fn intern_str(&mut self, text: &'a str) -> Result<usize> {
+        fn intern_str(&mut self, text: &Arc<str>) -> Result<usize> {
             self.total_count = self.total_count.saturating_add(1);
             if let Some(&idx) = self.plain_map.get(text) {
                 return Ok(idx);
@@ -935,11 +936,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 )));
             }
             let idx = self.entries.len();
-            self.entries.push(SstEntry::Plain(text));
-            self.plain_map.insert(text, idx);
+            self.entries.push(SstEntry::Plain(Arc::clone(text)));
+            self.plain_map.insert(Arc::clone(text), idx);
             Ok(idx)
         }
-        fn intern_rich(&mut self, runs: &'a [crate::model::RichTextRun]) -> Result<usize> {
+        fn intern_rich(&mut self, runs: &Arc<[crate::model::RichTextRun]>) -> Result<usize> {
             self.total_count = self.total_count.saturating_add(1);
             let ptr_key = (runs.as_ptr() as usize, runs.len());
             if let Some(&idx) = self.rich_ptr_map.get(&ptr_key) {
@@ -963,12 +964,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     self.most_bytes >> 20
                 )));
             }
-            let key: Vec<RichRunKey<'a>> = runs
+            let key: Vec<RichRunKey> = runs
                 .iter()
                 .map(|rr| RichRunKey {
-                    text: rr.text.as_ref(),
+                    text: Arc::clone(&rr.text),
                     font: rr.font.as_ref().map(|f| RichFontKey {
-                        family: f.family.as_ref(),
+                        family: Arc::clone(&f.family),
                         size_bits: if f.size_pt.is_finite() && f.size_pt > 0.0 {
                             (f.size_pt * 10.0).round() as u32
                         } else {
@@ -977,7 +978,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         bold: f.bold,
                         italic: f.italic,
                         underline: f.underline,
-                        effects: &f.effects,
+                        effects: f.effects.clone(),
                         strikethrough: f.strikethrough,
                         color: f.color.map(|c| (c.a, c.r, c.g, c.b)),
                     }),
@@ -989,7 +990,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
             let idx = self.entries.len();
-            self.entries.push(SstEntry::Rich(runs));
+            self.entries.push(SstEntry::Rich(Arc::clone(runs)));
             self.rich_ptr_map.insert(ptr_key, idx);
             self.rich_key_map.insert(key, idx);
             Ok(idx)
@@ -2155,7 +2156,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         w.push_str("<sheetData>")?;
         let mut cell_iter = sheet
             .cells
-            .iter()
+            .scan()
             .filter(|&(&(r, c), _)| r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS)
             .peekable();
         let mut hdr_iter = header_overrides.iter().peekable();
@@ -2245,7 +2246,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     None
                 };
                 let aref = cell_ref_a1(r, c);
-                let style_id = cell_opt.map_or(0, |cell| cell.style_id);
+                let style_id = cell_opt.as_ref().map_or(0, |cell| cell.style_id);
                 let style_attr = if (style_id > 0 || sheet.empty_style(r, c).is_some())
                     && style_id < wb.styles.len()
                 {
@@ -2255,7 +2256,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 };
                 if let Some(hdr_text) = hdr_opt {
                     w.charge_nodes(3)?;
-                    let idx = sst.intern_str(hdr_text)?;
+                    let idx = sst.intern_str(&Arc::from(&**hdr_text))?;
                     w.push_str(&format!(
                         "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                     ))?;
@@ -2270,7 +2271,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         CellValue::Error(_) => " t=\"e\"",
                         CellValue::Number(_) | CellValue::Empty => "",
                     };
-                    if let Some(table) = crate::what_if::DataTable::of(cell) {
+                    if let Some(table) = crate::what_if::DataTable::of(&cell) {
                         w.push_str(&format!(
                             r#"<c r="{aref}"{style_attr}{t_attr}>{}"#,
                             table.xml()
@@ -2377,14 +2378,14 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         }
                         CellValue::Text(t) => {
                             w.charge_nodes(3)?;
-                            let idx = sst.intern_str(t.as_ref())?;
+                            let idx = sst.intern_str(t)?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ))?;
                         }
                         CellValue::RichText(runs) => {
                             w.charge_nodes(3)?;
-                            let idx = sst.intern_rich(runs.as_ref())?;
+                            let idx = sst.intern_rich(runs)?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ))?;
@@ -2489,7 +2490,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         if links {
             w.charge_nodes(1)?;
             w.push_str("<hyperlinks>")?;
-            for (&(row, col), cell) in &sheet.cells {
+            for (&(row, col), cell) in sheet.cells.busy() {
                 if let Some(link) = &cell.hyperlink {
                     w.charge_nodes(1)?;
                     let xml =
@@ -2675,7 +2676,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 rw.push_str(&format!(r#"<Relationship Id="notes" Type="{R_NS}/comments" Target="../comments{sid}.xml"/><Relationship Id="noteShapes" Type="{R_NS}/vmlDrawing" Target="../drawings/notes{sid}.vml"/>"#))?;
             }
             if links {
-                for (&(row, col), cell) in &sheet.cells {
+                for (&(row, col), cell) in sheet.cells.busy() {
                     if let Some(link) = cell.hyperlink.as_ref().filter(|l| l.is_external) {
                         rw.charge_nodes(1)?;
                         rw.push_str(&format!(r#"<Relationship Id="link{row}_{col}" Type="{R_NS}/hyperlink" TargetMode="External" Target=""#))?;
@@ -3059,7 +3060,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 SstEntry::Rich(runs) => {
                     w.charge_nodes(1)?;
                     w.push_str("<si>")?;
-                    for rr in *runs {
+                    for rr in runs.iter() {
                         w.charge_nodes(12)?;
                         w.push_str("<r>")?;
                         if let Some(ref f) = rr.font {
@@ -3461,6 +3462,69 @@ pub(crate) fn write_drawing_part(
     zip.start_file(path, stored).map_err(failed)?;
     zip.write_all(data)?;
     Ok(())
+}
+
+/// How many bytes go through a writer.
+struct Counted<W> {
+    out: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let count = self.out.write(data)?;
+        self.bytes += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Make a large part without having its text as a whole. The result is a package with only
+/// this part, for [`add_packed_part`]. Like [`write_drawing_part`] it compresses less what
+/// would be refused, so `write` may be called more than once, and does the same each time.
+pub(crate) fn packed_part(write: &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<Vec<u8>> {
+    let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
+    let limits = SecurityLimits::default();
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut packed = Vec::new();
+    for options in [deflated, deflated.compression_level(Some(1)), stored] {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("part", options).map_err(failed)?;
+        let counted = Counted {
+            out: &mut zip,
+            bytes: 0,
+        };
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, counted);
+        write(&mut out)?;
+        out.flush()?;
+        let bytes = out.get_ref().bytes;
+        drop(out);
+        packed = zip.finish().map_err(failed)?.into_inner();
+        let mut single = ZipArchive::new(Cursor::new(&packed[..])).map_err(failed)?;
+        let size = single.by_index_raw(0).map_err(failed)?.compressed_size();
+        let ratio = bytes as f64 / size.max(1) as f64;
+        tracing::debug!(bytes, size, "compressed a part while it was made");
+        if bytes < limits.min_bytes_for_ratio_check || ratio <= limits.max_compression_ratio {
+            break;
+        }
+    }
+    Ok(packed)
+}
+
+/// Put a part from [`packed_part`] into a package.
+pub(crate) fn add_packed_part(
+    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+    path: &str,
+    packed: &[u8],
+) -> Result<()> {
+    let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
+    let mut single = ZipArchive::new(Cursor::new(packed)).map_err(failed)?;
+    let part = single.by_index_raw(0).map_err(failed)?;
+    zip.raw_copy_file_rename(part, path).map_err(failed)
 }
 
 /// Options controlling GitHub Flavored Markdown (GFM) table export.

@@ -306,6 +306,8 @@ pub struct EditSession {
     force_calculation: bool,
     wb: CurrentBook,
     eval_limits: EvalLimits,
+    /// Somebody chose them, so they do not follow those of the workbook.
+    custom_eval_limits: bool,
     eval_time: Option<NaiveDateTime>,
     civil_date: Option<CivilDate>,
     // Numeric input normally normalizes digits. Remember only the position and
@@ -368,8 +370,8 @@ impl EditSession {
     }
 
     /// The same as [`Self::from_workbook`], with these limits for how large the workbook may
-    /// become. They are never stricter than [`SecurityLimits::attachment`] here and never
-    /// above [`SecurityLimits::desktop`].
+    /// become. None of them is above [`SecurityLimits::desktop`] here, and smaller ones stay
+    /// as they are.
     pub fn from_workbook_with_limits(wb: Workbook, limits: &SecurityLimits) -> Self {
         let mut session = Self::from_workbook(wb);
         session.set_workbook_limits(limits);
@@ -379,6 +381,9 @@ impl EditSession {
     /// See [`Self::from_workbook_with_limits`].
     pub fn set_workbook_limits(&mut self, limits: &SecurityLimits) {
         self.wb.limits = Arc::new(limits.for_editing());
+        if !self.custom_eval_limits {
+            self.eval_limits = EvalLimits::for_security_limits(&self.wb.limits);
+        }
     }
 
     /// Wrap an already-loaded [`Workbook`] in an editing session. The limits that it was
@@ -390,9 +395,10 @@ impl EditSession {
             ..Default::default()
         };
         Self {
+            eval_limits: EvalLimits::for_security_limits(&wb.limits),
+            custom_eval_limits: false,
             wb: CurrentBook(Arc::new(wb)),
             force_calculation: false,
-            eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
             indic_seed: None,
@@ -417,6 +423,13 @@ impl EditSession {
     /// Configure formula recalculation budgets for this session.
     pub fn set_eval_limits(&mut self, limits: EvalLimits) {
         self.eval_limits = limits;
+        self.custom_eval_limits = true;
+    }
+
+    /// How many formulas of the workbook had to be read so far. Those that are known from an
+    /// earlier edit do not count again.
+    pub fn parsed_formulas(&self) -> u64 {
+        self.wb.formulas.parsed()
     }
 
     /// Inject a monotonic and civil-date clock used by every recalculation in this session.
@@ -883,6 +896,7 @@ impl EditSession {
             }
         }
         self.trim_history();
+        self.wb.pack_cells();
         true
     }
 
@@ -1058,6 +1072,7 @@ impl EditSession {
             );
             self.undo_stack.clear();
             self.history_bytes = 0;
+            self.wb.pack_cells();
             return;
         };
         self.history_bytes = self.history_bytes.saturating_add(approx_bytes);
@@ -1068,6 +1083,7 @@ impl EditSession {
             approx_bytes,
         });
         self.trim_history();
+        self.wb.pack_cells();
     }
 
     /// What the history keeps of the workbook before an edit, and its size: all of a small
@@ -1173,7 +1189,7 @@ impl EditSession {
         }
         let start = (area.start_row, area.start_col);
         let end = (area.end_row, area.end_col);
-        for (&(row, col), cell) in sheet.cells.range(start..=end) {
+        for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
             if !area.contains(row, col) {
                 continue;
             }
@@ -4353,7 +4369,7 @@ fn preflight_projected_array_budget(
             } if s_idx == cs => {
                 let removed = sheet
                     .cells
-                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .scan_range((r_lo, c_lo)..=(r_hi, c_hi))
                     .filter(|(&(r, c), cell)| {
                         r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi && cell.style_id == 0
                     })
@@ -4768,7 +4784,7 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     }
     let used = sheet
         .cells
-        .iter()
+        .scan()
         .filter(|(_, cell)| !cell.value.is_empty() || cell.formula.is_some())
         .fold((0, 0), |(r, c), (at, _)| (r.max(at.0), c.max(at.1)));
     if all_rows {
@@ -4790,7 +4806,7 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
         .flat_map(|area| {
             let cells = before
                 .cells
-                .range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
+                .scan_range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
             let keys = cells.map(|(&key, _)| key);
             keys.filter(move |&(r, c)| area.contains(r, c) && !before.filtered_out(r))
         })

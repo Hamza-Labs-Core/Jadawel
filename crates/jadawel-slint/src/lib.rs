@@ -739,7 +739,7 @@ impl ViewerState {
             // Jump to next populated visible cell in this column (or sheet boundary).
             let mut best: Option<u32> = None;
             if down {
-                for (&(r, c), cell) in sheet.cells.range((next, 0)..) {
+                for (&(r, c), cell) in sheet.cells.scan_range((next, 0)..) {
                     if c == col
                         && !sheet.is_row_hidden(r)
                         && (!cell.value.is_empty() || cell.formula.is_some())
@@ -750,7 +750,7 @@ impl ViewerState {
                 }
                 best.unwrap_or_else(|| self.next_visible_row(max_r, -1, max_r, sheet))
             } else {
-                for (&(r, c), cell) in sheet.cells.range(..=(next, col)).rev() {
+                for (&(r, c), cell) in sheet.cells.scan_range(..=(next, col)).rev() {
                     if c == col
                         && !sheet.is_row_hidden(r)
                         && (!cell.value.is_empty() || cell.formula.is_some())
@@ -855,7 +855,7 @@ impl ViewerState {
                 let sheet = self.current_sheet();
                 let mut max_pop_r = self.first_visible_row();
                 let mut max_pop_c = self.first_visible_col();
-                for (&(r, c), cell) in &sheet.cells {
+                for (&(r, c), cell) in sheet.cells.scan() {
                     if !cell.value.is_empty() || cell.formula.is_some() {
                         if !sheet.is_row_hidden(r) {
                             max_pop_r = max_pop_r.max(r);
@@ -1217,7 +1217,11 @@ impl ViewerState {
         }
         let mut sum = 0.0;
         let mut num_count = 0usize;
-        for (&(_r, c), cell) in self.current_sheet().cells.range((r1, 0)..=(r2, u32::MAX)) {
+        for (&(_r, c), cell) in self
+            .current_sheet()
+            .cells
+            .scan_range((r1, 0)..=(r2, u32::MAX))
+        {
             if c >= c1 && c <= c2 {
                 if let CellValue::Number(n) = cell.value {
                     sum += n;
@@ -1856,7 +1860,8 @@ pub fn demo_workbook() -> Workbook {
     wb.sheets.push(ar);
     wb.sheets.push(en);
     if wb.calculation.mode != jadawel_core::calculation::Mode::Manual {
-        let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
+        let limits = EvalLimits::for_security_limits(wb.limits());
+        let _ = recalculate_workbook(&mut wb, &limits);
     }
     wb
 }

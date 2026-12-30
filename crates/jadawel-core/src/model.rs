@@ -9,7 +9,12 @@ use crate::security::SecurityLimits;
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
 mod cell_store;
-pub use cell_store::{CellIntoIter, CellIter, CellIterMut, CellKey, CellRange, CellStore};
+pub use cell_store::{
+    CellIntoIter, CellIter, CellIterMut, CellKey, CellKeys, CellRange, CellScan, CellStore,
+};
+
+/// How many cells a workbook has at least that is worth packing after each edit.
+const PACKED_FROM: usize = 50_000;
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
 pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
@@ -586,6 +591,14 @@ pub struct Hyperlink {
     pub display: Option<Arc<str>>,
     pub tooltip: Option<Arc<str>>,
     pub is_external: bool,
+}
+
+impl Hyperlink {
+    /// How many bytes its texts have.
+    pub(crate) fn bytes(&self) -> usize {
+        let others = [&self.display, &self.tooltip].into_iter().flatten();
+        self.target.len() + others.map(|text| text.len()).sum::<usize>()
+    }
 }
 
 /// Whether the value of a formula was worked out here, and is not the one of the file. It
@@ -1588,9 +1601,9 @@ impl Sheet {
         if matcher.is_empty() {
             return hits;
         }
-        for (&(r, c), cell) in &self.cells {
+        for (&(r, c), cell) in self.cells.scan() {
             if !self.filtered_out(r)
-                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+                && matcher.matches_visible(&cell, wb, self.hides_formula(wb, &cell))
             {
                 hits.push((r, c));
             }
@@ -1633,14 +1646,14 @@ impl Sheet {
                 } else {
                     (r, c + 1)
                 };
-                self.cells.range(start..)
+                self.cells.scan_range(start..)
             }
-            None => self.cells.range(..),
+            None => self.cells.scan(),
         };
 
         for (&(r, c), cell) in range_iter {
             if !self.filtered_out(r)
-                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+                && matcher.matches_visible(&cell, wb, self.hides_formula(wb, &cell))
             {
                 hits.push((r, c));
             }
@@ -1759,6 +1772,8 @@ pub struct Workbook {
     pub region: crate::typing::Region,
     /// How large the workbook may become, and the file that a save makes of it.
     pub(crate) limits: Arc<SecurityLimits>,
+    /// Its formulas that were read, so that nobody reads them again for each edit.
+    pub(crate) formulas: crate::formula::known::KnownFormulas,
 }
 
 /// A number for a new state of references that no other state has.
@@ -1780,7 +1795,8 @@ impl Workbook {
         formula: &str,
         max_depth: usize,
     ) -> crate::error::Result<crate::formula::Expr> {
-        crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
+        let formula = self.own_functions.marked(formula);
+        self.formulas.parse(&formula, max_depth)
     }
 
     /// Whether this is a whole formula that is typed here, such as `=SUM(A1)`, and not the
@@ -1881,6 +1897,21 @@ impl Workbook {
             old_results: Default::default(),
             region: Default::default(),
             limits: Arc::default(),
+            formulas: Default::default(),
+        }
+    }
+
+    /// How large the workbook may become while it is edited.
+    pub fn limits(&self) -> &SecurityLimits {
+        &self.limits
+    }
+
+    /// Take back the room of cells that were read or changed one by one. A small workbook
+    /// does not need this.
+    pub(crate) fn pack_cells(&mut self) {
+        let cells: usize = self.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+        if cells >= PACKED_FROM {
+            self.sheets.iter_mut().for_each(|sheet| sheet.cells.pack());
         }
     }
 

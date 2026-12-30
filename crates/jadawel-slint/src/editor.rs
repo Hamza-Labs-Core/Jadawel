@@ -1443,7 +1443,7 @@ fn statistics(
     let mut largest = (f64::NEG_INFINITY, None);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
-        let cells = sheet.cells.range((top, left)..=(bottom, right));
+        let cells = sheet.cells.scan_range((top, left)..=(bottom, right));
         // A cell in several areas counts once.
         let before = areas[..at].iter().filter(|other| {
             other.start_row <= bottom
@@ -2522,7 +2522,8 @@ impl Editor {
                 let bytes = self.serialize_format(fmt, path, w, false)?;
                 if !(fmt.is_flat() && bytes.is_empty()) {
                     let limits = jadawel_core::SecurityLimits::desktop();
-                    EditSession::open(&bytes, Some(fmt.hint_name()), &limits)?;
+                    let cells = book.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+                    jadawel_core::parser::check_saved(&bytes, fmt.hint_name(), cells, &limits)?;
                 }
                 let bytes = if fmt.is_excel() {
                     self.encode(bytes)?
@@ -3618,14 +3619,14 @@ impl Editor {
             (true, true) => Box::new(
                 sheet
                     .cells
-                    .range((r.saturating_add(1), 0)..)
+                    .scan_range((r.saturating_add(1), 0)..)
                     .filter(|(&(_, k), cell)| k == c && filled(cell))
                     .map(|(&(i, _), _)| i),
             ),
             (true, false) => Box::new(
                 sheet
                     .cells
-                    .range(..(r, 0))
+                    .scan_range(..(r, 0))
                     .rev()
                     .filter(|(&(_, k), cell)| k == c && filled(cell))
                     .map(|(&(i, _), _)| i),
@@ -3633,14 +3634,14 @@ impl Editor {
             (false, true) => Box::new(
                 sheet
                     .cells
-                    .range((r, c.saturating_add(1))..=(r, u32::MAX))
+                    .scan_range((r, c.saturating_add(1))..=(r, u32::MAX))
                     .filter(|(_, cell)| filled(cell))
                     .map(|(&(_, i), _)| i),
             ),
             (false, false) => Box::new(
                 sheet
                     .cells
-                    .range((r, 0)..(r, c))
+                    .scan_range((r, 0)..(r, c))
                     .rev()
                     .filter(|(_, cell)| filled(cell))
                     .map(|(&(_, i), _)| i),
@@ -3720,7 +3721,7 @@ impl Editor {
             }
         }
         let mut size = (0, 0);
-        for (&(r, c), cell) in &self.current().cells {
+        for (&(r, c), cell) in self.current().cells.scan() {
             if !cell.value.is_empty() || cell.formula.is_some() {
                 size = (r + 1, size.1.max(c + 1));
             }

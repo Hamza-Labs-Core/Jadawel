@@ -203,7 +203,7 @@ impl Sheet {
     }
     fn automatic(&mut self) -> Result<()> {
         let mut groups = BTreeSet::new();
-        for (&(r, c), cell) in &self.cells {
+        for (&(r, c), cell) in self.cells.busy() {
             let Some(f) = cell.formula.as_deref() else {
                 continue;
             };
@@ -434,7 +434,7 @@ impl EditSession {
         let sh = &self.wb.sheets[sheet];
         let mut rows = BTreeSet::new();
         let mut spans = Vec::new();
-        for (&(r, c), cell) in &sh.cells {
+        for (&(r, c), cell) in sh.cells.busy() {
             let Some(args) = cell
                 .formula
                 .as_deref()
@@ -628,7 +628,7 @@ impl EditSession {
             || sh.tables.iter().any(|t| ranges_intersect(t.range, dest))
             || sh
                 .cells
-                .range((row, 0)..=(end_row, u32::MAX))
+                .scan_range((row, 0)..=(end_row, u32::MAX))
                 .any(|(&(_, c), v)| {
                     (col..=end_col).contains(&c) && (!v.value.is_empty() || v.formula.is_some())
                 })

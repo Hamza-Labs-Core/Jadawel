@@ -177,7 +177,7 @@ impl Editor {
             })
             .collect();
         if self.session.workbook().has_cell_pictures() {
-            let cells = sheet.cells.iter().filter_map(|(&(row, col), cell)| {
+            let cells = sheet.cells.busy().filter_map(|(&(row, col), cell)| {
                 let picture = cell.picture()?;
                 let is_shown = sheet.row_height_px(row) > 0. && sheet.col_width_px(col) > 0.;
                 let name = format_cell_ref(row, col);

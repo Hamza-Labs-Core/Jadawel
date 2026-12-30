@@ -194,7 +194,7 @@ impl EditSession {
         let sheet = &self.wb.sheets[index];
         let mut cells = sheet
             .cells
-            .range((target.start_row, 0)..=(target.end_row, u32::MAX));
+            .scan_range((target.start_row, 0)..=(target.end_row, u32::MAX));
         let is_filled = cells.any(|(&(row, col), cell)| {
             target.contains(row, col)
                 && (cell.formula.is_some() || !matches!(cell.value, CellValue::Empty))

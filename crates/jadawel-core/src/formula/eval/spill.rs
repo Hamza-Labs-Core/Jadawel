@@ -607,7 +607,7 @@ impl Spills {
             return Some(CellError::Spill);
         }
         let mut seen = 0;
-        for (&(r, c), cell) in sheet.cells.range((row, 0)..=(range.end_row, u32::MAX)) {
+        for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(range.end_row, u32::MAX)) {
             seen += 1;
             if seen % 4096 == 0 && spend(4096) {
                 return Some(CellError::Limit);
@@ -666,7 +666,7 @@ pub(super) fn free_cells(
             *free = (*free).min(range.start_col.saturating_sub(col));
         }
     }
-    for (&(r, c), cell) in sheet.cells.range((row, 0)..=(whole.end_row, u32::MAX)) {
+    for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(whole.end_row, u32::MAX)) {
         let is_taken = cell.formula.is_some() || !cell.value.is_empty();
         if is_taken && (r, c) != (row, col) && c >= col {
             let free = &mut free[(r - row) as usize];

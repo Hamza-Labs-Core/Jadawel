@@ -273,7 +273,7 @@ impl SheetEntries {
         let Some(page) = wb.sheets.get(self.sheet) else {
             return found;
         };
-        let last_row = page.cells.last_key_value().map(|((row, _), _)| *row);
+        let last_row = page.cells.keys().next_back().map(|(row, _)| *row);
         let mut places: Vec<(u32, u32, usize)> = Vec::new();
         let mut seen: HashSet<(u32, u32)> = HashSet::new();
         for (index, entry) in self.list.iter().enumerate() {
@@ -285,7 +285,7 @@ impl SheetEntries {
                     let mut at = (area.start_row, area.start_col);
                     'rows: while at.0 <= area.end_row {
                         for (&(row, col), cell) in
-                            page.cells.range(at..=(area.end_row, area.end_col))
+                            page.cells.scan_range(at..=(area.end_row, area.end_col))
                         {
                             if col < area.start_col {
                                 at = (row, area.start_col);
@@ -296,7 +296,7 @@ impl SheetEntries {
                                 continue 'rows;
                             }
                             if !cell.value.is_empty()
-                                && is_new((row, col), cell)
+                                && is_new((row, col), &cell)
                                 && seen.insert((row, col))
                             {
                                 places.push((row, col, index));
