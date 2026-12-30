@@ -189,6 +189,68 @@ fn million_row_scalar_aggregates_evaluate_without_limit_error() {
     assert_eq!(shown(&s, 4), CellValue::Number(n));
 }
 
+/// Formulas are worked out again after the arrays, when the totals of before may be old.
+#[test]
+fn million_row_aggregate_survives_array_recalculation() {
+    let rows = if cfg!(debug_assertions) {
+        250_000
+    } else {
+        1_000_000
+    };
+    let mut wb = long_column(rows);
+    let sheet = &mut wb.sheets[0];
+    for (row, value) in [(0, 1.), (1, 2.)] {
+        let value = CellValue::Number(value);
+        let cell = Cell {
+            value,
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 1, cell);
+    }
+    // One array beside the totals, and one with a total of the same numbers in it.
+    for (col, formula) in [
+        (2, "B1:B2*2".to_owned()),
+        (4, format!("SUM(A1:A{rows})+B1:B2")),
+    ] {
+        let array = Cell {
+            formula: Some(Arc::from(formula)),
+            array_range: Some(jadawel_core::model::MergedRange::clamped(0, col, 1, col)),
+            ..Cell::default()
+        };
+        sheet.set_cell(0, col, array);
+    }
+    let mut s = EditSession::from_workbook_with_limits(wb, &SecurityLimits::desktop());
+    let n = f64::from(rows);
+    let check = |s: &EditSession, sum: f64, b1: f64| {
+        let shown = |row, col| number(s.workbook(), 0, row, col);
+        assert_eq!([shown(0, 2), shown(1, 2)], [b1 * 2., 4.]);
+        assert_eq!([shown(0, 4), shown(1, 4)], [sum + b1, sum + 2.]);
+        assert_eq!([shown(0, 3), shown(1, 3), shown(2, 3)], [sum, sum / n, n]);
+        // This one needs an array and a total.
+        assert_eq!(shown(3, 3), sum + b1 * 2. + 4.);
+        assert!(!s.recalc_report().incomplete());
+    };
+    for (row, formula) in (0..).zip([
+        format!("=SUM(A1:A{rows})"),
+        format!("=AVERAGE(A1:A{rows})"),
+        format!("=COUNT(A1:A{rows})"),
+        "=D1+SUM(C1:C2)".to_owned(),
+    ]) {
+        s.set_cell_input(0, row, 3, &formula).unwrap();
+    }
+    let sum = n * (n + 1.) / 2.;
+    check(&s, sum, 1.);
+    s.set_cell_input(0, 0, 1, "10").unwrap();
+    check(&s, sum, 10.);
+    // The first number was 1.
+    s.set_cell_input(0, 0, 0, "101").unwrap();
+    check(&s, sum + 100., 10.);
+    assert!(s.undo() && s.undo());
+    check(&s, sum, 1.);
+    assert!(s.redo());
+    check(&s, sum, 10.);
+}
+
 #[test]
 fn aggregates_of_a_million_cells_in_five_columns() {
     let rows = million();
