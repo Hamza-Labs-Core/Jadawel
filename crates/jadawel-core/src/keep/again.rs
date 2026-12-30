@@ -8,16 +8,18 @@ use roxmltree::Node;
 
 use super::{child, elements, Readings};
 use crate::error::{JadawelError, Result};
-use crate::model::parse_cell_ref;
+use crate::filter::AutoFilter;
+use crate::losses::{CellContent, Unkept};
+use crate::model::{parse_cell_ref, Sheet, SourceFormat, Workbook};
 use crate::parser::pieces::{self, Pieces};
 use crate::parser::xlsx::{
-    account_bytes, load_part_rels, parse_cell_node, parse_si_or_is, read_link, sheet_parts,
-    too_many_cells, too_many_strings, RelEntry, SharedFormulaDef, MAX_HYPERLINK_CELL_VISITS,
-    MAX_HYPERLINK_RANGE_CELLS,
+    account_bytes, list_tables, load_part_rels, parse_cell_node, parse_si_or_is, parse_styles,
+    read_book, read_link, read_tables, read_theme, too_many_cells, too_many_strings, RelEntry,
+    SharedFormulaDef, MAX_HYPERLINK_CELL_VISITS, MAX_HYPERLINK_RANGE_CELLS,
 };
-use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
+use crate::security::{SafeZip, SecurityLimits};
 
-/// What the cells and strings of a workbook take when it is opened.
+/// What a workbook takes when it is opened.
 #[derive(Default)]
 struct Load {
     cells: usize,
@@ -39,8 +41,8 @@ struct Column {
     style: usize,
 }
 
-/// Check that a workbook which was just saved has no more cells, strings and text than may be
-/// opened. What else a workbook can have is not counted, as [`fits`] does.
+/// Check that a workbook which was just saved has no more cells, strings, tables and text than
+/// may be opened. The look, the links and the tables go through the code that reads them.
 pub(crate) fn check(zip: &mut SafeZip, limits: &SecurityLimits) -> Result<()> {
     Load::of(zip, limits).map(drop)
 }
@@ -50,6 +52,8 @@ pub(super) fn fits(bytes: &[u8], limits: &SecurityLimits) -> Result<bool> {
     let mut zip = SafeZip::open(bytes, limits.clone())?;
     let load = Load::of(&mut zip, limits)?;
     let mut unpacked = 0u64;
+    // The look, the links and the tables are in the text already. Counting them here too can
+    // only mean that a workbook is read which would fit.
     let mut others = load.around.saturating_mul(2);
     // Something is there whose size only the reader knows.
     let mut is_unclear = false;
@@ -92,18 +96,33 @@ impl Load {
     /// Count what the reader finds in a package. It is an error if that is too much.
     fn of(zip: &mut SafeZip, limits: &SecurityLimits) -> Result<Self> {
         let mut load = Self::default();
+        // It never gets any cells.
+        let mut look = Workbook::new("", SourceFormat::Xlsx);
+        read_theme(zip, &mut look, &mut load.text, limits)?;
         if let Some(xml) = zip.read_utf8("xl/styles.xml")? {
-            parse_xml_safe("xl/styles.xml", &xml, limits)?;
+            parse_styles(
+                &xml,
+                &HashSet::new(),
+                &mut look,
+                &mut CellContent::default(),
+                &mut load.text,
+                limits,
+            )?;
         }
+        drop(look);
         let strings = "xl/sharedStrings.xml";
         if let Some(strings) = Pieces::from_zip(zip, strings, pieces::is_shared_string, limits)? {
             load.strings(&strings, limits)?;
         }
-        for path in sheet_parts(zip, limits)? {
+        let book = read_book(zip, &mut load.text, limits)?;
+        for path in book.sheets {
             let sheet = Pieces::from_zip(zip, &path, pieces::is_sheet_row, limits)?;
             if let Some(sheet) = sheet {
                 let rels = load_part_rels(zip, &path, limits)?;
-                load.sheet(&sheet, &rels, limits)?;
+                let tables = load.sheet(&sheet, &rels, book.date_1904, limits)?;
+                let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let sheet = &mut Sheet::new("");
+                read_tables(zip, folder, tables, &rels, sheet, &mut load.text, limits)?;
             }
             load.sheets.insert(path.to_ascii_lowercase());
         }
@@ -132,20 +151,35 @@ impl Load {
         })
     }
 
+    /// Count a sheet. This gives the relationships of its tables.
     fn sheet(
         &mut self,
         sheet: &Pieces<'_>,
         rels: &HashMap<String, RelEntry>,
+        date_1904: bool,
         limits: &SecurityLimits,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let doc = sheet.document()?;
         let root = doc.root_element();
         self.around = self.around.saturating_add(doc.input_text().len());
-        for section in elements(root) {
-            if matches!(
-                section.tag_name().name(),
-                "scenarios" | "protectedRanges" | "autoFilter" | "sortState"
-            ) {
+        let mut tables = Vec::new();
+        let mut has_filter = false;
+        for section in root.children().filter(|n| n.is_element()) {
+            let is_kept = match section.tag_name().name() {
+                "scenarios" | "protectedRanges" | "sortState" => true,
+                "autoFilter" => {
+                    has_filter = AutoFilter::read(section).is_some();
+                    true
+                }
+                // Those after a filter belong to it.
+                "extLst" => has_filter && Unkept::can_copy_extensions(section),
+                "tableParts" => {
+                    list_tables(section, &mut tables, limits)?;
+                    false
+                }
+                _ => false,
+            };
+            if is_kept {
                 account_bytes(&mut self.text, section.range().len(), limits)?;
             }
         }
@@ -190,7 +224,7 @@ impl Load {
                     readings,
                     &[],
                     &[],
-                    false,
+                    date_1904,
                     &mut formulas,
                     text,
                     limits,
@@ -227,7 +261,7 @@ impl Load {
         if self.cells > limits.max_materialized_cells {
             return Err(too_many_cells(limits));
         }
-        Ok(())
+        Ok(tables)
     }
 
     /// The cells that have a link. There are never more than the reader visits.

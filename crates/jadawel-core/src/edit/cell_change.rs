@@ -172,6 +172,8 @@ pub const UNDO_WARNING: &str = "This edit cannot be undone and will clear undo h
 
 pub(super) struct Pending {
     change: CellChange,
+    /// How many the workbook has after the edit.
+    cells: usize,
     report: RecalcReport,
     revision: u64,
     next_revision: u64,
@@ -191,7 +193,8 @@ impl CellChange {
 }
 
 impl EditSession {
-    /// Accept the exact staged range edit, or discard it. A later edit invalidates it.
+    /// Accept the exact staged range edit, or discard it. A later edit invalidates it. It is an
+    /// error if the workbook may not have so many cells any more, and the edit is discarded.
     pub fn confirm_range_edit(&mut self, accept: bool) -> Result<bool> {
         let Some(mut pending) = self.pending_range.take() else {
             return Ok(false);
@@ -201,6 +204,16 @@ impl EditSession {
             || pending.next_revision != self.next_revision
         {
             return Ok(false);
+        }
+        if pending.cells > self.wb.max_cells() {
+            tracing::debug!(
+                cells = pending.cells,
+                most = self.wb.max_cells(),
+                "refused an edit that was made with other limits"
+            );
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".into(),
+            ));
         }
         pending.change.swap(&mut self.wb);
         self.recalc = pending.report;
@@ -300,9 +313,11 @@ impl EditSession {
             && approx_bytes.saturating_add(self.retained_parts(std::iter::once(&change.shell)))
                 > MAX_HISTORY_BYTES
         {
+            let cells = self.total_cells();
             change.swap(&mut self.wb);
             self.pending_range = Some(Box::new(Pending {
                 change,
+                cells,
                 report,
                 revision: self.revision,
                 next_revision: self.next_revision,

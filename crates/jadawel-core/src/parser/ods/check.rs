@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Whether a large spreadsheet that was just saved opens again. Its rows go through the same
 //! code that reads their cells, and are only counted, one after the other.
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::parser::pieces::Rows;
 
-/// What the rows of a spreadsheet take when it is opened. The names, the tables and the look
-/// of the sheets are not counted, which are small beside millions of cells.
+/// The first and last columns of the tables that have their names in a row.
+type Headers = BTreeMap<u32, Vec<(u32, u32)>>;
+
+/// What a spreadsheet takes when it is opened.
 struct Count<'l> {
     limits: &'l SecurityLimits,
-    /// Which formats there are. Their numbers mean nothing here, but none is zero.
+    /// The formats, names and tables. It has no cells but those that name a column of a table.
+    wb: Workbook,
     style_map: HashMap<String, usize>,
+    data_styles: HashMap<String, Arc<str>>,
+    date_style: usize,
     /// Bytes of text.
     bytes: usize,
     cells: usize,
@@ -17,8 +24,6 @@ struct Count<'l> {
     repeat_work: usize,
     drawing_bytes_left: u64,
 }
-
-const SOME_STYLE: usize = 1;
 
 /// Check a flat file.
 pub(in crate::parser) fn check_flat(bytes: &[u8], limits: &SecurityLimits) -> Result<()> {
@@ -48,7 +53,10 @@ impl<'l> Count<'l> {
     fn new(limits: &'l SecurityLimits) -> Self {
         Self {
             limits,
+            wb: Workbook::new("", SourceFormat::Ods),
             style_map: HashMap::new(),
+            data_styles: HashMap::new(),
+            date_style: 0,
             bytes: 0,
             cells: 0,
             styled_cells: 0,
@@ -60,39 +68,60 @@ impl<'l> Count<'l> {
     fn styles(&mut self, root: Node<'_, '_>) -> Result<()> {
         collect_ods_styles(
             root,
-            &mut |_| SOME_STYLE,
+            &mut |style| self.wb.add_style(style),
             &mut self.style_map,
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut HashMap::new(),
-            &mut HashMap::new(),
+            &mut self.data_styles,
             &mut self.bytes,
             self.limits,
         )
     }
 
     fn document(&mut self, root: Node<'_, '_>, pieces: &Pieces<'_>) -> Result<()> {
+        let limits = self.limits;
         self.styles(root)?;
+        self.date_style = self.wb.add_style(date_format());
         let mut file = pieces.file();
         let mut rows = pieces.rows(&mut file)?;
-        // The names of the sheets, and which rows a filter hides.
-        let mut sheets = Vec::new();
-        for table in root
+        let tables: Vec<_> = root
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "table")
-        {
-            if sheets.len() >= self.limits.max_sheets {
-                return Err(too_many_sheets(self.limits));
-            }
-            let name = attr_local(table, "name").unwrap_or("Sheet").to_lowercase();
-            sheets.push((name, self.table(table, pieces, &mut rows)?));
+            .collect();
+        if tables.len() > limits.max_sheets {
+            return Err(too_many_sheets(limits));
         }
-        if sheets.is_empty() {
+        if tables.is_empty() {
             return Err(no_tables());
         }
-        self.filtered_rows(root, &sheets)?;
+        for table in &tables {
+            let name = attr_local(*table, "name").unwrap_or("Sheet");
+            self.wb.sheets.push(Sheet::new(name));
+        }
+        let mut headers = vec![Headers::new(); tables.len()];
+        for (node, sheet, range) in database_ranges(root, &self.wb, limits)? {
+            if has_header(node) {
+                let row = headers[sheet].entry(range.start_row).or_default();
+                row.push((range.start_col, range.end_col));
+            }
+        }
+        // Which rows a filter hides.
+        let mut filtered = Vec::new();
+        for (sheet, (table, headers)) in tables.into_iter().zip(&headers).enumerate() {
+            filtered.push(self.table(table, sheet, headers, pieces, &mut rows)?);
+        }
+        read_names(root, &mut self.wb, &mut self.bytes, limits)?;
+        parse_ods_database_ranges(root, &mut self.wb, &mut self.bytes, limits)?;
+        // The reader keeps such rows one by one, if it knows the filter.
+        for (sheet, filtered) in self.wb.sheets.iter().zip(&filtered) {
+            for (first, last) in runs_in(filtered, filter_ranges(sheet)) {
+                let rows = (last - first + 1) as usize;
+                account_bytes(&mut self.bytes, rows * FILTERED_ROW_BYTES, limits)?;
+            }
+        }
         debug!(
-            sheets = sheets.len(),
+            sheets = self.wb.sheets.len(),
             cells = self.cells,
             styled = self.styled_cells,
             work = self.repeat_work,
@@ -107,6 +136,8 @@ impl<'l> Count<'l> {
     fn table(
         &mut self,
         table: Node<'_, '_>,
+        sheet: usize,
+        headers: &Headers,
         pieces: &Pieces<'_>,
         rows: &mut Rows<'_>,
     ) -> Result<Vec<(u32, u32)>> {
@@ -145,7 +176,7 @@ impl<'l> Count<'l> {
             };
             rows.visit(child, &mut |row, _| {
                 let start = row_cursor;
-                self.row(row, &mut row_cursor, &mut filtered)?;
+                self.row(row, sheet, headers, &mut row_cursor, &mut filtered)?;
                 let end = row_cursor.min(MAX_EXCEL_ROWS);
                 outline.lines(start, end).map(drop)
             })?;
@@ -156,6 +187,8 @@ impl<'l> Count<'l> {
     fn row(
         &mut self,
         node: Node<'_, '_>,
+        sheet: usize,
+        headers: &Headers,
         row_cursor: &mut u32,
         filtered: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
@@ -180,8 +213,8 @@ impl<'l> Count<'l> {
         let cells = read_ods_cells(
             node,
             &self.style_map,
-            SOME_STYLE,
-            false,
+            self.date_style,
+            self.wb.date_1904,
             &mut self.bytes,
             &mut self.drawing_bytes_left,
             limits,
@@ -199,7 +232,9 @@ impl<'l> Count<'l> {
             (false, false) => return Ok(()),
         };
         account_work(&mut self.repeat_work, rows, cells.nodes, limits)?;
-        let rows = rows.min(room) as usize;
+        let rows = rows.min(room);
+        let named: Vec<_> = headers.range(start..start.saturating_add(rows)).collect();
+        let rows = rows as usize;
 
         let mut col: u32 = 0;
         // How many there are in one of the rows.
@@ -209,6 +244,7 @@ impl<'l> Count<'l> {
                 item;
             let room = limits.max_col_index.saturating_add(1).saturating_sub(col);
             let cols = (*repeat).min(room);
+            let first = col;
             col = col.saturating_add(*repeat);
             let ParsedOdsCellItem::Cell {
                 style_id,
@@ -229,6 +265,18 @@ impl<'l> Count<'l> {
                 !value.is_empty() || formula.is_some() || hyperlink.is_some() || note.is_some();
             if is_filled {
                 filled += cols as usize;
+                for &(&row, tables) in &named {
+                    for &(from, to) in tables {
+                        for col in from.max(first)..to.saturating_add(1).min(first + cols) {
+                            let cell = Cell {
+                                value: value.clone(),
+                                style_id: *style_id,
+                                ..Default::default()
+                            };
+                            self.wb.sheets[sheet].set_cell(row, col, cell);
+                        }
+                    }
+                }
             } else if *style_id != 0 {
                 styled += cols.min(STYLED_CELL_REPEAT_CAP) as usize;
             }
@@ -242,46 +290,6 @@ impl<'l> Count<'l> {
             .styled_cells
             .saturating_add(styled.saturating_mul(rows));
         self.styled_cells = styled.min(styled_cell_budget(limits));
-        Ok(())
-    }
-
-    /// The rows that a filter hides are kept one by one, if the filter is known.
-    fn filtered_rows(
-        &mut self,
-        root: Node<'_, '_>,
-        sheets: &[(String, Vec<(u32, u32)>)],
-    ) -> Result<()> {
-        let limits = self.limits;
-        if sheets.iter().all(|(_, filtered)| filtered.is_empty()) {
-            return Ok(());
-        }
-        let mut active = vec![Vec::new(); sheets.len()];
-        for node in root
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "database-range")
-        {
-            let address = attr_local(node, "target-range-address");
-            let Some((name, range)) = address.and_then(parse_ods_range_address) else {
-                continue;
-            };
-            let name = name.to_lowercase();
-            let sheet = sheets.iter().position(|(sheet, _)| *sheet == name);
-            let has_header = attr_local(node, "contains-header")
-                .is_none_or(|v| !v.eq_ignore_ascii_case("false") && v != "0");
-            let is_known = has_header
-                && range.start_row < range.end_row
-                && range.end_row <= limits.max_row_index
-                && range.end_col <= limits.max_col_index
-                && ods_conditions(node, range).is_some();
-            if let Some(sheet) = sheet.filter(|_| is_known) {
-                active[sheet].push((range.start_row + 1, range.end_row));
-            }
-        }
-        for ((_, filtered), active) in sheets.iter().zip(active) {
-            for (first, last) in runs_in(filtered, active) {
-                self.add_text((last - first + 1) as usize * FILTERED_ROW_BYTES)?;
-            }
-        }
         Ok(())
     }
 

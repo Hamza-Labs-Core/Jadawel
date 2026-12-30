@@ -825,16 +825,9 @@ impl EditSession {
         self.step_history(true)
     }
 
-    fn step_history(&mut self, redo: bool) -> bool {
-        let Some(mut entry) = (if redo {
-            self.redo_stack.pop_back()
-        } else {
-            self.undo_stack.pop_back()
-        }) else {
-            return false;
-        };
-        self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
-        match &mut entry.state {
+    /// Put the state of a step in place, and keep the one that was there. Twice is nothing.
+    fn swap_state(&mut self, state: &mut UndoState) {
+        match state {
             UndoState::AppendPivot(sheet) => {
                 if let Some(out) = sheet.take() {
                     self.wb.sheets.push(*out);
@@ -845,31 +838,53 @@ impl EditSession {
             UndoState::Full(wb) => {
                 // How large the workbook may become is no part of an edit.
                 let limits = self.wb.limits.clone();
-                entry.approx_bytes = approx_workbook_bytes(&self.wb);
                 std::mem::swap(&mut *self.wb, wb);
                 self.wb.limits = limits;
             }
-            UndoState::Rows(change) => {
-                change.swap(&mut self.wb);
-                if self
-                    .recalculate_with_restored_rows(Some(change.index))
-                    .is_err()
-                {
-                    change.swap(&mut self.wb);
-                    self.history_bytes += entry.approx_bytes;
-                    if redo {
-                        self.redo_stack.push_back(entry)
-                    } else {
-                        self.undo_stack.push_back(entry)
-                    }
-                    return false;
-                }
-                entry.approx_bytes = change.size();
+            UndoState::Rows(change) => change.swap(&mut self.wb),
+            UndoState::Cells(change) => change.swap(&mut self.wb),
+        }
+    }
+
+    fn step_history(&mut self, redo: bool) -> bool {
+        let Some(mut entry) = (if redo {
+            self.redo_stack.pop_back()
+        } else {
+            self.undo_stack.pop_back()
+        }) else {
+            return false;
+        };
+        self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
+        self.swap_state(&mut entry.state);
+        let is_possible = match &entry.state {
+            UndoState::Rows(change) => self
+                .recalculate_with_restored_rows(Some(change.index))
+                .is_ok(),
+            // The workbook may have had more cells than it may have now.
+            _ => self.total_cells() <= self.wb.max_cells(),
+        };
+        if !is_possible {
+            tracing::debug!(
+                redo,
+                cells = self.total_cells(),
+                most = self.wb.max_cells(),
+                "a step of the history is not possible now"
+            );
+            self.swap_state(&mut entry.state);
+            self.wb.pack_cells();
+            self.history_bytes += entry.approx_bytes;
+            if redo {
+                self.redo_stack.push_back(entry)
+            } else {
+                self.undo_stack.push_back(entry)
             }
-            UndoState::Cells(change) => {
-                change.swap(&mut self.wb);
-                entry.approx_bytes = change.size();
-            }
+            return false;
+        }
+        match &entry.state {
+            UndoState::AppendPivot(_) => {}
+            UndoState::Full(wb) => entry.approx_bytes = approx_workbook_bytes(wb),
+            UndoState::Rows(change) => entry.approx_bytes = change.size(),
+            UndoState::Cells(change) => entry.approx_bytes = change.size(),
         }
         // Restore the exact visibility snapshot, including filters that have
         // not been reapplied since a visible cell was edited.

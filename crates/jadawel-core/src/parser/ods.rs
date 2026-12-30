@@ -574,10 +574,7 @@ fn parse_odf_document(
     let mut drawing_bytes_left: u64 = limits.max_drawing_bytes;
     let date_1904 = wb.date_1904;
     // Dates are serial numbers in the model, even without an explicit ODF style.
-    let date_style = wb.add_style(CellStyle {
-        num_fmt_code: Some(Arc::from("yyyy-mm-dd")),
-        ..Default::default()
-    });
+    let date_style = wb.add_style(date_format());
 
     for table in content_root
         .descendants()
@@ -803,6 +800,13 @@ fn parse_odf_document(
     Ok(wb)
 }
 
+fn date_format() -> CellStyle {
+    CellStyle {
+        num_fmt_code: Some(Arc::from("yyyy-mm-dd")),
+        ..Default::default()
+    }
+}
+
 fn too_many_sheets(limits: &SecurityLimits) -> JadawelError {
     JadawelError::SecurityLimit(format!(
         "ODS sheet count exceeds limit {}",
@@ -844,6 +848,17 @@ fn runs_in(runs: &[(u32, u32)], mut active: Vec<(u32, u32)>) -> Vec<(u32, u32)> 
     out
 }
 
+/// The rows that a filter of a table can hide.
+fn filter_ranges(sheet: &Sheet) -> Vec<(u32, u32)> {
+    sheet
+        .tables
+        .iter()
+        .filter_map(|t| t.autofilter.as_ref())
+        .filter(|f| f.raw_inner_xml.is_some())
+        .map(|f| (f.range.start_row + 1, f.range.end_row))
+        .collect()
+}
+
 // ODF distinguishes visibility="filter" from a manual "collapse". Only
 // the filtered records inside an active database range can be released.
 // Repeated blank rows are normally held in a compact hidden range. Move
@@ -854,13 +869,7 @@ fn own_filtered_rows(
     bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
-    let active: Vec<_> = sheet
-        .tables
-        .iter()
-        .filter_map(|t| t.autofilter.as_ref())
-        .filter(|f| f.raw_inner_xml.is_some())
-        .map(|f| (f.range.start_row + 1, f.range.end_row))
-        .collect();
+    let active = filter_ranges(sheet);
     if active.is_empty() {
         return Ok(());
     }
@@ -1071,14 +1080,14 @@ fn ods_conditions(db: Node<'_, '_>, range: MergedRange) -> Option<String> {
     Some(xml)
 }
 
-/// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
-/// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
-fn parse_ods_database_ranges(
-    root: Node<'_, '_>,
-    wb: &mut Workbook,
-    total_bytes: &mut usize,
+/// The database ranges that become tables, each with the index of its sheet.
+fn database_ranges<'a, 'i>(
+    root: Node<'a, 'i>,
+    wb: &Workbook,
     limits: &SecurityLimits,
-) -> Result<()> {
+) -> Result<Vec<(Node<'a, 'i>, usize, MergedRange)>> {
+    let mut found = Vec::new();
+    let mut taken: Vec<Vec<MergedRange>> = vec![Vec::new(); wb.sheets.len()];
     for db_node in root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "database-range")
@@ -1095,7 +1104,8 @@ fn parse_ods_database_ranges(
         let Some(sheet_idx) = wb.sheet_index_by_name(&sheet_name) else {
             continue;
         };
-        if wb.sheets[sheet_idx].tables.len() >= limits.max_tables_per_sheet {
+        let taken = &mut taken[sheet_idx];
+        if taken.len() >= limits.max_tables_per_sheet {
             return Err(JadawelError::SecurityLimit(format!(
                 "ODS database-range count exceeds limit {}",
                 limits.max_tables_per_sheet
@@ -1111,19 +1121,37 @@ fn parse_ods_database_ranges(
                 limits.max_table_columns
             )));
         }
-        let overlaps = wb.sheets[sheet_idx].tables.iter().any(|existing| {
-            existing.range.start_row <= range.end_row
-                && existing.range.end_row >= range.start_row
-                && existing.range.start_col <= range.end_col
-                && existing.range.end_col >= range.start_col
+        let overlaps = taken.iter().any(|existing| {
+            existing.start_row <= range.end_row
+                && existing.end_row >= range.start_row
+                && existing.start_col <= range.end_col
+                && existing.end_col >= range.start_col
         });
-        if overlaps {
-            continue;
+        if !overlaps {
+            taken.push(range);
+            found.push((db_node, sheet_idx, range));
         }
+    }
+    Ok(found)
+}
 
-        let header_row = attr_local(db_node, "contains-header")
-            .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
-            .unwrap_or(true);
+/// Whether the first row of a database range names its columns.
+fn has_header(db_node: Node<'_, '_>) -> bool {
+    attr_local(db_node, "contains-header")
+        .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+        .unwrap_or(true)
+}
+
+/// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
+/// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
+fn parse_ods_database_ranges(
+    root: Node<'_, '_>,
+    wb: &mut Workbook,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    for (db_node, sheet_idx, range) in database_ranges(root, wb, limits)? {
+        let header_row = has_header(db_node);
         let has_filter = attr_local(db_node, "display-filter-buttons")
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let criteria = if header_row && range.start_row < range.end_row {
@@ -1147,7 +1175,7 @@ fn parse_ods_database_ranges(
         account_bytes(total_bytes, name.len(), limits)?;
 
         let id = wb.next_table_id();
-        let mut columns = Vec::with_capacity(width);
+        let mut columns = Vec::new();
         let mut used_col_names = HashSet::new();
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let header_text = if header_row {
