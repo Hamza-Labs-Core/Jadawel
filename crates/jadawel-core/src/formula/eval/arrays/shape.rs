@@ -107,9 +107,13 @@ impl EvalCtx<'_, '_> {
                     }
                 }
                 if columns {
-                    self.shaped_grid(height, indices.len(), |r, c| source.repeated(r, indices[c]))
+                    self.shaped_grid(height, indices.len(), |r, c| {
+                        source.given(r, indices[c], (false, false))
+                    })
                 } else {
-                    self.shaped_grid(indices.len(), width, |r, c| source.repeated(indices[r], c))
+                    self.shaped_grid(indices.len(), width, |r, c| {
+                        source.given(indices[r], c, (false, false))
+                    })
                 }
             }
             "TAKE" | "DROP" if (1..=2).contains(&rest.len()) => {
@@ -118,7 +122,7 @@ impl EvalCtx<'_, '_> {
                 let cols = self.setting(wb, at, args, 2, if take { width as f64 } else { 0. })?;
                 let (top, h) = span(height, rows, take);
                 let (left, w) = span(width, cols, take);
-                self.shaped_grid(h, w, |r, c| source.repeated(top + r, left + c))
+                self.shaped_grid(h, w, |r, c| source.given(top + r, left + c, (false, false)))
             }
             "TRIMRANGE" if rest.len() <= 2 => {
                 let rows = mode(self.setting(wb, at, args, 1, 3.)?)?;
@@ -129,7 +133,7 @@ impl EvalCtx<'_, '_> {
                 let (left, w) = trim(width, source.cols, cols, |c| {
                     (0..source.rows).all(|r| source.at(r, c).is_empty())
                 });
-                self.shaped_grid(h, w, |r, c| source.repeated(top + r, left + c))
+                self.shaped_grid(h, w, |r, c| source.given(top + r, left + c, (false, false)))
             }
             "EXPAND" if (1..=3).contains(&rest.len()) => {
                 let rows = self.setting(wb, at, args, 1, height as f64)? as usize;
@@ -140,7 +144,7 @@ impl EvalCtx<'_, '_> {
                 let pad = self.shape_pad(wb, at, args.get(3));
                 self.shaped_grid(rows, cols, |r, c| {
                     if r < height && c < width {
-                        source.repeated(r, c)
+                        source.given(r, c, (false, false))
                     } else {
                         pad.clone()
                     }
@@ -168,7 +172,7 @@ impl EvalCtx<'_, '_> {
                     if i >= len {
                         pad.clone()
                     } else {
-                        source.repeated(i / width, i % width)
+                        source.given(i / width, i % width, (false, false))
                     }
                 })
             }
@@ -200,6 +204,18 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<Grid> {
         let mut cells = Vec::new();
         let (rows, cols) = source.size();
+        if source.counts.is_some() {
+            // One line of numbers, none of which is blank or an error.
+            let size = rows.saturating_mul(cols);
+            if size > self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
+            let (h, w) = if down { (size, 1) } else { (1, size) };
+            return self.shaped_grid(h, w, |r, c| {
+                let i = r + c;
+                source.given(i / cols, i % cols, (false, false))
+            });
+        }
         let (outer, inner) = if by_col {
             (source.cols, source.rows)
         } else {
@@ -282,7 +298,7 @@ impl EvalCtx<'_, '_> {
             let (h, w) = block.size();
             for r in 0..h {
                 for c in 0..w {
-                    cells[(top + r) * cols + left + c] = block.repeated(r, c);
+                    cells[(top + r) * cols + left + c] = block.given(r, c, (false, false));
                 }
             }
             if across {

@@ -4,6 +4,7 @@
 //! fills them again: around new content, moved rows and other results.
 use super::arrays::{is_total, same_name, takes_whole};
 use super::moving::Moving;
+use super::sparse::used_sheet_end;
 use super::*;
 use crate::model::{MergedRange, Sheet, Spill};
 use std::collections::BTreeMap;
@@ -712,13 +713,18 @@ impl Spills {
         match expr {
             Expr::Array(grid) => (grid.size().0 as u32, grid.size().1 as u32),
             Expr::RangeRef {
+                sheet,
                 start_row,
                 start_col,
                 end_row,
                 end_col,
-                ..
             } => {
-                let end = used_end(wb, *end_row, *end_col);
+                let sheet = sheet
+                    .as_ref()
+                    .map_or(Some(at.0), |name| wb.sheet_index_by_name(name));
+                let end = sheet.map_or((*start_row, *start_col), |sheet| {
+                    used_sheet_end(wb, sheet, *end_row, *end_col)
+                });
                 (
                     end.0.saturating_sub(*start_row) + 1,
                     end.1.saturating_sub(*start_col) + 1,
@@ -863,7 +869,14 @@ impl EvalCtx<'_, '_> {
             return CellValue::Error(error);
         }
         let mut grid = self.grid(wb, at, expr);
-        self.unsupported |= unknown(&grid.first());
+        let (rows, cols) = grid.size();
+        // Past the edge of the sheet it fills nothing, whatever its values are.
+        let fits = at.1 as usize + rows <= MAX_EXCEL_ROWS as usize
+            && at.2 as usize + cols <= MAX_EXCEL_COLS as usize;
+        if fits && grid.counts.is_some() {
+            grid = self.all_numbers(&grid).unwrap_or_else(Grid::error);
+        }
+        self.unsupported |= fits && grid.cells.iter().any(unknown);
         if self.deadline.clock_error().is_some() {
             return CellValue::Empty;
         }

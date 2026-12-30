@@ -35,6 +35,7 @@ mod moving;
 mod old_results;
 mod patterns;
 mod rules;
+mod sparse;
 pub(crate) mod spill;
 mod statistics;
 mod text_order;
@@ -821,7 +822,10 @@ fn recalculate_once(
                                     }
                                 }
                                 let elem_expr = match &whole {
-                                    Some(grid) => literal(&grid.repeated(dr as usize, dc as usize)),
+                                    Some(grid) => {
+                                        let place = (dr as usize, dc as usize);
+                                        literal(&grid.given(place.0, place.1, (false, false)))
+                                    }
                                     None => project_array_expr(base_expr, dr, dc),
                                 };
                                 let was_limited = ctx.limit_coords.contains(&(s, r, c));
@@ -1857,7 +1861,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
         } else {
-            let (end_row, end_col) = &used_end(wb, *end_row, *end_col);
+            let range = (s_idx, *start_row, *start_col, *end_row, *end_col);
+            let (end_row, end_col) = &self.used_range_end(wb, range);
             let rows = (end_row.saturating_sub(*start_row)).saturating_add(1) as usize;
             let cols = (end_col.saturating_sub(*start_col)).saturating_add(1) as usize;
             if rows.saturating_mul(cols) > self.limits.max_range_elements {
@@ -2742,6 +2747,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     let Some((s, r1, c1, r2, c2)) = self.resolve_range_bounds(wb, at, arg) else {
                         return CellValue::Error(CellError::Ref);
                     };
+                    if r1 != r2 && c1 != c2 {
+                        // Several rows and columns never meet the cell in one value.
+                        return CellValue::Error(CellError::Value);
+                    }
                     let row = if r1 == r2 { r1 } else { cur_row };
                     let col = if c1 == c2 { c1 } else { cur_col };
                     if !(r1..=r2).contains(&row) || !(c1..=c2).contains(&col) {
@@ -3649,22 +3658,6 @@ impl Criteria {
             }
         })
     }
-}
-
-/// Where to stop reading a range that reaches the edge of the sheet: one after the last
-/// cell of the whole workbook. Two such ranges stay the same size on any sheets.
-fn used_end(wb: &Workbook, end_row: u32, end_col: u32) -> (u32, u32) {
-    let end = |end: u32, limit: u32, used: fn(&crate::model::Sheet) -> u32| {
-        if end + 1 < limit {
-            return end;
-        }
-        let used = wb.sheets.iter().map(used).max().unwrap_or(0);
-        end.min(used.saturating_add(1))
-    };
-    (
-        end(end_row, MAX_EXCEL_ROWS, |sheet| sheet.max_row),
-        end(end_col, MAX_EXCEL_COLS, |sheet| sheet.max_col),
-    )
 }
 
 /// Projects an array-formula AST to element offset `(dr, dc)` inside its target array range.

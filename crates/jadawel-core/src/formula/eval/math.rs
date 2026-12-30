@@ -129,19 +129,19 @@ impl EvalCtx<'_, '_> {
             "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" => {
                 let a = self.grid(wb, at, &args[0]);
                 let b = self.grid(wb, at, &args[1]);
-                if a.cells.len() != b.cells.len() {
-                    return Err(CellError::Na);
-                }
                 let mut sum = 0.;
-                for (x, y) in a.cells.into_iter().zip(b.cells) {
+                for (x, y, is_many) in self.beside_each_other(&a, &b)? {
                     match (x, y) {
                         (CellValue::Error(e), _) | (_, CellValue::Error(e)) => return Err(e),
                         (CellValue::Number(x), CellValue::Number(y)) => {
-                            sum += match name {
+                            let term = match name {
                                 "SUMX2MY2" => x * x - y * y,
                                 "SUMX2PY2" => x * x + y * y,
                                 _ => (x - y).powi(2),
-                            }
+                            };
+                            // It would have to be added once more for each one not kept.
+                            self.unsupported |= term.is_nan() || (is_many && term != 0.);
+                            sum += term;
                         }
                         _ => {}
                     }

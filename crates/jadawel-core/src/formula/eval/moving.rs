@@ -3,7 +3,7 @@
 //! mean. Those cells take the place of the call before the formula is worked out, so every
 //! function reads them as it reads any other cells. If one of them was worked out after its
 //! reader, the workbook is worked out again with the reader behind it.
-use super::arrays::{is_reference, reference};
+use super::arrays::{is_reference, reference, Source};
 use super::lookup::Attempt;
 use super::spill::Spills;
 use super::*;
@@ -414,7 +414,7 @@ impl EvalCtx<'_, '_> {
         placing.names -= 1;
         // The rest of a name works with blocks, which this formula may not.
         self.unsupported |=
-            !is_reference(&def) && !lines::is_known(wb, at, &mut def.clone(), lines::Asked::Inside);
+            !is_reference(&def) && !lines::is_known(wb, at, &mut def.clone(), lines::Asked::Passed);
         *expr = def;
     }
 
@@ -577,13 +577,16 @@ impl EvalCtx<'_, '_> {
                 Some(range) => range,
                 // A sheet that is gone.
                 None if is_reference(base) => return Err(CellError::Ref),
-                None => {
-                    let grid = self.grid(wb, at, base);
-                    if let [CellValue::Error(error)] = grid.cells.as_slice() {
-                        return Err(*error);
+                None => match self.source(wb, at, base) {
+                    Source::Cells(range) => range,
+                    Source::Block(grid) => {
+                        let error = match grid.cells.as_slice() {
+                            [CellValue::Error(error)] => *error,
+                            _ => CellError::Value,
+                        };
+                        return Err(error);
                     }
-                    grid.place.ok_or(CellError::Value)?
-                }
+                },
             },
         };
         let (sheet, r1, c1, r2, c2) = from;

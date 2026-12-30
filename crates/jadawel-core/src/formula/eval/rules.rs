@@ -154,7 +154,8 @@ impl<'a> Checks<'a> {
             if !is_single {
                 settle_lines(wb, at, &mut expr, Some(1));
             }
-            let value = if is_single {
+            // A block of values has a first one here, as in Excel.
+            let value = if is_single && !has_blocks(&expr) {
                 ctx.eval_expr(wb, at.0, at.1, at.2, &expr)
             } else {
                 ctx.grid(wb, at, &expr).first()

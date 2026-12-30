@@ -85,6 +85,21 @@ impl Sheet {
             ),
         }
     }
+
+    /// Whether the protection has a password or says what is allowed. An OpenDocument file
+    /// from here only has that the sheet is protected.
+    pub(crate) fn has_protection_details(&self) -> bool {
+        use SheetPermission::*;
+        let secret = |(key, _): &(String, String)| SHEET_KEYS.contains(&key.as_str());
+        let differs = |&action: &SheetPermission| match action {
+            SelectLockedCells | SelectUnlockedCells | Objects | Scenarios => !self.allows(action),
+            _ => self.allows(action),
+        };
+        self.protected
+            && (self.ods_protection_key
+                || self.protection.iter().flatten().any(secret)
+                || SheetPermission::ALL.iter().any(differs))
+    }
 }
 
 pub(super) fn denied() -> JadawelError {
@@ -255,6 +270,7 @@ impl EditSession {
         let sheet = &mut self.wb.sheets[index];
         sheet.protected = true;
         sheet.protection = Some(attrs);
+        sheet.ods_protection_key = false;
         self.protection_changed();
         Ok(())
     }
@@ -276,6 +292,7 @@ impl EditSession {
         )?;
         sheet.protected = false;
         sheet.protection = None;
+        sheet.ods_protection_key = false;
         self.protection_changed();
         Ok(())
     }

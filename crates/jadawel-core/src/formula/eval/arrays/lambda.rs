@@ -201,6 +201,8 @@ impl EvalCtx<'_, '_> {
                 if name == "BYCOL" {
                     grid = grid.transposed();
                 }
+                // Only the first of the lines that are not kept would be worked out.
+                self.unsupported |= grid.more_rows > 0;
                 let mut cells = Vec::with_capacity(grid.rows);
                 for row in 0..grid.rows {
                     let row = grid.rows_at(&[row]);
@@ -220,6 +222,8 @@ impl EvalCtx<'_, '_> {
             }
             ("REDUCE" | "SCAN", [initial, input]) => {
                 let grid = self.grid(wb, at, input);
+                // Each value counts, and those that are not kept are not gone through.
+                self.unsupported |= grid.is_cut();
                 let mut acc = self.grid(wb, at, initial).first();
                 let mut cells = Vec::new();
                 for (i, value) in grid.cells.iter().enumerate() {
@@ -299,23 +303,31 @@ impl EvalCtx<'_, '_> {
         if args.len() <= f || args.len() > filter_index + 1 {
             return Err(CellError::Value);
         }
-        let rows = self.grid(wb, at, &args[0]);
-        let cols = pivot.then(|| self.grid(wb, at, &args[1]));
-        let values = self.grid(wb, at, &args[f - 1]);
+        let mut rows = self.grid(wb, at, &args[0]);
+        let mut cols = pivot.then(|| self.grid(wb, at, &args[1]));
+        let mut values = self.grid(wb, at, &args[f - 1]);
         let function = &args[f];
-        let filter = args
+        let mut filter = args
             .get(filter_index)
             .filter(|a| **a != Expr::Missing)
             .map(|arg| self.grid(wb, at, arg));
-        if rows.rows != values.rows
-            || cols
-                .as_ref()
-                .is_some_and(|g| g.rows != rows.rows || g.cols != 1)
-            || filter
-                .as_ref()
-                .is_some_and(|g| g.rows != rows.rows || g.cols != 1)
-        {
+        let height = rows.size().0;
+        let mut beside = cols.iter().chain(&filter);
+        if values.size().0 != height || beside.any(|g| g.size().0 != height || g.cols != 1) {
             return Err(CellError::Value);
+        }
+        // Some of them can have data where the others are blank.
+        let mut parts: Vec<&mut Grid> = [&mut rows, &mut values]
+            .into_iter()
+            .chain(&mut cols)
+            .chain(&mut filter)
+            .collect();
+        let kept = parts.iter().map(|part| part.rows).max().unwrap_or(0);
+        for part in &mut parts {
+            if kept.saturating_mul(part.cols) > self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
+            part.keep_rows(kept);
         }
         let auto = matches!(values.first(), CellValue::Text(_))
             && values.rows > 1

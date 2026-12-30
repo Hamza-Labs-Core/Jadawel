@@ -3,65 +3,61 @@
 use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
 use jadawel_core::{ExcelKind, Workbook};
 
-/// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce.
+/// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce. What it
+/// keeps is not mentioned, so that people still read the message.
 pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic: bool) -> String {
-    let mut items = Vec::new();
-    let mut add = |en: &'static str, ar: &'static str| items.push(if arabic { ar } else { en });
-    let sheets = &book.sheets;
-    if sheets.iter().any(|s| {
-        !s.columns.is_empty()
-            || !s.rows.is_empty()
-            || !s.merged_cells.is_empty()
-            || !s.hidden_row_ranges.is_empty()
-            || !s.is_visible()
-            || s.cells.values().any(|c| {
-                c.style_id != 0
-                    && !book
-                        .format_code_for(c.style_id)
-                        .is_some_and(jadawel_core::numfmt::is_calendar_date)
-                    || matches!(c.value, jadawel_core::model::CellValue::RichText(_))
-            })
-    }) {
-        add(
-            "Cell formatting, merged cells, hidden sheets and row or column layout",
-            "تنسيق الخلايا ودمجها والأوراق المخفية وتخطيط الصفوف والأعمدة",
-        );
-    }
-    if sheets
-        .iter()
-        .any(|s| !s.charts.is_empty() || s.cells.values().any(|c| c.picture.is_some()))
-    {
-        add(
+    let gaps = jadawel_core::losses::ods_gaps(book);
+    let lines = [
+        (
+            gaps.formats,
+            "Some cell formatting, such as underlines, rotated text and special number formats",
+            "بعض تنسيقات الخلايا، مثل التسطير وتدوير النص وتنسيقات الأرقام الخاصة",
+        ),
+        (
+            gaps.hidden_sheets,
+            "Hidden sheets become visible",
+            "تصبح الأوراق المخفية ظاهرة",
+        ),
+        (
+            gaps.layout,
+            "Some settings of whole rows and columns",
+            "بعض إعدادات الصفوف والأعمدة الكاملة",
+        ),
+        (
+            gaps.charts,
             "Charts and pictures in cells",
             "المخططات والصور داخل الخلايا",
-        );
-    }
-    if !book.defined_names.is_empty()
-        || !book.external_references.is_empty()
-        || sheets
-            .iter()
-            .any(|s| !s.tables.is_empty() || s.auto_filter.is_some() || s.protected)
-    {
-        add(
-            "Names, tables, filters, protection, rules and external references",
-            "الأسماء والجداول وعوامل التصفية والحماية والقواعد والمراجع الخارجية",
-        );
-    }
-    if sheets.iter().any(|s| {
-        s.cells.values().any(|c| {
-            c.array_range.is_some()
-                || c.spill.is_some()
-                || c.formula
-                    .as_deref()
-                    .is_some_and(|f| f.contains("_xlfn.") || f.contains('['))
-        })
-    }) {
-        add(
+        ),
+        (gaps.tables, "Tables and filters", "الجداول وعوامل التصفية"),
+        (
+            gaps.protection,
+            "The password and exceptions of sheet protection",
+            "كلمة مرور حماية الأوراق واستثناءاتها",
+        ),
+        (
+            gaps.formulas,
             "Excel-only functions and array formulas may give different results",
             "قد تختلف نتائج دوال Excel الخاصة وصيغ الصفائف",
-        );
-    }
+        ),
+        (
+            gaps.covered_cells,
+            "Hidden values or formulas inside merged cells",
+            "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+        ),
+        (
+            gaps.page_setup,
+            "Page setup, print areas and repeating print titles",
+            "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+        ),
+    ];
+    let lines = lines.into_iter().filter(|(lost, ..)| *lost);
+    let mut items: Vec<_> = lines
+        .map(|(_, en, ar)| if arabic { ar } else { en })
+        .collect();
     let mut features = jadawel_core::losses::ods_omissions(book);
+    if !book.external_references.is_empty() {
+        features.push(LossKind::ExternalLinks);
+    }
     features.extend_from_slice(missing);
     features.sort_unstable();
     features.dedup();
@@ -479,7 +475,221 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jadawel_core::{Sheet, SourceFormat};
+    use jadawel_core::edit::{SheetPermission, StylePatch};
+    use jadawel_core::model::MergedRange;
+    use jadawel_core::{EditSession, Sheet, SourceFormat};
+
+    /// The lines of the message before a workbook with this change becomes an ODS file.
+    fn lost_in_ods(change: impl Fn(&mut EditSession), arabic: bool) -> Vec<String> {
+        let mut s = EditSession::new_blank(false);
+        for (row, text) in ["Item", "Fig", "Date"].into_iter().enumerate() {
+            s.set_cell_input(0, row as u32, 0, text).unwrap();
+            s.set_cell_input(0, row as u32, 1, "4.5").unwrap();
+        }
+        change(&mut s);
+        let text = for_odf(s.workbook(), &[], "ODS", arabic);
+        let lines = text.lines().skip(1);
+        lines
+            .map(|line| line.trim_start_matches("• ").to_owned())
+            .collect()
+    }
+
+    fn restyle(s: &mut EditSession, patch: StylePatch) {
+        s.set_range_style(0, 1, 1, 1, 1, &patch).unwrap();
+    }
+
+    fn number_format(s: &mut EditSession, code: &str) {
+        let num_fmt_code = Some(Some(code.into()));
+        restyle(
+            s,
+            StylePatch {
+                num_fmt_code,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn what_an_open_document_keeps_is_no_reason_to_warn() {
+        type Change = fn(&mut EditSession);
+        let kept: &[(&str, Change)] = &[
+            ("nothing", |_| {}),
+            ("a name", |s| {
+                s.set_name(None, None, "Prices", "Sheet1!$B$2:$B$3", "")
+                    .unwrap()
+            }),
+            ("protection", |s| {
+                use SheetPermission::*;
+                let usual = [SelectLockedCells, SelectUnlockedCells, Objects, Scenarios];
+                s.protect_sheet(0, &usual, "").unwrap()
+            }),
+            ("merged cells", |s| s.merge_cells(0, 4, 0, 5, 2).unwrap()),
+            ("a width", |s| s.set_col_width(0, 0, 144.).unwrap()),
+            ("a height", |s| s.set_row_height(0, 0, 36.).unwrap()),
+            ("a hidden column", |s| s.hide_cols(0, 3..=3).unwrap()),
+            ("a hidden row", |s| s.hide_rows(0, 7..=7).unwrap()),
+            ("a date", |s| {
+                s.set_cell_input(0, 1, 2, "2026-05-15").unwrap();
+            }),
+            ("bold text", |s| {
+                restyle(
+                    s,
+                    StylePatch {
+                        bold: Some(true),
+                        font_size_pt: Some(14.),
+                        wrap_text: Some(true),
+                        ..Default::default()
+                    },
+                )
+            }),
+            ("a date format", |s| number_format(s, "yyyy-mm-dd")),
+            ("one format under merged cells", |s| {
+                let bold = Some(true);
+                let patch = StylePatch {
+                    bold,
+                    ..Default::default()
+                };
+                s.set_range_style(0, 4, 0, 5, 2, &patch).unwrap();
+                s.merge_cells(0, 4, 0, 5, 2).unwrap()
+            }),
+            ("decimals", |s| number_format(s, "#,##0.00")),
+            ("percent", |s| number_format(s, "0.0%")),
+            ("riyals", |s| number_format(s, "\"ر.س\"#,##0.00")),
+            ("dollars", |s| number_format(s, "$#,##0")),
+        ];
+        for (what, change) in kept {
+            for arabic in [false, true] {
+                assert_eq!(lost_in_ods(change, arabic), [""; 0], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_an_open_document_loses_is_named_and_nothing_else() {
+        type Change = fn(&mut EditSession);
+        let lost: &[(Change, &str, &str)] = &[
+            (
+                |s| {
+                    let underline = Some(true);
+                    restyle(
+                        s,
+                        StylePatch {
+                            underline,
+                            ..Default::default()
+                        },
+                    )
+                },
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "0.00;[Red](0.00)"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (|s| number_format(s, "0.00E+00"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "0"), "formatting", "تنسيقات"),
+            // They all become `yyyy-mm-dd`.
+            (
+                |s| number_format(s, "yyyy-mm-dd hh:mm"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "yyyy-mm-dd hh:mm:ss"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (|s| number_format(s, "dd/mm/yyyy"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "m/d/yyyy"), "formatting", "تنسيقات"),
+            (|s| number_format(s, "hh:mm:ss"), "formatting", "تنسيقات"),
+            (
+                |s| number_format(s, "[~hijri]yyyy-mm-dd"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| number_format(s, "B2dd/mm/yyyy"),
+                "formatting",
+                "تنسيقات",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 5, 1, "7").unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Hidden values or formulas inside merged cells",
+                "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 5, 1, "=1+1").unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Hidden values or formulas inside merged cells",
+                "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
+            ),
+            (
+                |s| {
+                    s.set_comment(0, 5, 1, Some("under")).unwrap();
+                    s.merge_cells(0, 4, 0, 5, 2).unwrap()
+                },
+                "Notes",
+                "الملاحظات",
+            ),
+            (
+                |s| {
+                    s.add_sheet("Two", false).unwrap();
+                    s.hide_sheet(1).unwrap()
+                },
+                "Hidden sheets",
+                "المخفية",
+            ),
+            (
+                |s| s.protect_sheet(0, &[], "secret").unwrap(),
+                "protection",
+                "حماية",
+            ),
+            (
+                |s| {
+                    let area = MergedRange::clamped(0, 0, 2, 1);
+                    s.set_print_area(0, &[area]).unwrap()
+                },
+                "Page setup, print areas and repeating print titles",
+                "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+            ),
+            (
+                |s| {
+                    let mut page = s.workbook().sheets[0].page_settings();
+                    page.landscape = true;
+                    page.rows = "1:1".into();
+                    s.set_page_settings(0, &page).unwrap()
+                },
+                "Page setup, print areas and repeating print titles",
+                "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+            ),
+        ];
+        for (change, en, ar) in lost {
+            for (arabic, word) in [(false, en), (true, ar)] {
+                let lines = lost_in_ods(change, arabic);
+                assert!(
+                    matches!(&lines[..], [line] if line.contains(word)),
+                    "{word}: {lines:?}"
+                );
+            }
+        }
+        // A report also has columns of its own width.
+        for (arabic, word) in [(false, "Pivot"), (true, "المحورية")] {
+            let lines = lost_in_ods(
+                |s| {
+                    let range = MergedRange::clamped(0, 0, 2, 1);
+                    s.create_pivot(0, range, "rows=1 values=2", false).unwrap();
+                },
+                arabic,
+            );
+            assert!(lines.iter().any(|line| line.contains(word)), "{lines:?}");
+        }
+    }
 
     fn linked_line(names: &[&str], count: usize, arabic: bool) -> String {
         let mut book = Workbook::new("b.xlsx", SourceFormat::Xlsx);

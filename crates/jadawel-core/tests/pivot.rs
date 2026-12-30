@@ -177,6 +177,28 @@ fn native_parts_and_cached_values_survive_reopen() {
     }
 }
 
+/// An ODS file has the numbers of a report and not the report itself. This also goes for one
+/// that was made here, which no opened file told about.
+#[test]
+fn a_new_report_is_named_before_it_is_lost_in_an_open_document() {
+    use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind};
+    let lost = |e: &EditSession| ods_omissions(e.workbook()).contains(&LossKind::PivotTables);
+    assert!(!lost(&sales()));
+    let mut e = report("rows=2 values=3", false);
+    assert!(lost(&e));
+    // An Excel file keeps it.
+    assert!(losses_on_save(e.workbook()).is_empty());
+    let xlsx = write_xlsx(e.workbook()).unwrap();
+    let again = EditSession::open(&xlsx, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    assert!(lost(&again));
+    // Nothing is left to lose in the file itself, or without the report.
+    let ods = jadawel_core::write_ods(e.workbook()).unwrap();
+    let ods = EditSession::open(&ods, Some("a.ods"), &SecurityLimits::default()).unwrap();
+    assert!(!lost(&ods));
+    assert!(e.undo());
+    assert!(!lost(&e));
+}
+
 #[test]
 fn hundred_thousand_records_group_without_detail_formulas() {
     use jadawel_core::{Cell, Sheet, SourceFormat, Workbook};

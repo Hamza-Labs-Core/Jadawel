@@ -5,6 +5,7 @@ mod lambda;
 mod shape;
 use super::lookup::Attempt;
 use super::moving::is_moving;
+use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
@@ -435,6 +436,12 @@ fn names_cells(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     lines::definition(wb, at, name).is_some_and(|(_, def)| is_reference(&def))
 }
 
+/// Whether this is a range with several rows and several columns.
+fn is_table(expr: &Expr) -> bool {
+    matches!(expr, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
+        if start_row != end_row && start_col != end_col)
+}
+
 /// A row or column of `INDEX` that means all of them.
 pub(super) fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
@@ -469,6 +476,10 @@ pub(super) fn needs_grid(expr: &Expr, legacy_array: bool) -> bool {
                     | "SUMPRODUCT"
             ) || is_spilling(name)
                 || (name == "INDEX" && args.iter().skip(1).any(is_all))
+                // Without a column it gives all of them. What a name has is not known here.
+                || (name == "INDEX"
+                    && matches!(args.as_slice(), [from, _]
+                        if is_table(from) || matches!(from, Expr::Name(_))))
                 || args.iter().any(needs)
         }
         _ => false,
@@ -495,6 +506,11 @@ fn block(
     depth: usize,
     inside: bool,
 ) -> bool {
+    let named_table = |arg: &Expr, names: &[(String, bool)]| {
+        matches!(arg, Expr::Name(name)
+            if !names.iter().any(|(n, _)| same_name(n, name))
+                && lines::definition(wb, at, name).is_some_and(|(_, def)| is_table(&def)))
+    };
     match expr {
         Expr::Array(grid) => grid.cells.len() > 1,
         Expr::Spilled(_) => true,
@@ -550,16 +566,13 @@ fn block(
                 found
             }
             "XLOOKUP" => {
-                let wide = |arg: &Expr| {
-                    matches!(arg, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
-                        if start_row != end_row && start_col != end_col)
-                        || is_moving(arg)
-                };
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
                         .is_some_and(|arg| block(wb, at, arg, names, depth, true))
-                    || args.get(2).is_some_and(wide)
+                    || args.get(2).is_some_and(|arg| {
+                        is_table(arg) || is_moving(arg) || named_table(arg, names)
+                    })
             }
             "XMATCH" => {
                 args.iter().any(has_spilling_call)
@@ -570,6 +583,10 @@ fn block(
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
             "INDEX" if args.iter().skip(1).any(is_all) => true,
+            // The whole row of a table.
+            "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], names)) => {
+                true
+            }
             "@APPLY" => true,
             name if is_spilling(name) || named_lambda(wb, at, name).is_some() => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
@@ -689,6 +706,9 @@ pub(super) fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Exp
         end_col: c2,
     }
 }
+
+/// How many numbers of rows are kept if the last cell of the sheet is too far down.
+const NUMBERS_KEPT: u32 = 1_000;
 
 /// The number that `ROW(A:A)` has in all the rows after the data, a different one in each.
 /// Only what does not depend on it is known.
@@ -838,6 +858,62 @@ impl Source {
             Self::Block(grid) => grid.size(),
         }
     }
+
+    /// One row and column of it, or all of them.
+    fn part(&self, row: Option<usize>, col: Option<usize>) -> Self {
+        match self {
+            Self::Cells((sheet, r1, c1, r2, c2)) => {
+                let (r1, r2) = row.map_or((*r1, *r2), |row| (r1 + row as u32, r1 + row as u32));
+                let (c1, c2) = col.map_or((*c1, *c2), |col| (c1 + col as u32, c1 + col as u32));
+                Self::Cells((*sheet, r1, c1, r2, c2))
+            }
+            Self::Block(grid) => {
+                let one = |index: usize, len: usize| {
+                    let index = index.min(len - 1);
+                    (index..index + 1, 0)
+                };
+                let (rows, more_rows) =
+                    row.map_or((0..grid.rows, grid.more_rows), |row| one(row, grid.rows));
+                let (cols, more_cols) =
+                    col.map_or((0..grid.cols, grid.more_cols), |col| one(col, grid.cols));
+                let (height, width) = (rows.len(), cols.len());
+                let cells = rows
+                    .flat_map(|row| cols.clone().map(move |col| grid.at(row, col).clone()))
+                    .collect();
+                Self::Block(Grid {
+                    more_rows,
+                    more_cols,
+                    ..Grid::new(height, width, cells)
+                })
+            }
+        }
+    }
+
+    /// The same with the numbers of `ROW(A:A)` that go on after the ones that are kept.
+    fn part_given(&self, row: Option<usize>, col: Option<usize>) -> Self {
+        let Self::Block(grid) = self else {
+            return self.part(row, col);
+        };
+        let (rows, more_rows) = row.map_or((0..grid.rows, grid.more_rows), |row| (row..row + 1, 0));
+        let (cols, more_cols) = col.map_or((0..grid.cols, grid.more_cols), |col| (col..col + 1, 0));
+        let mut cells = Vec::with_capacity(rows.len() * cols.len());
+        for r in rows.clone() {
+            for c in cols.clone() {
+                let cut = (
+                    more_rows > 0 && r + 1 == grid.rows,
+                    more_cols > 0 && c + 1 == grid.cols,
+                );
+                cells.push(grid.given(r, c, cut));
+            }
+        }
+        let is_whole = |down: bool| if down { row.is_none() } else { col.is_none() };
+        Self::Block(Grid {
+            more_rows,
+            more_cols,
+            counts: grid.counts.filter(|&(down, _)| is_whole(down)),
+            ..Grid::new(rows.len(), cols.len(), cells)
+        })
+    }
 }
 
 impl EvalCtx<'_, '_> {
@@ -918,8 +994,9 @@ impl EvalCtx<'_, '_> {
     /// all the others.
     fn cells(&mut self, wb: &Workbook, range: RangeKey) -> Grid {
         let (sheet, r1, c1, r2, c2) = range;
-        let (end_row, end_col) = used_end(wb, r2, c2);
-        let (end_row, end_col) = (end_row.max(r1), end_col.max(c1));
+        // Cells that a formula may fill can look empty after the data.
+        self.reads_range(range);
+        let (end_row, end_col) = self.used_range_end(wb, range);
         let expr = Expr::RangeRef {
             sheet: None,
             start_row: r1,
@@ -966,8 +1043,12 @@ impl EvalCtx<'_, '_> {
                 if let Some(error) = self.tick() {
                     return Grid::error(error);
                 }
+                let cut = (
+                    more_rows > 0 && row + 1 == rows,
+                    more_cols > 0 && col + 1 == cols,
+                );
                 values.clear();
-                values.extend(grids.iter().map(|grid| grid.repeated(row, col)));
+                values.extend(grids.iter().map(|grid| grid.given(row, col, cut)));
                 cells.push(value(self, &values));
             }
         }
@@ -978,11 +1059,53 @@ impl EvalCtx<'_, '_> {
         }
     }
 
+    /// The values in the same places of two blocks, and whether they stand for others that are
+    /// not kept. The blocks have one size, or at least as many values.
+    pub(super) fn beside_each_other(
+        &mut self,
+        a: &Grid,
+        b: &Grid,
+    ) -> Attempt<Vec<(CellValue, CellValue, bool)>> {
+        if a.size() != b.size() {
+            if a.is_cut() || b.is_cut() || a.cells.len() != b.cells.len() {
+                return Err(CellError::Na);
+            }
+            let pairs = a.cells.iter().zip(&b.cells);
+            return Ok(pairs.map(|(a, b)| (a.clone(), b.clone(), false)).collect());
+        }
+        let rows = common([(a.rows, a.more_rows), (b.rows, b.more_rows)].into_iter());
+        let cols = common([(a.cols, a.more_cols), (b.cols, b.more_cols)].into_iter());
+        let (Some((rows, more_rows)), Some((cols, more_cols))) = (rows, cols) else {
+            return Err(CellError::Na);
+        };
+        if rows.saturating_mul(cols) > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work((rows * cols) as u64) {
+            return Err(error);
+        }
+        let mut pairs = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let cut = (
+                    more_rows > 0 && row + 1 == rows,
+                    more_cols > 0 && col + 1 == cols,
+                );
+                pairs.push((
+                    a.given(row, col, cut),
+                    b.given(row, col, cut),
+                    cut.0 || cut.1,
+                ));
+            }
+        }
+        Ok(pairs)
+    }
+
     /// The value of a part that works with blocks, where one value is expected.
     pub(super) fn one_of(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> CellValue {
         let grid = self.grid_inner(wb, at, expr);
-        // Cells give the one in the row of the formula there, and other blocks the first.
-        self.unsupported |= grid.place.is_some() && !grid.is_one() && !is_block_formula(expr);
+        // Which one of several Excel takes depends on where they come from.
+        self.unsupported |= !grid.is_one() && !is_block_formula(expr);
         grid.first()
     }
 
@@ -1080,17 +1203,13 @@ impl EvalCtx<'_, '_> {
                 }
             }
             "ROWS" | "COLUMNS" if args.len() == 1 => {
-                let range = self.resolve_range_bounds(wb, at, &args[0]);
-                let (rows, cols) = match range {
-                    Some(range) => Source::Cells(range).size(),
-                    None => {
-                        let grid = self.grid(wb, at, &args[0]);
-                        if let [CellValue::Error(error)] = grid.cells.as_slice() {
-                            return Grid::error(*error);
-                        }
-                        grid.size()
+                let source = self.source(wb, at, &args[0]);
+                if let Source::Block(grid) = &source {
+                    if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                        return Grid::error(*error);
                     }
-                };
+                }
+                let (rows, cols) = source.size();
                 let count = if name == "ROWS" { rows } else { cols };
                 return Grid::one(CellValue::Number(count as f64));
             }
@@ -1113,26 +1232,28 @@ impl EvalCtx<'_, '_> {
 
     /// The number of each row, or of each column, of some cells.
     fn numbers(&mut self, wb: &Workbook, at: CellCoord, down: bool, arg: &Expr) -> Attempt<Grid> {
-        let range = match self.resolve_range_bounds(wb, at, arg) {
-            Some(range) => range,
-            None => {
-                let grid = self.grid(wb, at, arg);
+        let (sheet, r1, c1, r2, c2) = match self.source(wb, at, arg) {
+            Source::Cells(range) => range,
+            Source::Block(grid) => {
                 if let [CellValue::Error(error)] = grid.cells.as_slice() {
                     return Err(*error);
                 }
-                grid.place.ok_or_else(|| {
-                    self.unsupported = true;
-                    CellError::Ref
-                })?
+                self.unsupported = true;
+                return Err(CellError::Ref);
             }
         };
-        let (_, r1, c1, r2, c2) = range;
-        let (end_row, end_col) = used_end(wb, r2, c2);
-        let (from, to, last) = if down {
+        let (end_row, end_col) = used_sheet_end(wb, sheet, r2, c2);
+        let (from, mut to, last) = if down {
             (r1, end_row.max(r1), r2)
         } else {
             (c1, end_col.max(c1), c2)
         };
+        let max = self.limits.max_range_elements;
+        if (to - from) as usize >= max && max > 0 {
+            // One cell far down, or in the last row of all. The numbers go on with the values
+            // that they are put together with.
+            to = from + NUMBERS_KEPT.min(u32::try_from(max - 1).unwrap_or(NUMBERS_KEPT));
+        }
         let len = (to - from) as usize + 1;
         if len > self.limits.max_range_elements {
             return Err(self.hit_limit());
@@ -1149,43 +1270,91 @@ impl EvalCtx<'_, '_> {
         }
         let column = Grid {
             more_rows: (last - to) as usize,
+            counts: (to < last).then_some((true, from + 1)),
             ..Grid::new(len, 1, cells)
         };
         Ok(if down { column } else { column.transposed() })
     }
 
+    /// Numbers that go on, with a place for each one.
+    pub(super) fn all_numbers(&mut self, grid: &Grid) -> Attempt<Grid> {
+        let (rows, cols) = grid.size();
+        let size = rows.saturating_mul(cols);
+        if size > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(size as u64) {
+            return Err(error);
+        }
+        let cells = (0..size)
+            .map(|i| grid.given(i / cols, i % cols, (false, false)))
+            .collect();
+        Ok(Grid::new(rows, cols, cells))
+    }
+
     /// The products of the values in the same place, added up. It works with blocks without
     /// being told to, in every Excel.
     fn sum_product(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<CellValue> {
-        let mut grids = Vec::with_capacity(args.len());
+        let mut sources = Vec::with_capacity(args.len());
         for arg in args {
-            let grid = self.grid(wb, at, arg);
+            let source = self.reached(wb, at, arg);
             if self.limit_hit {
                 return Err(CellError::Limit);
             }
-            grids.push(grid);
+            sources.push(source);
         }
-        let first = grids.first().ok_or(CellError::Value)?;
-        if grids.iter().any(|grid| grid.size() != first.size()) {
+        let size = sources.first().ok_or(CellError::Value)?.size();
+        if sources.iter().any(|source| source.size() != size) {
             // An error says more than that.
-            let error = grids.iter().find_map(|grid| match grid.cells.as_slice() {
-                [CellValue::Error(error)] => Some(*error),
-                _ => None,
-            });
+            let mut error = None;
+            for source in &sources {
+                error = error.or(self.only_error(wb, source));
+            }
             return Err(error.unwrap_or(CellError::Value));
         }
+        let ranges = sources.iter().map(|source| match source {
+            Source::Cells(range) => Some(*range),
+            Source::Block(_) => None,
+        });
+        if let Some(ranges) = ranges.collect::<Option<Vec<_>>>() {
+            return self.sum_cells(wb, &ranges);
+        }
+        let mut grids = Vec::with_capacity(sources.len());
+        for source in sources {
+            grids.push(match source {
+                Source::Cells(range) => self.cells(wb, range),
+                Source::Block(grid) => grid,
+            });
+            if self.limit_hit {
+                return Err(CellError::Limit);
+            }
+        }
+        let rows = common(grids.iter().map(|grid| (grid.rows, grid.more_rows)));
+        let cols = common(grids.iter().map(|grid| (grid.cols, grid.more_cols)));
+        let (Some((rows, more_rows)), Some((cols, more_cols))) = (rows, cols) else {
+            self.unsupported = true;
+            return Err(CellError::Value);
+        };
+        if rows.saturating_mul(cols) > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
         let mut total = 0.;
-        for index in 0..first.cells.len() {
+        for index in 0..rows * cols {
             if let Some(error) = self.tick() {
                 return Err(error);
             }
+            let (row, col) = (index / cols, index % cols);
+            let cut = (
+                more_rows > 0 && row + 1 == rows,
+                more_cols > 0 && col + 1 == cols,
+            );
             let mut product = 1.;
             let mut nothing = false;
             for grid in &grids {
-                match &grid.cells[index] {
-                    CellValue::Error(error) => return Err(*error),
+                match grid.given(row, col, cut) {
+                    CellValue::Error(error) => return Err(error),
                     CellValue::Number(n) => {
-                        nothing |= *n == 0.;
+                        nothing |= n == 0.;
                         product *= n;
                     }
                     _ => nothing = true,
@@ -1194,17 +1363,89 @@ impl EvalCtx<'_, '_> {
             if nothing {
                 continue;
             }
-            let (row, col) = (index / first.cols, index % first.cols);
             // It would have to be added once more for each row that is not kept.
-            self.unsupported |= product.is_nan()
-                || (first.more_rows > 0 && row + 1 == first.rows)
-                || (first.more_cols > 0 && col + 1 == first.cols);
+            self.unsupported |= product.is_nan() || cut.0 || cut.1;
             total += product;
         }
         if !total.is_finite() {
             return Err(CellError::Num);
         }
         Ok(CellValue::Number(total))
+    }
+
+    /// `SUMPRODUCT(A:A,B:B)` with ranges of one size. Only a row with a number in each of them
+    /// adds something, so the cells that are there say everything.
+    fn sum_cells(&mut self, wb: &Workbook, ranges: &[RangeKey]) -> Attempt<CellValue> {
+        let mut first_error: Option<((u32, u32), CellError)> = None;
+        let mut total = 0.;
+        let mut read = 0;
+        for (index, &range) in ranges.iter().enumerate() {
+            self.reads_range(range);
+            let (s, r1, c1, r2, c2) = range;
+            let sheet = wb.sheets.get(s).ok_or(CellError::Ref)?;
+            for (&(row, col), _) in sheet.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                if !(c1..=c2).contains(&col) {
+                    if let Some(error) = self.tick_skip() {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                if let Some(error) = self.tick() {
+                    return Err(error);
+                }
+                read += 1;
+                if read > self.limits.max_range_elements {
+                    return Err(self.hit_limit());
+                }
+                let place = (row - r1, col - c1);
+                let mut product = match self.cell(wb, s, (row, col)) {
+                    CellValue::Error(error) => {
+                        if first_error.is_none_or(|(at, _)| place < at) {
+                            first_error = Some((place, error));
+                        }
+                        continue;
+                    }
+                    CellValue::Number(n) if index == 0 => n,
+                    _ => continue,
+                };
+                let mut nothing = product == 0.;
+                for &(s, r1, c1, ..) in &ranges[1..] {
+                    match self.cell(wb, s, (r1 + place.0, c1 + place.1)) {
+                        CellValue::Number(n) => {
+                            nothing |= n == 0.;
+                            product *= n;
+                        }
+                        _ => nothing = true,
+                    }
+                }
+                if !nothing {
+                    total += product;
+                }
+            }
+        }
+        tracing::trace!(ranges = ranges.len(), read, "products of cells");
+        if let Some((_, error)) = first_error {
+            return Err(error);
+        }
+        if !total.is_finite() {
+            return Err(CellError::Num);
+        }
+        Ok(CellValue::Number(total))
+    }
+
+    /// The error of an argument that is nothing else.
+    fn only_error(&mut self, wb: &Workbook, source: &Source) -> Option<CellError> {
+        let value = match source {
+            Source::Cells((s, r1, c1, r2, c2)) if (r1, c1) == (r2, c2) => {
+                self.cell(wb, *s, (*r1, *c1))
+            }
+            Source::Block(grid) if grid.cells.len() == 1 => grid.first(),
+            _ => return None,
+        };
+        match value {
+            CellValue::Error(error) => Some(error),
+            _ => None,
+        }
     }
 
     /// An argument that a function takes as a whole, as a reference or a block.
@@ -1230,10 +1471,13 @@ impl EvalCtx<'_, '_> {
             }
             return arg.clone();
         }
-        let mut grid = self.grid(wb, at, arg);
-        if let Some(range) = grid.place {
-            return reference(wb, range);
+        if let Some(numbers) = self.line_numbers(wb, at, name, arg) {
+            return numbers;
         }
+        let mut grid = match self.reached(wb, at, arg) {
+            Source::Cells(range) => return reference(wb, range),
+            Source::Block(grid) => grid,
+        };
         if let [CellValue::Error(error)] = grid.cells.as_slice() {
             return Expr::Error(*error);
         }
@@ -1289,6 +1533,38 @@ impl EvalCtx<'_, '_> {
             self.unsupported |= !same;
         }
         Expr::Array(Arc::new(grid))
+    }
+
+    /// `SUM(ROW(A:A))` without a list of a million numbers: they go up by one, so the first
+    /// and the last one say everything.
+    fn line_numbers(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        arg: &Expr,
+    ) -> Option<Expr> {
+        let Expr::Call { name: of, args } = arg else {
+            return None;
+        };
+        let ([range], true, true) = (
+            args.as_slice(),
+            matches!(of.as_str(), "ROW" | "COLUMN"),
+            matches!(name, "SUM" | "MIN" | "MAX"),
+        ) else {
+            return None;
+        };
+        let (_, r1, c1, r2, c2) = self.resolve_range_bounds(wb, at, range)?;
+        let (first, last) = if of == "ROW" { (r1, r2) } else { (c1, c2) };
+        let count = f64::from(last - first) + 1.;
+        let (first, last) = (f64::from(first) + 1., f64::from(last) + 1.);
+        tracing::trace!(function = name, count, "numbers of lines without a list");
+        Some(if name == "SUM" {
+            Expr::Number((first + last) * count / 2.)
+        } else {
+            let ends = [first, last].map(CellValue::Number).to_vec();
+            Expr::Array(Arc::new(Grid::new(1, 2, ends)))
+        })
     }
 
     /// Call a function that knows nothing of blocks, once for each value.
@@ -1396,6 +1672,14 @@ impl EvalCtx<'_, '_> {
                 _ => Err(CellError::Calc),
             };
         }
+        let across = if by_row { from.cols } else { from.rows };
+        let size = kept.len().saturating_mul(across);
+        if size > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(size as u64) {
+            return Err(error);
+        }
         Ok(if by_row {
             from.rows_at(&kept)
         } else {
@@ -1439,10 +1723,15 @@ impl EvalCtx<'_, '_> {
                 return Err(error);
             }
             let column = (*column as usize).min(from.cols) - 1;
-            let key = (0..from.rows).map(|row| SortKey::of(from.at(row, column)));
-            keys.push((key.collect(), down));
+            let mut key = Vec::with_capacity(from.rows);
+            for row in 0..from.rows {
+                let value = from.at(row, column);
+                self.unsupported |= unknown(value);
+                key.push(SortKey::of(value));
+            }
+            keys.push((key, down));
         }
-        let sorted = self.in_order(&from, &keys);
+        let sorted = self.in_order(&from, from.rows, &keys);
         Ok(if by_col { sorted.transposed() } else { sorted })
     }
 
@@ -1451,10 +1740,19 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         };
         let from = self.grid(wb, at, from);
-        let mut keys = Vec::new();
+        // Each key is kept until all of them are there.
+        let mut held = from.cells.len();
+        if held > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        let mut lines = Vec::new();
         let mut by_row = None;
         for pair in by.chunks(2) {
             let key = self.grid(wb, at, &pair[0]);
+            held = held.saturating_add(key.cells.len());
+            if held > self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
             let down = descending(self.setting(wb, at, pair, 1, 1.)?)?;
             let is_rows = key.size() == (from.size().0, 1);
             if !is_rows && key.size() != (1, from.size().1)
@@ -1463,24 +1761,50 @@ impl EvalCtx<'_, '_> {
                 return Err(CellError::Value);
             }
             by_row = Some(is_rows);
-            keys.push((key.cells.iter().map(SortKey::of).collect(), down));
+            lines.push((if is_rows { key } else { key.transposed() }, down));
         }
-        match by_row {
-            Some(true) => Ok(self.in_order(&from, &keys)),
-            Some(false) => Ok(self.in_order(&from.transposed(), &keys).transposed()),
-            None => Err(CellError::Value),
+        let is_rows = by_row.ok_or(CellError::Value)?;
+        let from = if is_rows { from } else { from.transposed() };
+        // Some of them can have data where the others are blank.
+        let rows = lines
+            .iter()
+            .map(|(key, _)| key.rows)
+            .fold(from.rows, usize::max);
+        // The keys are kept as well as what is sorted.
+        let total = rows.saturating_mul(from.cols.saturating_add(lines.len()));
+        if total > self.limits.max_range_elements {
+            return Err(self.hit_limit());
         }
+        if let Some(error) = self.charge_work(rows.saturating_mul(lines.len()) as u64) {
+            return Err(error);
+        }
+        let is_cut = rows < from.size().0;
+        let mut keys: Vec<(Vec<SortKey>, bool)> = Vec::with_capacity(lines.len());
+        for (key, down) in &lines {
+            let mut values = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let value = key.given(row, 0, (is_cut && row + 1 == rows, false));
+                self.unsupported |= unknown(&value);
+                values.push(SortKey::of(&value));
+            }
+            keys.push((values, *down));
+        }
+        let sorted = self.in_order(&from, rows, &keys);
+        Ok(if is_rows { sorted } else { sorted.transposed() })
     }
 
     /// The rows of a block in another order. The ones that are kept once stay at the end if
     /// they are blank.
-    fn in_order(&mut self, from: &Grid, keys: &[(Vec<SortKey>, bool)]) -> Grid {
-        let mut out = from.rows_at(&sorted(from.rows, keys));
-        if from.more_rows > 0 {
+    fn in_order(&mut self, from: &Grid, rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Grid {
+        let mut out = from.rows_at(&sorted(rows, keys));
+        let more = from.size().0 - rows;
+        if more > 0 {
+            // One number for many different ones.
+            self.unsupported |= from.counts.is_some_and(|(down, _)| down);
             self.unsupported |= keys
                 .iter()
                 .any(|(key, _)| key.last() != Some(&SortKey::Blank));
-            out.more_rows = from.more_rows;
+            out.more_rows = more;
         }
         out
     }
@@ -1651,6 +1975,33 @@ impl EvalCtx<'_, '_> {
         if let Some(range) = self.resolve_range_bounds(wb, at, expr) {
             return Source::Cells(range);
         }
+        self.reached(wb, at, expr)
+    }
+
+    /// The cells that `INDEX` or a name leads to, or what else an argument gives. No cell of
+    /// a range is read here.
+    fn reached(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        match expr {
+            Expr::Call { name, args } if name == "INDEX" && matches!(args.len(), 2 | 3) => {
+                if let Some(error) = self.tick() {
+                    return Source::Block(Grid::error(error));
+                }
+                self.depth += 1;
+                let found = if self.depth > self.limits.max_depth {
+                    Err(self.hit_limit())
+                } else {
+                    self.indexed(wb, at, args)
+                };
+                self.depth -= 1;
+                return found.unwrap_or_else(|error| Source::Block(Grid::error(error)));
+            }
+            _ if is_reference(expr) || names_cells(wb, at, expr) => {
+                if let Some(range) = self.resolve_range_bounds(wb, at, expr) {
+                    return Source::Cells(range);
+                }
+            }
+            _ => {}
+        }
         let grid = self.grid(wb, at, expr);
         match grid.place {
             Some(range) => Source::Cells(range),
@@ -1666,35 +2017,36 @@ impl EvalCtx<'_, '_> {
         row: Option<usize>,
         col: Option<usize>,
     ) -> Grid {
-        match source {
-            Source::Cells((sheet, r1, c1, r2, c2)) => {
-                let (r1, r2) = row.map_or((*r1, *r2), |row| (r1 + row as u32, r1 + row as u32));
-                let (c1, c2) = col.map_or((*c1, *c2), |col| (c1 + col as u32, c1 + col as u32));
-                self.cells(wb, (*sheet, r1, c1, r2, c2))
-            }
-            Source::Block(grid) => {
-                let one = |index: usize, len: usize| {
-                    let index = index.min(len - 1);
-                    (index..index + 1, 0)
-                };
-                let (rows, more_rows) =
-                    row.map_or((0..grid.rows, grid.more_rows), |row| one(row, grid.rows));
-                let (cols, more_cols) =
-                    col.map_or((0..grid.cols, grid.more_cols), |col| one(col, grid.cols));
-                let (height, width) = (rows.len(), cols.len());
-                let cells = rows
-                    .flat_map(|row| cols.clone().map(move |col| grid.at(row, col).clone()))
-                    .collect();
-                Grid {
-                    more_rows,
-                    more_cols,
-                    ..Grid::new(height, width, cells)
-                }
-            }
+        let part = source.part(row, col);
+        self.values(wb, part)
+    }
+
+    /// What a lookup found: a row or a column of its results, or one value.
+    fn found(
+        &mut self,
+        wb: &Workbook,
+        results: &Source,
+        row: Option<usize>,
+        col: Option<usize>,
+    ) -> Grid {
+        let part = results.part_given(row, col);
+        self.values(wb, part)
+    }
+
+    fn values(&mut self, wb: &Workbook, of: Source) -> Grid {
+        match of {
+            Source::Cells(range) => self.cells(wb, range),
+            Source::Block(grid) => grid,
         }
     }
 
     pub(super) fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
+        let part = self.indexed(wb, at, args)?;
+        Ok(self.values(wb, part))
+    }
+
+    /// Which cells, or part of a block, `INDEX` means.
+    fn indexed(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Source> {
         let ([from, _] | [from, _, _]) = args else {
             // One of several areas.
             self.unsupported = true;
@@ -1729,7 +2081,7 @@ impl EvalCtx<'_, '_> {
             }
         };
         if !row.is_one() || !col.is_one() {
-            return Ok(self.each(&[&row, &col], |ctx, values| {
+            return Ok(Source::Block(self.each(&[&row, &col], |ctx, values| {
                 ctx.unsupported |= values.iter().any(unknown);
                 match (
                     place(ctx, &values[0], height),
@@ -1744,19 +2096,56 @@ impl EvalCtx<'_, '_> {
                     }
                     (Err(error), _) | (_, Err(error)) => CellValue::Error(error),
                 }
-            }));
+            })));
         }
         self.unsupported |= unknown(&row.first()) || unknown(&col.first());
         let row = place(self, &row.first(), height)?;
         let col = place(self, &col.first(), width)?;
-        Ok(self.part(wb, &source, row, col))
+        Ok(source.part(row, col))
+    }
+
+    /// Whether a search by halves has only one way to go: all values are like the one that is
+    /// looked for, in order and without a gap. Blank cells after the last one do not matter.
+    fn has_halves(
+        &mut self,
+        wb: &Workbook,
+        value: &CellValue,
+        list: &List,
+        direction: f64,
+        texts: &TextOrder,
+    ) -> Attempt<bool> {
+        if value.is_empty() || unknown(value) {
+            return Ok(false);
+        }
+        let mut walk = list.walk(false);
+        let mut count = 0;
+        let mut last = CellValue::Empty;
+        while let Some((index, cell)) = self.next_in(wb, list, &mut walk)? {
+            if count >= self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
+            let is_alike = compare_same_type(&cell, value).is_some() && !unknown(&cell);
+            if index != count || !is_alike {
+                return Ok(false);
+            }
+            if count > 0 {
+                let order = self.compare_keys(&cell, &last, texts);
+                if order.is_none_or(|order| f64::from(order) * direction < 0.) {
+                    return Ok(false);
+                }
+            }
+            count += 1;
+            last = cell;
+        }
+        Ok(!list.is_cut || count < list.len)
     }
 
     /// Where a value is in a list, as `XLOOKUP` and `XMATCH` look for it.
     fn find(
         &mut self,
+        wb: &Workbook,
         value: &CellValue,
-        list: &Grid,
+        list: &List,
         kind: f64,
         direction: f64,
     ) -> Attempt<Option<usize>> {
@@ -1770,19 +2159,16 @@ impl EvalCtx<'_, '_> {
         {
             return Err(CellError::Value);
         }
-        if let Some(error) = self.charge_work(list.cells.len() as u64) {
-            return Err(error);
-        }
-        self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
+        self.unsupported |= unknown(value);
         let texts = TextOrder::new();
         if by_halves {
-            // Where it looks in a list that is not sorted is not described.
-            let in_order = list.cells.windows(2).all(|pair| {
-                self.compare_keys(&pair[1], &pair[0], &texts)
-                    .is_some_and(|order| f64::from(order) * direction > 0.)
-            });
-            let same_type = compare_same_type(value, &list.cells[0]).is_some();
-            self.unsupported |= !in_order || !same_type || list.is_cut();
+            let has_halves = self.has_halves(wb, value, list, direction, &texts)?;
+            tracing::trace!(cells = list.len, has_halves, "search by halves");
+            if !has_halves {
+                // Where it looks in any other list is not described.
+                self.unsupported = true;
+                return Ok(None);
+            }
         }
         let pattern = match value {
             CellValue::Text(_) | CellValue::RichText(_) if kind == 2. => {
@@ -1804,50 +2190,79 @@ impl EvalCtx<'_, '_> {
             .is_some_and(|p| p.iter().all(|t| *t == PatternToken::AnyRun));
         let mut unsure = false;
         let mut found = None;
-        let mut near: Option<usize> = None;
-        for step in 0..list.cells.len() {
-            let i = if direction == -1. {
-                list.cells.len() - 1 - step
-            } else {
-                step
+        let mut near: Option<(usize, CellValue)> = None;
+        let back = direction == -1.;
+        let mut walk = list.walk(back);
+        // The cells from `due.0` to `due.1` were not looked at yet.
+        let mut due = (0, list.len);
+        let mut read = 0;
+        loop {
+            let next = self.next_in(wb, list, &mut walk)?;
+            let has_blank = match &next {
+                Some((index, _)) if back => index + 1 < due.1,
+                Some((index, _)) => *index > due.0,
+                None => due.0 < due.1,
             };
-            let candidate = &list.cells[i];
-            if candidate.is_empty() || value.is_empty() {
-                if candidate.is_empty() && value.is_empty() {
-                    found = Some(i);
+            if has_blank {
+                if value.is_empty() {
+                    found = Some(if back { due.1 - 1 } else { due.0 });
                     break;
                 }
-                unsure |= no_text(candidate) || no_text(value) || any_text;
+                unsure |= no_text(value) || any_text;
+            }
+            let Some((index, candidate)) = next else {
+                break;
+            };
+            if back {
+                due.1 = index;
+            } else {
+                due.0 = index + 1;
+            }
+            read += 1;
+            if read > self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
+            self.unsupported |= unknown(&candidate);
+            if value.is_empty() {
+                unsure |= no_text(&candidate);
                 continue;
             }
             if let Some(pattern) = &pattern {
-                if type_rank(candidate) == 2 && self.is_like(pattern, candidate)? {
-                    found = Some(i);
+                if type_rank(&candidate) == 2 && self.is_like(pattern, &candidate)? {
+                    found = Some(index);
                     break;
                 }
                 continue;
             }
-            if values_equal(candidate, value) {
-                found = Some(i);
+            if values_equal(&candidate, value) {
+                found = Some(index);
                 break;
             }
             if kind == -1. || kind == 1. {
                 let on_its_side = self
-                    .compare_keys(candidate, value, &texts)
+                    .compare_keys(&candidate, value, &texts)
                     .is_some_and(|o| f64::from(o) * kind > 0.);
-                let nearer = near.is_none_or(|near| {
-                    self.compare_keys(candidate, &list.cells[near], &texts)
+                let nearer = near.as_ref().is_none_or(|(_, near)| {
+                    self.compare_keys(&candidate, near, &texts)
                         .is_some_and(|o| f64::from(o) * kind < 0.)
                 });
                 if on_its_side && nearer {
-                    near = Some(i);
+                    near = Some((index, candidate));
                 }
             }
         }
-        let found = found.or(near);
+        let found = found.or(near.map(|(index, _)| index));
         // From the end, the last one of those that are kept once.
-        let last = found == Some(list.cells.len() - 1) && list.is_cut() && direction < 0.;
-        self.unsupported |= unsure || last;
+        self.unsupported |= unsure || (back && list.is_cut && found == Some(list.len - 1));
+        if let Some(index) = found.filter(|_| by_halves) {
+            // Nor is it described which one of several equal ones it meets.
+            let own = self.value_in(wb, list, index);
+            let after = Some(index + 1).filter(|&next| next < list.len);
+            for beside in index.checked_sub(1).into_iter().chain(after) {
+                let other = self.value_in(wb, list, beside);
+                self.unsupported |= self.compare_keys(&other, &own, &texts) == Some(0);
+            }
+        }
         Ok(found)
     }
 
@@ -1856,15 +2271,12 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         }
         let wanted = self.grid(wb, at, &args[0]);
-        let list = self.grid(wb, at, &args[1]);
+        let list = self.reached(wb, at, &args[1]);
         let kind = self.setting(wb, at, args, 2, 0.)?;
         let direction = self.setting(wb, at, args, 3, 1.)?;
-        let (rows, cols) = list.size();
-        if rows > 1 && cols > 1 {
-            return Err(CellError::Value);
-        }
+        let list = self.list(wb, list, !wanted.is_one())?;
         Ok(self.each(&[&wanted], |ctx, values| {
-            match ctx.find(&values[0], &list, kind, direction) {
+            match ctx.find(wb, &values[0], &list, kind, direction) {
                 Ok(Some(i)) => CellValue::Number(i as f64 + 1.),
                 Ok(None) => CellValue::Error(CellError::Na),
                 Err(error) => CellValue::Error(error),
@@ -1877,9 +2289,9 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         }
         let wanted = self.grid(wb, at, &args[0]);
-        let list = self.grid(wb, at, &args[1]);
-        if let [CellValue::Error(error)] = list.cells.as_slice() {
-            return Err(*error);
+        let list = self.reached(wb, at, &args[1]);
+        if let Some(error) = self.only_error(wb, &list) {
+            return Err(error);
         }
         let results = self.source(wb, at, &args[2]);
         let kind = self.setting(wb, at, args, 4, 0.)?;
@@ -1889,15 +2301,18 @@ impl EvalCtx<'_, '_> {
         if !by_row && list.size() != (1, cols) {
             return Err(CellError::Value);
         }
+        let list = self.list(wb, list, !wanted.is_one())?;
         if wanted.is_one() {
-            return Ok(match self.find(&wanted.first(), &list, kind, direction)? {
-                Some(i) if by_row => self.part(wb, &results, Some(i), None),
-                Some(i) => self.part(wb, &results, None, Some(i)),
-                None => match args.get(3) {
-                    Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg),
-                    _ => Grid::error(CellError::Na),
+            return Ok(
+                match self.find(wb, &wanted.first(), &list, kind, direction)? {
+                    Some(i) if by_row => self.found(wb, &results, Some(i), None),
+                    Some(i) => self.found(wb, &results, None, Some(i)),
+                    None => match args.get(3) {
+                        Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg),
+                        _ => Grid::error(CellError::Na),
+                    },
                 },
-            });
+            );
         }
         let missing = match args.get(3) {
             Some(arg) if *arg != Expr::Missing => {
@@ -1910,9 +2325,9 @@ impl EvalCtx<'_, '_> {
         // Several values with several results each.
         self.unsupported |= if by_row { cols > 1 } else { rows > 1 };
         Ok(self.each(&[&wanted], |ctx, values| {
-            match ctx.find(&values[0], &list, kind, direction) {
-                Ok(Some(i)) if by_row => ctx.part(wb, &results, Some(i), Some(0)).first(),
-                Ok(Some(i)) => ctx.part(wb, &results, Some(0), Some(i)).first(),
+            match ctx.find(wb, &values[0], &list, kind, direction) {
+                Ok(Some(i)) if by_row => ctx.found(wb, &results, Some(i), Some(0)).first(),
+                Ok(Some(i)) => ctx.found(wb, &results, Some(0), Some(i)).first(),
                 Ok(None) => missing.clone(),
                 Err(error) => CellValue::Error(error),
             }
@@ -1930,6 +2345,11 @@ fn common(lengths: impl Iterator<Item = (usize, usize)>) -> Option<(usize, usize
             (all, length) if all == length => Some(all),
             // A shorter one ends with #N/A. After the data of a whole column nobody knows where.
             ((a, 0), (b, 0)) => Some((a.max(b), 0)),
+            // They are of one size, and one of them has more data than the other.
+            ((a, more_a), (b, more_b)) if a + more_a == b + more_b => {
+                let len = a.max(b);
+                Some((len, a + more_a - len))
+            }
             _ => None,
         })
 }

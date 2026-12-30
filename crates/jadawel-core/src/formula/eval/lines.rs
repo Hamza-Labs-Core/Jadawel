@@ -6,6 +6,8 @@ use super::arrays::{
     BLOCK,
 };
 use super::*;
+use crate::formula::ast::asks_where;
+use crate::formula::narrow;
 
 /// What a part of a formula is asked for.
 #[derive(Clone, Copy, PartialEq)]
@@ -14,8 +16,10 @@ pub(super) enum Asked {
     Result,
     /// One of the values of an array formula in several cells.
     Element,
-    /// A value on the way to the result.
+    /// One value on the way to the result.
     Inside,
+    /// A value that something works with that may take several, such as a total.
+    Passed,
     /// All values, for a function that takes them as a whole.
     Whole,
 }
@@ -66,8 +70,22 @@ pub(super) fn is_known(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Ask
 }
 
 fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: usize) -> bool {
+    if asked != Asked::Whole && is_line(wb, at, expr) {
+        // Excel shows `=@INDEX(A:C,0,3)`: the one cell in the row or column of the formula.
+        // In `SUM(INDEX(A:C,3)*2)` older versions have one and newer ones have all.
+        if !is_one(asked) || !settle(wb, at, expr, Asked::Whole, names) {
+            return false;
+        }
+        let line = Expr::Call {
+            name: "SINGLE".into(),
+            args: vec![std::mem::replace(expr, Expr::Missing)],
+        };
+        let cell = narrow::written(wb, at, &line);
+        *expr = cell.unwrap_or(line);
+        return true;
+    }
     let part = if asked == Asked::Whole {
-        Asked::Inside
+        Asked::Passed
     } else {
         asked
     };
@@ -81,7 +99,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                 true
             }
             Asked::Element => true,
-            Asked::Inside | Asked::Whole => false,
+            Asked::Inside | Asked::Passed | Asked::Whole => false,
         },
         Expr::Unary { expr, .. } => settle(wb, at, expr, part, names),
         Expr::Binary { left, rest } => {
@@ -95,27 +113,29 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                 return true;
             };
             if size(&def).is_none() {
+                // It works with blocks, wherever it is used.
                 let asked = if asked == Asked::Whole {
                     asked
                 } else {
-                    Asked::Inside
+                    Asked::Passed
                 };
                 return settle(wb, (scope, at.1, at.2), &mut def, asked, names + 1);
             }
             if asked != Asked::Result {
                 return false;
             }
-            if let Expr::RangeRef { sheet, .. } = &mut def {
-                if sheet.is_none() {
-                    *sheet = wb.sheets.get(scope).map(|sheet| sheet.name.clone());
-                }
-            }
+            put_on_sheet(wb, scope, &mut def);
             if let Some(cell) = own_cell(&def, at.1, at.2) {
                 *expr = cell;
             }
             true
         }
         Expr::Call { name, args } => {
+            let one = if is_one(asked) {
+                Asked::Inside
+            } else {
+                Asked::Passed
+            };
             match name.as_str() {
                 "@APPLY" | "LAMBDA" | "REDUCE" | "PERCENTOF" | "ISOMITTED" | "MAP" | "SCAN"
                 | "MAKEARRAY" | "BYROW" | "BYCOL" | "GROUPBY" | "PIVOTBY" => return true,
@@ -126,7 +146,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                 "LOOKUP" => {
                     return args.iter_mut().enumerate().all(|(index, arg)| {
                         if index == 0 {
-                            settle(wb, at, arg, Asked::Inside, names)
+                            settle(wb, at, arg, one, names)
                         } else {
                             works_in_product(wb, at, arg, names)
                         }
@@ -143,18 +163,34 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     return asked == Asked::Whole
                         && args[1..].iter().all(|arg| {
                             is_reference(arg)
-                                || settle(wb, at, &mut arg.clone(), Asked::Inside, names)
+                                || settle(wb, at, &mut arg.clone(), Asked::Passed, names)
                         });
                 }
                 "REGEXEXTRACT" if texts::is_one_match(args) => {}
-                name if is_spilling(name) && matches!(asked, Asked::Inside | Asked::Element) => {
+                name if is_spilling(name) && !matches!(asked, Asked::Result | Asked::Whole) => {
                     return false;
                 }
                 _ => {}
             }
             let ignores_blanks =
                 matches!(args.get(1), Some(Expr::Bool(true)) | Some(Expr::Number(1.)));
+            // These say where cells are, whatever is in them.
+            let located: Vec<_> = (0..args.len())
+                .map(|index| asks_where(name.as_str(), args.as_slice(), index))
+                .collect();
             args.iter_mut().enumerate().all(|(index, arg)| {
+                let is_number = index == 0 && matches!(name.as_str(), "ROW" | "COLUMN");
+                if is_number && asked == Asked::Result && is_line(wb, at, arg) {
+                    if let Some(cells) = narrow::written(wb, at, arg) {
+                        *arg = cells;
+                    }
+                }
+                // `SUMIF(A:A,A:A,B:B)` asks for the one in the row of the formula.
+                if asked == Asked::Result && is_condition(name, index) {
+                    if let Some(cell) = met_cell(wb, at, arg) {
+                        *arg = cell;
+                    }
+                }
                 let read = match arg {
                     Expr::RangeRef { .. } => size(arg),
                     // As many cells as there are.
@@ -166,14 +202,21 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     _ => None,
                 };
                 let Some((rows, cols)) = read else {
+                    // The number of each row, and what these two do with several cells, is
+                    // not one value.
+                    let takes_several =
+                        is_number || is_spilling(name) || matches!(name.as_str(), "N" | "T");
                     let asked = if takes_whole(name, index)
+                        || (located[index] && !is_number)
                         || matches!(
                             (name.as_str(), index),
                             ("XLOOKUP", 1 | 2) | ("XMATCH", 1) | ("FILTER" | "SORT" | "UNIQUE", 0)
                         ) {
                         Asked::Whole
+                    } else if takes_several {
+                        Asked::Passed
                     } else {
-                        Asked::Inside
+                        one
                     };
                     return settle(wb, at, arg, asked, names);
                 };
@@ -199,6 +242,11 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
     }
 }
 
+/// Whether nothing but one value is expected, so that Excel takes one of several cells.
+fn is_one(asked: Asked) -> bool {
+    matches!(asked, Asked::Result | Asked::Inside)
+}
+
 /// Whether `SUMPRODUCT` can take this apart, in a formula without Ctrl+Shift+Enter.
 fn works_in_product(wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) -> bool {
     let is_cells = |expr: &Expr| {
@@ -218,7 +266,13 @@ fn works_in_product(wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) -> 
         }
         Expr::Call { name, args } => {
             let located = matches!(name.as_str(), "ROW" | "COLUMN");
-            settle(wb, at, &mut expr.clone(), Asked::Inside, names)
+            // `INDEX(A:C,0,2)` is the column itself.
+            let asked = if name == "INDEX" {
+                Asked::Whole
+            } else {
+                Asked::Passed
+            };
+            settle(wb, at, &mut expr.clone(), asked, names)
                 || (located || is_each_in_product(name))
                     && args.iter().enumerate().all(|(index, arg)| {
                         if located || takes_whole(name, index) {
@@ -285,6 +339,65 @@ fn size(expr: &Expr) -> Option<(u32, u32)> {
     };
     let size = (end_row - start_row + 1, end_col - start_col + 1);
     (size != (1, 1)).then_some(size)
+}
+
+/// The rows and columns of a range, or of a name for one.
+fn area(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(u32, u32)> {
+    match expr {
+        Expr::Name(name) => size(&definition(wb, at, name)?.1),
+        _ => size(expr),
+    }
+}
+
+/// Whether a function gives a row or a column of cells, and not only one of them.
+fn is_line(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let Expr::Call { name, args } = expr else {
+        return false;
+    };
+    let is_table = |from| area(wb, at, from).is_some_and(|(rows, cols)| rows > 1 && cols > 1);
+    match (name.as_str(), args.as_slice()) {
+        ("INDEX", [from, row]) => is_table(from) || is_all(row) && area(wb, at, from).is_some(),
+        ("INDEX", [from, row, col]) => (is_all(row) || is_all(col)) && area(wb, at, from).is_some(),
+        ("XLOOKUP", [_, _, from, ..]) => is_table(from),
+        _ => false,
+    }
+}
+
+/// Whether this argument is the condition that cells are compared with.
+fn is_condition(name: &str, index: usize) -> bool {
+    matches!(
+        name,
+        "COUNTIF"
+            | "COUNTIFS"
+            | "SUMIF"
+            | "SUMIFS"
+            | "AVERAGEIF"
+            | "AVERAGEIFS"
+            | "MAXIFS"
+            | "MINIFS"
+    ) && !takes_whole(name, index)
+}
+
+/// The cell of a range, or of a name for one, that the row or column of the formula meets.
+fn met_cell(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<Expr> {
+    let cell = match expr {
+        Expr::Name(name) => {
+            let (scope, mut def) = definition(wb, at, name)?;
+            put_on_sheet(wb, scope, &mut def);
+            own_cell(&def, at.1, at.2)?
+        }
+        _ => own_cell(expr, at.1, at.2)?,
+    };
+    matches!(cell, Expr::CellRef { .. }).then_some(cell)
+}
+
+/// Say which sheet a range of a name is on.
+fn put_on_sheet(wb: &Workbook, scope: usize, def: &mut Expr) {
+    if let Expr::RangeRef { sheet, .. } = def {
+        if sheet.is_none() {
+            *sheet = wb.sheets.get(scope).map(|sheet| sheet.name.clone());
+        }
+    }
 }
 
 /// The cell of a range in the row or column of the formula.

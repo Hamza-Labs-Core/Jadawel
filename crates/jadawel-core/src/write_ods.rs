@@ -19,7 +19,8 @@ const MIME_OTS: &str = "application/vnd.oasis.opendocument.spreadsheet-template"
 const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const MANIFEST: &str = "META-INF/manifest.xml";
-const MAX_COVERED_MERGE_ROWS: usize = 100_000;
+/// How many rows of merged cells, after the first of each, are marked as covered.
+pub(crate) const MAX_COVERED_MERGE_ROWS: usize = 100_000;
 
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -199,6 +200,104 @@ fn write_data_style(out: &mut String, id: usize, code: &str) -> Option<String> {
         return Some(format!("nf{id}"));
     }
     None
+}
+
+/// Whether numbers look the same after [`write_data_style`]. It has one section with an
+/// optional currency in front, grouping, decimals or a percent sign.
+fn keeps_number_format(code: &str) -> bool {
+    let code = code.trim();
+    if code.is_empty()
+        || code.eq_ignore_ascii_case("General")
+        // Every other date and time becomes this one.
+        || code.eq_ignore_ascii_case("yyyy-mm-dd")
+    {
+        return true;
+    }
+    let is_symbol = |text: &str| !text.is_empty() && text.trim() == text;
+    let after_symbol = if let Some(rest) = code.strip_prefix('"') {
+        rest.split_once('"')
+            .filter(|(symbol, _)| is_symbol(symbol))
+            .map(|(_, digits)| digits)
+    } else if let Some(rest) = code.strip_prefix("[$") {
+        rest.split_once(']')
+            .filter(|(symbol, _)| symbol.split('-').next().is_some_and(is_symbol))
+            .map(|(_, digits)| digits)
+    } else {
+        code.strip_prefix(['$', '€', '£', '¥', '﷼'])
+    };
+    let digits = after_symbol.unwrap_or(code);
+    let (digits, percent) = match digits.strip_suffix('%') {
+        Some(digits) => (digits, true),
+        None => (digits, false),
+    };
+    let (whole, decimals) = match digits.split_once('.') {
+        Some((_, "")) => return false,
+        Some(parts) => parts,
+        None => (digits, ""),
+    };
+    let grouping = whole == "#,##0";
+    if !(grouping || whole == "0") || decimals.len() > 8 || decimals.contains(|c: char| c != '0') {
+        return false;
+    }
+    match (after_symbol.is_some(), percent) {
+        (true, percent) => !percent,
+        (false, true) => !grouping,
+        (false, false) => grouping || !decimals.is_empty(),
+    }
+}
+
+/// Whether a cell looks the same with what [`write_automatic_styles`] writes of its format.
+/// Change the two together: a warning before saving depends on this.
+pub(crate) fn keeps_style(wb: &Workbook, id: usize) -> bool {
+    let Some(style) = wb.styles.get(id) else {
+        return true;
+    };
+    let effects = &style.font.effects;
+    let font = !style.font.underline
+        && !style.font.strikethrough
+        && !effects.outline
+        && !effects.shadow
+        && effects.underline == Default::default()
+        && effects.position == Default::default();
+    let edges = &style.borders;
+    let borders = edges.diagonal.style == BorderLineStyle::None
+        && [edges.left, edges.right, edges.top, edges.bottom]
+            .iter()
+            .all(|edge| {
+                matches!(
+                    edge.style,
+                    BorderLineStyle::None
+                        | BorderLineStyle::Thin
+                        | BorderLineStyle::Medium
+                        | BorderLineStyle::Thick
+                        | BorderLineStyle::Dashed
+                        | BorderLineStyle::MediumDashed
+                        | BorderLineStyle::Dotted
+                        | BorderLineStyle::Double
+                )
+            });
+    let place = &style.alignment;
+    let alignment = !place.shrink_to_fit
+        && !place.justify_last_line
+        && place.relative_indent == 0
+        && place.indent == 0
+        && place.text_rotation == 0
+        && matches!(
+            place.horizontal,
+            HorizontalAlign::General
+                | HorizontalAlign::Left
+                | HorizontalAlign::Center
+                | HorizontalAlign::Right
+                | HorizontalAlign::Justify
+        )
+        && matches!(
+            place.vertical,
+            VerticalAlign::Top | VerticalAlign::Center | VerticalAlign::Bottom
+        );
+    font && borders
+        && alignment
+        && !style.fill.has_other_fill
+        && wb.format_code_for(id).is_none_or(keeps_number_format)
 }
 
 fn first_format_section(code: &str) -> &str {

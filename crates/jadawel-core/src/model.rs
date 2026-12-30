@@ -1046,6 +1046,8 @@ pub struct Sheet {
     pub protected: bool,
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
+    /// The OpenDocument file has a password here, which is not kept.
+    pub(crate) ods_protection_key: bool,
     pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
@@ -1244,6 +1246,7 @@ impl Sheet {
             protected: false,
             visibility: None,
             protection: None,
+            ods_protection_key: false,
             protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),

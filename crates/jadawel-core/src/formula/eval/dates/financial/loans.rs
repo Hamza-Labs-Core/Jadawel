@@ -216,8 +216,17 @@ impl EvalCtx<'_, '_> {
         let index = usize::from(name == "XNPV");
         let mut years = Vec::new();
         let flows = if dated {
-            let values = self.collect_arg_values(wb, s, row, col, &args[index], true);
-            let dates = self.collect_arg_values(wb, s, row, col, &args[index + 1], true);
+            let mut values = self.collect_arg_values(wb, s, row, col, &args[index], true);
+            let mut dates = self.collect_arg_values(wb, s, row, col, &args[index + 1], true);
+            let size = |range: RangeKey| (range.3 - range.1, range.4 - range.2);
+            let sizes = [&args[index], &args[index + 1]]
+                .map(|arg| self.resolve_range_bounds(wb, at, arg).map(size));
+            if sizes[0].is_some() && sizes[0] == sizes[1] {
+                // One of them has data where the other is blank.
+                let len = values.len().max(dates.len());
+                values.resize(len, CellValue::Empty);
+                dates.resize(len, CellValue::Empty);
+            }
             require(!values.is_empty() && values.len() == dates.len())?;
             let mut first = None;
             let mut amounts = Vec::with_capacity(values.len());

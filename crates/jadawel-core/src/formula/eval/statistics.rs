@@ -685,27 +685,21 @@ impl EvalCtx<'_, '_> {
         if count(a.size()) != count(b.size()) {
             return Err(CellError::Na);
         }
-        if let Some(error) = self.charge_work(a.cells.len() as u64) {
-            return Err(error);
+        if a.size() != b.size() {
+            let is_line = |grid: &Grid| (grid.rows == 1 || grid.cols == 1) && !grid.is_cut();
+            if !is_line(&a) || !is_line(&b) {
+                return self.not_described();
+            }
         }
-        let pair = |a: &CellValue, b: &CellValue| match (a, b) {
-            (CellValue::Number(a), CellValue::Number(b)) => Some((*a, *b)),
-            _ => None,
-        };
-        if a.size() == b.size() {
-            // The cells after the data are blank.
-            let (rows, cols) = (a.rows.min(b.rows), a.cols.min(b.cols));
-            let places = (0..rows).flat_map(|row| (0..cols).map(move |col| (row, col)));
-            return Ok(places
-                .filter_map(|(row, col)| pair(a.at(row, col), b.at(row, col)))
-                .collect());
+        let mut pairs = Vec::new();
+        for pair in self.beside_each_other(&a, &b)? {
+            if let (CellValue::Number(a), CellValue::Number(b), is_many) = pair {
+                // It would count once more for each one that is not kept.
+                self.unsupported |= is_many || a.is_nan() || b.is_nan();
+                pairs.push((a, b));
+            }
         }
-        let is_line = |grid: &Grid| (grid.rows == 1 || grid.cols == 1) && !grid.is_cut();
-        if !is_line(&a) || !is_line(&b) {
-            return self.not_described();
-        }
-        let both = a.cells.iter().zip(&b.cells);
-        Ok(both.filter_map(|(a, b)| pair(a, b)).collect())
+        Ok(pairs)
     }
 
     fn line_through(
