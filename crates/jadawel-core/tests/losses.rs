@@ -4,7 +4,7 @@
 //! `keep.rs` for the others.
 mod package;
 
-use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind as K};
+use jadawel_core::losses::{losses_on_save, ods_gaps, ods_omissions, LossKind as K};
 use jadawel_core::{parse_bytes, write_xlsx, EditSession};
 use package::{Package, ARABIC, SALES};
 
@@ -666,6 +666,53 @@ fn an_open_document_has_no_details_of_names() {
     let filter = r#"<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Sales!$A$1:$B$2</definedName></definedNames>"#;
     let package = Package::new().after("xl/workbook.xml", "</sheets>", filter);
     assert!(!ods_omissions(open(&package).workbook()).contains(&K::Names));
+    // These are about the page, and hiding them is a detail like that of any other name.
+    for (name, cells) in [
+        ("_xlnm.Print_Area", "Sales!$A$1:$B$2"),
+        ("_xlnm.Print_Titles", "Sales!$1:$1"),
+    ] {
+        for (hidden, is_detail) in [("", false), (r#"hidden="1""#, true)] {
+            let xml = format!(
+                r#"<definedNames><definedName name="{name}" localSheetId="0" {hidden}>{cells}</definedName></definedNames>"#
+            );
+            let package = Package::new().after("xl/workbook.xml", "</sheets>", &xml);
+            let s = open(&package);
+            let kinds = ods_omissions(s.workbook());
+            assert_eq!(kinds.contains(&K::Names), is_detail, "{name} {hidden}");
+            assert!(ods_gaps(s.workbook()).page_setup, "{name} {hidden}");
+        }
+    }
+}
+
+/// Excel writes some settings of the page into every file, which nobody chose.
+#[test]
+fn an_open_document_has_no_page_setup() {
+    let lost = |xml: &str| ods_gaps(open(&after_cells(xml)).workbook()).page_setup;
+    for xml in [
+        "",
+        r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#,
+        r#"<pageSetup paperSize="9" orientation="portrait"/>"#,
+        "<headerFooter/>",
+        r#"<headerFooter alignWithMargins="1"/>"#,
+        r#"<printOptions gridLines="0"/>"#,
+    ] {
+        assert!(!lost(xml), "{xml}");
+    }
+    for xml in [
+        r#"<pageMargins left="1" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#,
+        r#"<pageSetup orientation="landscape"/>"#,
+        r#"<pageSetup paperSize="8"/>"#,
+        r#"<pageSetup scale="80"/>"#,
+        r#"<pageSetup blackAndWhite="1"/>"#,
+        r#"<pageSetup copies="2"/>"#,
+        r#"<printOptions gridLines="1"/>"#,
+        r#"<headerFooter alignWithMargins="0"/>"#,
+        "<headerFooter><oddHeader>&amp;Cتقرير</oddHeader></headerFooter>",
+        r#"<rowBreaks count="1"><brk id="4" man="1"/></rowBreaks>"#,
+        r#"<colBreaks count="1"><brk id="1" man="1"/></colBreaks>"#,
+    ] {
+        assert!(lost(xml), "{xml}");
+    }
 }
 
 #[test]

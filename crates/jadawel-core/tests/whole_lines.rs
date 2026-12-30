@@ -2,6 +2,7 @@
 //! Formulas with whole columns and rows, which older versions of Jadawel did not read and
 //! left as they were in the file. Each one now has the result of Excel, or still keeps
 //! the one of the file.
+use jadawel_core::formula::{recalculate_workbook, EvalLimits};
 use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, Workbook};
 use jadawel_core::EditSession;
 
@@ -606,17 +607,25 @@ fn a_search_by_halves_in_another_list_keeps_the_results_of_the_file() {
         &["10", "20", "30", "30"],
     ] {
         let mut s = searched(list);
-        for edit in ["2", "3"] {
+        let kept = |s: &EditSession| {
             for cell in ["J1", "J2", "J3", "K3"] {
-                assert_eq!(shown(&s, cell), KEPT, "{list:?} {cell}");
+                assert_eq!(shown(s, cell), KEPT, "{list:?} {cell}");
             }
             assert!(s.recalc_report().unsupported_cells > 0, "{list:?}");
-            // The message says which cells have old results.
+        };
+        // Nothing that they read has changed, so the results of the file are still right.
+        for edit in ["2", "3"] {
+            kept(&s);
             let old = s.workbook().old_results();
-            for row in 0..3 {
-                assert!(old.contains_key(&(0, row, 9)), "{list:?}: {old:?}");
-            }
+            assert!(old.is_empty(), "{list:?}: {old:?}");
             put(&mut s, "R9", edit);
+        }
+        // One more value after a gap, and the message says which cells have old results.
+        put(&mut s, "A8", "1");
+        kept(&s);
+        let old = s.workbook().old_results();
+        for place in [(0, 0, 9), (0, 1, 9), (0, 2, 9), (0, 2, 10)] {
+            assert!(old.contains_key(&place), "{list:?} {place:?}: {old:?}");
         }
 
         // One that is typed has no result to keep.
@@ -671,10 +680,150 @@ fn a_cell_far_down_does_not_stop_whole_columns() {
         ("N21", "=XMATCH(J1,A:A)", "4"),
         ("N22", "=XMATCH(J1,A:A,0,-1)", "1048576"),
         ("N23", "=SUM(OFFSET(INDEX(A:C,0,3),0,-1))", "12"),
+        // More cells than a list may have, and only four that are not blank.
+        ("N24", "=SUMPRODUCT(A1:A300000,Z1:Z300000)", "49"),
+        ("N25", "=SUM((D1:D5>1)*ROW(D1:D5))", "9"),
     ] {
         put(&mut s, cell, input);
         assert_eq!(shown(&s, cell), expected, "{input}");
     }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+
+    // The numbers of the rows go on up to the last row of all, which has a value.
+    put(&mut s, "Z1048576", "7");
+    for (cell, input, expected) in [
+        ("O1", "=MAX((D:D<>\"\")*ROW(D:D))", "4"),
+        ("O2", "=SUM((D:D>1)*ROW(D:D))", "9"),
+        ("O3", "=SUMPRODUCT((D:D>1)*ROW(D:D))", "9"),
+        ("O4", "=XMATCH(7,Z:Z,0,-1)", "1048576"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+/// What an array formula of a file shows if a list may only have so many values.
+fn limited(wb: &Workbook, formula: &str, max_range_elements: usize) -> String {
+    let mut wb = wb.clone();
+    let (row, col) = (8, 13);
+    let cell = Cell {
+        value: CellValue::text(KEPT),
+        formula: Some(formula.into()),
+        array_range: Some(MergedRange::clamped(row, col, row, col)),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(row, col, cell);
+    let limits = EvalLimits {
+        max_range_elements,
+        ..EvalLimits::default()
+    };
+    let report = recalculate_workbook(&mut wb, &limits).unwrap();
+    let text = wb.sheets[0].formatted_cell_text(row, col, &wb);
+    assert_eq!(report.unsupported_cells > 0, text == KEPT, "{formula}");
+    text
+}
+
+#[test]
+fn a_limit_counts_all_that_a_function_would_make() {
+    let mut s = with_two();
+    put(&mut s, "Z1048576", "7");
+    let wb = s.workbook();
+    for (formula, max, expected) in [
+        // The numbers of the rows are kept as far as there is room.
+        ("SUM((D:D>1)*ROW(D:D))", 100, "9"),
+        ("MAX((D:D<>\"\")*ROW(D:D))", 7, "4"),
+        // Eleven rows of three columns.
+        ("SUM(FILTER(A:C,Two!A:A>0))", 40, "72"),
+        ("SUM(FILTER(A:C,Two!A:A>0))", 30, KEPT),
+        // The keys count as well as what is sorted.
+        ("INDEX(SORTBY(SEQUENCE(40),SEQUENCE(40)),1)", 100, "1"),
+        (
+            "INDEX(SORTBY(SEQUENCE(40),SEQUENCE(40),1,SEQUENCE(40),1),1)",
+            100,
+            KEPT,
+        ),
+    ] {
+        assert_eq!(limited(wb, formula, max), expected, "{formula} with {max}");
+    }
+}
+
+/// `ROW(A:A)` only keeps the numbers of the rows with data. The others are known as well.
+#[test]
+fn numbers_of_rows_and_columns_go_on_in_other_functions() {
+    let mut s = with_two();
+    s.set_cell_input(1, 0, 3, "12").unwrap();
+    for (cell, input, expected) in [
+        ("N1", "=FILTER(ROW(A:A),Two!A:A=12)", "11"),
+        ("N2", "=FILTER(COLUMN(1:1),Two!1:1=12)", "4"),
+        ("N3", "=SUM(TAKE(ROW(A:A),30))", "465"),
+        ("N4", "=GROUPBY(Two!A:A,ROW(A:A),SUM,0,0,,Two!A:A=12)", "12"),
+        ("N5", "=LOOKUP(12,Two!A:A,ROW(A:A))", "11"),
+        ("N6", "=SUM(TOCOL(ROW(A1048570:A1048576)))", "7340011"),
+        ("N7", "=SUM(VSTACK(ROW(A1048570:A1048576),1))", "7340012"),
+        ("N8", "=SUM(BYCOL(B:C,LAMBDA(c,SUM(c))))", "72"),
+        // There is no place for all of them.
+        ("N9", "=ROW(A:A)", "#SPILL!"),
+        // These would need each one of a million.
+        ("N10", "=REDUCE(0,ROW(A:A),LAMBDA(a,x,a+1))", "#UNKNOWN!"),
+        ("N11", "=SUM(SCAN(0,ROW(A:A),LAMBDA(a,x,1)))", "#UNKNOWN!"),
+        ("N12", "=SUM(BYROW(ROW(A:A),LAMBDA(r,1)))", "#UNKNOWN!"),
+        ("N13", "=MAX(SORTBY(ROW(A:A),Two!A:A))", "#UNKNOWN!"),
+        ("N14", "=MAX(SORT(ROW(A:A)))", "#UNKNOWN!"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+    assert_eq!(shown(&s, "O4"), "11");
+    let down = |s: &EditSession, col: &str, len: usize| -> Vec<String> {
+        (1..=len)
+            .map(|row| shown(s, &format!("{col}{row}")))
+            .collect()
+    };
+    for (col, input, expected) in [
+        ("P", "=TAKE(ROW(A:A),30)", (1..=30).collect::<Vec<u32>>()),
+        (
+            "Q",
+            "=TAKE(ROW(A:A),-3)",
+            vec![1_048_574, 1_048_575, 1_048_576],
+        ),
+        ("S", "=CHOOSEROWS(ROW(A:A),1,5000)", vec![1, 5000]),
+        ("T", "=DROP(ROW(A:A),1048574)", vec![1_048_575, 1_048_576]),
+        (
+            "U",
+            "=ROW(A1048570:A1048576)",
+            (1_048_570..=1_048_576).collect(),
+        ),
+        ("V", "=TRANSPOSE(TAKE(COLUMN(1:1),,30))", (1..=30).collect()),
+    ] {
+        put(&mut s, &format!("{col}1"), input);
+        let expected: Vec<String> = expected.iter().map(u32::to_string).collect();
+        assert_eq!(down(&s, col, expected.len()), expected, "{input}");
+    }
+    put(&mut s, "W1", "=ROW(A:A)");
+    assert_eq!(shown(&s, "W1"), "#LIMIT!");
+    put(&mut s, "W1", "");
+
+    // An array formula of a file, over more rows than there are values.
+    let mut wb = s.workbook().clone();
+    let cell = Cell {
+        value: CellValue::text(KEPT),
+        formula: Some("ROW(A:A)".into()),
+        array_range: Some(MergedRange::clamped(0, 23, 39, 23)),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(0, 23, cell);
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "R9", "1");
+    let expected: Vec<String> = (1..=40).map(|row: u32| row.to_string()).collect();
+    assert_eq!(down(&s, "X", 40), expected);
+
+    // More rows than were kept because of one cell far down.
+    let mut s = with_two();
+    put(&mut s, "Z300000", "7");
+    s.set_cell_input(1, 2499, 0, "12").unwrap();
+    put(&mut s, "N1", "=FILTER(ROW(A:A),Two!A:A=12)");
+    assert_eq!(down(&s, "N", 2), ["11", "2500"]);
     assert_eq!(s.recalc_report().unsupported_cells, 0);
 }
 
@@ -703,9 +852,8 @@ fn formulas_of_a_file_read_past_a_cell_far_down() {
     }
 }
 
-/// Columns of one size with data of different lengths, here and on another sheet.
-#[test]
-fn whole_columns_with_more_or_less_data_go_together() {
+/// The workbook with a longer list, from 2 to 12, on another sheet.
+fn with_two() -> EditSession {
     let mut s = EditSession::from_workbook(book());
     s.add_sheet("Two", false).unwrap();
     for (row, input) in ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
@@ -714,6 +862,13 @@ fn whole_columns_with_more_or_less_data_go_together() {
     {
         s.set_cell_input(1, row as u32, 0, input).unwrap();
     }
+    s
+}
+
+/// Columns of one size with data of different lengths, here and on another sheet.
+#[test]
+fn whole_columns_with_more_or_less_data_go_together() {
+    let mut s = with_two();
     for (cell, input, expected) in [
         ("N1", "=SUMPRODUCT(D:D,Two!A:A)", "41"),
         ("N2", "=SUM(D:D*Two!A:A)", "41"),

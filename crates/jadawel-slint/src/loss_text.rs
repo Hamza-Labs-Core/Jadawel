@@ -645,6 +645,24 @@ mod tests {
                 "protection",
                 "حماية",
             ),
+            (
+                |s| {
+                    let area = MergedRange::clamped(0, 0, 2, 1);
+                    s.set_print_area(0, &[area]).unwrap()
+                },
+                "Page setup, print areas and repeating print titles",
+                "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+            ),
+            (
+                |s| {
+                    let mut page = s.workbook().sheets[0].page_settings();
+                    page.landscape = true;
+                    page.rows = "1:1".into();
+                    s.set_page_settings(0, &page).unwrap()
+                },
+                "Page setup, print areas and repeating print titles",
+                "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+            ),
         ];
         for (change, en, ar) in lost {
             for (arabic, word) in [(false, en), (true, ar)] {

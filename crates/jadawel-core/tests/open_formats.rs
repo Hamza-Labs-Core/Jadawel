@@ -455,6 +455,40 @@ fn what_merged_cells_cover_is_named_before_an_open_document_loses_it() {
     assert!(ods_gaps(s.workbook()).layout);
 }
 
+/// How a sheet is printed is not in an OpenDocument file from here.
+#[test]
+fn the_page_setup_is_named_before_an_open_document_loses_it() {
+    use jadawel_core::losses::{ods_gaps, ods_omissions, OdsGaps};
+    use jadawel_core::page_setup::PageSettings;
+    type Change = fn(&mut PageSettings);
+    let changes: [(&str, bool, Change); 9] = [
+        ("nothing", false, |_| {}),
+        ("a print area", true, |page| page.area = "A1:B3".into()),
+        ("rows on every page", true, |page| page.rows = "1:1".into()),
+        ("columns on every page", true, |page| {
+            page.columns = "A:A".into()
+        }),
+        ("landscape", true, |page| page.landscape = true),
+        ("a margin", true, |page| page.margins[3] = 1.),
+        ("a header", true, |page| page.texts[0] = "&CTitle".into()),
+        ("a break", true, |page| page.row_breaks = vec![3]),
+        ("Arabic page numbers", true, |page| page.eastern = true),
+    ];
+    for (what, page_setup, change) in changes {
+        let mut s = build_rich_odf_session();
+        assert_eq!(ods_gaps(s.workbook()), OdsGaps::default());
+        let mut page = s.workbook().sheets[0].page_settings();
+        change(&mut page);
+        s.set_page_settings(0, &page).unwrap();
+        let expected = OdsGaps {
+            page_setup,
+            ..Default::default()
+        };
+        assert_eq!(ods_gaps(s.workbook()), expected, "{what}");
+        assert!(ods_omissions(s.workbook()).is_empty(), "{what}");
+    }
+}
+
 /// The password of an OpenDocument file is not kept, and neither is the lock of its sheets.
 #[test]
 fn the_protection_of_an_open_document_is_named_before_it_is_lost() {

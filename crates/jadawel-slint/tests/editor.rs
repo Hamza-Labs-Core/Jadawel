@@ -1240,7 +1240,7 @@ fn pass2_range_limit_marks_recalc_incomplete() {
         2,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("IF(B2,SUMPRODUCT(D1:D200001),0)".into()),
+            formula: Some("IF(B2,SUMPRODUCT(D1:D200001*1),0)".into()),
             ..Default::default()
         },
     );
@@ -1345,7 +1345,7 @@ fn nested_iferror_range_limit_marks_recalc_incomplete() {
         2,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("IF(B2,IFERROR(SUMPRODUCT(D1:D200001),0),0)".into()),
+            formula: Some("IF(B2,IFERROR(SUMPRODUCT(D1:D200001*1),0),0)".into()),
             ..Default::default()
         },
     );
@@ -1408,7 +1408,7 @@ fn a_limit_behind_a_reference_book() -> EditSession {
 
 fn a_limit_behind_a_reference(expected: &str, w: JadawelEditor) {
     assert_eq!(w.get_address(), "A1");
-    input(&w, "=SUMPRODUCT(D1:D200001)");
+    input(&w, "=SUMPRODUCT(D1:D200001*1)");
     assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
     // Dependent B1 (=A1) and C1 (=IFERROR(A1,0)) must both preserve their cached 5.
     assert!(w.invoke_navigate(0, 1, false));
@@ -1447,7 +1447,7 @@ fn a_limit_behind_a_lookup_book() -> EditSession {
 
 fn a_limit_behind_a_lookup(expected: &str, w: JadawelEditor) {
     assert_eq!(w.get_address(), "A1");
-    input(&w, "=SUMPRODUCT(D1:D200001)");
+    input(&w, "=SUMPRODUCT(D1:D200001*1)");
     assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
     for (col_step, addr) in [(1, "B1"), (1, "C1"), (3, "F1")] {
         for _ in 0..col_step {
@@ -1492,7 +1492,7 @@ fn array_clearing_limit_triggers_pass2_recalc_for_dependents() {
         0,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            formula: Some("SUMPRODUCT(D1:D200001*1)".into()),
             ..Default::default()
         },
     );
@@ -1568,7 +1568,7 @@ fn unmaterialized_limited_follower_preserves_countblank_and_dependent_cache() {
         0,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            formula: Some("SUMPRODUCT(D1:D200001*1)".into()),
             ..Default::default()
         },
     );
@@ -1670,7 +1670,7 @@ fn sumif_updates_when_limited_sum_row_is_excluded_by_criteria() {
         1,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            formula: Some("SUMPRODUCT(D1:D200001*1)".into()),
             ..Default::default()
         },
     );
@@ -1715,7 +1715,7 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
         0,
         Cell {
             value: CellValue::Number(0.),
-            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            formula: Some("SUMPRODUCT(D1:D200001*1)".into()),
             ..Default::default()
         },
     );
