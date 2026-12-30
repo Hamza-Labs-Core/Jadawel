@@ -435,6 +435,12 @@ fn names_cells(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     lines::definition(wb, at, name).is_some_and(|(_, def)| is_reference(&def))
 }
 
+/// Whether this is a range with several rows and several columns.
+fn is_table(expr: &Expr) -> bool {
+    matches!(expr, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
+        if start_row != end_row && start_col != end_col)
+}
+
 /// A row or column of `INDEX` that means all of them.
 pub(super) fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
@@ -469,6 +475,10 @@ pub(super) fn needs_grid(expr: &Expr, legacy_array: bool) -> bool {
                     | "SUMPRODUCT"
             ) || is_spilling(name)
                 || (name == "INDEX" && args.iter().skip(1).any(is_all))
+                // Without a column it gives all of them. What a name has is not known here.
+                || (name == "INDEX"
+                    && matches!(args.as_slice(), [from, _]
+                        if is_table(from) || matches!(from, Expr::Name(_))))
                 || args.iter().any(needs)
         }
         _ => false,
@@ -495,6 +505,11 @@ fn block(
     depth: usize,
     inside: bool,
 ) -> bool {
+    let named_table = |arg: &Expr, names: &[(String, bool)]| {
+        matches!(arg, Expr::Name(name)
+            if !names.iter().any(|(n, _)| same_name(n, name))
+                && lines::definition(wb, at, name).is_some_and(|(_, def)| is_table(&def)))
+    };
     match expr {
         Expr::Array(grid) => grid.cells.len() > 1,
         Expr::Spilled(_) => true,
@@ -550,16 +565,13 @@ fn block(
                 found
             }
             "XLOOKUP" => {
-                let wide = |arg: &Expr| {
-                    matches!(arg, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
-                        if start_row != end_row && start_col != end_col)
-                        || is_moving(arg)
-                };
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
                         .is_some_and(|arg| block(wb, at, arg, names, depth, true))
-                    || args.get(2).is_some_and(wide)
+                    || args.get(2).is_some_and(|arg| {
+                        is_table(arg) || is_moving(arg) || named_table(arg, names)
+                    })
             }
             "XMATCH" => {
                 args.iter().any(has_spilling_call)
@@ -570,6 +582,10 @@ fn block(
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
             "INDEX" if args.iter().skip(1).any(is_all) => true,
+            // The whole row of a table.
+            "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], names)) => {
+                true
+            }
             "@APPLY" => true,
             name if is_spilling(name) || named_lambda(wb, at, name).is_some() => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
@@ -1230,6 +1246,9 @@ impl EvalCtx<'_, '_> {
             }
             return arg.clone();
         }
+        if let Some(numbers) = self.line_numbers(wb, at, name, arg) {
+            return numbers;
+        }
         let mut grid = self.grid(wb, at, arg);
         if let Some(range) = grid.place {
             return reference(wb, range);
@@ -1289,6 +1308,38 @@ impl EvalCtx<'_, '_> {
             self.unsupported |= !same;
         }
         Expr::Array(Arc::new(grid))
+    }
+
+    /// `SUM(ROW(A:A))` without a list of a million numbers: they go up by one, so the first
+    /// and the last one say everything.
+    fn line_numbers(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        arg: &Expr,
+    ) -> Option<Expr> {
+        let Expr::Call { name: of, args } = arg else {
+            return None;
+        };
+        let ([range], true, true) = (
+            args.as_slice(),
+            matches!(of.as_str(), "ROW" | "COLUMN"),
+            matches!(name, "SUM" | "MIN" | "MAX"),
+        ) else {
+            return None;
+        };
+        let (_, r1, c1, r2, c2) = self.resolve_range_bounds(wb, at, range)?;
+        let (first, last) = if of == "ROW" { (r1, r2) } else { (c1, c2) };
+        let count = f64::from(last - first) + 1.;
+        let (first, last) = (f64::from(first) + 1., f64::from(last) + 1.);
+        tracing::trace!(function = name, count, "numbers of lines without a list");
+        Some(if name == "SUM" {
+            Expr::Number((first + last) * count / 2.)
+        } else {
+            let ends = [first, last].map(CellValue::Number).to_vec();
+            Expr::Array(Arc::new(Grid::new(1, 2, ends)))
+        })
     }
 
     /// Call a function that knows nothing of blocks, once for each value.
@@ -1776,13 +1827,26 @@ impl EvalCtx<'_, '_> {
         self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
         let texts = TextOrder::new();
         if by_halves {
+            // A header and blank cells are passed over, as `MATCH` does. A whole column ends
+            // with one blank cell for all the others.
+            let listed: Vec<&CellValue> = list
+                .cells
+                .iter()
+                .filter(|cell| compare_same_type(cell, value).is_some())
+                .collect();
             // Where it looks in a list that is not sorted is not described.
-            let in_order = list.cells.windows(2).all(|pair| {
-                self.compare_keys(&pair[1], &pair[0], &texts)
-                    .is_some_and(|order| f64::from(order) * direction > 0.)
+            let in_order = listed.windows(2).all(|pair| {
+                self.compare_keys(pair[1], pair[0], &texts)
+                    .is_some_and(|order| f64::from(order) * direction >= 0.)
             });
-            let same_type = compare_same_type(value, &list.cells[0]).is_some();
-            self.unsupported |= !in_order || !same_type || list.is_cut();
+            let ends = !list.is_cut() || list.cells.last().is_some_and(CellValue::is_empty);
+            self.unsupported |= !in_order || !ends || value.is_empty();
+            tracing::trace!(
+                read = list.cells.len(),
+                listed = listed.len(),
+                in_order,
+                "search by halves"
+            );
         }
         let pattern = match value {
             CellValue::Text(_) | CellValue::RichText(_) if kind == 2. => {
@@ -1847,7 +1911,13 @@ impl EvalCtx<'_, '_> {
         let found = found.or(near);
         // From the end, the last one of those that are kept once.
         let last = found == Some(list.cells.len() - 1) && list.is_cut() && direction < 0.;
-        self.unsupported |= unsure || last;
+        // Nor is it described which one of several equal ones a search by halves meets.
+        let several = by_halves
+            && found.is_some_and(|i| {
+                let same = |cell: &&CellValue| compare_same_type(cell, &list.cells[i]) == Some(0);
+                list.cells.iter().filter(same).nth(1).is_some()
+            });
+        self.unsupported |= unsure || last || several;
         Ok(found)
     }
 

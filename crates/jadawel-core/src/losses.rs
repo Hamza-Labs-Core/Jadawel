@@ -6,12 +6,15 @@
 //! and attribute of it. The tables below say what is written back, what means nothing to
 //! people, and what a loss is called. Whatever they do not mention is reported as
 //! [`LossKind::Other`], so that something new can never disappear without a word.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::Node;
 
 use crate::excel_kind::ExcelKind;
-use crate::model::{Sheet, SourceFormat, Workbook, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
+use crate::model::{
+    CellValue, Sheet, SourceFormat, Workbook, DEFAULT_COL_WIDTH_PX, MAX_FONT_SIZE_PT,
+    MIN_FONT_SIZE_PT,
+};
 
 macro_rules! kinds {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -138,10 +141,56 @@ pub(crate) struct Unkept {
     pub(crate) rows: KindSet,
 }
 
-/// The ODS writer cannot reuse the Excel package or its sheet rules.
+/// The ODS writer cannot reuse the Excel package or its sheet rules. See also [`ods_gaps`].
 pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
     let mut lost = wb.unkept.kinds;
+    let has_note = |names: &BTreeMap<String, BTreeMap<String, String>>| {
+        names.values().any(|name| name.contains_key("comment"))
+    };
+    if wb.omitted_names
+        || has_note(&wb.name_attributes)
+        || wb.sheets.iter().any(|s| has_note(&s.name_attributes))
+    {
+        lost.insert(LossKind::Names);
+    }
+    if wb.structure_locked || wb.workbook_protection.is_some() {
+        lost.insert(LossKind::WorkbookProtection);
+    }
+    if !wb.connections.is_empty() {
+        lost.insert(LossKind::DataConnections);
+    }
     for sheet in &wb.sheets {
+        if !sheet.summaries.is_empty() {
+            lost.insert(LossKind::PivotTables);
+        }
+        if !sheet.controls.is_empty() {
+            lost.insert(LossKind::Controls);
+        }
+        if sheet.tab_color.is_some() {
+            lost.insert(LossKind::TabColours);
+        }
+        if sheet.protected_ranges.is_some() {
+            lost.insert(LossKind::ProtectedRanges);
+        }
+        let own_lock = |id: usize| {
+            let style = wb.style(id);
+            style.unlocked || style.hidden_formula
+        };
+        let of_lines = sheet.columns.values().map(|line| line.default_style_id);
+        let of_lines = of_lines.chain(sheet.rows.values().map(|line| line.default_style_id));
+        if sheet.protected
+            && (sheet.cells.values().any(|cell| own_lock(cell.style_id))
+                || of_lines.flatten().any(own_lock))
+        {
+            lost.insert(LossKind::CellProtection);
+        }
+        if sheet
+            .cells
+            .values()
+            .any(|cell| wb.style(cell.style_id).checkbox)
+        {
+            lost.insert(LossKind::CellCheckboxes);
+        }
         lost.add(sheet.unkept.kinds);
         lost.add(sheet.unkept.extensions);
         lost.add(sheet.unkept.rows);
@@ -161,7 +210,81 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
             lost.insert(LossKind::DataValidation);
         }
     }
-    lost.iter().collect()
+    let lost: Vec<_> = lost.iter().collect();
+    tracing::debug!(
+        sheets = wb.sheets.len(),
+        kinds = lost.len(),
+        "checked what an open document leaves out"
+    );
+    lost
+}
+
+/// What the OpenDocument writer leaves out and an Excel file keeps, so that no [`LossKind`]
+/// is about it. Everything else in the model is in the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OdsGaps {
+    /// Some of the formatting of cells, or of parts of their texts.
+    pub formats: bool,
+    /// Formats and hidden parts of whole rows and columns, and default sizes.
+    pub layout: bool,
+    pub hidden_sheets: bool,
+    /// Charts, and pictures in cells.
+    pub charts: bool,
+    pub tables: bool,
+    /// The password of a sheet, and what is allowed on it.
+    pub protection: bool,
+    /// Functions that only Excel has, and formulas in several cells.
+    pub formulas: bool,
+}
+
+/// See [`OdsGaps`].
+pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
+    let mut gaps = OdsGaps::default();
+    // Many cells share a few formats.
+    let kept: Vec<bool> = (0..wb.styles.len())
+        .map(|id| id == 0 || crate::write_ods::keeps_style(wb, id))
+        .collect();
+    let has_format = |id: Option<usize>| id.is_some_and(|id| id != 0);
+    for sheet in &wb.sheets {
+        gaps.layout |= !sheet.hidden_row_ranges.is_empty()
+            || sheet.custom_default_height
+            || sheet.default_col_width_px != DEFAULT_COL_WIDTH_PX
+            || sheet
+                .columns
+                .values()
+                .any(|line| has_format(line.default_style_id))
+            || sheet
+                .rows
+                .values()
+                .any(|line| has_format(line.default_style_id));
+        gaps.hidden_sheets |= !sheet.is_visible();
+        gaps.charts |= !sheet.charts.is_empty();
+        gaps.tables |= !sheet.tables.is_empty()
+            || !sheet.opaque_tables.is_empty()
+            || sheet.auto_filter.is_some();
+        gaps.protection |= sheet.has_protection_details();
+        for cell in sheet.cells.values() {
+            gaps.formats |= matches!(cell.value, CellValue::RichText(_))
+                || kept.get(cell.style_id) == Some(&false);
+            gaps.charts |= cell.picture.is_some();
+            gaps.formulas |= cell.array_range.is_some()
+                || cell.spill.is_some()
+                || cell
+                    .formula
+                    .as_deref()
+                    .is_some_and(|f| f.contains("_xlfn.") || f.contains('['));
+        }
+    }
+    tracing::debug!(
+        sheets = wb.sheets.len(),
+        formats = gaps.formats,
+        layout = gaps.layout,
+        tables = gaps.tables,
+        protection = gaps.protection,
+        formulas = gaps.formulas,
+        "checked what an open document keeps in part"
+    );
+    gaps
 }
 
 /// One kind of content that a save leaves out, and where it is.

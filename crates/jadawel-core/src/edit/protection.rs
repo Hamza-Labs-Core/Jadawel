@@ -85,6 +85,22 @@ impl Sheet {
             ),
         }
     }
+
+    /// Whether the protection has a password or says what is allowed. An OpenDocument file
+    /// from here only has that the sheet is protected.
+    pub(crate) fn has_protection_details(&self) -> bool {
+        use SheetPermission::*;
+        let secret = |(key, _): &(String, String)| SHEET_KEYS.contains(&key.as_str());
+        let differs = |&action: &SheetPermission| match action {
+            // Excel denies both unless somebody allows them.
+            Objects | Scenarios => false,
+            SelectLockedCells | SelectUnlockedCells => !self.allows(action),
+            _ => self.allows(action),
+        };
+        self.protected
+            && (self.protection.iter().flatten().any(secret)
+                || SheetPermission::ALL.iter().any(differs))
+    }
 }
 
 pub(super) fn denied() -> JadawelError {

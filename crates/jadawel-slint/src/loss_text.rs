@@ -3,65 +3,51 @@
 use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
 use jadawel_core::{ExcelKind, Workbook};
 
-/// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce.
+/// Content that an OpenDocument spreadsheet writer (ODS/OTS/FODS) cannot reproduce. What it
+/// keeps is not mentioned, so that people still read the message.
 pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic: bool) -> String {
-    let mut items = Vec::new();
-    let mut add = |en: &'static str, ar: &'static str| items.push(if arabic { ar } else { en });
-    let sheets = &book.sheets;
-    if sheets.iter().any(|s| {
-        !s.columns.is_empty()
-            || !s.rows.is_empty()
-            || !s.merged_cells.is_empty()
-            || !s.hidden_row_ranges.is_empty()
-            || !s.is_visible()
-            || s.cells.values().any(|c| {
-                c.style_id != 0
-                    && !book
-                        .format_code_for(c.style_id)
-                        .is_some_and(jadawel_core::numfmt::is_calendar_date)
-                    || matches!(c.value, jadawel_core::model::CellValue::RichText(_))
-            })
-    }) {
-        add(
-            "Cell formatting, merged cells, hidden sheets and row or column layout",
-            "تنسيق الخلايا ودمجها والأوراق المخفية وتخطيط الصفوف والأعمدة",
-        );
-    }
-    if sheets
-        .iter()
-        .any(|s| !s.charts.is_empty() || s.cells.values().any(|c| c.picture.is_some()))
-    {
-        add(
+    let gaps = jadawel_core::losses::ods_gaps(book);
+    let lines = [
+        (
+            gaps.formats,
+            "Some cell formatting, such as underlines, rotated text and special number formats",
+            "بعض تنسيقات الخلايا، مثل التسطير وتدوير النص وتنسيقات الأرقام الخاصة",
+        ),
+        (
+            gaps.hidden_sheets,
+            "Hidden sheets become visible",
+            "تصبح الأوراق المخفية ظاهرة",
+        ),
+        (
+            gaps.layout,
+            "Some settings of whole rows and columns",
+            "بعض إعدادات الصفوف والأعمدة الكاملة",
+        ),
+        (
+            gaps.charts,
             "Charts and pictures in cells",
             "المخططات والصور داخل الخلايا",
-        );
-    }
-    if !book.defined_names.is_empty()
-        || !book.external_references.is_empty()
-        || sheets
-            .iter()
-            .any(|s| !s.tables.is_empty() || s.auto_filter.is_some() || s.protected)
-    {
-        add(
-            "Names, tables, filters, protection, rules and external references",
-            "الأسماء والجداول وعوامل التصفية والحماية والقواعد والمراجع الخارجية",
-        );
-    }
-    if sheets.iter().any(|s| {
-        s.cells.values().any(|c| {
-            c.array_range.is_some()
-                || c.spill.is_some()
-                || c.formula
-                    .as_deref()
-                    .is_some_and(|f| f.contains("_xlfn.") || f.contains('['))
-        })
-    }) {
-        add(
+        ),
+        (gaps.tables, "Tables and filters", "الجداول وعوامل التصفية"),
+        (
+            gaps.protection,
+            "The password and exceptions of sheet protection",
+            "كلمة مرور حماية الأوراق واستثناءاتها",
+        ),
+        (
+            gaps.formulas,
             "Excel-only functions and array formulas may give different results",
             "قد تختلف نتائج دوال Excel الخاصة وصيغ الصفائف",
-        );
-    }
+        ),
+    ];
+    let lines = lines.into_iter().filter(|(lost, ..)| *lost);
+    let mut items: Vec<_> = lines
+        .map(|(_, en, ar)| if arabic { ar } else { en })
+        .collect();
     let mut features = jadawel_core::losses::ods_omissions(book);
+    if !book.external_references.is_empty() {
+        features.push(LossKind::ExternalLinks);
+    }
     features.extend_from_slice(missing);
     features.sort_unstable();
     features.dedup();
