@@ -30,7 +30,10 @@ jobs:
           toolchain: ${{ env.STABLE_RUST }}
           targets: wasm32-unknown-unknown
           components: clippy
+      # Only main saves the cache: those of pull requests would push it out.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check portable libraries and compile their tests
         run: |
@@ -93,6 +96,8 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
+      # Quicker to compile. The release itself keeps its own profile.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -110,6 +115,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Build release (locked, zero warnings)
@@ -124,12 +130,14 @@ jobs:
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
           JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
         run: cargo test --release --locked -j 4 --no-fail-fast
+      # With --workspace also for a single test: with one package alone, cargo
+      # would choose other features and compile the windows again.
       - name: Run release crash & memory check
         if: ${{ !cancelled() }}
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
-        run: cargo test --release --locked -j 4 -p jadawel --test crash_and_memory -- --nocapture
+        run: cargo test --release --locked -j 4 --workspace --test crash_and_memory -- --nocapture
       - name: Build and run debug crash & memory check (overflow & assertion checks)
         if: ${{ !cancelled() }}
         shell: bash
@@ -163,13 +171,13 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           STICK_DIR: ${{ env.STICK_EXFAT }}
-        run: cargo test --release --locked -j 4 -p jadawel-slint --test usb_stick
+        run: cargo test --release --locked -j 4 --workspace --test usb_stick
       - name: Save and export on FAT32
         if: ${{ !cancelled() && env.STICK_FAT32 }}
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           STICK_DIR: ${{ env.STICK_FAT32 }}
-        run: cargo test --release --locked -j 4 -p jadawel-slint --test usb_stick
+        run: cargo test --release --locked -j 4 --workspace --test usb_stick
       # Text, fonts and links as programs that share no code with ours read them.
       - name: Read the PDFs with Poppler and PDFium
         if: runner.os == 'Linux'
@@ -193,7 +201,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
-        run: cargo test --release --locked -j 4 -p jadawel-slint --test print print_window_captures -- --ignored
+        run: cargo test --release --locked -j 4 --workspace --test print print_window_captures -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && runner.os == 'Linux'
         with:
@@ -213,13 +221,13 @@ jobs:
             sudo apt-get install -y xvfb xclip
             run=(xvfb-run -a)
           fi
-          ${run[@]+"${run[@]}"} cargo test --release --locked -j 4 -p jadawel-slint --test system_clipboard -- --ignored --nocapture
+          ${run[@]+"${run[@]}"} cargo test --release --locked -j 4 --workspace --test system_clipboard -- --ignored --nocapture
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p jadawel-slint --test screenshots --test shared screenshots -- --ignored
+        run: cargo test --release --locked -j 2 --workspace --test screenshots --test shared screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -254,6 +262,10 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
+      # The checks do not need the symbols, which take gigabytes.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -268,6 +280,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Run debug test suite (overflow & assertion checks)
@@ -337,6 +350,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: "fuzz -> fuzz/target"
 
@@ -365,6 +379,7 @@ jobs:
           sudo apt-get install -y pkg-config libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-shape0-dev libxcb-xfixes0-dev
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - run: cargo fmt --all --check
       - run: cargo clippy --keep-going --workspace --all-targets --locked -- -D warnings
