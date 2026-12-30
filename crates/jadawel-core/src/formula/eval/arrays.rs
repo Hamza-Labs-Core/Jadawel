@@ -888,6 +888,32 @@ impl Source {
             }
         }
     }
+
+    /// The same with the numbers of `ROW(A:A)` that go on after the ones that are kept.
+    fn part_given(&self, row: Option<usize>, col: Option<usize>) -> Self {
+        let Self::Block(grid) = self else {
+            return self.part(row, col);
+        };
+        let (rows, more_rows) = row.map_or((0..grid.rows, grid.more_rows), |row| (row..row + 1, 0));
+        let (cols, more_cols) = col.map_or((0..grid.cols, grid.more_cols), |col| (col..col + 1, 0));
+        let mut cells = Vec::with_capacity(rows.len() * cols.len());
+        for r in rows.clone() {
+            for c in cols.clone() {
+                let cut = (
+                    more_rows > 0 && r + 1 == grid.rows,
+                    more_cols > 0 && c + 1 == grid.cols,
+                );
+                cells.push(grid.given(r, c, cut));
+            }
+        }
+        let is_whole = |down: bool| if down { row.is_none() } else { col.is_none() };
+        Self::Block(Grid {
+            more_rows,
+            more_cols,
+            counts: grid.counts.filter(|&(down, _)| is_whole(down)),
+            ..Grid::new(rows.len(), cols.len(), cells)
+        })
+    }
 }
 
 impl EvalCtx<'_, '_> {
@@ -1714,10 +1740,19 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         };
         let from = self.grid(wb, at, from);
+        // Each key is kept until all of them are there.
+        let mut held = from.cells.len();
+        if held > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
         let mut lines = Vec::new();
         let mut by_row = None;
         for pair in by.chunks(2) {
             let key = self.grid(wb, at, &pair[0]);
+            held = held.saturating_add(key.cells.len());
+            if held > self.limits.max_range_elements {
+                return Err(self.hit_limit());
+            }
             let down = descending(self.setting(wb, at, pair, 1, 1.)?)?;
             let is_rows = key.size() == (from.size().0, 1);
             if !is_rows && key.size() != (1, from.size().1)
@@ -1982,17 +2017,32 @@ impl EvalCtx<'_, '_> {
         row: Option<usize>,
         col: Option<usize>,
     ) -> Grid {
-        match source.part(row, col) {
+        let part = source.part(row, col);
+        self.values(wb, part)
+    }
+
+    /// What a lookup found: a row or a column of its results, or one value.
+    fn found(
+        &mut self,
+        wb: &Workbook,
+        results: &Source,
+        row: Option<usize>,
+        col: Option<usize>,
+    ) -> Grid {
+        let part = results.part_given(row, col);
+        self.values(wb, part)
+    }
+
+    fn values(&mut self, wb: &Workbook, of: Source) -> Grid {
+        match of {
             Source::Cells(range) => self.cells(wb, range),
             Source::Block(grid) => grid,
         }
     }
 
     pub(super) fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        Ok(match self.indexed(wb, at, args)? {
-            Source::Cells(range) => self.cells(wb, range),
-            Source::Block(grid) => grid,
-        })
+        let part = self.indexed(wb, at, args)?;
+        Ok(self.values(wb, part))
     }
 
     /// Which cells, or part of a block, `INDEX` means.
@@ -2255,8 +2305,8 @@ impl EvalCtx<'_, '_> {
         if wanted.is_one() {
             return Ok(
                 match self.find(wb, &wanted.first(), &list, kind, direction)? {
-                    Some(i) if by_row => self.part(wb, &results, Some(i), None),
-                    Some(i) => self.part(wb, &results, None, Some(i)),
+                    Some(i) if by_row => self.found(wb, &results, Some(i), None),
+                    Some(i) => self.found(wb, &results, None, Some(i)),
                     None => match args.get(3) {
                         Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg),
                         _ => Grid::error(CellError::Na),
@@ -2276,8 +2326,8 @@ impl EvalCtx<'_, '_> {
         self.unsupported |= if by_row { cols > 1 } else { rows > 1 };
         Ok(self.each(&[&wanted], |ctx, values| {
             match ctx.find(wb, &values[0], &list, kind, direction) {
-                Ok(Some(i)) if by_row => ctx.part(wb, &results, Some(i), Some(0)).first(),
-                Ok(Some(i)) => ctx.part(wb, &results, Some(0), Some(i)).first(),
+                Ok(Some(i)) if by_row => ctx.found(wb, &results, Some(i), Some(0)).first(),
+                Ok(Some(i)) => ctx.found(wb, &results, Some(0), Some(i)).first(),
                 Ok(None) => missing.clone(),
                 Err(error) => CellValue::Error(error),
             }
