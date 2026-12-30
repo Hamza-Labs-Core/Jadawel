@@ -38,6 +38,7 @@ use crate::excel_kind::ExcelKind;
 use crate::formula::excel_names::OwnFunctions;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
+use crate::parser::pieces::Pieces;
 use crate::security::SecurityLimits;
 pub(crate) use adjust::part_id;
 pub(crate) use package::connections::attach;
@@ -449,13 +450,14 @@ impl Kept {
         }
     }
 
-    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
+    /// `rows` has the text of the sheet, also what `root` does not hold of it.
+    pub fn new(path: &str, root: Node<'_, '_>, rows: &Pieces<'_>) -> Self {
         let mut kept = Self::unread(path, 0);
         let ordinary =
             root.tag_name().name() == "worksheet" && root.tag_name().namespace() == Some(MAIN);
         if let Some(data) = child(root, "sheetData").filter(|_| ordinary) {
-            let xml = root.document().input_text();
-            kept.cells = data.range();
+            let xml = rows.text();
+            kept.cells = rows.origin(data.range());
             let name = xml::tag_name(&raw(data)[1..]);
             kept.shell = format!(
                 "{}<{name}/>{}",
@@ -628,7 +630,7 @@ pub(crate) fn remember(wb: &mut Workbook, bytes: &[u8]) {
 
 fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
     let bytes: Arc<[u8]> = bytes.into();
-    let mut archive = Archive::open(&bytes)?;
+    let mut archive = Archive::open(&bytes, &wb.limits)?;
     let formats = match archive.has("xl/styles.xml") {
         // Without any format, cells have a default one.
         true => styles::count(&archive.text("xl/styles.xml")?)?.max(1),
@@ -695,7 +697,8 @@ pub(crate) fn reserved_pivots(wb: &Workbook) -> std::collections::HashSet<usize>
                 }
             }
         }
-        if let Some(xml) = Archive::open(&source.bytes).and_then(|mut a| a.text("xl/workbook.xml"))
+        if let Some(xml) =
+            Archive::open(&source.bytes, &wb.limits).and_then(|mut a| a.text("xl/workbook.xml"))
         {
             if let Ok(doc) = roxmltree::Document::parse(&xml) {
                 ids.extend(
@@ -726,7 +729,7 @@ pub(crate) fn save(wb: &Workbook, kind: ExcelKind, rebuilt: Vec<u8>) -> Result<V
     let Some(saved) = saved else {
         return Err(JadawelError::MalformedContent(NOT_KEPT.into()));
     };
-    if *saved != *source.bytes && !opens_again(&saved, &SecurityLimits::default()) {
+    if *saved != *source.bytes && !opens_again(&saved, &wb.limits) {
         return Err(JadawelError::SecurityLimit(TOO_LARGE.into()));
     }
     Ok(saved)
@@ -805,7 +808,7 @@ pub(crate) fn own_functions(wb: &Workbook, parts: &[String]) -> OwnFunctions {
         rules.extend(found.filter_map(|node| node.text().map(str::to_owned)));
     }
     let sheets = || wb.sheets.iter();
-    let cells = sheets().flat_map(|s| s.cells.values().filter_map(|c| c.formula.as_deref()));
+    let cells = sheets().flat_map(|s| s.cells.busy().filter_map(|(_, c)| c.formula.as_deref()));
     let columns = sheets().flat_map(|s| s.tables.iter().flat_map(|t| &t.columns));
     let columns = columns.flat_map(|c| [&c.calculated_column_formula, &c.totals_row_formula]);
     let names = sheets().flat_map(|s| s.local_names.values());
@@ -851,7 +854,7 @@ mod tests {
     #[test]
     fn unpacking_stops_at_the_limit() {
         let bytes = crate::write_xlsx(crate::EditSession::new_blank(false).workbook()).unwrap();
-        let mut archive = Archive::open(&bytes).unwrap();
+        let mut archive = Archive::open(&bytes, &SecurityLimits::default()).unwrap();
         archive.limit = archive.bytes("xl/workbook.xml").unwrap().len() as u64;
         assert!(archive.text("xl/workbook.xml").is_some() && !archive.exhausted);
         assert!(archive.text("xl/styles.xml").is_none() && archive.exhausted);

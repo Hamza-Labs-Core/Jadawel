@@ -143,8 +143,8 @@ impl Moving {
         let mut formulas = wb
             .sheets
             .iter()
-            .flat_map(|sheet| sheet.cells.values())
-            .filter_map(|cell| cell.formula.as_deref());
+            .flat_map(|sheet| sheet.cells.busy())
+            .filter_map(|(_, cell)| cell.formula.as_deref());
         Self {
             possible: in_names || formulas.any(has_word),
             in_names,

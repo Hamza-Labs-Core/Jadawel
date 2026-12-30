@@ -42,7 +42,7 @@ pub fn special_cells(
     // Looked up once, because there can be thousands of areas.
     let (hidden_rows, hidden_cols) = (hidden_rows(sheet), hidden_cols(sheet));
     let results = |cell: &Cell| cell.array_range.filter(|_| cell.formula.is_some());
-    let arrays = Ranges::new(sheet.cells.values().filter_map(results));
+    let arrays = Ranges::new(sheet.cells.busy().filter_map(|(_, cell)| results(cell)));
     let merges = Ranges::new(sheet.merged_cells.iter().copied());
     for area in within {
         let mut area = *area;

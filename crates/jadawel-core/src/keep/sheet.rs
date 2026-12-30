@@ -309,6 +309,9 @@ pub(super) struct Ids {
     pub tables: Vec<String>,
 }
 
+/// The tags around the cells in a new file.
+const CELLS: (&str, &str) = ("<sheetData>", "</sheetData>");
+
 /// Write one sheet. `cells` is the XML of the cells in the file, if they are the same, and
 /// `rebuilt` the sheet as the model alone would write it.
 pub(super) fn write(
@@ -320,12 +323,17 @@ pub(super) fn write(
     ids: &Ids,
     strings: &mut Strings,
 ) -> Option<String> {
-    let new_doc = Document::parse(rebuilt).ok()?;
+    // The cells are only moved, so no tree is made of them. Nothing in a cell looks like
+    // these tags, because a new file has no comments.
+    let (before, rest) = rebuilt.split_once(CELLS.0)?;
+    let (new_cells, after) = rest.rsplit_once(CELLS.1)?;
+    let new_shell = format!("{before}<sheetData/>{after}");
+    let new_doc = Document::parse(&new_shell).ok()?;
     let new = new_doc.root_element();
     let kept = own
         .kept
         .and_then(|kept| Some((kept, kept.model.as_deref()?)));
-    let shell = kept.map_or(rebuilt, |(kept, _)| &kept.shell);
+    let shell = kept.map_or(&*new_shell, |(kept, _)| &kept.shell);
     let doc = Document::parse(shell).ok()?;
     let root = doc.root_element();
     let mut changes = Changes {
@@ -337,11 +345,11 @@ pub(super) fn write(
     match cells {
         Some(cells) => changes.edits.replace(data.range(), cells),
         None => {
-            let new_cells = raw(child(new, "sheetData")?);
             let same_places = kept.is_some() && !sheet.moved;
             let special = own.special.as_ref();
             let special = special.or(same_places.then_some(&*sheet.special));
             let new_cells = strings.translate(new_cells, sheet, special)?;
+            let new_cells = [CELLS.0, &new_cells, CELLS.1].concat();
             changes.edits.replace(data.range(), adopt(&new_cells, root));
         }
     }

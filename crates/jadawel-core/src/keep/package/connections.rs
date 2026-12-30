@@ -60,12 +60,12 @@ pub(crate) fn attach(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
     if queries.is_empty() {
         return Ok(saved);
     }
-    build(&saved, queries)
+    build(&saved, &wb.limits, queries)
         .ok_or_else(|| crate::JadawelError::MalformedContent("Cannot attach query tables".into()))
 }
 
-fn build(bytes: &[u8], queries: Vec<(usize, Query)>) -> Option<Vec<u8>> {
-    let mut a = Archive::open(bytes)?;
+fn build(bytes: &[u8], limits: &SecurityLimits, queries: Vec<(usize, Query)>) -> Option<Vec<u8>> {
+    let mut a = Archive::open(bytes, limits)?;
     let mut changes = BTreeMap::new();
     let book = a.text(BOOK)?;
     let doc = Document::parse(&book).ok()?;

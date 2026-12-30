@@ -18,6 +18,7 @@ use crate::model::{
     BorderLineStyle, CellError, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook,
     MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::security::SecurityLimits;
 use crate::table::{
     column_text, unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart,
     TableAutoFilter, TableColumn, TableRawPart,
@@ -141,7 +142,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 /// are if the new file may have them. They are never run or read.
 #[tracing::instrument(skip_all, fields(sheets = wb.sheets.len(), format = kind.extension()))]
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
-    let rebuilt = rebuild(wb, kind, Budget::SAVE)?;
+    let rebuilt = rebuild(wb, kind, Budget::for_limits(&wb.limits))?;
     let saved = crate::keep::save(wb, kind, rebuilt)?;
     let out = if crate::keep::is_opened(wb, &saved) {
         saved
@@ -168,12 +169,17 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// 32 MiB for a part, 64 MiB together and 2M nodes: what opens again.
-    const SAVE: Self = Self {
-        part_bytes: 32 * 1024 * 1024,
-        total_bytes: 64 * 1024 * 1024,
-        nodes: 2_000_000,
-    };
+    /// What opens again with these limits, half of the bytes together. With the default ones
+    /// that is 32 MiB for a part, 64 MiB together and 2M nodes.
+    fn for_limits(limits: &SecurityLimits) -> Self {
+        let bytes = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+        Self {
+            part_bytes: bytes(limits.max_entry_uncompressed_bytes),
+            total_bytes: bytes(limits.max_total_uncompressed_bytes / 2),
+            nodes: limits.max_streamed_nodes,
+        }
+    }
+
     /// For a copy of unsaved work, which [`crate::recovery::open`] reads with limits to match.
     pub(crate) const COPY: Self = Self {
         part_bytes: 1 << 30,
@@ -281,9 +287,18 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             let next_total = self.total_written.bytes.saturating_add(data.len());
             let budget = self.total_written.budget;
             if next_part > budget.part_bytes || next_total > budget.total_bytes {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized workbook exceeds 32 MiB part or 64 MiB expanded budget".to_string(),
-                ));
+                tracing::warn!(
+                    next_part,
+                    next_total,
+                    most_part = budget.part_bytes,
+                    most_total = budget.total_bytes,
+                    "a new file would be too large to open again"
+                );
+                return Err(JadawelError::SecurityLimit(format!(
+                    "serialized workbook exceeds {} MiB part or {} MiB expanded budget",
+                    budget.part_bytes >> 20,
+                    budget.total_bytes >> 20
+                )));
             }
             self.zip.write_all(data)?;
             self.part_written = next_part;
@@ -914,9 +929,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             let added = 40usize.saturating_add(text.len());
             self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
             if self.estimated_xml_bytes > self.most_bytes {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
-                ));
+                return Err(JadawelError::SecurityLimit(format!(
+                    "serialized sharedStrings.xml exceeds {} MiB budget",
+                    self.most_bytes >> 20
+                )));
             }
             let idx = self.entries.len();
             self.entries.push(SstEntry::Plain(text));
@@ -942,9 +958,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     .fold(0usize, usize::saturating_add),
             );
             if self.estimated_xml_bytes.saturating_add(added) > self.most_bytes {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
-                ));
+                return Err(JadawelError::SecurityLimit(format!(
+                    "serialized sharedStrings.xml exceeds {} MiB budget",
+                    self.most_bytes >> 20
+                )));
             }
             let key: Vec<RichRunKey<'a>> = runs
                 .iter()
@@ -1905,8 +1922,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
     for (idx, sheet) in wb.sheets.iter().enumerate() {
         let notes = crate::keep::ready(wb).is_none() && !sheet.comments.is_empty();
         let margin_images = !sheet.page_parts.pictures.is_empty();
-        let links =
-            crate::keep::ready(wb).is_none() && sheet.cells.values().any(|c| c.hyperlink.is_some());
+        let links = crate::keep::ready(wb).is_none()
+            && sheet.cells.busy().any(|(_, c)| c.hyperlink.is_some());
         let sheet_tables = &prepared_tables_by_sheet[idx];
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
@@ -3008,10 +3025,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
     }
 
-    let cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
+    let cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.busy());
     let spills = cells
         .into_iter()
-        .any(|cell| cell.spill.is_some() && cell.formula.is_some());
+        .any(|(_, cell)| cell.spill.is_some() && cell.formula.is_some());
     if spills {
         zip.start_file("xl/metadata.xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
@@ -3386,6 +3403,20 @@ pub struct CsvExportOptions {
     pub allow_partial: bool,
 }
 
+impl CsvExportOptions {
+    /// The default, with room for all that this workbook may hold by the limits that it was
+    /// opened with.
+    pub fn for_workbook(wb: &Workbook) -> Self {
+        let usual = Self::default();
+        let bytes = usize::try_from(wb.limits.max_entry_uncompressed_bytes);
+        Self {
+            max_cells: usual.max_cells.max(wb.limits.max_materialized_cells),
+            max_output_bytes: usual.max_output_bytes.max(bytes.unwrap_or(usize::MAX)),
+            ..usual
+        }
+    }
+}
+
 impl Default for CsvExportOptions {
     fn default() -> Self {
         Self {
@@ -3441,6 +3472,18 @@ pub struct MarkdownExportOptions {
     pub max_output_bytes: usize,
     /// Explicitly permit exporting a truncated workbook (default `false`, fail-closed).
     pub allow_partial: bool,
+}
+
+impl MarkdownExportOptions {
+    /// See [`CsvExportOptions::for_workbook`].
+    pub fn for_workbook(wb: &Workbook) -> Self {
+        let sizes = CsvExportOptions::for_workbook(wb);
+        Self {
+            max_cells: sizes.max_cells,
+            max_output_bytes: sizes.max_output_bytes,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for MarkdownExportOptions {

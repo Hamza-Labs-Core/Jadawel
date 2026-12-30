@@ -371,7 +371,7 @@ impl EditSession {
                 from = row + 1;
             }
         }
-        if self.total_cells() + 2 * (totals.len() + 1) > MAX_EDIT_WORKBOOK_CELLS
+        if self.total_cells() + 2 * (totals.len() + 1) > self.wb.max_cells()
             || (a.end_row - a.start_row) as usize + totals.len() > MAX_RANGE_EDIT_CELLS
         {
             return Err(bad());
@@ -615,7 +615,7 @@ impl EditSession {
         let end_row = row + output.keys().map(|k| k.0).max().ok_or_else(bad)?;
         let end_col = col + output.keys().map(|k| k.1).max().ok_or_else(bad)?;
         self.check_coords(sheet, end_row, end_col)?;
-        if self.total_cells() + output.len() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + output.len() > self.wb.max_cells() {
             return Err(bad());
         }
         let dest = MergedRange::clamped(row, col, end_row, end_col);

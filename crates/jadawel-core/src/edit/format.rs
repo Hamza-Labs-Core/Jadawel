@@ -453,7 +453,7 @@ impl EditSession {
         let new = cells
             .iter()
             .filter(|(r, c)| sheet.get_cell(*r, *c).is_none());
-        if self.total_cells() + new.count() + keep.len() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + new.count() + keep.len() > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -534,7 +534,7 @@ impl EditSession {
             .filter(|(&(r, c), _)| range.contains(r, c))
             .count();
         let new_cells = (area as usize).saturating_sub(existing);
-        if self.total_cells().saturating_add(new_cells) > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells().saturating_add(new_cells) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));

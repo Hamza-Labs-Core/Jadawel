@@ -1198,7 +1198,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 "#
     );
     write_automatic_styles(&mut out, wb);
-    let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+    let limit = wb.limits.max_entry_uncompressed_bytes;
     write_spreadsheet_body(&mut out, wb, paths, false, limit)?;
     out.push_str("</office:document-content>");
     Ok(out)
@@ -1247,7 +1247,7 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     let view = view_settings_set(wb, None)?;
     write!(out, "<office:settings>{view}</office:settings>").unwrap();
     write_automatic_styles(&mut out, wb);
-    let limit = SecurityLimits::default().max_input_bytes;
+    let limit = wb.limits.max_input_bytes;
     let empty_paths = MediaPaths::new();
     write_spreadsheet_body(&mut out, wb, &empty_paths, true, limit)?;
     out.push_str("</office:document>");
@@ -1282,7 +1282,7 @@ fn write_odf_package(wb: &Workbook, mime: &str, label: &'static str) -> Result<V
     let mut has_meta = false;
     if let Some(bytes) = &wb.ods_package {
         let mut old = ZipArchive::new(Cursor::new(bytes.as_ref())).map_err(failed)?;
-        let mut safe = SafeZip::open(bytes, SecurityLimits::default())?;
+        let mut safe = SafeZip::open(bytes, SecurityLimits::clone(&wb.limits))?;
         settings = safe.read_utf8("settings.xml")?;
         if let Some(xml) = safe.read_utf8(MANIFEST)? {
             let doc = crate::security::parse_xml_safe(MANIFEST, &xml, &SecurityLimits::default())?;

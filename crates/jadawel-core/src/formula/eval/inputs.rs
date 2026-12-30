@@ -461,7 +461,7 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
     let mut inputs = Inputs::new(wb);
     let mut found = Vec::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
-        for (&(row, col), cell) in &sheet.cells {
+        for (&(row, col), cell) in sheet.cells.busy() {
             let Some(formula) = &cell.formula else {
                 continue;
             };

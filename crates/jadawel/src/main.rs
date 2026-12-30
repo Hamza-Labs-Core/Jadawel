@@ -210,7 +210,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             ) => ext.to_string(),
             _ => "csv".to_string(),
         });
-    let wb = parse_file(&input, &SecurityLimits::default()).map_err(|e| e.to_string())?;
+    let wb = parse_file(&input, &SecurityLimits::desktop()).map_err(|e| e.to_string())?;
     let sheets = wb.sheets.len();
     let result = match fmt.as_str() {
         "xlsx" | "ods" | "ots" | "fods" => {
@@ -272,7 +272,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     utf8_bom: true,
                     neutralize_formula_injection: true,
                     allow_partial,
-                    ..Default::default()
+                    ..CsvExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -287,7 +287,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     utf8_bom: true,
                     neutralize_formula_injection: true,
                     allow_partial,
-                    ..Default::default()
+                    ..CsvExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -299,7 +299,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                 sheet_idx.unwrap_or(0),
                 MarkdownExportOptions {
                     allow_partial,
-                    ..Default::default()
+                    ..MarkdownExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -574,7 +574,7 @@ mod tests {
         ] {
             let out = dir.join(format!("new.{ext}"));
             run_cli_new(&["--rtl".into(), out.to_string_lossy().into_owned()]).unwrap();
-            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            let wb = parse_file(&out, &SecurityLimits::desktop()).unwrap();
             assert_eq!(wb.source_format, expected_fmt, "new.{ext}");
             assert!(wb.sheets[0].right_to_left, "new.{ext}");
         }
@@ -604,7 +604,7 @@ mod tests {
                 out.to_string_lossy().into_owned(),
             ])
             .unwrap();
-            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            let wb = parse_file(&out, &SecurityLimits::desktop()).unwrap();
             assert_eq!(wb.source_format, expected_fmt, "export {fmt}");
             assert_eq!(
                 wb.sheets[0].get_cell(1, 0).unwrap().value.to_plain_string(),
@@ -877,7 +877,7 @@ mod tests {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             let name = path.to_string_lossy().into_owned();
-            match parse_file(&path, &SecurityLimits::default()) {
+            match parse_file(&path, &SecurityLimits::desktop()) {
                 Ok(_) => {
                     let win = start(&[&name]).unwrap_or_else(|e| panic!("{name}: {e}"));
                     opened += 1;

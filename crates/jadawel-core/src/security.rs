@@ -36,8 +36,12 @@ pub struct SecurityLimits {
     pub min_bytes_for_ratio_check: u64,
     /// Maximum XML element nesting depth.
     pub max_xml_depth: usize,
-    /// Maximum XML nodes allowed in a single XML part.
+    /// Maximum XML nodes allowed in a single XML part that is read in one go, and in each
+    /// piece of a part that is read in pieces.
     pub max_xml_nodes: usize,
+    /// Maximum XML nodes of a whole part if its rows are read in pieces, so that only a few
+    /// of them are in memory at a time.
+    pub max_streamed_nodes: usize,
     /// Maximum number of non-empty cells materialized across a workbook.
     pub max_materialized_cells: usize,
     /// Maximum total unique string/payload bytes materialized across a workbook.
@@ -65,6 +69,49 @@ pub struct SecurityLimits {
 }
 
 impl SecurityLimits {
+    /// The strict limits for files that nobody chose to open, such as attachments that a
+    /// mail program shows. They are the default.
+    pub fn attachment() -> Self {
+        Self::default()
+    }
+
+    /// Limits for the workbooks that people open to work with. Their sheets may have millions
+    /// of cells, and the bytes that all this may take are limited too. Everything that says
+    /// how a harmless file looks is as strict as in [`Self::attachment`].
+    pub fn desktop() -> Self {
+        Self {
+            max_input_bytes: 256 * 1024 * 1024,
+            max_entry_uncompressed_bytes: 256 * 1024 * 1024,
+            max_total_uncompressed_bytes: 512 * 1024 * 1024,
+            max_streamed_nodes: 64_000_000,
+            max_materialized_cells: 4_000_000,
+            max_materialized_bytes: 128 * 1024 * 1024,
+            max_shared_strings: 4_000_000,
+            ..Self::default()
+        }
+    }
+
+    /// The limits for working with a workbook that was opened with these ones: never stricter
+    /// than the default, because a workbook may grow, and never above [`Self::desktop`], so
+    /// that what is saved opens again.
+    pub(crate) fn for_editing(&self) -> Self {
+        let (least, most) = (Self::default(), Self::desktop());
+        macro_rules! between {
+            ($($name:ident),*) => {
+                Self { $($name: self.$name.clamp(least.$name, most.$name),)* ..least }
+            };
+        }
+        between!(
+            max_input_bytes,
+            max_entry_uncompressed_bytes,
+            max_total_uncompressed_bytes,
+            max_streamed_nodes,
+            max_materialized_cells,
+            max_materialized_bytes,
+            max_shared_strings
+        )
+    }
+
     /// Size limit of a compressed workbook, drawings included.
     pub fn max_package_bytes(&self) -> u64 {
         self.max_input_bytes
@@ -92,6 +139,7 @@ impl Default for SecurityLimits {
             min_bytes_for_ratio_check: 64 * 1024, // 64 KiB
             max_xml_depth: 128,
             max_xml_nodes: 2_000_000,
+            max_streamed_nodes: 2_000_000,
             max_materialized_cells: 500_000,
             max_materialized_bytes: 64 * 1024 * 1024, // 64 MiB
             max_ods_repeat_work: 2_000_000,
@@ -508,18 +556,7 @@ pub fn parse_xml_safe<'a>(
 ) -> Result<Document<'a>> {
     // Strip UTF-8 BOM if present.
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-
-    // Reject DOCTYPE / ENTITY explicitly before parsing for clear diagnostics.
-    if contains_dtd_or_entity(xml) {
-        return Err(JadawelError::SecurityLimit(format!(
-            "XML DTD/entity declarations forbidden in {part}"
-        )));
-    }
-
-    // Fast linear pre-check of element nesting depth, per-tag attribute count, and
-    // active xmlns declarations before building DOM so deeply nested XML or quadratic
-    // attribute/namespace bombs never overwhelm roxmltree.
-    check_xml_structure(part, xml, limits.max_xml_depth)?;
+    check_xml(part, xml, limits)?;
 
     let opts = ParsingOptions {
         allow_dtd: false,
@@ -533,6 +570,22 @@ pub fn parse_xml_safe<'a>(
     })?;
 
     Ok(doc)
+}
+
+/// What can be said about XML before anything is made of it: that it declares no entities,
+/// and that its elements are not too deep and have not too many attributes.
+pub(crate) fn check_xml(part: &str, xml: &str, limits: &SecurityLimits) -> Result<()> {
+    // Reject DOCTYPE / ENTITY explicitly before parsing for clear diagnostics.
+    if contains_dtd_or_entity(xml) {
+        return Err(JadawelError::SecurityLimit(format!(
+            "XML DTD/entity declarations forbidden in {part}"
+        )));
+    }
+
+    // Fast linear pre-check of element nesting depth, per-tag attribute count, and
+    // active xmlns declarations before building DOM so deeply nested XML or quadratic
+    // attribute/namespace bombs never overwhelm roxmltree.
+    check_xml_structure(part, xml, limits.max_xml_depth)
 }
 
 const MAX_XML_ATTRS_PER_TAG: usize = 4_096;

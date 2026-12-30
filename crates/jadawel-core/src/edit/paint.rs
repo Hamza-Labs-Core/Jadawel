@@ -397,7 +397,7 @@ impl EditSession {
             if after > before && after > format::MAX_CELL_FORMATS {
                 return Err(format::too_many_formats());
             }
-            if edit.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+            if edit.total_cells() > edit.wb.max_cells() {
                 return Err(JadawelError::SecurityLimit(
                     "workbook cell budget exceeded".to_string(),
                 ));

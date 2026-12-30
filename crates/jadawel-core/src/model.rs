@@ -5,7 +5,11 @@ use std::sync::Arc;
 use crate::columns::Columns;
 use crate::numfmt;
 pub use crate::search::{FindMatcher, FindOptions};
+use crate::security::SecurityLimits;
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
+
+mod cell_store;
+pub use cell_store::{CellIntoIter, CellIter, CellIterMut, CellKey, CellRange, CellStore};
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
 pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
@@ -1033,7 +1037,7 @@ pub(crate) struct DrawingParts {
 
 /// A single worksheet inside a [`Workbook`].
 ///
-/// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
+/// Cells are stored sparsely in a [`CellStore`] so a sheet with
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
@@ -1066,7 +1070,7 @@ pub struct Sheet {
     pub formatting_truncated: bool,
     pub tab_color: Option<Color>,
     pub(crate) excel_view: crate::sheet_view::ExcelView,
-    pub cells: BTreeMap<(u32, u32), Cell>,
+    pub cells: CellStore,
     pub merged_cells: Vec<MergedRange>,
     pub columns: Columns,
     pub rows: BTreeMap<u32, RowSpec>,
@@ -1260,7 +1264,7 @@ impl Sheet {
             scenarios: Vec::new(),
             summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
-            cells: BTreeMap::new(),
+            cells: CellStore::new(),
             merged_cells: Vec::new(),
             columns: Columns::default(),
             rows: BTreeMap::new(),
@@ -1398,7 +1402,7 @@ impl Sheet {
     /// The cells that a formula fills with its result, if this cell is one of them.
     pub fn filled_by(&self, row: u32, col: u32) -> Option<MergedRange> {
         self.get_cell(row, col)?;
-        let mut before = self.cells.range(..=(row, u32::MAX)).rev();
+        let mut before = (self.cells.busy().rev()).skip_while(|(place, _)| place.0 > row);
         before.find_map(|(_, cell)| {
             let range = cell.array_range.filter(|_| cell.spill.is_some())?;
             let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
@@ -1753,6 +1757,8 @@ pub struct Workbook {
     pub(crate) old_results: crate::formula::OldResults,
     /// How numbers and dates are typed on this computer. It is not in the file.
     pub region: crate::typing::Region,
+    /// How large the workbook may become, and the file that a save makes of it.
+    pub(crate) limits: Arc<SecurityLimits>,
 }
 
 /// A number for a new state of references that no other state has.
@@ -1874,7 +1880,13 @@ impl Workbook {
             references: (0, 0),
             old_results: Default::default(),
             region: Default::default(),
+            limits: Arc::default(),
         }
+    }
+
+    /// The most cells that an edit may leave in the workbook.
+    pub(crate) fn max_cells(&self) -> usize {
+        self.limits.max_materialized_cells
     }
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {

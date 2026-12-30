@@ -164,9 +164,9 @@ impl EditSession {
             };
             let arrays = sheet
                 .cells
-                .values()
-                .filter(|cell| cell.formula.is_some())
-                .filter_map(|cell| cell.array_range)
+                .busy()
+                .filter(|(_, cell)| cell.formula.is_some())
+                .filter_map(|(_, cell)| cell.array_range)
                 .filter(|range| {
                     (range.start_row, range.start_col) != (range.end_row, range.end_col)
                 })

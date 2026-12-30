@@ -57,10 +57,14 @@ impl<'a> Edits<'a> {
 
     /// Add to the end of an element. Call it once for each element.
     pub fn append(&mut self, node: Node<'_, '_>, xml: &str) {
+        self.append_in(node.range(), xml);
+    }
+
+    /// The same for an element at this place in the text.
+    pub fn append_in(&mut self, range: Range<usize>, xml: &str) {
         if xml.is_empty() {
             return;
         }
-        let range = node.range();
         let text = &self.xml[range.clone()];
         if text.ends_with("/>") {
             let name = tag_name(&text[1..]);

@@ -119,11 +119,11 @@ impl RecalcReport {
 }
 
 /// Bounded preflight checking whether materializing array follower cells would exceed
-/// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
+/// [`Workbook::max_cells`]. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
 /// overlapping follower coordinates, and exits immediately once the cap is exceeded.
 ///
 /// Returns `Ok(true)` if within budget, `Ok(false)` if work/time limits were exhausted, or
-/// `Err(SecurityLimit)` if the materialized workbook would exceed `MAX_EDIT_WORKBOOK_CELLS`.
+/// `Err(SecurityLimit)` if the materialized workbook would exceed [`Workbook::max_cells`].
 pub(crate) fn preflight_array_cell_budget(
     wb: &Workbook,
     array_anchors: &[(CellCoord, crate::model::MergedRange, Arc<str>)],
@@ -167,9 +167,7 @@ pub(crate) fn preflight_array_cell_budget(
                     }
                     if !(r == ar_r && c == ar_c) && sh.get_cell(r, c).is_none() {
                         new_coords.insert((s, r, c));
-                        if existing_total.saturating_add(new_coords.len())
-                            > crate::edit::MAX_EDIT_WORKBOOK_CELLS
-                        {
+                        if existing_total.saturating_add(new_coords.len()) > wb.max_cells() {
                             return Err(crate::error::JadawelError::SecurityLimit(
                                 "array formula materialization exceeded session cell budget"
                                     .to_string(),
@@ -265,8 +263,8 @@ fn recalculate_workbook_inner(
     let tables = target.calculation.mode != crate::calculation::Mode::AutoNoTable
         && target.sheets.iter().any(|s| {
             s.cells
-                .values()
-                .any(|c| crate::what_if::DataTable::of(c).is_some())
+                .busy()
+                .any(|(_, c)| crate::what_if::DataTable::of(c).is_some())
         });
     let report = if tables {
         what_if::calculate(target, limits, now, seed, &mut deadline)?
@@ -314,7 +312,7 @@ fn recalculate_once(
     let mut blocks: HashMap<CellCoord, Expr> = HashMap::new();
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
-        for (&(r, c), cell) in &sheet.cells {
+        for (&(r, c), cell) in sheet.cells.busy() {
             if let Some(formula) = &cell.formula {
                 if crate::what_if::DataTable::of(cell).is_some() {
                     continue;
@@ -774,6 +772,7 @@ fn recalculate_once(
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
                 let mut discarded_sheets: HashSet<usize> = HashSet::new();
+                let most_cells = wb.max_cells();
                 let mut live_total_cells: usize = wb
                     .sheets
                     .iter()
@@ -882,9 +881,7 @@ fn recalculate_once(
                                         if !was_limited {
                                             any_array_changed = true;
                                         }
-                                    } else if live_total_cells
-                                        < crate::edit::MAX_EDIT_WORKBOOK_CELLS
-                                    {
+                                    } else if live_total_cells < most_cells {
                                         ctx.limit_coords.remove(&(s, r, c));
                                         if ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));

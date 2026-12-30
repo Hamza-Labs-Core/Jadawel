@@ -208,7 +208,7 @@ impl EditSession {
             .merged_cells
             .iter()
             .any(|m| ranges_intersect(*m, area))
-            || sheet.cells.values().any(|cell| {
+            || sheet.cells.busy().any(|(_, cell)| {
                 cell.fixed_array()
                     .is_some_and(|a| ranges_intersect(a, area))
             })
@@ -395,7 +395,7 @@ impl EditSession {
             }
         }
         if planned.is_empty()
-            || self.total_cells().saturating_add_signed(added) > MAX_EDIT_WORKBOOK_CELLS
+            || self.total_cells().saturating_add_signed(added) > self.wb.max_cells()
         {
             return Err(bad());
         }

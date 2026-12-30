@@ -458,7 +458,7 @@ impl ViewerState {
     }
 
     pub fn from_bytes(bytes: &[u8], filename_hint: Option<&str>) -> Result<Self> {
-        let wb = parse_bytes(bytes, filename_hint, &SecurityLimits::default())?;
+        let wb = parse_bytes(bytes, filename_hint, &SecurityLimits::desktop())?;
         Ok(Self::new(wb))
     }
 

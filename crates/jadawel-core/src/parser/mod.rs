@@ -2,9 +2,11 @@ mod binary;
 pub mod csv;
 pub mod markdown;
 pub mod ods;
+pub(crate) mod pieces;
 pub mod xlsx;
 
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info};
 
 use crate::error::{JadawelError, Result};
@@ -25,6 +27,28 @@ pub fn parse_bytes(
 /// A region is an explicit choice of semicolon CSV (or tab-separated TSV)
 /// with decimal commas. Package detection and file limits stay the same.
 pub fn parse_bytes_with_csv_region(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    limits: &SecurityLimits,
+    csv_region: Option<crate::typing::Region>,
+) -> Result<Workbook> {
+    let mut wb = read_bytes(bytes, filename_hint, limits, csv_region)?;
+    wb.limits = Arc::new(limits.for_editing());
+    info!(
+        bytes = bytes.len(),
+        sheets = wb.sheets.len(),
+        cells = wb
+            .sheets
+            .iter()
+            .map(|sheet| sheet.cells.len())
+            .sum::<usize>(),
+        most_cells = limits.max_materialized_cells,
+        "opened a workbook"
+    );
+    Ok(wb)
+}
+
+fn read_bytes(
     bytes: &[u8],
     filename_hint: Option<&str>,
     limits: &SecurityLimits,
@@ -67,6 +91,8 @@ pub fn parse_bytes_with_csv_region(
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
             let mut wb = xlsx::parse_xlsx_from_zip(&mut zip, &title, limits)?;
+            // The opened file is looked at again right away, and for every save.
+            wb.limits = Arc::new(limits.for_editing());
             crate::keep::read_results(&mut wb, &mut zip, limits);
             crate::keep::remember(&mut wb, bytes);
             return Ok(wb);

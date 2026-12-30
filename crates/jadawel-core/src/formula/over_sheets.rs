@@ -298,8 +298,8 @@ fn key(sheet: usize, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> RangeKey {
 }
 
 fn has_arrays(wb: &Workbook) -> bool {
-    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
-    cells.any(|cell| {
+    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.busy());
+    cells.any(|(_, cell)| {
         let area = cell.array_range.filter(|_| cell.formula.is_some());
         area.is_some_and(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col))
     })

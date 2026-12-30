@@ -42,7 +42,7 @@ impl Opening {
         log_opening(path);
         jadawel_core::parser::parse_file_with_csv_region(
             path,
-            &SecurityLimits::default(),
+            &SecurityLimits::desktop(),
             self.csv_comma.then(crate::region::region),
         )
         .map(Some)

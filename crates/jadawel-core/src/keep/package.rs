@@ -132,6 +132,8 @@ pub(super) struct Archive<'a> {
     unpacked: (HashSet<usize>, u64),
     /// The most to unpack. The sizes that a file declares may be false.
     pub limit: u64,
+    /// The most for one part.
+    part_limit: u64,
     /// The limit is reached, so some parts look as if they were not there.
     pub exhausted: bool,
 }
@@ -145,8 +147,7 @@ pub(super) fn sizes(bytes: &[u8]) -> Option<Vec<u64>> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn open(bytes: &'a [u8]) -> Option<Self> {
-        let limits = SecurityLimits::default();
+    pub fn open(bytes: &'a [u8], limits: &SecurityLimits) -> Option<Self> {
         let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
         let mut parts = HashMap::new();
         let mut order = Vec::new();
@@ -169,6 +170,7 @@ impl<'a> Archive<'a> {
             limit: limits
                 .max_total_uncompressed_bytes
                 .saturating_add(limits.max_drawing_bytes),
+            part_limit: limits.max_entry_uncompressed_bytes,
             exhausted: false,
         })
     }
@@ -189,7 +191,7 @@ impl<'a> Archive<'a> {
 
     pub fn bytes(&mut self, path: &str) -> Option<Vec<u8>> {
         let &(_, index) = self.parts.get(&path.to_ascii_lowercase())?;
-        let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+        let limit = self.part_limit;
         let mut bytes = Vec::new();
         let entry = self.zip.by_index(index).ok()?;
         entry.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -425,7 +427,7 @@ fn extension(path: &str) -> &str {
 
 /// Put the changes into the opened package. `None` if that does not work.
 pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
-    let mut rebuilt = Archive::open(rebuilt)?;
+    let mut rebuilt = Archive::open(rebuilt, &plan.wb.limits)?;
     let wb = plan.wb;
     pivots::update(&mut plan)?;
     let old_book = plan.archive.links(BOOK);
@@ -453,8 +455,8 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let metadata_path = old_link
         .and_then(|link| link.part.clone())
         .unwrap_or_else(|| METADATA.to_owned());
-    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
-    let new_metadata = match cells.any(|cell| cell.spill.is_some()) {
+    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.busy());
+    let new_metadata = match cells.any(|(_, cell)| cell.spill.is_some()) {
         true => {
             let old = plan.archive.text(&metadata_path);
             let found = old.and_then(|xml| metadata::extend(&xml));

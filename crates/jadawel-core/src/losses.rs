@@ -296,13 +296,27 @@ impl Covered {
             rows = rows.saturating_add(merge.end_row.saturating_sub(merge.start_row) as usize);
             let first = sheet.cells.get(&(merge.start_row, merge.start_col));
             let style = first.map_or(0, |cell| cell.style_id);
-            let all_seen = each_covered(&sheet.cells, merge, &mut left, |cell| {
-                found.values |= !cell.value.is_empty() || cell.formula.is_some();
-                found.links |= cell.hyperlink.is_some();
-                found.pictures |= cell.picture.is_some();
-                found.formats |= cell.style_id != 0 && cell.style_id != style;
-            }) && each_covered(&notes, merge, &mut left, |_| found.notes = true)
-                && each_covered(&pictures, merge, &mut left, |_| found.pictures = true);
+            let all_seen = each_covered(
+                |area| sheet.cells.range(area).next(),
+                merge,
+                &mut left,
+                |cell| {
+                    found.values |= !cell.value.is_empty() || cell.formula.is_some();
+                    found.links |= cell.hyperlink.is_some();
+                    found.pictures |= cell.picture.is_some();
+                    found.formats |= cell.style_id != 0 && cell.style_id != style;
+                },
+            ) && each_covered(
+                |area| notes.range(area).next(),
+                merge,
+                &mut left,
+                |_| found.notes = true,
+            ) && each_covered(
+                |area| pictures.range(area).next(),
+                merge,
+                &mut left,
+                |_| found.pictures = true,
+            );
             if !all_seen {
                 found.too_many = true;
                 break;
@@ -320,10 +334,11 @@ impl Covered {
     }
 }
 
-/// Go through what is there under merged cells, without the empty places. `false` if there
+/// Go through what is there under merged cells, without the empty places. `find` gives the
+/// first one of an area in the order of rows and then columns. `false` if there
 /// is more than `left`.
-fn each_covered<T>(
-    places: &BTreeMap<(u32, u32), T>,
+fn each_covered<'a, T: 'a>(
+    find: impl Fn(std::ops::RangeInclusive<(u32, u32)>) -> Option<(&'a (u32, u32), &'a T)>,
     merge: &MergedRange,
     left: &mut usize,
     mut see: impl FnMut(&T),
@@ -332,7 +347,7 @@ fn each_covered<T>(
     let last = (merge.end_row, merge.end_col);
     let mut next = first;
     while next <= last {
-        let Some((&(row, col), value)) = places.range(next..=last).next() else {
+        let Some((&(row, col), value)) = find(next..=last) else {
             break;
         };
         let Some(less) = left.checked_sub(1) else {
@@ -1382,10 +1397,11 @@ impl Unkept {
     /// Go through a sheet and the types of its relationships.
     pub(crate) fn sheet<'t>(
         root: Node<'_, '_>,
+        rows: &crate::parser::pieces::Pieces<'_>,
         links: impl Iterator<Item = &'t str>,
         cells: &CellContent,
         sheet: &Sheet,
-    ) -> Self {
+    ) -> crate::error::Result<Self> {
         let mut unkept = Self::default();
         for link in links {
             unkept.kinds.add(relationship(link));
@@ -1393,7 +1409,7 @@ impl Unkept {
         let found = &mut unkept.kinds;
         if root.tag_name().name() != "worksheet" {
             found.insert(K::OtherSheets);
-            return unkept;
+            return Ok(unkept);
         }
         walk(root, &SHEET, found);
         for list in elements(root).filter(|n| n.has_tag_name("scenarios")) {
@@ -1408,7 +1424,7 @@ impl Unkept {
         for col in child(root, "cols").into_iter().flat_map(elements) {
             cells.style(col.attribute("style"), found);
         }
-        for row in child(root, "sheetData").into_iter().flat_map(elements) {
+        let mut see = |row: Node<'_, '_>| {
             walk(row, &ROW, found);
             walk(row, &ROW, &mut unkept.rows);
             cells.style(row.attribute("s"), found);
@@ -1422,11 +1438,15 @@ impl Unkept {
                 cells.cell(cell, sheet, &mut lost);
                 found.add(lost);
             }
+            Ok(())
+        };
+        if let Some(data) = child(root, "sheetData") {
+            rows.each(data, &mut see)?;
         }
         if let Some(list) = child(root, "extLst") {
             extensions(list, &mut unkept.extensions);
         }
-        unkept
+        Ok(unkept)
     }
 
     /// Whether the extensions of the sheet can be written as they are. Those with a link
@@ -1493,14 +1513,11 @@ impl CellContent {
         index.is_some_and(|index| self.spilling.get(index) == Some(&true))
     }
 
-    /// Go through `xl/sharedStrings.xml`.
-    pub(crate) fn strings(&mut self, root: Node<'_, '_>) {
-        let items = root.children().filter(|n| n.tag_name().name() == "si");
-        for (index, item) in items.enumerate() {
-            let found = string(item);
-            if found != KindSet::default() {
-                self.strings.insert(index, found);
-            }
+    /// Look at one of the texts in `xl/sharedStrings.xml`.
+    pub(crate) fn string(&mut self, index: usize, item: Node<'_, '_>) {
+        let found = string(item);
+        if found != KindSet::default() {
+            self.strings.insert(index, found);
         }
     }
 

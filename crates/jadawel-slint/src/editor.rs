@@ -228,7 +228,7 @@ impl OpenedFile {
     ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
-        let limits = jadawel_core::SecurityLimits::default();
+        let limits = jadawel_core::SecurityLimits::desktop();
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
             .take(limits.max_package_bytes() + 1)
@@ -375,6 +375,8 @@ pub(crate) fn bind_editor_inner(
     } else {
         session
     };
+    // Also a new workbook may become as large as one that is opened here.
+    session.set_workbook_limits(&jadawel_core::SecurityLimits::desktop());
     set_up(&mut session);
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -735,7 +737,7 @@ pub(crate) fn bind_editor_inner(
             {
                 return Err(bad());
             }
-            let limits = jadawel_core::SecurityLimits::default();
+            let limits = jadawel_core::SecurityLimits::desktop();
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
                 .take(limits.max_package_bytes() + 1)
@@ -2421,7 +2423,7 @@ impl Editor {
                 if self.password.is_some() {
                     return Err(JadawelError::MalformedContent("protected export".into()));
                 }
-                write_markdown(book, self.sheet, MarkdownExportOptions::default())
+                write_markdown(book, self.sheet, MarkdownExportOptions::for_workbook(book))
             }
             SaveFormat::Csv | SaveFormat::Tsv => {
                 if self.password.is_some() {
@@ -2470,7 +2472,7 @@ impl Editor {
                     CsvExportOptions {
                         decimal_comma: w.get_csv_comma(),
                         neutralize_formula_injection: true,
-                        ..Default::default()
+                        ..CsvExportOptions::for_workbook(book)
                     },
                 )
             }
@@ -2519,7 +2521,8 @@ impl Editor {
             (Some(fmt), false) => {
                 let bytes = self.serialize_format(fmt, path, w, false)?;
                 if !(fmt.is_flat() && bytes.is_empty()) {
-                    EditSession::open(&bytes, Some(fmt.hint_name()), &Default::default())?;
+                    let limits = jadawel_core::SecurityLimits::desktop();
+                    EditSession::open(&bytes, Some(fmt.hint_name()), &limits)?;
                 }
                 let bytes = if fmt.is_excel() {
                     self.encode(bytes)?

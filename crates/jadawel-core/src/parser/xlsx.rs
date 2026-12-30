@@ -17,6 +17,7 @@ use crate::model::{
     DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::model::{ImportedFill, ScriptPosition, Underline};
+use crate::parser::pieces::{self, Pieces};
 use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
@@ -590,8 +591,8 @@ pub fn parse_xlsx_from_zip(
     for sheet in &mut wb.sheets {
         for formula in sheet
             .cells
-            .values_mut()
-            .filter_map(|cell| cell.formula.as_mut())
+            .busy_mut()
+            .filter_map(|(_, cell)| cell.formula.as_mut())
         {
             crate::formula::excel_names::import_math_and_financial_calls(
                 formula,
@@ -914,13 +915,19 @@ fn parse_shared_strings(
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
-    let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
-    lost_content.strings(doc.root_element());
+    let pieces = Pieces::new(
+        "xl/sharedStrings.xml",
+        xml,
+        pieces::is_shared_string,
+        limits,
+    )?;
+    let doc = pieces.document()?;
     let mut list = Vec::new();
-    for node in doc.root_element().children() {
+    pieces.each(doc.root_element(), &mut |node| {
         if node.tag_name().name() != "si" {
-            continue;
+            return Ok(());
         }
+        lost_content.string(list.len(), node);
         if list.len() >= limits.max_shared_strings {
             return Err(JadawelError::SecurityLimit(format!(
                 "sharedStrings count exceeds limit {}",
@@ -936,7 +943,8 @@ fn parse_shared_strings(
             limits,
         )?;
         list.push(val);
-    }
+        Ok(())
+    })?;
     Ok(list)
 }
 
@@ -1987,10 +1995,11 @@ fn parse_worksheet(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
-    let doc = parse_xml_safe(part_path, xml, limits)?;
+    let pieces = Pieces::new(part_path, xml, pieces::is_sheet_row, limits)?;
+    let doc = pieces.document()?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
-    let mut kept = crate::keep::Kept::new(part_path, root);
+    let mut kept = crate::keep::Kept::new(part_path, root, &pieces);
     // Pivot tables are linked directly by the sheet, without a worksheet element.
     let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let paths: BTreeSet<_> = rels
@@ -2178,7 +2187,10 @@ fn parse_worksheet(
             }
             "sheetData" => {
                 let mut current_row_idx: u32 = 0;
-                for row_node in section.children().filter(|n| n.tag_name().name() == "row") {
+                pieces.each(section, &mut |row_node| {
+                    if row_node.tag_name().name() != "row" {
+                        return Ok(());
+                    }
                     let row_idx = row_node
                         .attribute("r")
                         .and_then(|s| s.parse::<u32>().ok())
@@ -2309,7 +2321,8 @@ fn parse_worksheet(
                             sheet.set_cell(r_idx, c_idx, cell);
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             "autoFilter" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
@@ -2512,7 +2525,7 @@ fn parse_worksheet(
     sheet.special = Arc::new(special);
     // Only a successfully attached table survives a save without the source.
     let links = rels.values().map(|r| r.rel_type.as_str());
-    sheet.unkept = Unkept::sheet(root, links, lost_content, &sheet);
+    sheet.unkept = Unkept::sheet(root, &pieces, links, lost_content, &sheet)?;
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
     for rid in drawing_rids {

@@ -601,6 +601,7 @@ fn parse_decoded(
         });
     }
     wb.sheets.push(sheet);
+    wb.limits = Arc::new(limits.for_editing());
     Ok(wb)
 }
 

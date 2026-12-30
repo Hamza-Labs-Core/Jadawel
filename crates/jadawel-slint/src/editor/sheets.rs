@@ -138,7 +138,7 @@ impl Editor {
                 let other = EditSession::open(
                     &bytes,
                     Some("sheet.xlsx"),
-                    &jadawel_core::SecurityLimits::default(),
+                    &jadawel_core::SecurityLimits::desktop(),
                 )
                 .map_err(|_| bad())?;
                 other.ensure_editable()?;

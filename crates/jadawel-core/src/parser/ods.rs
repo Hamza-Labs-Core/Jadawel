@@ -13,6 +13,7 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
     unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
@@ -331,7 +332,8 @@ pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<
             part: "document.fods".to_string(),
             message: format!("invalid UTF-8: {e}"),
         })?;
-    let doc = parse_xml_safe("document.fods", xml, limits)?;
+    let pieces = Pieces::new("document.fods", xml, pieces::is_table_row, limits)?;
+    let doc = pieces.document()?;
     let root = doc.root_element();
     if root.tag_name().name() != "document" {
         return Err(JadawelError::MalformedContent(
@@ -357,6 +359,7 @@ pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<
     }
     let wb = parse_odf_document(
         root,
+        &pieces,
         None,
         Some(root),
         title,
@@ -400,7 +403,8 @@ pub fn parse_ods_from_zip_with_format(
     let content_xml = zip
         .read_utf8("content.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
-    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
+    let pieces = Pieces::new("content.xml", &content_xml, pieces::is_table_row, limits)?;
+    let content_doc = pieces.document()?;
 
     let settings_xml = zip.read_utf8("settings.xml")?;
     let settings_doc = settings_xml
@@ -410,6 +414,7 @@ pub fn parse_ods_from_zip_with_format(
     let ignored = zip.ignored_active_parts.clone();
     let wb = parse_odf_document(
         content_doc.root_element(),
+        &pieces,
         styles_doc.as_ref().map(roxmltree::Document::root_element),
         settings_doc.as_ref().map(roxmltree::Document::root_element),
         title,
@@ -426,9 +431,29 @@ pub fn parse_ods_from_zip_with_format(
     Ok(wb)
 }
 
+/// How deep a row or column is in groups, and whether one of them is closed.
+struct Outline {
+    level: u8,
+    hidden: bool,
+}
+
+impl Outline {
+    /// The rows or columns that get this outline, which are none without a group.
+    fn lines(&self, start: u32, end: u32) -> Result<std::ops::Range<u32>> {
+        if self.level == 0 {
+            return Ok(0..0);
+        }
+        if end.saturating_sub(start) > crate::edit::MAX_RANGE_EDIT_CELLS as u32 {
+            return Err(JadawelError::SecurityLimit("ODS outline too large".into()));
+        }
+        Ok(start..end)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_odf_document(
     content_root: Node<'_, '_>,
+    pieces: &Pieces<'_>,
     styles_root: Option<Node<'_, '_>>,
     settings_root: Option<Node<'_, '_>>,
     title: &str,
@@ -570,7 +595,9 @@ fn parse_odf_document(
                 stack.pop();
                 continue;
             };
-            if !child.is_element() {
+            // Many rows that are read on their own have one node here in their place.
+            let is_run = pieces.is_run(child);
+            if !child.is_element() && !is_run {
                 continue;
             }
             match child.tag_name().name() {
@@ -604,6 +631,7 @@ fn parse_odf_document(
                     continue;
                 }
                 "table-row" | "table-column" => {}
+                _ if is_run => {}
                 _ => continue,
             }
             let cols = child.tag_name().name() == "table-column";
@@ -612,105 +640,98 @@ fn parse_odf_document(
             } else {
                 "table-row-group"
             };
-            let ancestors = || {
-                child
-                    .ancestors()
-                    .take_while(move |n| *n != table)
-                    .filter(move |n| n.tag_name().name() == group)
+            let groups: Vec<_> = child
+                .ancestors()
+                .take_while(|n| *n != table)
+                .filter(|n| n.tag_name().name() == group)
+                .collect();
+            let is_closed =
+                |n: &&Node<'_, '_>| matches!(attr_local(**n, "display"), Some("false" | "0"));
+            let shut: Vec<_> = groups.iter().filter(is_closed).map(Node::id).collect();
+            let outline = Outline {
+                level: groups.len().min(7) as u8,
+                hidden: !shut.is_empty(),
             };
-            let outline = ancestors().count().min(7) as u8;
-            let start = if cols { col_cursor } else { row_cursor };
-            match child.tag_name().name() {
-                "table-column" => {
-                    let repeat = attr_local(child, "number-columns-repeated")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(1);
-                    let hidden = matches!(
-                        attr_local(child, "visibility"),
-                        Some("collapse") | Some("filter")
-                    );
-                    let width_px = attr_local(child, "style-name")
-                        .and_then(|s| col_styles.get(s))
-                        .and_then(|cs| cs.width_px);
-                    let default_style_id = attr_local(child, "default-cell-style-name")
-                        .and_then(|s| style_map.get(s).copied());
+            if cols {
+                let start = col_cursor;
+                let repeat = attr_local(child, "number-columns-repeated")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let hidden = matches!(
+                    attr_local(child, "visibility"),
+                    Some("collapse") | Some("filter")
+                );
+                let width_px = attr_local(child, "style-name")
+                    .and_then(|s| col_styles.get(s))
+                    .and_then(|cs| cs.width_px);
+                let default_style_id = attr_local(child, "default-cell-style-name")
+                    .and_then(|s| style_map.get(s).copied());
 
-                    if outline > 0 || width_px.is_some() || hidden || default_style_id.is_some() {
-                        let capped = repeat
-                            .min(MAX_EXCEL_COLS.saturating_sub(col_cursor))
-                            .min(if outline > 0 { MAX_EXCEL_COLS } else { 1024 });
-                        if capped < repeat
-                            && col_cursor.saturating_add(repeat) <= limits.max_col_index
-                        {
-                            sheet.truncated = true;
-                        }
-                        for offset in 0..capped {
-                            let c = col_cursor.saturating_add(offset);
-                            if c <= limits.max_col_index {
-                                sheet.columns.insert(
-                                    c,
-                                    ColumnSpec {
-                                        width_px,
-                                        hidden,
-                                        default_style_id,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
+                if outline.level > 0 || width_px.is_some() || hidden || default_style_id.is_some() {
+                    let capped = repeat.min(MAX_EXCEL_COLS.saturating_sub(col_cursor)).min(
+                        if outline.level > 0 {
+                            MAX_EXCEL_COLS
+                        } else {
+                            1024
+                        },
+                    );
+                    if capped < repeat && col_cursor.saturating_add(repeat) <= limits.max_col_index
+                    {
+                        sheet.truncated = true;
+                    }
+                    for offset in 0..capped {
+                        let c = col_cursor.saturating_add(offset);
+                        if c <= limits.max_col_index {
+                            sheet.columns.insert(
+                                c,
+                                ColumnSpec {
+                                    width_px,
+                                    hidden,
+                                    default_style_id,
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
-                    col_cursor = col_cursor.saturating_add(repeat);
                 }
-                "table-row" => {
-                    parse_ods_row(
-                        child,
-                        &mut row_cursor,
-                        &mut filtered,
-                        &mut sheet,
-                        &style_map,
-                        &row_styles,
-                        date_style,
-                        date_1904,
-                        &mut seen_merges,
-                        &mut total_cells,
-                        &mut styled_cells,
-                        &mut total_bytes,
-                        &mut repeat_work,
-                        &mut drawing_bytes_left,
-                        limits,
-                    )?;
+                col_cursor = col_cursor.saturating_add(repeat);
+                let end = col_cursor.min(MAX_EXCEL_COLS);
+                closed.extend(shut.iter().map(|&group| (group, (true, end))));
+                for index in outline.lines(start, end)? {
+                    let spec = sheet.columns.entry(index).or_default();
+                    spec.outline = outline.level;
+                    spec.hidden |= outline.hidden;
                 }
-                _ => {}
-            }
-            if outline == 0 {
                 continue;
             }
-            let end = if cols {
-                col_cursor.min(MAX_EXCEL_COLS)
-            } else {
-                row_cursor.min(MAX_EXCEL_ROWS)
-            };
-            let mut hidden = false;
-            for ancestor in ancestors() {
-                if matches!(attr_local(ancestor, "display"), Some("false" | "0")) {
-                    closed.insert(ancestor.id(), (cols, end));
-                    hidden = true;
-                }
-            }
-            if end.saturating_sub(start) > crate::edit::MAX_RANGE_EDIT_CELLS as u32 {
-                return Err(JadawelError::SecurityLimit("ODS outline too large".into()));
-            }
-            for index in start..end {
-                if cols {
-                    let spec = sheet.columns.entry(index).or_default();
-                    spec.outline = outline;
-                    spec.hidden |= hidden;
-                } else {
+            pieces.visit(child, &mut |row, _| {
+                let start = row_cursor;
+                parse_ods_row(
+                    row,
+                    &mut row_cursor,
+                    &mut filtered,
+                    &mut sheet,
+                    &style_map,
+                    &row_styles,
+                    date_style,
+                    date_1904,
+                    &mut seen_merges,
+                    &mut total_cells,
+                    &mut styled_cells,
+                    &mut total_bytes,
+                    &mut repeat_work,
+                    &mut drawing_bytes_left,
+                    limits,
+                )?;
+                let end = row_cursor.min(MAX_EXCEL_ROWS);
+                closed.extend(shut.iter().map(|&group| (group, (false, end))));
+                for index in outline.lines(start, end)? {
                     let spec = sheet.rows.entry(index).or_default();
-                    spec.outline = outline;
-                    spec.hidden |= hidden;
+                    spec.outline = outline.level;
+                    spec.hidden |= outline.hidden;
                 }
-            }
+                Ok(())
+            })?;
         }
         for (cols, end) in closed.into_values() {
             if cols && end < MAX_EXCEL_COLS {

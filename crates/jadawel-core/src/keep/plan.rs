@@ -338,7 +338,7 @@ impl<'a> Plan<'a> {
             wb,
             source,
             kind,
-            archive: Archive::open(&source.bytes)?,
+            archive: Archive::open(&source.bytes, &wb.limits)?,
             sheets: Vec::new(),
             dropped: HashSet::new(),
             edited: HashMap::new(),

@@ -131,7 +131,7 @@ impl EditSession {
 
     // A fully calculated sheet, including its chart, is one undo step.
     fn install_analysis(&mut self, trial: Self, report: crate::RecalcReport) -> Result<()> {
-        if report.timed_out || trial.total_cells() > super::MAX_EDIT_WORKBOOK_CELLS {
+        if report.timed_out || trial.total_cells() > trial.wb.max_cells() {
             return Err(invalid());
         }
         self.push_undo_checkpoint();
@@ -251,26 +251,17 @@ impl EditSession {
         }
         self.ensure_editable()?;
         self.changing_cell(solution.sheet, solution.changing)?;
-        self.apply_inputs(solution.sheet, &[solution.changing], |sheet| {
+        self.apply_inputs(solution.sheet, |sheet| {
             set_value(sheet, solution.changing, V::Number(solution.input));
         })
     }
 
     // Track the actual changed cells for undo, even in a large workbook.
     // A user-requested analysis refreshes the result in manual mode too.
-    fn apply_inputs(
-        &mut self,
-        index: usize,
-        addresses: &[Address],
-        change: impl FnOnce(&mut Sheet),
-    ) -> Result<()> {
-        let areas: Vec<_> = addresses
-            .iter()
-            .map(|&(r, c)| (index, MergedRange::clamped(r, c, r, c)))
-            .collect();
+    fn apply_inputs(&mut self, index: usize, change: impl FnOnce(&mut Sheet)) -> Result<()> {
         let previous = self.force_calculation;
         self.force_calculation = true;
-        let result = self.edit_cells(&areas, ArrayBudgetProjection::None, |wb| {
+        let result = self.edit_cells(ArrayBudgetProjection::None, |wb| {
             change(&mut wb.sheets[index])
         });
         self.force_calculation = previous;
@@ -342,8 +333,7 @@ impl EditSession {
             .ok_or_else(invalid)?
             .clone();
         self.validate_scenario(index, &s)?;
-        let addresses: Vec<_> = s.inputs.iter().map(|(at, _)| *at).collect();
-        self.apply_inputs(index, &addresses, |sheet| s.apply(sheet))
+        self.apply_inputs(index, |sheet| s.apply(sheet))
     }
 
     fn heading(&mut self) -> usize {
