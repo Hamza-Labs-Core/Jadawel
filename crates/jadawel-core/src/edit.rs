@@ -856,13 +856,17 @@ impl EditSession {
         };
         self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
         self.swap_state(&mut entry.state);
-        let is_possible = match &entry.state {
-            UndoState::Rows(change) => self
-                .recalculate_with_restored_rows(Some(change.index))
-                .is_ok(),
-            // The workbook may have had more cells than it may have now.
-            _ => self.total_cells() <= self.wb.max_cells(),
-        };
+        // The workbook may have had more cells than it may have now. Look before anything is
+        // worked out, which also changes what is out of date.
+        let is_possible = self.total_cells() <= self.wb.max_cells()
+            && match &entry.state {
+                UndoState::Rows(change) => {
+                    self.recalculate_with_restored_rows(Some(change.index))
+                        .is_ok()
+                        && self.total_cells() <= self.wb.max_cells()
+                }
+                _ => true,
+            };
         if !is_possible {
             tracing::debug!(
                 redo,

@@ -264,7 +264,12 @@ impl<'l> Count<'l> {
             let is_filled =
                 !value.is_empty() || formula.is_some() || hyperlink.is_some() || note.is_some();
             if is_filled {
-                filled += cols as usize;
+                filled = filled.saturating_add(cols as usize);
+                // Before any of them is kept as the name of a column.
+                let cells = self.cells.saturating_add(filled.saturating_mul(rows));
+                if cells > limits.max_materialized_cells {
+                    return Err(too_many_cells(limits));
+                }
                 for &(&row, tables) in &named {
                     for &(from, to) in tables {
                         for col in from.max(first)..to.saturating_add(1).min(first + cols) {
@@ -282,9 +287,6 @@ impl<'l> Count<'l> {
             }
         }
         self.cells = self.cells.saturating_add(filled.saturating_mul(rows));
-        if self.cells > limits.max_materialized_cells {
-            return Err(too_many_cells(limits));
-        }
         // Formats that there is no room for are left out.
         let styled = self
             .styled_cells
