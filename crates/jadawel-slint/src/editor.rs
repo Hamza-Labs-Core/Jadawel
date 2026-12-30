@@ -1051,13 +1051,19 @@ pub(crate) fn bind_editor_inner(
             return;
         };
         let mut e = model.borrow_mut();
-        if e.session.confirm_range_edit(accept) {
-            if w.get_moving_cut() {
-                if let Some(copied) = &mut e.copied {
-                    copied.cut = Cut::Done;
+        match e.session.confirm_range_edit(accept) {
+            Ok(true) => {
+                if w.get_moving_cut() {
+                    if let Some(copied) = &mut e.copied {
+                        copied.cut = Cut::Done;
+                    }
                 }
+                e.finish(&w, Ok(()));
             }
-            e.finish(&w, Ok(()));
+            Ok(false) => {}
+            Err(err) => {
+                e.finish(&w, Err(err));
+            }
         }
     });
     let weak = win.as_weak();

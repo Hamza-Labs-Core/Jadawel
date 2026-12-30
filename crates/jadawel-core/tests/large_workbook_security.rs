@@ -11,7 +11,7 @@ use jadawel_core::{
     SecurityLimits, Sheet, SourceFormat, Workbook,
 };
 use large::{numbers, package, stored};
-use package::{Package, MAIN, SALES};
+use package::{Package, MAIN, REL, SALES};
 
 fn refused(bytes: &[u8], name: &str, limits: &SecurityLimits) -> String {
     match parse_bytes(bytes, Some(name), limits) {
@@ -293,16 +293,19 @@ fn least(bytes: &[u8], name: &str, set: fn(&mut SecurityLimits, usize)) -> usize
     low
 }
 
+/// How many bytes of text a file needs.
+fn text_in(bytes: &[u8], name: &str) -> usize {
+    least(bytes, name, |limits, most| {
+        limits.max_materialized_bytes = most;
+    })
+}
+
 /// How many cells and bytes of text a file needs.
 fn needs(bytes: &[u8], name: &str) -> (usize, usize) {
-    (
-        least(bytes, name, |limits, most| {
-            limits.max_materialized_cells = most;
-        }),
-        least(bytes, name, |limits, most| {
-            limits.max_materialized_bytes = most;
-        }),
-    )
+    let cells = least(bytes, name, |limits, most| {
+        limits.max_materialized_cells = most;
+    });
+    (cells, text_in(bytes, name))
 }
 
 /// An OpenDocument spreadsheet with these rows, as a package and as one file.
@@ -477,6 +480,270 @@ fn check_saved_counts_open_documents_like_the_reader() {
     }
 }
 
+fn text_row(text: &str) -> String {
+    format!(
+        r#"<table:table-row><table:table-cell office:value-type="string"><text:p>{text}</text:p></table:table-cell></table:table-row>"#
+    )
+}
+
+fn names(name: &str) -> String {
+    format!("<table:named-expressions>{name}</table:named-expressions>")
+}
+
+/// A table of an open document, with its filter.
+fn database(name: &str, range: &str, filter: &str) -> String {
+    format!(
+        r#"<table:database-ranges><table:database-range table:name="{name}" table:target-range-address="{range}">{filter}</table:database-range></table:database-ranges>"#
+    )
+}
+
+#[test]
+fn check_saved_counts_names_and_tables_of_open_documents_like_the_reader() {
+    // The rows, and what comes after the sheet, for some more text in one place.
+    type Parts = fn(&str) -> (String, String);
+    let cases: [(Parts, usize); 6] = [
+        (
+            |more| {
+                let name = format!(
+                    r#"<table:named-expression table:name="n{more}" table:expression="of:=1"/>"#
+                );
+                (text_row("x"), names(&name))
+            },
+            100,
+        ),
+        (
+            |more| {
+                let name = format!(
+                    r#"<table:named-expression table:name="n" table:expression="of:=&quot;{more}&quot;"/>"#
+                );
+                (text_row("x"), names(&name))
+            },
+            100,
+        ),
+        // A name of the sheet alone.
+        (
+            |more| {
+                let name = format!(
+                    r#"<table:named-range table:name="n{more}" table:cell-range-address="$a.$A$1:$a.$B$2"/>"#
+                );
+                (text_row("x") + &names(&name), String::new())
+            },
+            100,
+        ),
+        (
+            |more| {
+                let table = database(&format!("t{more}"), "a.A1:a.A3", "");
+                (text_row("x"), table)
+            },
+            100,
+        ),
+        (
+            |more| {
+                let filter = format!(
+                    r#"<table:filter><table:filter-condition table:field-number="0" table:operator="=" table:value="x{more}"/></table:filter>"#
+                );
+                (text_row("x"), database("t", "a.A1:a.A3", &filter))
+            },
+            100,
+        ),
+        // The text of the first row is also the name of the column.
+        (
+            |more| {
+                let rows = text_row(&format!("x{more}"));
+                (rows, database("t", "a.A1:a.A3", ""))
+            },
+            200,
+        ),
+    ];
+    let texts = |rows: &str, after: &str| {
+        open_document(rows, after).map(|(bytes, name)| text_in(&bytes, name))
+    };
+    for (index, (parts, expected)) in cases.into_iter().enumerate() {
+        let [short, long] = ["", &"x".repeat(100)].map(|more| {
+            let (rows, after) = parts(more);
+            texts(&rows, &after)
+        });
+        for (short, long) in short.into_iter().zip(long) {
+            assert_eq!(long - short, expected, "case {index}");
+        }
+    }
+
+    // A column has the name that its first cell shows, also where cells are repeated: the
+    // names are 0.5 and 0.52, or 50.00% and 50.00%2.
+    let percent = r#"<office:styles><number:percentage-style xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" style:name="p"/><style:style style:name="percent" style:family="table-cell" style:data-style-name="p"/></office:styles>"#;
+    let after = format!("{percent}{}", database("t", "a.B2:a.C4", ""));
+    let [plain, shown] = ["s", "percent"].map(|style| {
+        let rows = format!(
+            r#"<table:table-row table:number-rows-repeated="4"><table:table-cell office:value-type="float" office:value="0.5" table:style-name="{style}" table:number-columns-repeated="3"/></table:table-row>"#
+        );
+        texts(&rows, &after)
+    });
+    for (plain, shown) in plain.into_iter().zip(shown) {
+        assert_eq!(shown - plain, 6);
+    }
+
+    // The second one is in the way of the first, and is left out.
+    let tables: String = ["a.A1:a.B2", "a.B1:a.C2", "a.D1:a.E1", "a.A9:a.D9"]
+        .map(|range| database("", range, ""))
+        .concat();
+    for (bytes, name) in open_document(&text_row("x"), &tables) {
+        let most = least(&bytes, name, |limits, most| {
+            limits.max_tables_per_sheet = most;
+        });
+        assert_eq!(most, 3, "{name}");
+        let widest = least(&bytes, name, |limits, most| {
+            limits.max_table_columns = most;
+        });
+        assert_eq!(widest, 4, "{name}");
+    }
+}
+
+/// A workbook with a link to another one, which has this name for its sheet and a value for
+/// the cell `at`.
+fn with_link(file: Package, name: &str, at: &str) -> Package {
+    let part = "xl/externalLinks/externalLink1.xml";
+    let xml = format!(
+        r#"<externalLink xmlns="{MAIN}" xmlns:r="{REL}"><externalBook r:id="rId1"><sheetNames><sheetName val="{name}"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="{at}"><v>1</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"#
+    );
+    let list = r#"<externalReferences><externalReference r:id="rId9"/></externalReferences>"#;
+    file.before("xl/workbook.xml", "</workbook>", list)
+        .link(
+            "xl/workbook.xml",
+            "rId9",
+            "externalLink",
+            "externalLinks/externalLink1.xml",
+        )
+        .part(part, "externalLink", xml)
+        .link(part, "rId1", "externalLinkPath", "file:///b.xlsx")
+}
+
+/// The first sheet with a table for each of these ranges of two columns.
+fn with_tables(mut file: Package, ranges: &[&str], column: &str) -> Package {
+    let mut list = String::new();
+    for (number, range) in (1..).zip(ranges) {
+        let xml = format!(
+            r#"<table xmlns="{MAIN}" id="{number}" name="Table{number}" displayName="Table{number}" ref="{range}"><tableColumns count="2"><tableColumn id="1" name="A{column}"/><tableColumn id="2" name="B"/></tableColumns></table>"#
+        );
+        let id = format!("rId{number}");
+        list += &format!(r#"<tablePart r:id="{id}"/>"#);
+        file = file
+            .part(&format!("xl/tables/table{number}.xml"), "table", xml)
+            .link(SALES, &id, "table", &format!("../tables/table{number}.xml"));
+    }
+    let list = format!("<tableParts>{list}</tableParts>");
+    file.before(SALES, "</worksheet>", &list)
+}
+
+#[test]
+fn check_saved_counts_the_look_links_and_tables_of_excel_workbooks_like_the_reader() {
+    const STYLES: &str = "xl/styles.xml";
+    const NO_RULES: &str = r#"<dxfs count="0"/>"#;
+    let text = |file: Package| text_in(&stored(&file), "a.xlsx");
+    // A workbook with some more text in one place.
+    type Change = fn(Package, &str) -> Package;
+    let cases: [(Change, usize); 11] = [
+        (
+            |file, more| {
+                let format = format!(
+                    r#"<numFmts count="1"><numFmt numFmtId="200" formatCode="0&quot;{more}&quot;"/></numFmts>"#
+                );
+                file.before(STYLES, "<fonts count=", &format)
+            },
+            100,
+        ),
+        (
+            |file, more| file.after(STYLES, r#"<name val="Calibri"#, more),
+            100,
+        ),
+        (
+            |file, more| file.after(STYLES, r#"<cellStyle name="Normal"#, more),
+            100,
+        ),
+        (
+            |file, more| {
+                let list = format!(
+                    r#"<dxfs count="1"><dxf><font><name val="A{more}"/></font></dxf></dxfs>"#
+                );
+                file.replace(STYLES, NO_RULES, &list)
+            },
+            100,
+        ),
+        (
+            |file, more| {
+                let list = format!(
+                    r#"<tableStyles count="1"><tableStyle name="A{more}" count="0"/></tableStyles>"#
+                );
+                file.after(STYLES, NO_RULES, &list)
+            },
+            100,
+        ),
+        (
+            |file, more| {
+                let xml = format!(
+                    r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{more}"/>"#
+                );
+                let kind = "application/vnd.openxmlformats-officedocument.theme+xml";
+                file.part("xl/theme/theme1.xml", kind, xml)
+            },
+            100,
+        ),
+        (|file, more| with_link(file, more, "A1"), 100),
+        // The name of a column is also in the part of the table.
+        (|file, more| with_tables(file, &["A1:B5"], more), 200),
+        // What comes after a filter is kept with it, but not if it leads to another part.
+        (
+            |file, more| {
+                let xml =
+                    format!(r#"<autoFilter ref="A1:B10"/><extLst><ext uri="{more}"/></extLst>"#);
+                file.before(SALES, "</worksheet>", &xml)
+            },
+            100,
+        ),
+        (
+            |file, more| {
+                let xml = format!(
+                    r#"<autoFilter ref="A1:B10"/><extLst><ext uri="{more}" r:id="rId1"/></extLst>"#
+                );
+                file.before(SALES, "</worksheet>", &xml)
+            },
+            0,
+        ),
+        (
+            |file, more| {
+                let xml = format!(r#"<extLst><ext uri="{more}"/></extLst>"#);
+                file.before(SALES, "</worksheet>", &xml)
+            },
+            0,
+        ),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        let short = text(change(Package::new(), ""));
+        let long = text(change(Package::new(), &"x".repeat(100)));
+        assert_eq!(long - short, expected, "case {index}");
+    }
+    // A value of the other workbook takes room, if it has a place.
+    let [placed, lost] = ["A1", "!1"].map(|at| text(with_link(Package::new(), "b", at)));
+    assert_eq!(placed - lost, 96);
+
+    let rules = format!(r#"<dxfs count="3">{}</dxfs>"#, "<dxf/>".repeat(3));
+    let looks = r#"<tableStyles count="2"><tableStyle name="a" count="0"/><tableStyle name="b" count="0"/></tableStyles>"#;
+    let file = Package::new().replace(STYLES, NO_RULES, &(rules + looks));
+    let file = stored(&with_tables(file, &["A1:B5", "A7:B9"], ""));
+    let rules = least(&file, "a.xlsx", |limits, most| {
+        limits.max_dxf_records = most;
+    });
+    let looks = least(&file, "a.xlsx", |limits, most| {
+        limits.max_custom_table_styles = most;
+    });
+    let tables = least(&file, "a.xlsx", |limits, most| {
+        limits.max_tables_per_sheet = most;
+    });
+    let columns = least(&file, "a.xlsx", |limits, most| {
+        limits.max_table_columns = most;
+    });
+    assert_eq!((rules, looks, tables, columns), (3, 2, 2, 2));
+}
+
 #[test]
 fn check_saved_counts_excel_workbooks_like_the_reader() {
     // Fifty numbers, and a link for four thousand cells of which forty are there.
@@ -511,7 +778,7 @@ fn check_saved_counts_excel_workbooks_like_the_reader() {
     // The formula that others share is written out for each of them, also in front of it.
     let shared = |first: u32| {
         let formula = |row: u32| match row == first {
-            true => r#"<f t="shared" ref="C1:C3000" si="0">A1000+B1000</f>"#,
+            true => r#"<f t="shared" ref="C1:C3000" si="0">A4000+B4000</f>"#,
             false => r#"<f t="shared" si="0"/>"#,
         };
         let row = |row: u32| format!(r#"<row r="{row}"><c r="C{row}">{}</c></row>"#, formula(row));
@@ -529,20 +796,26 @@ fn check_saved_counts_excel_workbooks_like_the_reader() {
         .map(|row| format!(r#"<hyperlink ref="A{row}" location="Sales!A1" tooltip="{text}"/>"#))
         .collect();
     let tips = format!("<hyperlinks>{tips}</hyperlinks>");
-    for file in [
-        shared(1),
-        shared(3_000),
-        excel_sheet("", &inline, ""),
-        excel_sheet("", "", &tips),
+    // A formula has eleven letters wherever it is, and a link also its place in the workbook.
+    let empty = text_in(&excel_sheet("", "", ""), "a.xlsx");
+    for (file, expected) in [
+        (shared(1), 3_000 * 11),
+        (shared(3_000), 3_000 * 11),
+        (excel_sheet("", &inline, ""), 50 * 1_000),
+        (excel_sheet("", "", &tips), 50 * 1_008),
     ] {
-        for (most, expected) in [(20_000, false), (200_000, true)] {
-            let limits = SecurityLimits {
-                max_materialized_bytes: most,
-                ..SecurityLimits::desktop()
-            };
-            assert_eq!(opens(&file, "a.xlsx", &limits), expected, "{most} bytes");
-        }
+        assert_eq!(text_in(&file, "a.xlsx") - empty, expected);
     }
+}
+
+/// Only Excel has this day, and only where days are counted from 1900. Else it is a text.
+#[test]
+fn check_saved_reads_dates_like_the_reader() {
+    let file = package(r#"<row r="1"><c r="A1" t="d"><v>1900-02-29</v></c></row>"#);
+    let old = r#"<workbookPr date1904="1"/>"#;
+    let old = file.clone().before("xl/workbook.xml", "<sheets>", old);
+    let [usual, old] = [file, old].map(|file| text_in(&stored(&file), "a.xlsx"));
+    assert_eq!(old - usual, "1900-02-29".len());
 }
 
 #[test]
@@ -689,8 +962,77 @@ fn a_confirmed_edit_preserves_updated_session_limits() {
     let waits = s.paste(0, first, &clip, PasteMode::Values);
     assert!(matches!(waits, Err(JadawelError::SecurityLimit(_))));
     s.set_workbook_limits(&small(5));
-    assert!(s.confirm_range_edit(true));
+    assert!(s.confirm_range_edit(true).unwrap());
     assert_eq!(large::number(s.workbook(), 0, 0, 0), 7.);
     let sixth = s.set_cell_input(0, 9, 0, "1");
     assert!(matches!(sixth, Err(JadawelError::SecurityLimit(_))));
+}
+
+/// The workbook may have become smaller while an edit waits for an answer.
+#[test]
+fn confirm_range_edit_rejects_when_tightened_limits_exceeded() {
+    let first = MergedRange::clamped(0, 0, 0, 0);
+    let clip = Clip::from_text("7\t\t\t\t\t8").unwrap();
+    for (most, fits) in [(5, false), (6, true)] {
+        let mut s = EditSession::from_workbook(five_cells(&"x".repeat(17 << 20)));
+        let waits = s.paste(0, first, &clip, PasteMode::Values);
+        assert!(matches!(waits, Err(JadawelError::SecurityLimit(_))));
+        s.set_workbook_limits(&small(most));
+        let (before, revision) = (s.workbook().sheets[0].cells.clone(), s.revision());
+        let answer = s.confirm_range_edit(true);
+        if fits {
+            assert!(answer.unwrap());
+            assert_eq!(large::count(s.workbook()), 6);
+            assert_eq!(large::number(s.workbook(), 0, 0, 5), 8.);
+        } else {
+            assert!(matches!(answer, Err(JadawelError::SecurityLimit(_))));
+            assert!(s.workbook().sheets[0].cells == before);
+            assert_eq!(large::count(s.workbook()), 5);
+            assert!(s.workbook().sheets[0].get_cell(0, 5).is_none());
+            assert_eq!(s.revision(), revision);
+        }
+        // Nothing waits any more.
+        assert!(!s.confirm_range_edit(true).unwrap());
+    }
+}
+
+/// A step that would make the workbook larger than it may be stays in the history, until
+/// there is room for it.
+#[test]
+fn undo_rejects_restoring_snapshot_above_tightened_limit() {
+    let mut book = five_cells("نص");
+    let sixth = book.sheets[0].get_cell(4, 0).unwrap().clone();
+    book.sheets[0].set_cell(5, 0, sixth);
+    let mut s = EditSession::from_workbook(book);
+    let six = s.workbook().sheets[0].cells.clone();
+    s.clear_range(0, 4, 0, 5, 0).unwrap();
+    assert_eq!(large::count(s.workbook()), 4);
+    let (four, revision) = (s.workbook().sheets[0].cells.clone(), s.revision());
+    s.set_workbook_limits(&small(5));
+    for _ in 0..2 {
+        assert!(!s.undo());
+        assert!(s.workbook().sheets[0].cells == four);
+        assert_eq!(large::count(s.workbook()), 4);
+        assert_eq!(s.revision(), revision);
+        assert!(s.can_undo() && !s.can_redo());
+    }
+    s.set_workbook_limits(&small(6));
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].cells == six);
+
+    // Forward again, also for a step that keeps the whole workbook.
+    let mut s = EditSession::from_workbook(five_cells("نص"));
+    s.set_cell_input(0, 9, 0, "6").unwrap();
+    assert!(s.undo());
+    let revision = s.revision();
+    s.set_workbook_limits(&small(5));
+    for _ in 0..2 {
+        assert!(!s.redo());
+        assert_eq!(large::count(s.workbook()), 5);
+        assert_eq!(s.revision(), revision);
+        assert!(s.can_redo() && !s.can_undo());
+    }
+    s.set_workbook_limits(&small(6));
+    assert!(s.redo());
+    assert_eq!(large::number(s.workbook(), 0, 9, 0), 6.);
 }

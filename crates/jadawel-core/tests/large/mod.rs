@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
 use jadawel_core::model::CellValue;
+use jadawel_core::parser::check_saved;
 use jadawel_core::{EditSession, SecurityLimits, Workbook};
 use zip::write::SimpleFileOptions;
 
@@ -145,6 +146,10 @@ pub fn sparse_ods_round_trip(rows: u32) {
     let start = std::time::Instant::now();
     let saved = jadawel_core::write_ods(s.workbook()).unwrap();
     let written = start.elapsed();
+    // An app has the workbook open while it checks what it saved.
+    let start = std::time::Instant::now();
+    check_saved(&saved, "sparse.ods", cells, &SecurityLimits::desktop()).unwrap();
+    let checked = start.elapsed();
     drop(s);
     let start = std::time::Instant::now();
     let mut again = open(&saved, "sparse.ods");
@@ -164,7 +169,7 @@ pub fn sparse_ods_round_trip(rows: u32) {
     let less = sum_of(rows) - f64::from(rows + 3);
     assert_eq!(number(again.workbook(), 0, 0, 7), less);
     log(format_args!(
-        "{cells} cells of .ods: saved in {written:?}, opened in {opened:?}"
+        "{cells} cells of .ods: saved in {written:?}, checked in {checked:?}, opened in {opened:?}"
     ));
 }
 
@@ -202,6 +207,9 @@ pub fn round_trip(rows: u32) {
     let saved = jadawel_core::write_xlsx(s.workbook()).unwrap();
     let written = start.elapsed();
     let start = std::time::Instant::now();
+    check_saved(&saved, "large.xlsx", cells + 20, &SecurityLimits::desktop()).unwrap();
+    let checked = start.elapsed();
+    let start = std::time::Instant::now();
     let again = open(&saved, "large.xlsx");
     let reopened = start.elapsed();
     assert_eq!(count(again.workbook()), cells + 20);
@@ -209,7 +217,7 @@ pub fn round_trip(rows: u32) {
     assert!(again.workbook().sheets[0].cells == s.workbook().sheets[0].cells);
     log(format_args!(
         "{cells} cells: opened in {opened:?}, a sum of all in {added:?}, edited in \
-         {edited:?}, saved in {written:?}, \
+         {edited:?}, saved in {written:?}, checked in {checked:?}, \
          opened again in {reopened:?}"
     ));
 }

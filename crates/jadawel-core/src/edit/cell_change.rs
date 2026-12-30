@@ -192,15 +192,15 @@ impl CellChange {
 
 impl EditSession {
     /// Accept the exact staged range edit, or discard it. A later edit invalidates it.
-    pub fn confirm_range_edit(&mut self, accept: bool) -> bool {
+    pub fn confirm_range_edit(&mut self, accept: bool) -> Result<bool> {
         let Some(mut pending) = self.pending_range.take() else {
-            return false;
+            return Ok(false);
         };
         if !accept
             || pending.revision != self.revision
             || pending.next_revision != self.next_revision
         {
-            return false;
+            return Ok(false);
         }
         pending.change.swap(&mut self.wb);
         self.recalc = pending.report;
@@ -209,7 +209,7 @@ impl EditSession {
         self.history_bytes = 0;
         self.revision = self.alloc_revision();
         self.wb.pack_cells();
-        true
+        Ok(true)
     }
 
     /// A floating picture never changes cells or formula results. Use the same reversible
@@ -363,8 +363,8 @@ mod tests {
                     matches!(result,Err(JadawelError::SecurityLimit(message)) if message==UNDO_WARNING)
                 );
                 assert!(s.can_undo());
-                assert!(!s.confirm_range_edit(false));
-                assert!(!s.confirm_range_edit(true));
+                assert!(!s.confirm_range_edit(false).unwrap());
+                assert!(!s.confirm_range_edit(true).unwrap());
             }
             assert_eq!(s.revision(), revision);
             assert_eq!(
@@ -373,7 +373,7 @@ mod tests {
             );
             if bytes > MAX_HISTORY_BYTES {
                 assert!(s.paste(0, at, &clip, PasteMode::Values).is_err());
-                assert!(s.confirm_range_edit(true));
+                assert!(s.confirm_range_edit(true).unwrap());
                 assert!(!s.can_undo() && !s.can_redo());
                 assert_eq!(s.wb.sheets[0].cells[&(0, 0)].value, CellValue::text("new"));
             }
