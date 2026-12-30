@@ -1222,10 +1222,11 @@ impl EvalCtx<'_, '_> {
         } else {
             (c1, end_col.max(c1), c2)
         };
-        if to < last && (to - from) as usize >= self.limits.max_range_elements {
-            // One cell far down. The numbers go on with the values that they are put
-            // together with.
-            to = from + NUMBERS_KEPT;
+        let max = self.limits.max_range_elements;
+        if (to - from) as usize >= max && max > 0 {
+            // One cell far down, or in the last row of all. The numbers go on with the values
+            // that they are put together with.
+            to = from + NUMBERS_KEPT.min(u32::try_from(max - 1).unwrap_or(NUMBERS_KEPT));
         }
         let len = (to - from) as usize + 1;
         if len > self.limits.max_range_elements {
@@ -1247,6 +1248,22 @@ impl EvalCtx<'_, '_> {
             ..Grid::new(len, 1, cells)
         };
         Ok(if down { column } else { column.transposed() })
+    }
+
+    /// Numbers that go on, with a place for each one.
+    pub(super) fn all_numbers(&mut self, grid: &Grid) -> Attempt<Grid> {
+        let (rows, cols) = grid.size();
+        let size = rows.saturating_mul(cols);
+        if size > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(size as u64) {
+            return Err(error);
+        }
+        let cells = (0..size)
+            .map(|i| grid.given(i / cols, i % cols, (false, false)))
+            .collect();
+        Ok(Grid::new(rows, cols, cells))
     }
 
     /// The products of the values in the same place, added up. It works with blocks without
@@ -1629,6 +1646,14 @@ impl EvalCtx<'_, '_> {
                 _ => Err(CellError::Calc),
             };
         }
+        let across = if by_row { from.cols } else { from.rows };
+        let size = kept.len().saturating_mul(across);
+        if size > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(size as u64) {
+            return Err(error);
+        }
         Ok(if by_row {
             from.rows_at(&kept)
         } else {
@@ -1672,8 +1697,13 @@ impl EvalCtx<'_, '_> {
                 return Err(error);
             }
             let column = (*column as usize).min(from.cols) - 1;
-            let key = (0..from.rows).map(|row| SortKey::of(from.at(row, column)));
-            keys.push((key.collect(), down));
+            let mut key = Vec::with_capacity(from.rows);
+            for row in 0..from.rows {
+                let value = from.at(row, column);
+                self.unsupported |= unknown(value);
+                key.push(SortKey::of(value));
+            }
+            keys.push((key, down));
         }
         let sorted = self.in_order(&from, from.rows, &keys);
         Ok(if by_col { sorted.transposed() } else { sorted })
@@ -1705,15 +1735,24 @@ impl EvalCtx<'_, '_> {
             .iter()
             .map(|(key, _)| key.rows)
             .fold(from.rows, usize::max);
-        if rows.saturating_mul(from.cols) > self.limits.max_range_elements {
+        // The keys are kept as well as what is sorted.
+        let total = rows.saturating_mul(from.cols.saturating_add(lines.len()));
+        if total > self.limits.max_range_elements {
             return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(rows.saturating_mul(lines.len()) as u64) {
+            return Err(error);
         }
         let is_cut = rows < from.size().0;
         let mut keys: Vec<(Vec<SortKey>, bool)> = Vec::with_capacity(lines.len());
         for (key, down) in &lines {
-            let cut = |row: usize| (is_cut && row + 1 == rows, false);
-            let values = (0..rows).map(|row| SortKey::of(&key.given(row, 0, cut(row))));
-            keys.push((values.collect(), *down));
+            let mut values = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let value = key.given(row, 0, (is_cut && row + 1 == rows, false));
+                self.unsupported |= unknown(&value);
+                values.push(SortKey::of(&value));
+            }
+            keys.push((values, *down));
         }
         let sorted = self.in_order(&from, rows, &keys);
         Ok(if is_rows { sorted } else { sorted.transposed() })
@@ -1725,6 +1764,8 @@ impl EvalCtx<'_, '_> {
         let mut out = from.rows_at(&sorted(rows, keys));
         let more = from.size().0 - rows;
         if more > 0 {
+            // One number for many different ones.
+            self.unsupported |= from.counts.is_some_and(|(down, _)| down);
             self.unsupported |= keys
                 .iter()
                 .any(|(key, _)| key.last() != Some(&SortKey::Blank));

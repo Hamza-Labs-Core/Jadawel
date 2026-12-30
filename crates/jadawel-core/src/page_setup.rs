@@ -82,6 +82,14 @@ impl Sheet {
     pub fn eastern_page_digits(&self) -> bool {
         self.local_name(DIGITS) == Some("1")
     }
+    /// Whether anything about printing was chosen for this sheet. What Excel writes into
+    /// every file does not count.
+    pub(crate) fn has_page_setup(&self) -> bool {
+        self.local_name(AREA).is_some()
+            || self.print_titles() != (None, None)
+            || self.local_name(DIGITS).is_some()
+            || !self.page_parts.is_usual()
+    }
     pub fn page_settings(&self) -> PageSettings {
         let p = &self.page_parts;
         let setup = self.page_setup();
@@ -488,7 +496,52 @@ fn start(name: &str, attributes: &Attributes, end: &str, out: &mut String) {
     out.push_str(end);
 }
 
+/// Whether an attribute of the page setup says what is so without it.
+fn is_usual(key: &str, value: &str) -> bool {
+    let same = |usual: f32| {
+        let value = value.parse::<f32>();
+        value.is_ok_and(|value| (value - usual).abs() < 1e-4)
+    };
+    match key {
+        "autoPageBreaks" | "gridLinesSet" | "scaleWithDoc" | "alignWithMargins"
+        | "usePrinterDefaults" => matches!(value, "1" | "true"),
+        "fitToPage" | "gridLines" | "headings" | "horizontalCentered" | "verticalCentered"
+        | "useFirstPageNumber" | "blackAndWhite" | "draft" | "differentFirst"
+        | "differentOddEven" => matches!(value, "0" | "false"),
+        "left" | "right" => same(0.7),
+        "top" | "bottom" => same(0.75),
+        "header" | "footer" => same(0.3),
+        "scale" => same(100.),
+        "paperSize" => same(9.),
+        "copies" => same(1.),
+        "orientation" => matches!(value, "portrait" | "default"),
+        "pageOrder" => value == "downThenOver",
+        "cellComments" => value == "none",
+        "errors" => value == "displayed",
+        // Of one printer, or without a meaning unless another attribute turns them on.
+        "horizontalDpi" | "verticalDpi" | "fitToWidth" | "fitToHeight" | "firstPageNumber" => true,
+        _ => false,
+    }
+}
+
 impl PageParts {
+    /// Whether all of it is what Excel does without being told.
+    fn is_usual(&self) -> bool {
+        let usual = |of: &Attributes| of.iter().all(|(key, value)| is_usual(key, value));
+        [&self.properties, &self.options, &self.margins, &self.page]
+            .into_iter()
+            .all(usual)
+            && self.header.as_ref().is_none_or(|(flags, texts)| {
+                usual(flags) && texts.iter().all(|(_, text)| text.is_empty())
+            })
+            && self.pictures.is_empty()
+            && !self
+                .rows
+                .iter()
+                .chain(&self.cols)
+                .any(|at| at.manual || at.pivot)
+    }
+
     pub(crate) fn changed_elements(&self, old: &Self) -> impl Iterator<Item = &'static str> {
         [
             ("printOptions", self.options != old.options),

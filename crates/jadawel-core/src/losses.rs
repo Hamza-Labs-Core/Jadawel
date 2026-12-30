@@ -234,10 +234,13 @@ fn has_details(
     hidden: &HashSet<String>,
     attributes: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> bool {
-    // Excel and Jadawel hide some of their own, which nobody made or looks for.
+    // Excel hides the name of a filter, and Jadawel that of the digits of page numbers. The
+    // filter and the page setup are in `OdsGaps`.
     let is_own = |name: &String| {
-        let name = name.to_ascii_lowercase();
-        name.starts_with("_xlnm.") || name.starts_with("_jadawel")
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "_xlnm._filterdatabase" | "_jadawel_easternpagedigits"
+        )
     };
     // Some programs write all of these for every name.
     let is_off = |key: &str, value: &str| {
@@ -368,6 +371,8 @@ pub struct OdsGaps {
     pub formulas: bool,
     /// Values and formulas under merged cells.
     pub covered_cells: bool,
+    /// Paper, margins, headers, breaks, print areas and titles, if somebody chose them.
+    pub page_setup: bool,
 }
 
 /// See [`OdsGaps`].
@@ -396,6 +401,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
             || !sheet.opaque_tables.is_empty()
             || sheet.auto_filter.is_some();
         gaps.protection |= sheet.has_protection_details();
+        gaps.page_setup |= sheet.has_page_setup();
         let covered = Covered::of(wb, sheet);
         gaps.covered_cells |= covered.values;
         gaps.charts |= covered.pictures;
@@ -421,6 +427,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
         protection = gaps.protection,
         formulas = gaps.formulas,
         covered_cells = gaps.covered_cells,
+        page_setup = gaps.page_setup,
         "checked what an open document keeps in part"
     );
     gaps

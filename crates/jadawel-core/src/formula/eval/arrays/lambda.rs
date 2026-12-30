@@ -201,6 +201,8 @@ impl EvalCtx<'_, '_> {
                 if name == "BYCOL" {
                     grid = grid.transposed();
                 }
+                // Only the first of the lines that are not kept would be worked out.
+                self.unsupported |= grid.more_rows > 0;
                 let mut cells = Vec::with_capacity(grid.rows);
                 for row in 0..grid.rows {
                     let row = grid.rows_at(&[row]);
@@ -220,6 +222,8 @@ impl EvalCtx<'_, '_> {
             }
             ("REDUCE" | "SCAN", [initial, input]) => {
                 let grid = self.grid(wb, at, input);
+                // Each value counts, and those that are not kept are not gone through.
+                self.unsupported |= grid.is_cut();
                 let mut acc = self.grid(wb, at, initial).first();
                 let mut cells = Vec::new();
                 for (i, value) in grid.cells.iter().enumerate() {

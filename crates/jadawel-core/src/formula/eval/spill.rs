@@ -869,7 +869,14 @@ impl EvalCtx<'_, '_> {
             return CellValue::Error(error);
         }
         let mut grid = self.grid(wb, at, expr);
-        self.unsupported |= unknown(&grid.first());
+        let (rows, cols) = grid.size();
+        // Past the edge of the sheet it fills nothing, whatever its values are.
+        let fits = at.1 as usize + rows <= MAX_EXCEL_ROWS as usize
+            && at.2 as usize + cols <= MAX_EXCEL_COLS as usize;
+        if fits && grid.counts.is_some() {
+            grid = self.all_numbers(&grid).unwrap_or_else(Grid::error);
+        }
+        self.unsupported |= fits && grid.cells.iter().any(unknown);
         if self.deadline.clock_error().is_some() {
             return CellValue::Empty;
         }

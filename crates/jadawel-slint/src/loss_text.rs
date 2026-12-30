@@ -44,6 +44,11 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
             "Hidden values or formulas inside merged cells",
             "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
         ),
+        (
+            gaps.page_setup,
+            "Page setup, print areas and repeating print titles",
+            "إعداد الصفحة ونطاقات الطباعة وعناوين الطباعة المتكررة",
+        ),
     ];
     let lines = lines.into_iter().filter(|(lost, ..)| *lost);
     let mut items: Vec<_> = lines

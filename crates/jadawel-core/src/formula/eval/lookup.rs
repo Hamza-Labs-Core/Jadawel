@@ -29,16 +29,20 @@ fn edge(table: &Source, down: bool, index: usize) -> Source {
             Source::Cells((*sheet, row, *c1, row, *c2))
         }
         Source::Block(grid) if down => {
-            let column = (0..grid.rows).map(|row| grid.repeated(row, index));
+            let cut = |row: usize| (grid.more_rows > 0 && row + 1 == grid.rows, false);
+            let column = (0..grid.rows).map(|row| grid.given(row, index, cut(row)));
             Source::Block(Grid {
                 more_rows: grid.more_rows,
+                counts: grid.counts.filter(|(down, _)| *down),
                 ..Grid::new(grid.rows, 1, column.collect())
             })
         }
         Source::Block(grid) => {
-            let row = (0..grid.cols).map(|col| grid.repeated(index, col));
+            let cut = |col: usize| (false, grid.more_cols > 0 && col + 1 == grid.cols);
+            let row = (0..grid.cols).map(|col| grid.given(index, col, cut(col)));
             Source::Block(Grid {
                 more_cols: grid.more_cols,
+                counts: grid.counts.filter(|(down, _)| !*down),
                 ..Grid::new(1, grid.cols, row.collect())
             })
         }
@@ -117,7 +121,7 @@ impl EvalCtx<'_, '_> {
             Source::Cells((sheet, r1, c1, _, _)) => {
                 self.cell(wb, *sheet, (r1 + row as u32, c1 + col as u32))
             }
-            Source::Block(grid) => grid.repeated(row, col),
+            Source::Block(grid) => grid.given(row, col, (false, false)),
         }
     }
 

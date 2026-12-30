@@ -111,12 +111,20 @@ impl Grid {
     }
 
     /// The same in a block that was put together from this one and longer ones. `cut` says
-    /// whether the row, and the column, stands for others there.
+    /// whether the row, and the column, stands for others there. A number that goes on is
+    /// known in the rows and columns that are not kept as well.
     pub(crate) fn given(&self, row: usize, col: usize, cut: (bool, bool)) -> CellValue {
         let Some((down, first)) = self.counts else {
             return self.repeated(row, col);
         };
-        let (index, is_cut) = if down { (row, cut.0) } else { (col, cut.1) };
+        let (index, is_cut, len) = if down {
+            (row, cut.0, self.size().0)
+        } else {
+            (col, cut.1, self.size().1)
+        };
+        if index >= len {
+            return CellValue::Error(CellError::Na);
+        }
         // One value for many different ones.
         CellValue::Number(if is_cut {
             f64::NAN
@@ -125,15 +133,36 @@ impl Grid {
         })
     }
 
-    /// Keep up to `rows` rows, with those that are like the last one.
+    /// Keep up to `rows` rows, with those that are like the last one, or go on after it.
     pub(crate) fn keep_rows(&mut self, rows: usize) {
         let more = rows.saturating_sub(self.rows).min(self.more_rows);
-        let last = self.cells.len().saturating_sub(self.cols);
-        for _ in 0..more {
-            self.cells.extend_from_within(last..last + self.cols);
+        if more == 0 {
+            return;
         }
+        let last = self.cells.len().saturating_sub(self.cols);
+        let old_rows = self.rows;
         self.rows += more;
         self.more_rows -= more;
+        let Some((true, first)) = self.counts else {
+            for _ in 0..more {
+                self.cells.extend_from_within(last..last + self.cols);
+            }
+            return;
+        };
+        self.cells.truncate(last);
+        for row in old_rows - 1..self.rows {
+            // The last one still stands for many different ones.
+            let number = if self.more_rows > 0 && row + 1 == self.rows {
+                f64::NAN
+            } else {
+                f64::from(first) + row as f64
+            };
+            let line = std::iter::repeat_n(CellValue::Number(number), self.cols);
+            self.cells.extend(line);
+        }
+        if self.more_rows == 0 {
+            self.counts = None;
+        }
     }
 
     pub(crate) fn transposed(&self) -> Self {
@@ -148,8 +177,19 @@ impl Grid {
         }
     }
 
-    /// Some of the rows. After the ones that are kept, they are like the last one.
+    /// Some of the rows. After the ones that are kept, they are like the last one, or go on
+    /// after it.
     pub(crate) fn rows_at(&self, rows: &[usize]) -> Self {
+        if let Some((true, first)) = self.counts {
+            let numbers = rows.iter().map(|&row| f64::from(first) + row as f64);
+            let cells = numbers
+                .flat_map(|n| std::iter::repeat_n(CellValue::Number(n), self.cols))
+                .collect();
+            return Self {
+                more_cols: self.more_cols,
+                ..Self::new(rows.len(), self.cols, cells)
+            };
+        }
         let kept = |row: usize| match self.more_rows {
             0 => row,
             _ => row.min(self.rows - 1),
@@ -161,6 +201,7 @@ impl Grid {
             .collect();
         Self {
             more_cols: self.more_cols,
+            counts: self.counts,
             ..Self::new(rows.len(), self.cols, cells)
         }
     }

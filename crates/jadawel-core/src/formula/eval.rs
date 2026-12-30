@@ -822,7 +822,10 @@ fn recalculate_once(
                                     }
                                 }
                                 let elem_expr = match &whole {
-                                    Some(grid) => literal(&grid.repeated(dr as usize, dc as usize)),
+                                    Some(grid) => {
+                                        let place = (dr as usize, dc as usize);
+                                        literal(&grid.given(place.0, place.1, (false, false)))
+                                    }
                                     None => project_array_expr(base_expr, dr, dc),
                                 };
                                 let was_limited = ctx.limit_coords.contains(&(s, r, c));
