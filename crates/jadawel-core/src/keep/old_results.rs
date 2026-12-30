@@ -159,7 +159,7 @@ pub(super) fn read(
         }
     }
     for (index, sheet) in wb.sheets.iter_mut().enumerate() {
-        for (&(row, col), cell) in &mut sheet.cells {
+        for (&(row, col), cell) in sheet.cells.busy_mut() {
             if cell.formula.is_none() {
                 continue;
             }

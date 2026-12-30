@@ -89,7 +89,7 @@ fn lists(names: &[String], mut text: impl FnMut(&str) -> Option<String>) -> Vec<
 pub(crate) fn add(wb: &Workbook, saved: Vec<u8>) -> Vec<u8> {
     let sheets = sheets(wb);
     let old = super::old_results::list(wb);
-    let opens = |new: &Vec<u8>| super::opens_again(new, &SecurityLimits::default());
+    let opens = |new: &Vec<u8>| super::opens_again(new, &wb.limits);
     let with = |sheets: &str| with_list(&saved, sheets).filter(opens);
     let new = with(&format!("{sheets}{old}"));
     // The first list matters more if both are too much for one part.
@@ -102,7 +102,7 @@ fn sheets(wb: &Workbook) -> String {
     let mut out = String::new();
     for sheet in &wb.sheets {
         let mut runs = BTreeMap::<(Option<&str>, u32), Vec<(u32, u32)>>::new();
-        for (&(row, col), cell) in sheet.cells.iter().filter(|(_, cell)| cell.worked_out.0) {
+        for (&(row, col), cell) in sheet.cells.busy().filter(|(_, cell)| cell.worked_out.0) {
             let error = match cell.value {
                 CellValue::Error(error) if error.is_ours() => Some(error.as_str()),
                 _ => None,

@@ -156,7 +156,9 @@ impl EvalCtx<'_, '_> {
             if let Some(error) = self.tick_skip() {
                 return Err(error);
             }
-            let mut stored = sheet.cells.range(place(walk.start)..=place(walk.end - 1));
+            let mut stored = sheet
+                .cells
+                .scan_range(place(walk.start)..=place(walk.end - 1));
             let next = if walk.back {
                 stored.next_back()
             } else {
@@ -250,7 +252,7 @@ impl EvalCtx<'_, '_> {
     fn last_row(&mut self, sheet: &Sheet, (_, r1, c1, r2, c2): RangeKey) -> Option<u32> {
         let mut end = r2;
         while end >= r1 {
-            let (&(row, col), _) = sheet.cells.range((r1, c1)..=(end, c2)).next_back()?;
+            let (&(row, col), _) = sheet.cells.scan_range((r1, c1)..=(end, c2)).next_back()?;
             if (c1..=c2).contains(&col) {
                 return Some(row);
             }
@@ -269,7 +271,8 @@ impl EvalCtx<'_, '_> {
         let mut last = None;
         let mut start = r1;
         while start <= r2 {
-            let Some((&(row, col), _)) = sheet.cells.range((start, c1)..=(r2, c2)).next() else {
+            let Some((&(row, col), _)) = sheet.cells.scan_range((start, c1)..=(r2, c2)).next()
+            else {
                 break;
             };
             if self.tick_skip().is_some() {
@@ -279,7 +282,7 @@ impl EvalCtx<'_, '_> {
                 start = row;
                 continue;
             }
-            let mut of_row = sheet.cells.range((row, c1)..=(row, c2));
+            let mut of_row = sheet.cells.scan_range((row, c1)..=(row, c2));
             last = last.max(of_row.next_back().map(|(&(_, col), _)| col));
             start = row + 1;
         }

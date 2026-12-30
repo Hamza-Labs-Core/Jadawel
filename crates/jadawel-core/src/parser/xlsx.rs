@@ -17,6 +17,7 @@ use crate::model::{
     DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::model::{ImportedFill, ScriptPosition, Underline};
+use crate::parser::pieces::{self, Pieces};
 use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
@@ -44,17 +45,26 @@ pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
 pub const MAX_HYPERLINK_CELL_VISITS: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
-struct RelEntry {
+pub(crate) struct RelEntry {
     target: String,
     rel_type: String,
     external: bool,
 }
 
 #[derive(Debug, Clone)]
-struct SharedFormulaDef {
+pub(crate) struct SharedFormulaDef {
     anchor_row: u32,
     anchor_col: u32,
     formula: String,
+}
+
+impl SharedFormulaDef {
+    /// The formula as it is in another cell that shares it.
+    pub(crate) fn at(&self, row: u32, col: u32) -> String {
+        let dr = i64::from(row) - i64::from(self.anchor_row);
+        let dc = i64::from(col) - i64::from(self.anchor_col);
+        shift_formula_refs(&self.formula, dr, dc)
+    }
 }
 
 pub(crate) const PROPERTY_PARTS: [(&str, &str, &str); 3] = [
@@ -93,37 +103,8 @@ pub fn parse_xlsx_from_zip(
         }
     }
 
-    let mut theme_fonts = HashMap::new();
-    // 1. Optional theme colors (`xl/theme/theme1.xml`).
-    if let Some(theme_xml) = zip.read_utf8("xl/theme/theme1.xml")? {
-        if let Ok(colors) = parse_theme_colors(&theme_xml, limits) {
-            if !colors.is_empty() {
-                wb.theme_colors = colors;
-                account_bytes(&mut total_bytes, theme_xml.len(), limits)?;
-                let doc = parse_xml_safe(crate::styles::THEME, &theme_xml, limits)?;
-                for (kind, scheme) in [("majorFont", "major"), ("minorFont", "minor")] {
-                    if let Some(face) = doc
-                        .descendants()
-                        .find(|n| n.has_tag_name(kind))
-                        .and_then(|n| crate::keep::child(n, "latin"))
-                        .and_then(|n| n.attribute("typeface"))
-                        .filter(|name| !name.is_empty() && name.len() <= 255)
-                    {
-                        theme_fonts.insert(scheme, Arc::<str>::from(face));
-                    }
-                }
-                wb.theme_pair = theme_fonts
-                    .get("major")
-                    .and_then(|face| {
-                        crate::styles::PAIRS
-                            .iter()
-                            .position(|p| p.0 == face.as_ref())
-                    })
-                    .unwrap_or(0);
-                wb.theme_xml = Some(Arc::from(theme_xml.as_str()));
-            }
-        }
-    }
+    // 1. Optional theme colors and fonts.
+    let theme_fonts = read_theme(zip, &mut wb, &mut total_bytes, limits)?;
 
     // 2. Workbook relationships (`xl/_rels/workbook.xml.rels`).
     let wb_rels = if let Some(rels_xml) = zip.read_utf8("xl/_rels/workbook.xml.rels")? {
@@ -227,20 +208,24 @@ pub fn parse_xlsx_from_zip(
     }
     let mut readings = crate::keep::Readings::default();
     // 4. Shared strings (`xl/sharedStrings.xml`).
-    let shared_strings: Vec<CellValue> =
-        if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
-            parse_shared_strings(
-                &ss_xml,
-                &mut readings,
-                &wb.theme_colors,
-                &wb.indexed_colors,
-                &mut lost_content,
-                &mut total_bytes,
-                limits,
-            )?
-        } else {
-            Vec::new()
-        };
+    let strings = Pieces::from_zip(
+        zip,
+        "xl/sharedStrings.xml",
+        pieces::is_shared_string,
+        limits,
+    )?;
+    let shared_strings: Vec<CellValue> = match strings {
+        Some(strings) => parse_shared_strings(
+            &strings,
+            &mut readings,
+            &wb.theme_colors,
+            &wb.indexed_colors,
+            &mut lost_content,
+            &mut total_bytes,
+            limits,
+        )?,
+        None => Vec::new(),
+    };
     if let Ok(Some(metadata)) = zip.read_utf8("xl/metadata.xml") {
         // Without it, or when it is damaged, the formulas keep the cells that they fill now.
         if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
@@ -251,95 +236,19 @@ pub fn parse_xlsx_from_zip(
     }
 
     // 5. Workbook manifest (`xl/workbook.xml`).
-    let wb_xml = zip
-        .read_utf8("xl/workbook.xml")?
-        .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
+    let wb_xml = zip.read_utf8("xl/workbook.xml")?.ok_or_else(no_workbook)?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
     wb.calculation = crate::calculation::Calculation::read(wb_doc.root_element());
     wb.needs_calculation = wb.calculation.mode == crate::calculation::Mode::Manual;
     wb.unkept.workbook(wb_doc.root_element());
     // Formula indexes follow manifest order, regardless of part numbers or relationship IDs.
-    let mut seen = HashSet::new();
-    for node in wb_doc
-        .descendants()
-        .filter(|n| n.has_tag_name("externalReference"))
-    {
-        let Some(rel) = attr_any_ns(node, "id")
-            .and_then(|id| wb_rels.get(id))
-            .filter(|r| !r.external && r.rel_type.ends_with("/externalLink"))
-        else {
-            break;
-        };
-        let Ok(path) = resolve_ooxml_target("xl", &rel.target) else {
-            break;
-        };
-        let Some(file) = path.strip_prefix("xl/externalLinks/") else {
-            break;
-        };
-        if !file.ends_with(".xml") || file.contains('/') || !seen.insert(path.to_ascii_lowercase())
-        {
-            break;
-        }
-        let rels_path = rels_path_of(&path);
-        let (Some(xml), Some(rels)) = (zip.read_utf8(&path)?, zip.read_utf8(&rels_path)?) else {
-            break;
-        };
-        account_bytes(&mut total_bytes, xml.len() + rels.len(), limits)?;
-        let doc = parse_xml_safe(&path, &xml, limits)?;
-        let links = parse_rels(&rels, limits)?;
-        let Some(book) = doc.descendants().find(|n| n.has_tag_name("externalBook")) else {
-            break;
-        };
-        let Some(source) = attr_any_ns(book, "id")
-            .and_then(|id| links.get(id))
-            .filter(|r| r.rel_type.ends_with("/externalLinkPath"))
-        else {
-            break;
-        };
-        let sheets = book
-            .descendants()
-            .filter(|n| n.has_tag_name("sheetName"))
-            .map(|n| from_file(n.attribute("val").unwrap_or_default()).into_owned())
-            .collect();
-        let mut cells = HashMap::new();
-        for data in book.descendants().filter(|n| n.has_tag_name("sheetData")) {
-            let Some(id) = data
-                .attribute("sheetId")
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
-                continue;
-            };
-            for cell in data.descendants().filter(|n| n.has_tag_name("cell")) {
-                let Some((r, c)) = cell.attribute("r").and_then(parse_cell_ref) else {
-                    continue;
-                };
-                let text = cell
-                    .children()
-                    .find(|n| n.has_tag_name("v"))
-                    .and_then(|n| n.text());
-                let value = match text {
-                    None => CellValue::Empty,
-                    Some(t) => {
-                        match crate::external::value(cell.attribute("t").unwrap_or("n"), t) {
-                            Some(v) => v,
-                            None => continue,
-                        }
-                    }
-                };
-                account_bytes(&mut total_bytes, 96, limits)?;
-                cells.insert((id, r, c), value);
-            }
-        }
-        wb.links.push(Arc::new(crate::external::Link {
-            path,
-            rels_path,
-            xml,
-            rels,
-            target: source.target.clone(),
-            sheets,
-            cells,
-        }));
-    }
+    wb.links = read_links(
+        zip,
+        wb_doc.root_element(),
+        &wb_rels,
+        &mut total_bytes,
+        limits,
+    )?;
     tracing::debug!(count = wb.links.len(), "read workbook link caches");
 
     let mut sheet_entries = Vec::new();
@@ -421,23 +330,8 @@ pub fn parse_xlsx_from_zip(
                 let index = sheet_index;
                 sheet_index += 1;
                 let name = node.attribute("name").unwrap_or("Sheet").to_string();
-                let rid = attr_any_ns(node, "id").unwrap_or("");
-                let target = if let Some(rel) = wb_rels.get(rid) {
-                    if rel.external {
-                        warn!(
-                            sheet_name_len = name.chars().count(),
-                            "skipping external worksheet target"
-                        );
-                        continue;
-                    }
-                    let target = resolve_ooxml_target("xl", &rel.target)?;
-                    // The name that the part has.
-                    let decoded = crate::security::percent_decoded(&target);
-                    decoded
-                        .filter(|name| !zip.has_exactly(&target) && zip.contains(name))
-                        .unwrap_or(target)
-                } else {
-                    format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
+                let Some(target) = sheet_part(zip, &wb_rels, node, sheet_entries.len())? else {
+                    continue;
                 };
                 sheet_entries.push((
                     name,
@@ -446,10 +340,7 @@ pub fn parse_xlsx_from_zip(
                     node.attribute("state").map(str::to_owned),
                 ));
                 if sheet_entries.len() > limits.max_sheets {
-                    return Err(JadawelError::SecurityLimit(format!(
-                        "worksheet count exceeds limit {}",
-                        limits.max_sheets
-                    )));
+                    return Err(too_many_sheets(limits));
                 }
             }
             _ => {}
@@ -457,9 +348,7 @@ pub fn parse_xlsx_from_zip(
     }
 
     if sheet_entries.is_empty() {
-        return Err(JadawelError::MalformedContent(
-            "workbook contains no worksheets".into(),
-        ));
+        return Err(no_sheets());
     }
 
     if local_names.keys().any(|&index| index >= sheet_index) {
@@ -500,7 +389,8 @@ pub fn parse_xlsx_from_zip(
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
         let hidden = hidden_names.remove(&index).unwrap_or_default();
-        let Some(sheet_xml) = zip.read_utf8(&sheet_path)? else {
+        let pieces = Pieces::from_zip(zip, &sheet_path, pieces::is_sheet_row, limits)?;
+        let Some(pieces) = pieces else {
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
@@ -526,7 +416,7 @@ pub fn parse_xlsx_from_zip(
             zip,
             &sheet_name,
             &sheet_path,
-            &sheet_xml,
+            &pieces,
             &sheet_rels,
             &shared_strings,
             &mut readings,
@@ -590,8 +480,8 @@ pub fn parse_xlsx_from_zip(
     for sheet in &mut wb.sheets {
         for formula in sheet
             .cells
-            .values_mut()
-            .filter_map(|cell| cell.formula.as_mut())
+            .busy_mut()
+            .filter_map(|(_, cell)| cell.formula.as_mut())
         {
             crate::formula::excel_names::import_math_and_financial_calls(
                 formula,
@@ -627,6 +517,224 @@ pub fn parse_xlsx_from_zip(
         }
     }
     Ok(wb)
+}
+
+/// Read the colors and fonts of the theme (`xl/theme/theme1.xml`), if there is one. This gives
+/// the fonts by their scheme.
+pub(crate) fn read_theme(
+    zip: &mut SafeZip,
+    wb: &mut Workbook,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<HashMap<&'static str, Arc<str>>> {
+    let mut theme_fonts = HashMap::new();
+    if let Some(theme_xml) = zip.read_utf8("xl/theme/theme1.xml")? {
+        if let Ok(colors) = parse_theme_colors(&theme_xml, limits) {
+            if !colors.is_empty() {
+                wb.theme_colors = colors;
+                account_bytes(total_bytes, theme_xml.len(), limits)?;
+                let doc = parse_xml_safe(crate::styles::THEME, &theme_xml, limits)?;
+                for (kind, scheme) in [("majorFont", "major"), ("minorFont", "minor")] {
+                    if let Some(face) = doc
+                        .descendants()
+                        .find(|n| n.has_tag_name(kind))
+                        .and_then(|n| crate::keep::child(n, "latin"))
+                        .and_then(|n| n.attribute("typeface"))
+                        .filter(|name| !name.is_empty() && name.len() <= 255)
+                    {
+                        theme_fonts.insert(scheme, Arc::<str>::from(face));
+                    }
+                }
+                wb.theme_pair = theme_fonts
+                    .get("major")
+                    .and_then(|face| {
+                        crate::styles::PAIRS
+                            .iter()
+                            .position(|p| p.0 == face.as_ref())
+                    })
+                    .unwrap_or(0);
+                wb.theme_xml = Some(Arc::from(theme_xml.as_str()));
+            }
+        }
+    }
+    Ok(theme_fonts)
+}
+
+/// What is stored of other workbooks, in the order of the list in `xl/workbook.xml`. The
+/// first damaged one ends it.
+fn read_links(
+    zip: &mut SafeZip,
+    root: Node<'_, '_>,
+    wb_rels: &HashMap<String, RelEntry>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Vec<Arc<crate::external::Link>>> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for node in root
+        .descendants()
+        .filter(|n| n.has_tag_name("externalReference"))
+    {
+        let Some(rel) = attr_any_ns(node, "id")
+            .and_then(|id| wb_rels.get(id))
+            .filter(|r| !r.external && r.rel_type.ends_with("/externalLink"))
+        else {
+            break;
+        };
+        let Ok(path) = resolve_ooxml_target("xl", &rel.target) else {
+            break;
+        };
+        let Some(file) = path.strip_prefix("xl/externalLinks/") else {
+            break;
+        };
+        if !file.ends_with(".xml") || file.contains('/') || !seen.insert(path.to_ascii_lowercase())
+        {
+            break;
+        }
+        let rels_path = rels_path_of(&path);
+        let (Some(xml), Some(rels)) = (zip.read_utf8(&path)?, zip.read_utf8(&rels_path)?) else {
+            break;
+        };
+        account_bytes(total_bytes, xml.len() + rels.len(), limits)?;
+        let doc = parse_xml_safe(&path, &xml, limits)?;
+        let links = parse_rels(&rels, limits)?;
+        let Some(book) = doc.descendants().find(|n| n.has_tag_name("externalBook")) else {
+            break;
+        };
+        let Some(source) = attr_any_ns(book, "id")
+            .and_then(|id| links.get(id))
+            .filter(|r| r.rel_type.ends_with("/externalLinkPath"))
+        else {
+            break;
+        };
+        let sheets = book
+            .descendants()
+            .filter(|n| n.has_tag_name("sheetName"))
+            .map(|n| from_file(n.attribute("val").unwrap_or_default()).into_owned())
+            .collect();
+        let mut cells = HashMap::new();
+        for data in book.descendants().filter(|n| n.has_tag_name("sheetData")) {
+            let Some(id) = data
+                .attribute("sheetId")
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            for cell in data.descendants().filter(|n| n.has_tag_name("cell")) {
+                let Some((r, c)) = cell.attribute("r").and_then(parse_cell_ref) else {
+                    continue;
+                };
+                let text = cell
+                    .children()
+                    .find(|n| n.has_tag_name("v"))
+                    .and_then(|n| n.text());
+                let value = match text {
+                    None => CellValue::Empty,
+                    Some(t) => {
+                        match crate::external::value(cell.attribute("t").unwrap_or("n"), t) {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    }
+                };
+                account_bytes(total_bytes, 96, limits)?;
+                cells.insert((id, r, c), value);
+            }
+        }
+        found.push(Arc::new(crate::external::Link {
+            path,
+            rels_path,
+            xml,
+            rels,
+            target: source.target.clone(),
+            sheets,
+            cells,
+        }));
+    }
+    Ok(found)
+}
+
+fn no_workbook() -> JadawelError {
+    JadawelError::MalformedArchive("missing xl/workbook.xml".into())
+}
+
+fn no_sheets() -> JadawelError {
+    JadawelError::MalformedContent("workbook contains no worksheets".into())
+}
+
+fn too_many_sheets(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "worksheet count exceeds limit {}",
+        limits.max_sheets
+    ))
+}
+
+/// The part of a sheet in the list of the workbook, which has `before` sheets in front of it.
+/// There is none if the sheet is in another file.
+fn sheet_part(
+    zip: &SafeZip,
+    wb_rels: &HashMap<String, RelEntry>,
+    node: Node<'_, '_>,
+    before: usize,
+) -> Result<Option<String>> {
+    let rid = attr_any_ns(node, "id").unwrap_or("");
+    let Some(rel) = wb_rels.get(rid) else {
+        return Ok(Some(format!("xl/worksheets/sheet{}.xml", before + 1)));
+    };
+    if rel.external {
+        let name = node.attribute("name").unwrap_or("Sheet");
+        warn!(
+            sheet_name_len = name.chars().count(),
+            "skipping external worksheet target"
+        );
+        return Ok(None);
+    }
+    let target = resolve_ooxml_target("xl", &rel.target)?;
+    // The name that the part has.
+    let decoded = crate::security::percent_decoded(&target)
+        .filter(|name| !zip.has_exactly(&target) && zip.contains(name));
+    Ok(Some(decoded.unwrap_or(target)))
+}
+
+/// What `xl/workbook.xml` says about the sheets.
+pub(crate) struct Book {
+    /// The parts of all sheets that the reader opens, in the order of the workbook.
+    pub sheets: Vec<String>,
+    pub date_1904: bool,
+}
+
+/// Read only the list of the sheets, and count what is stored of other workbooks.
+pub(crate) fn read_book(
+    zip: &mut SafeZip,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Book> {
+    let wb_rels = match zip.read_utf8("xl/_rels/workbook.xml.rels")? {
+        Some(xml) => parse_rels(&xml, limits)?,
+        None => HashMap::new(),
+    };
+    let xml = zip.read_utf8("xl/workbook.xml")?.ok_or_else(no_workbook)?;
+    let doc = parse_xml_safe("xl/workbook.xml", &xml, limits)?;
+    read_links(zip, doc.root_element(), &wb_rels, total_bytes, limits)?;
+    let date_1904 = doc
+        .descendants()
+        .any(|n| n.tag_name().name() == "workbookPr" && is_xml_true(n.attribute("date1904")));
+    let mut parts = Vec::new();
+    for node in doc.descendants().filter(|n| n.tag_name().name() == "sheet") {
+        if let Some(part) = sheet_part(zip, &wb_rels, node, parts.len())? {
+            parts.push(part);
+        }
+        if parts.len() > limits.max_sheets {
+            return Err(too_many_sheets(limits));
+        }
+    }
+    if parts.is_empty() {
+        return Err(no_sheets());
+    }
+    Ok(Book {
+        sheets: parts,
+        date_1904,
+    })
 }
 
 /// Hidden runs that are kept of a sheet whose missing rows are hidden.
@@ -742,7 +850,25 @@ fn normalize_parsed_tables(wb: &mut Workbook) {
     }
 }
 
-fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> Result<()> {
+pub(crate) fn too_many_cells(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "workbook exceeds materialized cell cap {}",
+        limits.max_materialized_cells
+    ))
+}
+
+pub(crate) fn too_many_strings(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "sharedStrings count exceeds limit {}",
+        limits.max_shared_strings
+    ))
+}
+
+pub(crate) fn account_bytes(
+    total_bytes: &mut usize,
+    add: usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
     *total_bytes = total_bytes.saturating_add(add);
     if *total_bytes > limits.max_materialized_bytes {
         return Err(JadawelError::SecurityLimit(format!(
@@ -828,7 +954,7 @@ fn query_destinations(
     }
 }
 
-fn load_part_rels(
+pub(crate) fn load_part_rels(
     zip: &mut SafeZip,
     part_path: &str,
     limits: &SecurityLimits,
@@ -906,7 +1032,7 @@ fn parse_theme_colors(xml: &str, limits: &SecurityLimits) -> Result<Vec<Color>> 
 }
 
 fn parse_shared_strings(
-    xml: &str,
+    pieces: &Pieces<'_>,
     readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
     indexed_colors: &[Color],
@@ -914,18 +1040,15 @@ fn parse_shared_strings(
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
-    let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
-    lost_content.strings(doc.root_element());
+    let doc = pieces.document()?;
     let mut list = Vec::new();
-    for node in doc.root_element().children() {
+    pieces.each(doc.root_element(), &mut |node| {
         if node.tag_name().name() != "si" {
-            continue;
+            return Ok(());
         }
+        lost_content.string(list.len(), node);
         if list.len() >= limits.max_shared_strings {
-            return Err(JadawelError::SecurityLimit(format!(
-                "sharedStrings count exceeds limit {}",
-                limits.max_shared_strings
-            )));
+            return Err(too_many_strings(limits));
         }
         let val = parse_si_or_is(
             node,
@@ -936,11 +1059,12 @@ fn parse_shared_strings(
             limits,
         )?;
         list.push(val);
-    }
+        Ok(())
+    })?;
     Ok(list)
 }
 
-fn parse_si_or_is(
+pub(crate) fn parse_si_or_is(
     node: Node<'_, '_>,
     readings: &mut crate::keep::Readings,
     theme_colors: &[Color],
@@ -1039,7 +1163,7 @@ fn phonetic_text(node: Node<'_, '_>, base: &str) -> Option<String> {
     Some(text)
 }
 
-fn parse_styles(
+pub(crate) fn parse_styles(
     xml: &str,
     boxes: &std::collections::HashSet<usize>,
     wb: &mut Workbook,
@@ -1972,7 +2096,7 @@ fn parse_worksheet(
     zip: &mut SafeZip,
     name: &str,
     part_path: &str,
-    xml: &str,
+    pieces: &Pieces<'_>,
     rels: &HashMap<String, RelEntry>,
     shared_strings: &[CellValue],
     readings: &mut crate::keep::Readings,
@@ -1987,10 +2111,12 @@ fn parse_worksheet(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
-    let doc = parse_xml_safe(part_path, xml, limits)?;
+    let mut file = pieces.file();
+    let mut rows = pieces.rows(&mut file)?;
+    let doc = pieces.document()?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
-    let mut kept = crate::keep::Kept::new(part_path, root);
+    let mut kept = crate::keep::Kept::new(part_path, root, pieces);
     // Pivot tables are linked directly by the sheet, without a worksheet element.
     let base_dir = part_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let paths: BTreeSet<_> = rels
@@ -2178,7 +2304,10 @@ fn parse_worksheet(
             }
             "sheetData" => {
                 let mut current_row_idx: u32 = 0;
-                for row_node in section.children().filter(|n| n.tag_name().name() == "row") {
+                rows.each(section, &mut |row_node| {
+                    if row_node.tag_name().name() != "row" {
+                        return Ok(());
+                    }
                     let row_idx = row_node
                         .attribute("r")
                         .and_then(|s| s.parse::<u32>().ok())
@@ -2301,15 +2430,13 @@ fn parse_worksheet(
                         {
                             *total_cells += 1;
                             if *total_cells > limits.max_materialized_cells {
-                                return Err(JadawelError::SecurityLimit(format!(
-                                    "workbook exceeds materialized cell cap {}",
-                                    limits.max_materialized_cells
-                                )));
+                                return Err(too_many_cells(limits));
                             }
                             sheet.set_cell(r_idx, c_idx, cell);
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             "autoFilter" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
@@ -2346,66 +2473,10 @@ fn parse_worksheet(
                     .children()
                     .filter(|n| n.tag_name().name() == "hyperlink")
                 {
-                    // `ref` may name a single cell or a whole range ("A1:B2").
-                    if let Some(link_range) = hl.attribute("ref").and_then(parse_range_ref) {
+                    let link = read_link(hl, rels, &mut rel_target_arcs, total_bytes, limits)?;
+                    if let Some((link_range, link)) = link {
+                        let link = Arc::new(link);
                         let (r, c) = (link_range.start_row, link_range.start_col);
-                        if r > limits.max_row_index || c > limits.max_col_index {
-                            continue;
-                        }
-                        let rid = attr_any_ns(hl, "id");
-                        let location = hl.attribute("location");
-                        let display = hl.attribute("display");
-                        let tooltip = hl.attribute("tooltip");
-
-                        let (target, is_external): (Arc<str>, bool) = if let Some(id) = rid {
-                            if let Some(rel) = rels.get(id) {
-                                let arc = if let Some(existing) = rel_target_arcs.get(id) {
-                                    existing.clone()
-                                } else {
-                                    account_bytes(total_bytes, rel.target.len(), limits)?;
-                                    let a: Arc<str> = Arc::from(rel.target.as_str());
-                                    rel_target_arcs.insert(id.to_string(), a.clone());
-                                    a
-                                };
-                                // Excel stores the part after `#` apart from the address.
-                                let arc = match location.filter(|_| rel.external) {
-                                    Some(place) => {
-                                        let whole = crate::keep::link_target(&arc, Some(place));
-                                        account_bytes(total_bytes, whole.len(), limits)?;
-                                        whole.into()
-                                    }
-                                    None => arc,
-                                };
-                                (arc, rel.external)
-                            } else {
-                                continue;
-                            }
-                        } else if let Some(loc) = location {
-                            account_bytes(total_bytes, loc.len(), limits)?;
-                            (Arc::from(loc), false)
-                        } else {
-                            continue;
-                        };
-
-                        let display_arc = if let Some(d) = display {
-                            account_bytes(total_bytes, d.len(), limits)?;
-                            Some(Arc::from(d))
-                        } else {
-                            None
-                        };
-                        let tooltip_arc = if let Some(t) = tooltip {
-                            account_bytes(total_bytes, t.len(), limits)?;
-                            Some(Arc::from(t))
-                        } else {
-                            None
-                        };
-
-                        let link = Arc::new(Hyperlink {
-                            target,
-                            display: display_arc.clone(),
-                            tooltip: tooltip_arc,
-                            is_external,
-                        });
                         let last_row = link_range.end_row.min(limits.max_row_index);
                         let last_col = link_range.end_col.min(limits.max_col_index);
                         let mut linked = 0usize;
@@ -2440,7 +2511,7 @@ fn parse_worksheet(
                                 let mut cell = Cell::default();
                                 // Only the range's first cell shows the display text.
                                 if lr == r && lc == c {
-                                    if let Some(disp) = display_arc.clone() {
+                                    if let Some(disp) = link.display.clone() {
                                         cell.value = CellValue::Text(disp);
                                     }
                                 }
@@ -2456,22 +2527,7 @@ fn parse_worksheet(
                     drawing_rids.push(rid.to_string());
                 }
             }
-            "tableParts" => {
-                for tp in section
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "tablePart")
-                {
-                    if table_part_rids.len() >= limits.max_tables_per_sheet {
-                        return Err(JadawelError::SecurityLimit(format!(
-                            "worksheet table count exceeds limit {}",
-                            limits.max_tables_per_sheet
-                        )));
-                    }
-                    if let Some(rid) = attr_any_ns(tp, "id") {
-                        table_part_rids.push(rid.to_string());
-                    }
-                }
-            }
+            "tableParts" => list_tables(section, &mut table_part_rids, limits)?,
             _ => {}
         }
     }
@@ -2479,9 +2535,7 @@ fn parse_worksheet(
     // Second pass: resolve shared-formula followers that appeared before their anchor.
     for (r, c, si) in pending_followers {
         if let Some(def) = shared_formulas.get(&si) {
-            let dr = r as i64 - def.anchor_row as i64;
-            let dc = c as i64 - def.anchor_col as i64;
-            let shifted = shift_formula_refs(&def.formula, dr, dc);
+            let shifted = def.at(r, c);
             account_bytes(total_bytes, shifted.len(), limits)?;
             if let Some(cell) = sheet.get_cell_mut(r, c) {
                 cell.formula = Some(Arc::from(shifted));
@@ -2512,7 +2566,7 @@ fn parse_worksheet(
     sheet.special = Arc::new(special);
     // Only a successfully attached table survives a save without the source.
     let links = rels.values().map(|r| r.rel_type.as_str());
-    sheet.unkept = Unkept::sheet(root, links, lost_content, &sheet);
+    sheet.unkept = Unkept::sheet(root, pieces, links, lost_content, &sheet)?;
 
     // Parse drawings (images & charts as placeholders / structured ChartModel).
     for rid in drawing_rids {
@@ -2532,138 +2586,15 @@ fn parse_worksheet(
 
     previews::read(root, base_dir, rels, zip, preserved, limits, &mut sheet);
 
-    // Parse tables (`xl/tables/table*.xml`), preserving raw XML, table relationships,
-    // related extension subparts, and unreadable/overlapping/out-of-bounds table parts.
-    let mut content_types_cache: Option<HashMap<String, String>> = None;
-    for rid in table_part_rids {
-        let Some(rel) = rels.get(&rid) else {
-            warn!(rid = %rid, "tablePart relationship missing; skipping");
-            continue;
-        };
-        if rel.external {
-            warn!(rid = %rid, "ignoring external tablePart relationship");
-            continue;
-        }
-        let table_path = resolve_ooxml_target(base_dir, &rel.target)?;
-        let raw_bytes = match zip.read_bytes(&table_path) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                warn!(part = %table_path, "referenced table XML part missing; skipping");
-                continue;
-            }
-            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
-            Err(e) => {
-                warn!(part = %table_path, err = %e, "damaged table ZIP entry; skipping");
-                continue;
-            }
-        };
-        account_bytes(total_bytes, raw_bytes.len(), limits)?;
-        let (rels_xml, related_parts, related_content_types) = load_table_raw_extras(
-            zip,
-            &table_path,
-            &mut content_types_cache,
-            total_bytes,
-            limits,
-        )?;
-        let part_basename = table_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&table_path)
-            .to_string();
-        let Ok(table_xml) = std::str::from_utf8(&raw_bytes) else {
-            warn!(part = %table_path, "non-UTF-8 table part; preserving as opaque");
-            sheet.opaque_tables.push(OpaqueTablePart {
-                raw_bytes,
-                part_path: Some(table_path),
-                rel_id: Some(rid),
-                rel_target: Some(rel.target.clone()),
-                name_hint: Some(part_basename),
-                rels_xml,
-                related_parts,
-                related_content_types,
-                range_hint: None,
-                reason: "table part is not valid UTF-8".to_string(),
-            });
-            continue;
-        };
-        let raw_part = TableRawPart {
-            xml: table_xml.to_string(),
-            part_path: Some(table_path.clone()),
-            rel_id: Some(rid.clone()),
-            rel_target: Some(rel.target.clone()),
-            rels_xml: rels_xml.clone(),
-            related_parts: related_parts.clone(),
-            related_content_types: related_content_types.clone(),
-        };
-        match parse_table_xml(&table_path, table_xml, raw_part, total_bytes, limits) {
-            Ok(Some(table)) => {
-                let overlaps_existing = sheet.tables.iter().any(|existing| {
-                    existing.range.start_row <= table.range.end_row
-                        && existing.range.end_row >= table.range.start_row
-                        && existing.range.start_col <= table.range.end_col
-                        && existing.range.end_col >= table.range.start_col
-                });
-                if overlaps_existing {
-                    warn!(part = %table_path, "preserving overlapping table definition as opaque");
-                    let hint = if !table.display_name.trim().is_empty() {
-                        table.display_name.clone()
-                    } else if !table.name.trim().is_empty() {
-                        table.name.clone()
-                    } else {
-                        part_basename
-                    };
-                    sheet.opaque_tables.push(OpaqueTablePart {
-                        raw_bytes,
-                        part_path: Some(table_path),
-                        rel_id: Some(rid),
-                        rel_target: Some(rel.target.clone()),
-                        name_hint: Some(hint),
-                        rels_xml,
-                        related_parts,
-                        related_content_types,
-                        range_hint: Some(table.range),
-                        reason: "table overlaps another table on the same sheet".to_string(),
-                    });
-                    continue;
-                }
-                sheet.tables.push(table);
-            }
-            Ok(None) => {
-                warn!(part = %table_path, "preserving out-of-bounds or incomplete table part as opaque");
-                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
-                sheet.opaque_tables.push(OpaqueTablePart {
-                    raw_bytes,
-                    part_path: Some(table_path),
-                    rel_id: Some(rid),
-                    rel_target: Some(rel.target.clone()),
-                    name_hint: Some(hint),
-                    rels_xml,
-                    related_parts,
-                    related_content_types,
-                    range_hint: None,
-                    reason: "table definition is out of bounds or missing required attributes"
-                        .to_string(),
-                });
-            }
-            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
-            Err(e) => {
-                warn!(part = %table_path, err = %e, "preserving malformed table XML part as opaque");
-                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
-                sheet.opaque_tables.push(OpaqueTablePart {
-                    raw_bytes,
-                    part_path: Some(table_path),
-                    rel_id: Some(rid),
-                    rel_target: Some(rel.target.clone()),
-                    name_hint: Some(hint),
-                    rels_xml,
-                    related_parts,
-                    related_content_types,
-                    range_hint: None,
-                    reason: format!("malformed table XML: {e}"),
-                });
-            }
-        }
-    }
+    read_tables(
+        zip,
+        base_dir,
+        table_part_rids,
+        rels,
+        &mut sheet,
+        total_bytes,
+        limits,
+    )?;
 
     if zero_height {
         // Rows that are not in the file are hidden.
@@ -2689,8 +2620,67 @@ fn parse_worksheet(
     Ok(sheet)
 }
 
+/// A link of a sheet and the cells that it is for. There is none if it leads nowhere.
+/// `targets` has the addresses that were read before, by their relationship.
+pub(crate) fn read_link(
+    hl: Node<'_, '_>,
+    rels: &HashMap<String, RelEntry>,
+    targets: &mut HashMap<String, Arc<str>>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Option<(MergedRange, Hyperlink)>> {
+    // `ref` may name a single cell or a whole range ("A1:B2").
+    let Some(range) = hl.attribute("ref").and_then(parse_range_ref) else {
+        return Ok(None);
+    };
+    if range.start_row > limits.max_row_index || range.start_col > limits.max_col_index {
+        return Ok(None);
+    }
+    let location = hl.attribute("location");
+    let (target, is_external): (Arc<str>, bool) = if let Some(id) = attr_any_ns(hl, "id") {
+        let Some(rel) = rels.get(id) else {
+            return Ok(None);
+        };
+        let arc = if let Some(existing) = targets.get(id) {
+            existing.clone()
+        } else {
+            account_bytes(total_bytes, rel.target.len(), limits)?;
+            let a: Arc<str> = Arc::from(rel.target.as_str());
+            targets.insert(id.to_string(), a.clone());
+            a
+        };
+        // Excel stores the part after `#` apart from the address.
+        let arc = match location.filter(|_| rel.external) {
+            Some(place) => {
+                let whole = crate::keep::link_target(&arc, Some(place));
+                account_bytes(total_bytes, whole.len(), limits)?;
+                whole.into()
+            }
+            None => arc,
+        };
+        (arc, rel.external)
+    } else if let Some(loc) = location {
+        account_bytes(total_bytes, loc.len(), limits)?;
+        (Arc::from(loc), false)
+    } else {
+        return Ok(None);
+    };
+    let mut text = |name: &str| -> Result<Option<Arc<str>>> {
+        let text = hl.attribute(name);
+        account_bytes(total_bytes, text.map_or(0, str::len), limits)?;
+        Ok(text.map(Arc::from))
+    };
+    let link = Hyperlink {
+        target,
+        display: text("display")?,
+        tooltip: text("tooltip")?,
+        is_external,
+    };
+    Ok(Some((range, link)))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn parse_cell_node(
+pub(crate) fn parse_cell_node(
     c_node: Node<'_, '_>,
     row: u32,
     col: u32,
@@ -2735,9 +2725,7 @@ fn parse_cell_node(
                             );
                             formula = Some(Arc::from(f_text));
                         } else if let Some(def) = shared_formulas.get(&idx) {
-                            let dr = row as i64 - def.anchor_row as i64;
-                            let dc = col as i64 - def.anchor_col as i64;
-                            let shifted = shift_formula_refs(&def.formula, dr, dc);
+                            let shifted = def.at(row, col);
                             account_bytes(total_bytes, shifted.len(), limits)?;
                             formula = Some(Arc::from(shifted));
                         } else {
@@ -3439,6 +3427,173 @@ type TableRawExtras = (
     Vec<(String, Vec<u8>)>,
     Vec<(String, String)>,
 );
+
+/// Add the relationships of the tables in this list of a sheet.
+pub(crate) fn list_tables(
+    list: Node<'_, '_>,
+    ids: &mut Vec<String>,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    for tp in list
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "tablePart")
+    {
+        if ids.len() >= limits.max_tables_per_sheet {
+            return Err(JadawelError::SecurityLimit(format!(
+                "worksheet table count exceeds limit {}",
+                limits.max_tables_per_sheet
+            )));
+        }
+        if let Some(rid) = attr_any_ns(tp, "id") {
+            ids.push(rid.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parse tables (`xl/tables/table*.xml`), preserving raw XML, table relationships,
+/// related extension subparts, and unreadable/overlapping/out-of-bounds table parts.
+pub(crate) fn read_tables(
+    zip: &mut SafeZip,
+    base_dir: &str,
+    ids: Vec<String>,
+    rels: &HashMap<String, RelEntry>,
+    sheet: &mut Sheet,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let mut content_types_cache: Option<HashMap<String, String>> = None;
+    for rid in ids {
+        let Some(rel) = rels.get(&rid) else {
+            warn!(rid = %rid, "tablePart relationship missing; skipping");
+            continue;
+        };
+        if rel.external {
+            warn!(rid = %rid, "ignoring external tablePart relationship");
+            continue;
+        }
+        let table_path = resolve_ooxml_target(base_dir, &rel.target)?;
+        let raw_bytes = match zip.read_bytes(&table_path) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                warn!(part = %table_path, "referenced table XML part missing; skipping");
+                continue;
+            }
+            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
+            Err(e) => {
+                warn!(part = %table_path, err = %e, "damaged table ZIP entry; skipping");
+                continue;
+            }
+        };
+        account_bytes(total_bytes, raw_bytes.len(), limits)?;
+        let (rels_xml, related_parts, related_content_types) = load_table_raw_extras(
+            zip,
+            &table_path,
+            &mut content_types_cache,
+            total_bytes,
+            limits,
+        )?;
+        let part_basename = table_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&table_path)
+            .to_string();
+        let Ok(table_xml) = std::str::from_utf8(&raw_bytes) else {
+            warn!(part = %table_path, "non-UTF-8 table part; preserving as opaque");
+            sheet.opaque_tables.push(OpaqueTablePart {
+                raw_bytes,
+                part_path: Some(table_path),
+                rel_id: Some(rid),
+                rel_target: Some(rel.target.clone()),
+                name_hint: Some(part_basename),
+                rels_xml,
+                related_parts,
+                related_content_types,
+                range_hint: None,
+                reason: "table part is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        let raw_part = TableRawPart {
+            xml: table_xml.to_string(),
+            part_path: Some(table_path.clone()),
+            rel_id: Some(rid.clone()),
+            rel_target: Some(rel.target.clone()),
+            rels_xml: rels_xml.clone(),
+            related_parts: related_parts.clone(),
+            related_content_types: related_content_types.clone(),
+        };
+        match parse_table_xml(&table_path, table_xml, raw_part, total_bytes, limits) {
+            Ok(Some(table)) => {
+                let overlaps_existing = sheet.tables.iter().any(|existing| {
+                    existing.range.start_row <= table.range.end_row
+                        && existing.range.end_row >= table.range.start_row
+                        && existing.range.start_col <= table.range.end_col
+                        && existing.range.end_col >= table.range.start_col
+                });
+                if overlaps_existing {
+                    warn!(part = %table_path, "preserving overlapping table definition as opaque");
+                    let hint = if !table.display_name.trim().is_empty() {
+                        table.display_name.clone()
+                    } else if !table.name.trim().is_empty() {
+                        table.name.clone()
+                    } else {
+                        part_basename
+                    };
+                    sheet.opaque_tables.push(OpaqueTablePart {
+                        raw_bytes,
+                        part_path: Some(table_path),
+                        rel_id: Some(rid),
+                        rel_target: Some(rel.target.clone()),
+                        name_hint: Some(hint),
+                        rels_xml,
+                        related_parts,
+                        related_content_types,
+                        range_hint: Some(table.range),
+                        reason: "table overlaps another table on the same sheet".to_string(),
+                    });
+                    continue;
+                }
+                sheet.tables.push(table);
+            }
+            Ok(None) => {
+                warn!(part = %table_path, "preserving out-of-bounds or incomplete table part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: "table definition is out of bounds or missing required attributes"
+                        .to_string(),
+                });
+            }
+            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
+            Err(e) => {
+                warn!(part = %table_path, err = %e, "preserving malformed table XML part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: format!("malformed table XML: {e}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 fn load_table_raw_extras(
     zip: &mut SafeZip,

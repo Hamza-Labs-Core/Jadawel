@@ -128,7 +128,8 @@ pub const MAX_TABLE_COLUMNS: usize = 4_096;
 pub const MAX_UNDO_STEPS: usize = 128;
 /// Maximum cumulative memory retained across undo + redo history (16 MiB).
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum cumulative populated cells across an edited workbook (matches loader 500k cap).
+/// Maximum cells of a pivot table, a text query or a what-if table. How large a workbook may
+/// become depends on the limits that it was opened with.
 pub const MAX_EDIT_WORKBOOK_CELLS: usize = 500_000;
 /// Maximum sheets permitted in an edited workbook.
 pub const MAX_SHEETS: usize = 256;
@@ -305,6 +306,8 @@ pub struct EditSession {
     force_calculation: bool,
     wb: CurrentBook,
     eval_limits: EvalLimits,
+    /// Somebody chose them, so they do not follow those of the workbook.
+    custom_eval_limits: bool,
     eval_time: Option<NaiveDateTime>,
     civil_date: Option<CivilDate>,
     // Numeric input normally normalizes digits. Remember only the position and
@@ -366,7 +369,25 @@ impl EditSession {
         Ok(Self::from_workbook(wb))
     }
 
-    /// Wrap an already-loaded [`Workbook`] in an editing session.
+    /// The same as [`Self::from_workbook`], with these limits for how large the workbook may
+    /// become. None of them is above [`SecurityLimits::desktop`] here, and smaller ones stay
+    /// as they are.
+    pub fn from_workbook_with_limits(wb: Workbook, limits: &SecurityLimits) -> Self {
+        let mut session = Self::from_workbook(wb);
+        session.set_workbook_limits(limits);
+        session
+    }
+
+    /// See [`Self::from_workbook_with_limits`].
+    pub fn set_workbook_limits(&mut self, limits: &SecurityLimits) {
+        self.wb.limits = Arc::new(limits.for_editing());
+        if !self.custom_eval_limits {
+            self.eval_limits = EvalLimits::for_security_limits(&self.wb.limits);
+        }
+    }
+
+    /// Wrap an already-loaded [`Workbook`] in an editing session. The limits that it was
+    /// opened with also say how large it may become.
     pub fn from_workbook(wb: Workbook) -> Self {
         let recalc = RecalcReport {
             // Those that were out of date when the file was saved.
@@ -374,9 +395,10 @@ impl EditSession {
             ..Default::default()
         };
         Self {
+            eval_limits: EvalLimits::for_security_limits(&wb.limits),
+            custom_eval_limits: false,
             wb: CurrentBook(Arc::new(wb)),
             force_calculation: false,
-            eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
             indic_seed: None,
@@ -401,6 +423,13 @@ impl EditSession {
     /// Configure formula recalculation budgets for this session.
     pub fn set_eval_limits(&mut self, limits: EvalLimits) {
         self.eval_limits = limits;
+        self.custom_eval_limits = true;
+    }
+
+    /// How many formulas of the workbook had to be read so far. Those that are known from an
+    /// earlier edit do not count again.
+    pub fn parsed_formulas(&self) -> u64 {
+        self.wb.formulas.parsed()
     }
 
     /// Inject a monotonic and civil-date clock used by every recalculation in this session.
@@ -488,7 +517,7 @@ impl EditSession {
         let mut view = self.wb.clone();
         for (s, sheet) in view.sheets.iter_mut().enumerate() {
             if s != index {
-                for cell in sheet.cells.values_mut() {
+                for (_, cell) in sheet.cells.busy_mut() {
                     cell.formula = None;
                 }
             }
@@ -512,14 +541,12 @@ impl EditSession {
         self.wb.old_results = report.old_results.clone();
         self.wb.sheets[index] = view.sheets.swap_remove(index);
         self.wb.circular_path = view.circular_path;
-        self.wb.needs_calculation = report.timed_out
-            || (self.wb.needs_calculation
-                && self
-                    .wb
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| i != index && s.cells.values().any(|c| c.formula.is_some())));
+        self.wb.needs_calculation =
+            report.timed_out
+                || (self.wb.needs_calculation
+                    && self.wb.sheets.iter().enumerate().any(|(i, s)| {
+                        i != index && s.cells.busy().any(|(_, c)| c.formula.is_some())
+                    }));
         self.recalc = report;
         Ok(())
     }
@@ -696,7 +723,7 @@ impl EditSession {
                 "cannot edit a truncated workbook (saving would lose omitted data)".to_string(),
             ));
         }
-        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook exceeds session cell budget".to_string(),
             ));
@@ -798,6 +825,27 @@ impl EditSession {
         self.step_history(true)
     }
 
+    /// Put the state of a step in place, and keep the one that was there. Twice is nothing.
+    fn swap_state(&mut self, state: &mut UndoState) {
+        match state {
+            UndoState::AppendPivot(sheet) => {
+                if let Some(out) = sheet.take() {
+                    self.wb.sheets.push(*out);
+                } else {
+                    *sheet = self.wb.sheets.pop().map(Box::new);
+                }
+            }
+            UndoState::Full(wb) => {
+                // How large the workbook may become is no part of an edit.
+                let limits = self.wb.limits.clone();
+                std::mem::swap(&mut *self.wb, wb);
+                self.wb.limits = limits;
+            }
+            UndoState::Rows(change) => change.swap(&mut self.wb),
+            UndoState::Cells(change) => change.swap(&mut self.wb),
+        }
+    }
+
     fn step_history(&mut self, redo: bool) -> bool {
         let Some(mut entry) = (if redo {
             self.redo_stack.pop_back()
@@ -807,39 +855,40 @@ impl EditSession {
             return false;
         };
         self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
-        match &mut entry.state {
-            UndoState::AppendPivot(sheet) => {
-                if let Some(out) = sheet.take() {
-                    self.wb.sheets.push(*out);
-                } else {
-                    *sheet = self.wb.sheets.pop().map(Box::new);
+        self.swap_state(&mut entry.state);
+        // The workbook may have had more cells than it may have now. Look before anything is
+        // worked out, which also changes what is out of date.
+        let is_possible = self.total_cells() <= self.wb.max_cells()
+            && match &entry.state {
+                UndoState::Rows(change) => {
+                    self.recalculate_with_restored_rows(Some(change.index))
+                        .is_ok()
+                        && self.total_cells() <= self.wb.max_cells()
                 }
+                _ => true,
+            };
+        if !is_possible {
+            tracing::debug!(
+                redo,
+                cells = self.total_cells(),
+                most = self.wb.max_cells(),
+                "a step of the history is not possible now"
+            );
+            self.swap_state(&mut entry.state);
+            self.wb.pack_cells();
+            self.history_bytes += entry.approx_bytes;
+            if redo {
+                self.redo_stack.push_back(entry)
+            } else {
+                self.undo_stack.push_back(entry)
             }
-            UndoState::Full(wb) => {
-                entry.approx_bytes = approx_workbook_bytes(&self.wb);
-                std::mem::swap(&mut *self.wb, wb);
-            }
-            UndoState::Rows(change) => {
-                change.swap(&mut self.wb);
-                if self
-                    .recalculate_with_restored_rows(Some(change.index))
-                    .is_err()
-                {
-                    change.swap(&mut self.wb);
-                    self.history_bytes += entry.approx_bytes;
-                    if redo {
-                        self.redo_stack.push_back(entry)
-                    } else {
-                        self.undo_stack.push_back(entry)
-                    }
-                    return false;
-                }
-                entry.approx_bytes = change.size();
-            }
-            UndoState::Cells(change) => {
-                change.swap(&mut self.wb);
-                entry.approx_bytes = change.size();
-            }
+            return false;
+        }
+        match &entry.state {
+            UndoState::AppendPivot(_) => {}
+            UndoState::Full(wb) => entry.approx_bytes = approx_workbook_bytes(wb),
+            UndoState::Rows(change) => entry.approx_bytes = change.size(),
+            UndoState::Cells(change) => entry.approx_bytes = change.size(),
         }
         // Restore the exact visibility snapshot, including filters that have
         // not been reapplied since a visible cell was edited.
@@ -869,6 +918,7 @@ impl EditSession {
             }
         }
         self.trim_history();
+        self.wb.pack_cells();
         true
     }
 
@@ -976,145 +1026,103 @@ impl EditSession {
     where
         F: FnOnce(&mut Workbook),
     {
-        self.run_recalc_transaction_with_rollback(
-            proj,
-            |wb, needs_rollback| {
-                let backup = needs_rollback.then(|| wb.clone());
-                mutate(wb);
-                backup
-            },
-            |wb, backup| {
-                if let Some(prev) = backup {
-                    *wb = prev;
-                }
-            },
-        )
-    }
-
-    fn run_recalc_transaction_with_rollback<T, M, R>(
-        &mut self,
-        proj: ArrayBudgetProjection,
-        mutate: M,
-        rollback: R,
-    ) -> Result<RecalcReport>
-    where
-        M: FnOnce(&mut Workbook, bool) -> T,
-        R: FnOnce(&mut Workbook, T),
-    {
-        let area = match &proj {
-            ArrayBudgetProjection::FillRange {
-                sheet,
-                r_lo,
-                r_hi,
-                c_lo,
-                c_hi,
-                ..
+        let keeps_cells = match proj {
+            ArrayBudgetProjection::FillRange { .. } | ArrayBudgetProjection::ClearRange { .. } => {
+                true
             }
-            | ArrayBudgetProjection::ClearRange {
-                sheet,
-                r_lo,
-                r_hi,
-                c_lo,
-                c_hi,
-            } => Some((*sheet, MergedRange::clamped(*r_lo, *c_lo, *r_hi, *c_hi))),
-            ArrayBudgetProjection::SetCell {
-                sheet, row, col, ..
-            } if self.trial => Some((*sheet, MergedRange::clamped(*row, *col, *row, *col))),
-            _ => None,
+            ArrayBudgetProjection::SetCell { .. } => self.trial,
+            _ => false,
         };
-        if let Some(area) = area {
-            return self.edit_cells(&[area], proj, |wb| {
-                mutate(wb, false);
-            });
+        if keeps_cells {
+            return self.edit_cells(proj, mutate);
         }
         self.note_inputs();
-        let cur_bytes = approx_workbook_bytes(&self.wb);
-        let totals = totals::Totals::of(&self.wb);
-        if cur_bytes <= MAX_HISTORY_BYTES {
-            let prev_wb = self.wb.clone();
-            // An edit sees what somebody typed, and no results in cells of their own.
-            if !self.deferred() {
-                spill::retract(&mut self.wb);
-            }
-            let _ = mutate(&mut self.wb, false);
-            totals.follow(&mut self.wb);
-            if !self.drawings_fit() {
-                *self.wb = prev_wb;
-                return Err(drawings_too_large());
-            }
-            match self.recalculate() {
-                Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
-                    for ev in self.redo_stack.drain(..) {
-                        self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
-                    }
-                    self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
-                    self.undo_stack.push_back(UndoEntry {
-                        state: UndoState::Full(Box::new(prev_wb)),
-                        recalc: self.recalc.clone(),
-                        revision: self.revision,
-                        approx_bytes: cur_bytes,
-                    });
-                    self.trim_history();
-                    self.recalc = report.clone();
-                    self.revision = self.alloc_revision();
-                    Ok(report)
-                }
-                Ok(_) => {
-                    *self.wb = prev_wb;
-                    Err(JadawelError::SecurityLimit(
-                        "recalculation exceeded session cell budget".to_string(),
-                    ))
-                }
-                Err(e) => {
-                    *self.wb = prev_wb;
-                    Err(e)
-                }
-            }
-        } else {
-            // Workbook exceeds the 16 MiB history threshold: validate the exact post-mutation
-            // array cell budget BEFORE mutating `self.wb` or history, and capture a lightweight
-            // rollback token so recalculation failures restore `self.wb` atomically.
+        if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
+            // Say no to a formula that fills too many cells before anything is worked out.
             preflight_projected_array_budget(
                 &self.wb,
                 &self.eval_limits,
                 self.clock.as_ref(),
                 proj,
             )?;
-            if !self.deferred() {
-                spill::retract(&mut self.wb);
-            }
-            let rollback_token = mutate(&mut self.wb, true);
-            totals.follow(&mut self.wb);
-            if !self.drawings_fit() {
-                rollback(&mut self.wb, rollback_token);
-                spill::put_back(&mut self.wb);
-                return Err(drawings_too_large());
-            }
-            match self.recalculate() {
-                Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
-                    self.redo_stack.clear();
-                    self.undo_stack.clear();
-                    self.history_bytes = 0;
-                    self.recalc = report.clone();
-                    self.revision = self.alloc_revision();
-                    Ok(report)
-                }
-                Ok(_) => {
-                    rollback(&mut self.wb, rollback_token);
-                    spill::put_back(&mut self.wb);
-                    self.wb.old_results = self.recalc.old_results.clone();
-                    Err(JadawelError::SecurityLimit(
-                        "recalculation exceeded session cell budget".to_string(),
-                    ))
-                }
-                Err(e) => {
-                    rollback(&mut self.wb, rollback_token);
-                    spill::put_back(&mut self.wb);
-                    self.wb.old_results = self.recalc.old_results.clone();
-                    Err(e)
-                }
-            }
         }
+        let totals = totals::Totals::of(&self.wb);
+        // The copy shares all cells but those of the pages that this edit changes.
+        let before = self.wb.clone();
+        // An edit sees what somebody typed, and no results in cells of their own.
+        if !self.deferred() {
+            spill::retract(&mut self.wb);
+        }
+        mutate(&mut self.wb);
+        totals.follow(&mut self.wb);
+        let result = if self.drawings_fit() {
+            self.recalculate()
+        } else {
+            Err(drawings_too_large())
+        };
+        let report = match result {
+            Ok(report) if self.total_cells() <= self.wb.max_cells() => report,
+            Ok(_) => {
+                *self.wb = before;
+                return Err(JadawelError::SecurityLimit(
+                    "recalculation exceeded session cell budget".to_string(),
+                ));
+            }
+            Err(error) => {
+                *self.wb = before;
+                return Err(error);
+            }
+        };
+        let recalc = std::mem::replace(&mut self.recalc, report.clone());
+        self.remember(before, recalc, self.revision);
+        self.revision = self.alloc_revision();
+        Ok(report)
+    }
+
+    /// Make a finished edit one undo step that leads back to `before`. Without room for that
+    /// there is no history from here on, because undo must not jump over an edit.
+    fn remember(&mut self, before: Workbook, recalc: RecalcReport, revision: u64) {
+        for entry in self.redo_stack.drain(..) {
+            self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
+        }
+        let Some((state, approx_bytes)) = self.way_back(before) else {
+            tracing::debug!(
+                cells = self.total_cells(),
+                steps = self.undo_stack.len(),
+                most_bytes = MAX_HISTORY_BYTES,
+                "an edit is too large for the history"
+            );
+            self.undo_stack.clear();
+            self.history_bytes = 0;
+            self.wb.pack_cells();
+            return;
+        };
+        self.history_bytes = self.history_bytes.saturating_add(approx_bytes);
+        self.undo_stack.push_back(UndoEntry {
+            state,
+            recalc,
+            revision,
+            approx_bytes,
+        });
+        self.trim_history();
+        self.wb.pack_cells();
+    }
+
+    /// What the history keeps of the workbook before an edit, and its size: all of a small
+    /// one, and only the cells that are different of a large one.
+    fn way_back(&self, before: Workbook) -> Option<(UndoState, usize)> {
+        let size = approx_workbook_bytes(&before);
+        if size <= MAX_HISTORY_BYTES {
+            return Some((UndoState::Full(Box::new(before)), size));
+        }
+        if before.sheets.len() != self.wb.sheets.len() {
+            return None;
+        }
+        let change = cell_change::CellChange::within(before, &self.wb, MAX_HISTORY_BYTES)?;
+        let size = change.size();
+        let parts = self.retained_parts(std::iter::once(&change.shell));
+        let fits = size.saturating_add(parts) <= MAX_HISTORY_BYTES;
+        fits.then(|| (UndoState::Cells(Box::new(change)), size))
     }
 
     /// The mark of a formula that fills more than its own cell at `at`.
@@ -1203,7 +1211,7 @@ impl EditSession {
         }
         let start = (area.start_row, area.start_col);
         let end = (area.end_row, area.end_col);
-        for (&(row, col), cell) in sheet.cells.range(start..=end) {
+        for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
             if !area.contains(row, col) {
                 continue;
             }
@@ -1237,7 +1245,7 @@ impl EditSession {
         for area in targets {
             self.check_unlocked(page, *area)?;
         }
-        for cell in page.cells.values() {
+        for (_, cell) in page.cells.busy() {
             // Something typed over a spilled result shows `#SPILL!` at its formula.
             let Some(array) = cell.fixed_array().filter(|_| cell.formula.is_some()) else {
                 continue;
@@ -1327,7 +1335,7 @@ impl EditSession {
         check_text_length(text)?;
         if !text.is_empty()
             && self.wb.sheets[index].get_cell(row, col).is_none()
-            && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS
+            && self.total_cells() >= self.wb.max_cells()
         {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".into(),
@@ -1387,7 +1395,7 @@ impl EditSession {
             .iter()
             .position(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
         let will_materialize = !raw.is_empty() || header_table_idx.is_some();
-        if will_materialize && !already_exists && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS {
+        if will_materialize && !already_exists && self.total_cells() >= self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -1457,7 +1465,7 @@ impl EditSession {
             .map(|cell| cell.style_id)
             .filter(|&id| id < self.wb.styles.len());
         let existing_style = style_above.unwrap_or(existing_style);
-        let report = self.run_recalc_transaction_with_rollback(
+        let report = self.run_recalc_transaction(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -1465,20 +1473,7 @@ impl EditSession {
                 removes_cell,
                 adds_cell,
             },
-            |wb, needs_rollback| {
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: next_row_of_table(&wb.sheets[sheet_idx], row, col)
-                        .chain([col])
-                        .map(|col| {
-                            let cell = wb.sheets[sheet_idx].get_cell(row, col).cloned();
-                            ((row, col), cell)
-                        })
-                        .collect(),
-                    prev_tables: wb.sheets[sheet_idx].tables.clone(),
-                    prev_max_row: wb.sheets[sheet_idx].max_row,
-                    prev_max_col: wb.sheets[sheet_idx].max_col,
-                });
+            |wb| {
                 let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
                     let mut next = wb.style(existing_style).clone();
                     next.quote_prefix = want_quote_prefix;
@@ -1547,12 +1542,6 @@ impl EditSession {
                     && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
                 {
                     tables::dress_row(wb, sheet_idx, row);
-                }
-                backup
-            },
-            |wb, backup| {
-                if let Some(delta) = backup {
-                    delta.restore(wb);
                 }
             },
         )?;
@@ -1770,7 +1759,7 @@ impl EditSession {
         } else {
             self.total_cells().saturating_sub((-net_added) as usize)
         };
-        if projected_total > MAX_EDIT_WORKBOOK_CELLS {
+        if projected_total > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -1855,8 +1844,7 @@ impl EditSession {
             self.check_coords(sheet_idx, area.end_row, area.end_col)?;
         }
         self.check_content_edits(sheet_idx, areas)?;
-        let targets: Vec<_> = areas.iter().map(|&area| (sheet_idx, area)).collect();
-        self.edit_cells(&targets, ArrayBudgetProjection::None, |wb| {
+        self.edit_cells(ArrayBudgetProjection::None, |wb| {
             clear_cells(wb, sheet_idx, areas)
         })
         .map(drop)
@@ -2517,7 +2505,7 @@ impl EditSession {
                 }
             }
         }
-        if self.total_cells().saturating_add(new_table_header_cells) > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells().saturating_add(new_table_header_cells) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -3199,7 +3187,7 @@ impl EditSession {
             ));
         }
         let added_cells = source.cells.len();
-        if self.total_cells().saturating_add(added_cells) > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells().saturating_add(added_cells) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -3253,8 +3241,8 @@ impl EditSession {
             }
             for formula in dup
                 .cells
-                .values_mut()
-                .filter_map(|cell| cell.formula.as_mut())
+                .busy_mut()
+                .filter_map(|(_, cell)| cell.formula.as_mut())
             {
                 let new = replace_sheet_refs_in_formula(formula, &source_name, Some(&target_name));
                 if new != formula.as_ref() {
@@ -3352,7 +3340,7 @@ impl EditSession {
                     old_table: old_disp,
                     new_table: new_tname,
                 };
-                for cell in dup.cells.values_mut() {
+                for (_, cell) in dup.cells.busy_mut() {
                     if let Some(ref f) = cell.formula {
                         let mut updated = rewrite_copy(f, &act1);
                         if !old_internal.eq_ignore_ascii_case(old_disp) {
@@ -3674,7 +3662,7 @@ impl EditSession {
                         .is_none()
                 })
                 .count();
-            if self.total_cells().saturating_add(missing_headers) > MAX_EDIT_WORKBOOK_CELLS {
+            if self.total_cells().saturating_add(missing_headers) > self.wb.max_cells() {
                 return Err(JadawelError::SecurityLimit(
                     "workbook cell budget exceeded".to_string(),
                 ));
@@ -3973,7 +3961,7 @@ impl EditSession {
                         .is_none()
                 })
                 .count();
-            if self.total_cells().saturating_add(missing_headers) > MAX_EDIT_WORKBOOK_CELLS {
+            if self.total_cells().saturating_add(missing_headers) > self.wb.max_cells() {
                 return Err(JadawelError::SecurityLimit(
                     "workbook cell budget exceeded".to_string(),
                 ));
@@ -4195,7 +4183,7 @@ fn rewrite_workbook_structured_refs(
                 *expr = updated;
             }
         }
-        for (&(r, c), cell) in sheet.cells.iter_mut() {
+        for (&(r, c), cell) in sheet.cells.busy_mut() {
             if let Some(ref f) = cell.formula {
                 let in_owner =
                     owning_table.is_some_and(|(os, rng)| os == s_idx && rng.contains(r, c));
@@ -4229,19 +4217,6 @@ fn rewrite_workbook_structured_refs(
         drawings.sheet(sheet, |f| rewrite(f, &qualified_only));
     }
     drawings.finish(wb);
-}
-
-/// The columns that typing in this cell adds a row to, when a table ends right above it.
-fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = u32> {
-    sheet
-        .tables
-        .iter()
-        .find(|t| {
-            t.range.end_row.checked_add(1) == Some(row) && t.column_index_for_col(col).is_some()
-        })
-        .map(|t| t.range.start_col..=t.range.end_col)
-        .into_iter()
-        .flatten()
 }
 
 /// The table that gets this row when something is typed in the cell.
@@ -4283,7 +4258,7 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
 /// Whether an array formula of several cells is in a range. Excel refuses a file that has
 /// one in a table.
 fn touches_array(sheet: &Sheet, range: MergedRange) -> bool {
-    let mut arrays = sheet.cells.values().filter_map(|cell| cell.array_range);
+    let mut arrays = sheet.cells.busy().filter_map(|(_, cell)| cell.array_range);
     arrays
         .any(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col) && ranges_intersect(a, range))
 }
@@ -4338,34 +4313,6 @@ fn extend_table(tbl: &mut Table, row: u32) {
         if af.range.end_row == old_end {
             af.range.end_row = row;
             remap_autofilter_xml(af, None, None);
-        }
-    }
-}
-
-struct CellDeltaBackup {
-    sheet: usize,
-    prev_cells: Vec<((u32, u32), Option<Cell>)>,
-    prev_tables: Vec<Table>,
-    prev_max_row: u32,
-    prev_max_col: u32,
-}
-
-impl CellDeltaBackup {
-    fn restore(self, wb: &mut Workbook) {
-        if let Some(sheet) = wb.sheets.get_mut(self.sheet) {
-            for (key, orig) in self.prev_cells {
-                match orig {
-                    Some(cell) => {
-                        sheet.cells.insert(key, cell);
-                    }
-                    None => {
-                        sheet.cells.remove(&key);
-                    }
-                }
-            }
-            sheet.tables = self.prev_tables;
-            sheet.max_row = self.prev_max_row;
-            sheet.max_col = self.prev_max_col;
         }
     }
 }
@@ -4444,7 +4391,7 @@ fn preflight_projected_array_budget(
             } if s_idx == cs => {
                 let removed = sheet
                     .cells
-                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .scan_range((r_lo, c_lo)..=(r_hi, c_hi))
                     .filter(|(&(r, c), cell)| {
                         r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi && cell.style_id == 0
                     })
@@ -4518,7 +4465,7 @@ fn preflight_projected_array_budget(
         if matches!(proj, ArrayBudgetProjection::DeleteSheet(del_s) if s_idx == del_s) {
             continue;
         }
-        for (&(r, c), cell) in &sheet.cells {
+        for (&(r, c), cell) in sheet.cells.busy() {
             if cell.formula.is_none() {
                 continue;
             }
@@ -4719,8 +4666,7 @@ fn preflight_projected_array_budget(
                     };
                     if missing_after {
                         new_coords.insert((s_idx, fr, fc));
-                        if existing_total.saturating_add(new_coords.len()) > MAX_EDIT_WORKBOOK_CELLS
-                        {
+                        if existing_total.saturating_add(new_coords.len()) > wb.max_cells() {
                             return Err(JadawelError::SecurityLimit(
                                 "array formula materialization exceeded session cell budget"
                                     .to_string(),
@@ -4860,7 +4806,7 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     }
     let used = sheet
         .cells
-        .iter()
+        .scan()
         .filter(|(_, cell)| !cell.value.is_empty() || cell.formula.is_some())
         .fold((0, 0), |(r, c), (at, _)| (r.max(at.0), c.max(at.1)));
     if all_rows {
@@ -4882,7 +4828,7 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
         .flat_map(|area| {
             let cells = before
                 .cells
-                .range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
+                .scan_range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
             let keys = cells.map(|(&key, _)| key);
             keys.filter(move |&(r, c)| area.contains(r, c) && !before.filtered_out(r))
         })
@@ -5233,31 +5179,13 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                     .saturating_add(col.totals_row_formula.as_ref().map_or(0, String::len));
             }
         }
-        for cell in s.cells.values() {
-            total = total.saturating_add(128);
-            if let Some(ref f) = cell.formula {
-                total = total.saturating_add(f.len());
-            }
-            match &cell.value {
-                CellValue::Text(t) => total = total.saturating_add(t.len()),
-                CellValue::RichText(runs) => {
-                    for r in runs.iter() {
-                        total = total
-                            .saturating_add(48)
-                            .saturating_add(r.text.len())
-                            .saturating_add(r.font.as_ref().map_or(0, |f| f.family.len()));
-                    }
-                }
-                _ => {}
-            }
-        }
+        total = total.saturating_add(s.cells.approx_bytes());
     }
     total
 }
 
 fn recompute_sheet_extents(sheet: &mut Sheet) {
-    sheet.max_row = sheet.cells.keys().map(|&(r, _)| r).max().unwrap_or(0);
-    sheet.max_col = sheet.cells.keys().map(|&(_, c)| c).max().unwrap_or(0);
+    (sheet.max_row, sheet.max_col) = sheet.cells.extent();
 }
 
 fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
@@ -5279,7 +5207,7 @@ fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
     for tbl in &sheet.tables {
         m = m.max(tbl.range.end_row);
     }
-    for cell in sheet.cells.values() {
+    for (_, cell) in sheet.cells.busy() {
         if let Some(ar) = cell.array_range {
             m = m.max(ar.end_row);
         }
@@ -5303,7 +5231,7 @@ fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
     for tbl in &sheet.tables {
         m = m.max(tbl.range.end_col);
     }
-    for cell in sheet.cells.values() {
+    for (_, cell) in sheet.cells.busy() {
         if let Some(ar) = cell.array_range {
             m = m.max(ar.end_col);
         }
@@ -5407,7 +5335,7 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
         let current_name = sheet.name.clone();
         drawings.sheet(sheet, |f| rewrite(f, &current_name));
         sheet.rewrite_sparks(|f| rewrite(f, &current_name), true);
-        for cell in sheet.cells.values_mut() {
+        for (_, cell) in sheet.cells.busy_mut() {
             rewrite_link(cell, |place| rewrite(place, &current_name));
             if let Some(ref f) = cell.formula {
                 let updated = rewrite(f, &current_name);
@@ -5530,7 +5458,7 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: She
     for sheet in wb.sheets.iter_mut() {
         drawings.sheet(sheet, rewrite);
         sheet.rewrite_sparks(rewrite, false);
-        for cell in sheet.cells.values_mut() {
+        for (_, cell) in sheet.cells.busy_mut() {
             rewrite_link(cell, rewrite);
             if let Some(ref f) = cell.formula {
                 let updated = rewrite(f);

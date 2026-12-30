@@ -111,7 +111,7 @@ impl Workbook {
         for s in 0..self.sheets.len() {
             let changes: Vec<_> = self.sheets[s]
                 .cells
-                .iter()
+                .scan()
                 .filter(|(_, cell)| {
                     cell.formula.is_none() && matches!(cell.value, CellValue::Number(_))
                 })

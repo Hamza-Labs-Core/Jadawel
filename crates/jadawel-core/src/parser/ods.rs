@@ -13,10 +13,15 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
     unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
 };
+
+mod check;
+
+pub(super) use check::{check_flat, check_package};
 
 #[derive(Debug, Default, Clone)]
 struct OdsColStyle {
@@ -257,6 +262,13 @@ fn read_frame(frame: Node<'_, '_>, drawing_bytes_left: &mut u64) -> Option<(Pars
 }
 
 impl ParsedOdsFrame {
+    /// The bytes that each cell with this frame counts for.
+    fn size(&self) -> usize {
+        128 + self.name.len()
+            + self.description.as_ref().map_or(0, String::len)
+            + self.files.iter().map(String::len).sum::<usize>()
+    }
+
     fn add(&self, sheet: &mut Sheet, r: u32, c: u32, absolute: bool) {
         let anchor = DrawingAnchor {
             from_row: r,
@@ -316,9 +328,8 @@ pub(crate) fn looks_like_fods(bytes: &[u8]) -> bool {
             || text.contains("application/vnd.oasis.opendocument.spreadsheet"))
 }
 
-/// Parses a Flat XML OpenDocument Spreadsheet (`.fods`) with strict [`SecurityLimits`].
-#[tracing::instrument(skip_all, fields(bytes_len = bytes.len(), format = "fods"))]
-pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<Workbook> {
+/// The XML of a flat file.
+fn flat_xml<'a>(bytes: &'a [u8], limits: &SecurityLimits) -> Result<&'a str> {
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(JadawelError::SecurityLimit(format!(
             "FODS input {} bytes exceeds max {}",
@@ -326,13 +337,16 @@ pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<
             limits.max_input_bytes
         )));
     }
-    let xml = std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
-        .map_err(|e| JadawelError::MalformedXml {
+    std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).map_err(|e| {
+        JadawelError::MalformedXml {
             part: "document.fods".to_string(),
             message: format!("invalid UTF-8: {e}"),
-        })?;
-    let doc = parse_xml_safe("document.fods", xml, limits)?;
-    let root = doc.root_element();
+        }
+    })
+}
+
+/// Whether the root of a flat file is a document with a spreadsheet in it.
+fn check_flat_root(root: Node<'_, '_>) -> Result<()> {
     if root.tag_name().name() != "document" {
         return Err(JadawelError::MalformedContent(
             "FODS root element must be <office:document>".into(),
@@ -355,8 +369,20 @@ pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<
             "FODS document contains no <office:spreadsheet>".into(),
         ));
     }
+    Ok(())
+}
+
+/// Parses a Flat XML OpenDocument Spreadsheet (`.fods`) with strict [`SecurityLimits`].
+#[tracing::instrument(skip_all, fields(bytes_len = bytes.len(), format = "fods"))]
+pub fn parse_fods(bytes: &[u8], title: &str, limits: &SecurityLimits) -> Result<Workbook> {
+    let xml = flat_xml(bytes, limits)?;
+    let pieces = Pieces::new("document.fods", xml, pieces::is_table_row, limits)?;
+    let doc = pieces.document()?;
+    let root = doc.root_element();
+    check_flat_root(root)?;
     let wb = parse_odf_document(
         root,
+        &pieces,
         None,
         Some(root),
         title,
@@ -397,10 +423,9 @@ pub fn parse_ods_from_zip_with_format(
         .map(|xml| parse_xml_safe("styles.xml", xml, limits))
         .transpose()?;
 
-    let content_xml = zip
-        .read_utf8("content.xml")?
-        .ok_or_else(|| JadawelError::MalformedArchive("ODS missing content.xml".into()))?;
-    let content_doc = parse_xml_safe("content.xml", &content_xml, limits)?;
+    let pieces = Pieces::from_zip(zip, "content.xml", pieces::is_table_row, limits)?
+        .ok_or_else(no_content)?;
+    let content_doc = pieces.document()?;
 
     let settings_xml = zip.read_utf8("settings.xml")?;
     let settings_doc = settings_xml
@@ -410,6 +435,7 @@ pub fn parse_ods_from_zip_with_format(
     let ignored = zip.ignored_active_parts.clone();
     let wb = parse_odf_document(
         content_doc.root_element(),
+        &pieces,
         styles_doc.as_ref().map(roxmltree::Document::root_element),
         settings_doc.as_ref().map(roxmltree::Document::root_element),
         title,
@@ -426,9 +452,33 @@ pub fn parse_ods_from_zip_with_format(
     Ok(wb)
 }
 
+fn no_content() -> JadawelError {
+    JadawelError::MalformedArchive("ODS missing content.xml".into())
+}
+
+/// How deep a row or column is in groups, and whether one of them is closed.
+struct Outline {
+    level: u8,
+    hidden: bool,
+}
+
+impl Outline {
+    /// The rows or columns that get this outline, which are none without a group.
+    fn lines(&self, start: u32, end: u32) -> Result<std::ops::Range<u32>> {
+        if self.level == 0 {
+            return Ok(0..0);
+        }
+        if end.saturating_sub(start) > crate::edit::MAX_RANGE_EDIT_CELLS as u32 {
+            return Err(JadawelError::SecurityLimit("ODS outline too large".into()));
+        }
+        Ok(start..end)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_odf_document(
     content_root: Node<'_, '_>,
+    pieces: &Pieces<'_>,
     styles_root: Option<Node<'_, '_>>,
     settings_root: Option<Node<'_, '_>>,
     title: &str,
@@ -439,6 +489,8 @@ fn parse_odf_document(
 ) -> Result<Workbook> {
     let mut wb = Workbook::new(title, format);
     wb.ignored_active_parts = ignored_active_parts;
+    let mut file = pieces.file();
+    let mut rows = pieces.rows(&mut file)?;
 
     let mut style_map: HashMap<String, usize> = HashMap::new();
     let mut col_styles: HashMap<String, OdsColStyle> = HashMap::new();
@@ -450,7 +502,7 @@ fn parse_odf_document(
     if let Some(styles_node) = styles_root {
         collect_ods_styles(
             styles_node,
-            &mut wb,
+            &mut |style| wb.add_style(style),
             &mut style_map,
             &mut col_styles,
             &mut row_styles,
@@ -485,7 +537,7 @@ fn parse_odf_document(
 
     collect_ods_styles(
         content_root,
-        &mut wb,
+        &mut |style| wb.add_style(style),
         &mut style_map,
         &mut col_styles,
         &mut row_styles,
@@ -522,20 +574,14 @@ fn parse_odf_document(
     let mut drawing_bytes_left: u64 = limits.max_drawing_bytes;
     let date_1904 = wb.date_1904;
     // Dates are serial numbers in the model, even without an explicit ODF style.
-    let date_style = wb.add_style(CellStyle {
-        num_fmt_code: Some(Arc::from("yyyy-mm-dd")),
-        ..Default::default()
-    });
+    let date_style = wb.add_style(date_format());
 
     for table in content_root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "table")
     {
         if wb.sheets.len() >= limits.max_sheets {
-            return Err(JadawelError::SecurityLimit(format!(
-                "ODS sheet count exceeds limit {}",
-                limits.max_sheets
-            )));
+            return Err(too_many_sheets(limits));
         }
 
         let name = attr_local(table, "name").unwrap_or("Sheet").to_string();
@@ -570,7 +616,9 @@ fn parse_odf_document(
                 stack.pop();
                 continue;
             };
-            if !child.is_element() {
+            // Many rows that are read on their own have one node here in their place.
+            let is_run = pieces.is_run(child);
+            if !child.is_element() && !is_run {
                 continue;
             }
             match child.tag_name().name() {
@@ -604,6 +652,7 @@ fn parse_odf_document(
                     continue;
                 }
                 "table-row" | "table-column" => {}
+                _ if is_run => {}
                 _ => continue,
             }
             let cols = child.tag_name().name() == "table-column";
@@ -612,105 +661,98 @@ fn parse_odf_document(
             } else {
                 "table-row-group"
             };
-            let ancestors = || {
-                child
-                    .ancestors()
-                    .take_while(move |n| *n != table)
-                    .filter(move |n| n.tag_name().name() == group)
+            let groups: Vec<_> = child
+                .ancestors()
+                .take_while(|n| *n != table)
+                .filter(|n| n.tag_name().name() == group)
+                .collect();
+            let is_closed =
+                |n: &&Node<'_, '_>| matches!(attr_local(**n, "display"), Some("false" | "0"));
+            let shut: Vec<_> = groups.iter().filter(is_closed).map(Node::id).collect();
+            let outline = Outline {
+                level: groups.len().min(7) as u8,
+                hidden: !shut.is_empty(),
             };
-            let outline = ancestors().count().min(7) as u8;
-            let start = if cols { col_cursor } else { row_cursor };
-            match child.tag_name().name() {
-                "table-column" => {
-                    let repeat = attr_local(child, "number-columns-repeated")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(1);
-                    let hidden = matches!(
-                        attr_local(child, "visibility"),
-                        Some("collapse") | Some("filter")
-                    );
-                    let width_px = attr_local(child, "style-name")
-                        .and_then(|s| col_styles.get(s))
-                        .and_then(|cs| cs.width_px);
-                    let default_style_id = attr_local(child, "default-cell-style-name")
-                        .and_then(|s| style_map.get(s).copied());
+            if cols {
+                let start = col_cursor;
+                let repeat = attr_local(child, "number-columns-repeated")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let hidden = matches!(
+                    attr_local(child, "visibility"),
+                    Some("collapse") | Some("filter")
+                );
+                let width_px = attr_local(child, "style-name")
+                    .and_then(|s| col_styles.get(s))
+                    .and_then(|cs| cs.width_px);
+                let default_style_id = attr_local(child, "default-cell-style-name")
+                    .and_then(|s| style_map.get(s).copied());
 
-                    if outline > 0 || width_px.is_some() || hidden || default_style_id.is_some() {
-                        let capped = repeat
-                            .min(MAX_EXCEL_COLS.saturating_sub(col_cursor))
-                            .min(if outline > 0 { MAX_EXCEL_COLS } else { 1024 });
-                        if capped < repeat
-                            && col_cursor.saturating_add(repeat) <= limits.max_col_index
-                        {
-                            sheet.truncated = true;
-                        }
-                        for offset in 0..capped {
-                            let c = col_cursor.saturating_add(offset);
-                            if c <= limits.max_col_index {
-                                sheet.columns.insert(
-                                    c,
-                                    ColumnSpec {
-                                        width_px,
-                                        hidden,
-                                        default_style_id,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
+                if outline.level > 0 || width_px.is_some() || hidden || default_style_id.is_some() {
+                    let capped = repeat.min(MAX_EXCEL_COLS.saturating_sub(col_cursor)).min(
+                        if outline.level > 0 {
+                            MAX_EXCEL_COLS
+                        } else {
+                            1024
+                        },
+                    );
+                    if capped < repeat && col_cursor.saturating_add(repeat) <= limits.max_col_index
+                    {
+                        sheet.truncated = true;
+                    }
+                    for offset in 0..capped {
+                        let c = col_cursor.saturating_add(offset);
+                        if c <= limits.max_col_index {
+                            sheet.columns.insert(
+                                c,
+                                ColumnSpec {
+                                    width_px,
+                                    hidden,
+                                    default_style_id,
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
-                    col_cursor = col_cursor.saturating_add(repeat);
                 }
-                "table-row" => {
-                    parse_ods_row(
-                        child,
-                        &mut row_cursor,
-                        &mut filtered,
-                        &mut sheet,
-                        &style_map,
-                        &row_styles,
-                        date_style,
-                        date_1904,
-                        &mut seen_merges,
-                        &mut total_cells,
-                        &mut styled_cells,
-                        &mut total_bytes,
-                        &mut repeat_work,
-                        &mut drawing_bytes_left,
-                        limits,
-                    )?;
+                col_cursor = col_cursor.saturating_add(repeat);
+                let end = col_cursor.min(MAX_EXCEL_COLS);
+                closed.extend(shut.iter().map(|&group| (group, (true, end))));
+                for index in outline.lines(start, end)? {
+                    let spec = sheet.columns.entry(index).or_default();
+                    spec.outline = outline.level;
+                    spec.hidden |= outline.hidden;
                 }
-                _ => {}
-            }
-            if outline == 0 {
                 continue;
             }
-            let end = if cols {
-                col_cursor.min(MAX_EXCEL_COLS)
-            } else {
-                row_cursor.min(MAX_EXCEL_ROWS)
-            };
-            let mut hidden = false;
-            for ancestor in ancestors() {
-                if matches!(attr_local(ancestor, "display"), Some("false" | "0")) {
-                    closed.insert(ancestor.id(), (cols, end));
-                    hidden = true;
-                }
-            }
-            if end.saturating_sub(start) > crate::edit::MAX_RANGE_EDIT_CELLS as u32 {
-                return Err(JadawelError::SecurityLimit("ODS outline too large".into()));
-            }
-            for index in start..end {
-                if cols {
-                    let spec = sheet.columns.entry(index).or_default();
-                    spec.outline = outline;
-                    spec.hidden |= hidden;
-                } else {
+            rows.visit(child, &mut |row, _| {
+                let start = row_cursor;
+                parse_ods_row(
+                    row,
+                    &mut row_cursor,
+                    &mut filtered,
+                    &mut sheet,
+                    &style_map,
+                    &row_styles,
+                    date_style,
+                    date_1904,
+                    &mut seen_merges,
+                    &mut total_cells,
+                    &mut styled_cells,
+                    &mut total_bytes,
+                    &mut repeat_work,
+                    &mut drawing_bytes_left,
+                    limits,
+                )?;
+                let end = row_cursor.min(MAX_EXCEL_ROWS);
+                closed.extend(shut.iter().map(|&group| (group, (false, end))));
+                for index in outline.lines(start, end)? {
                     let spec = sheet.rows.entry(index).or_default();
-                    spec.outline = outline;
-                    spec.hidden |= hidden;
+                    spec.outline = outline.level;
+                    spec.hidden |= outline.hidden;
                 }
-            }
+                Ok(())
+            })?;
         }
         for (cols, end) in closed.into_values() {
             if cols && end < MAX_EXCEL_COLS {
@@ -742,9 +784,7 @@ fn parse_odf_document(
     }
 
     if wb.sheets.is_empty() {
-        return Err(JadawelError::MalformedContent(
-            "ODS content.xml contains no tables".into(),
-        ));
+        return Err(no_tables());
     }
 
     read_names(content_root, &mut wb, &mut total_bytes, limits)?;
@@ -760,31 +800,34 @@ fn parse_odf_document(
     Ok(wb)
 }
 
-// ODF distinguishes visibility="filter" from a manual "collapse". Only
-// the filtered records inside an active database range can be released.
-// Repeated blank rows are normally held in a compact hidden range. Move
-// the owned portion into the same reversible row records as XLSX.
-fn own_filtered_rows(
-    sheet: &mut Sheet,
-    runs: Vec<(u32, u32)>,
-    bytes: &mut usize,
-    limits: &SecurityLimits,
-) -> Result<()> {
-    let mut active: Vec<_> = sheet
-        .tables
-        .iter()
-        .filter_map(|t| t.autofilter.as_ref())
-        .filter(|f| f.raw_inner_xml.is_some())
-        .map(|f| (f.range.start_row + 1, f.range.end_row))
-        .collect();
-    if active.is_empty() {
-        return Ok(());
+fn date_format() -> CellStyle {
+    CellStyle {
+        num_fmt_code: Some(Arc::from("yyyy-mm-dd")),
+        ..Default::default()
     }
-    sheet.table_filter_active = true;
+}
+
+fn too_many_sheets(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "ODS sheet count exceeds limit {}",
+        limits.max_sheets
+    ))
+}
+
+fn no_tables() -> JadawelError {
+    JadawelError::MalformedContent("ODS content.xml contains no tables".into())
+}
+
+/// Bytes that each row counts for that a filter hides.
+const FILTERED_ROW_BYTES: usize = 96;
+
+/// The parts of these runs of rows that are in one of the `active` ranges.
+fn runs_in(runs: &[(u32, u32)], mut active: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     active.sort_unstable();
     let mut ranges = active.into_iter().peekable();
     let mut last = 0;
-    for (from, to) in runs {
+    let mut out = Vec::new();
+    for &(from, to) in runs {
         let mut row = from;
         while row <= to {
             while let Some((_, end)) = ranges.next_if(|&(start, _)| start <= row) {
@@ -798,12 +841,48 @@ fn own_filtered_rows(
                 continue;
             }
             let end = to.min(last);
-            account_bytes(bytes, (end - row + 1) as usize * 96, limits)?;
-            for r in row..=end {
-                sheet.filter_hidden_rows.insert(r);
-                sheet.rows.entry(r).or_default().hidden = true;
-            }
+            out.push((row, end));
             row = end + 1;
+        }
+    }
+    out
+}
+
+/// The rows that a filter of a table can hide.
+fn filter_ranges(sheet: &Sheet) -> Vec<(u32, u32)> {
+    sheet
+        .tables
+        .iter()
+        .filter_map(|t| t.autofilter.as_ref())
+        .filter(|f| f.raw_inner_xml.is_some())
+        .map(|f| (f.range.start_row + 1, f.range.end_row))
+        .collect()
+}
+
+// ODF distinguishes visibility="filter" from a manual "collapse". Only
+// the filtered records inside an active database range can be released.
+// Repeated blank rows are normally held in a compact hidden range. Move
+// the owned portion into the same reversible row records as XLSX.
+fn own_filtered_rows(
+    sheet: &mut Sheet,
+    runs: Vec<(u32, u32)>,
+    bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let active = filter_ranges(sheet);
+    if active.is_empty() {
+        return Ok(());
+    }
+    sheet.table_filter_active = true;
+    for (first, last) in runs_in(&runs, active) {
+        account_bytes(
+            bytes,
+            (last - first + 1) as usize * FILTERED_ROW_BYTES,
+            limits,
+        )?;
+        for r in first..=last {
+            sheet.filter_hidden_rows.insert(r);
+            sheet.rows.entry(r).or_default().hidden = true;
         }
     }
     let mut compact = Vec::new();
@@ -1001,14 +1080,14 @@ fn ods_conditions(db: Node<'_, '_>, range: MergedRange) -> Option<String> {
     Some(xml)
 }
 
-/// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
-/// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
-fn parse_ods_database_ranges(
-    root: Node<'_, '_>,
-    wb: &mut Workbook,
-    total_bytes: &mut usize,
+/// The database ranges that become tables, each with the index of its sheet.
+fn database_ranges<'a, 'i>(
+    root: Node<'a, 'i>,
+    wb: &Workbook,
     limits: &SecurityLimits,
-) -> Result<()> {
+) -> Result<Vec<(Node<'a, 'i>, usize, MergedRange)>> {
+    let mut found = Vec::new();
+    let mut taken: Vec<Vec<MergedRange>> = vec![Vec::new(); wb.sheets.len()];
     for db_node in root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "database-range")
@@ -1025,7 +1104,8 @@ fn parse_ods_database_ranges(
         let Some(sheet_idx) = wb.sheet_index_by_name(&sheet_name) else {
             continue;
         };
-        if wb.sheets[sheet_idx].tables.len() >= limits.max_tables_per_sheet {
+        let taken = &mut taken[sheet_idx];
+        if taken.len() >= limits.max_tables_per_sheet {
             return Err(JadawelError::SecurityLimit(format!(
                 "ODS database-range count exceeds limit {}",
                 limits.max_tables_per_sheet
@@ -1041,19 +1121,37 @@ fn parse_ods_database_ranges(
                 limits.max_table_columns
             )));
         }
-        let overlaps = wb.sheets[sheet_idx].tables.iter().any(|existing| {
-            existing.range.start_row <= range.end_row
-                && existing.range.end_row >= range.start_row
-                && existing.range.start_col <= range.end_col
-                && existing.range.end_col >= range.start_col
+        let overlaps = taken.iter().any(|existing| {
+            existing.start_row <= range.end_row
+                && existing.end_row >= range.start_row
+                && existing.start_col <= range.end_col
+                && existing.end_col >= range.start_col
         });
-        if overlaps {
-            continue;
+        if !overlaps {
+            taken.push(range);
+            found.push((db_node, sheet_idx, range));
         }
+    }
+    Ok(found)
+}
 
-        let header_row = attr_local(db_node, "contains-header")
-            .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
-            .unwrap_or(true);
+/// Whether the first row of a database range names its columns.
+fn has_header(db_node: Node<'_, '_>) -> bool {
+    attr_local(db_node, "contains-header")
+        .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+        .unwrap_or(true)
+}
+
+/// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
+/// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
+fn parse_ods_database_ranges(
+    root: Node<'_, '_>,
+    wb: &mut Workbook,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    for (db_node, sheet_idx, range) in database_ranges(root, wb, limits)? {
+        let header_row = has_header(db_node);
         let has_filter = attr_local(db_node, "display-filter-buttons")
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let criteria = if header_row && range.start_row < range.end_row {
@@ -1077,7 +1175,7 @@ fn parse_ods_database_ranges(
         account_bytes(total_bytes, name.len(), limits)?;
 
         let id = wb.next_table_id();
-        let mut columns = Vec::with_capacity(width);
+        let mut columns = Vec::new();
         let mut used_col_names = HashSet::new();
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let header_text = if header_row {
@@ -1205,44 +1303,25 @@ fn styled_cell_budget(limits: &SecurityLimits) -> usize {
     limits.max_materialized_cells / 2
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_ods_row(
+/// The cells of one row, which may be repeated.
+struct OdsCells {
+    items: Vec<ParsedOdsCellItem>,
+    /// Counts also what is no cell.
+    nodes: usize,
+    has_content: bool,
+    has_styled: bool,
+    lost_drawings: bool,
+}
+
+fn read_ods_cells(
     row_node: Node<'_, '_>,
-    row_cursor: &mut u32,
-    filtered: &mut Vec<(u32, u32)>,
-    sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
-    row_styles: &HashMap<String, OdsRowStyle>,
     date_style: usize,
     date_1904: bool,
-    seen_merges: &mut HashSet<MergedRange>,
-    total_cells: &mut usize,
-    styled_cells: &mut usize,
     total_bytes: &mut usize,
-    repeat_work: &mut usize,
     drawing_bytes_left: &mut u64,
     limits: &SecurityLimits,
-) -> Result<()> {
-    let repeat_rows = attr_local(row_node, "number-rows-repeated")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1);
-    if repeat_rows == 0 {
-        return Ok(());
-    }
-    if attr_local(row_node, "visibility") == Some("filter") && *row_cursor <= limits.max_row_index {
-        let end = row_cursor
-            .saturating_add(repeat_rows - 1)
-            .min(limits.max_row_index);
-        filtered.push((*row_cursor, end));
-    }
-    let hidden = matches!(
-        attr_local(row_node, "visibility"),
-        Some("collapse") | Some("filter")
-    );
-    let height_px = attr_local(row_node, "style-name")
-        .and_then(|s| row_styles.get(s))
-        .and_then(|rs| rs.height_px);
-
+) -> Result<OdsCells> {
     // Pre-parse every cell child ONCE (never re-walk XML on row repeats!) and count
     // all nodes (including empty cells) toward the ODS repeat work budget.
     let mut node_count: usize = 0;
@@ -1251,6 +1330,7 @@ fn parse_ods_row(
     // Cells that hold nothing but a style (a fill, a border): they are still part of
     // what the author sees, so a row made only of them must not be thrown away.
     let mut has_styled = false;
+    let mut lost_drawings = false;
 
     for cell_node in row_node.children().filter(|n| n.is_element()) {
         node_count += 1;
@@ -1330,12 +1410,10 @@ fn parse_ods_row(
                 if let Some(xml) = &frame.xml {
                     account_bytes(total_bytes, xml.len(), limits)?;
                 }
-                if lost {
-                    sheet.lost_drawings = true;
-                }
+                lost_drawings |= lost;
                 frames.push(frame);
             } else {
-                sheet.lost_drawings = true;
+                lost_drawings = true;
             }
         }
 
@@ -1374,6 +1452,122 @@ fn parse_ods_row(
         });
     }
 
+    Ok(OdsCells {
+        items: parsed_items,
+        nodes: node_count,
+        has_content,
+        has_styled,
+        lost_drawings,
+    })
+}
+
+/// How many rows of a run with nothing but formats there is room for.
+fn styled_rows_that_fit(
+    items: &[ParsedOdsCellItem],
+    nodes: usize,
+    styled_cells: usize,
+    repeat_work: usize,
+    limits: &SecurityLimits,
+) -> u32 {
+    let per_row_cells: usize = items
+        .iter()
+        .map(|item| match item {
+            ParsedOdsCellItem::Cell {
+                repeat, style_id, ..
+            } if *style_id != 0 => (*repeat).min(STYLED_CELL_REPEAT_CAP) as usize,
+            _ => 0,
+        })
+        .sum::<usize>()
+        .max(1);
+    // Formatting has its own allowance, so real data that follows still fits.
+    let cells_room = styled_cell_budget(limits).saturating_sub(styled_cells);
+    let work_room = limits.max_ods_repeat_work.saturating_sub(repeat_work);
+    (cells_room / per_row_cells)
+        .min(work_room / nodes.max(1))
+        .min(STYLED_ROW_REPEAT_CAP as usize) as u32
+}
+
+/// Budget `rows * nodes` (counting empty cells as work!) so hostile 50,000-empty-cell rows
+/// repeated 1,000x fail fast instead of stalling CPU.
+fn account_work(
+    repeat_work: &mut usize,
+    rows: u32,
+    nodes: usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let work = (rows as usize).saturating_mul(nodes.max(1));
+    *repeat_work = repeat_work.saturating_add(work);
+    if *repeat_work > limits.max_ods_repeat_work {
+        return Err(JadawelError::SecurityLimit(format!(
+            "ODS repeated-row work ({}) exceeds limit {}",
+            *repeat_work, limits.max_ods_repeat_work
+        )));
+    }
+    Ok(())
+}
+
+fn too_many_cells(limits: &SecurityLimits) -> JadawelError {
+    JadawelError::SecurityLimit(format!(
+        "ODS exceeds materialized cell cap {}",
+        limits.max_materialized_cells
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_ods_row(
+    row_node: Node<'_, '_>,
+    row_cursor: &mut u32,
+    filtered: &mut Vec<(u32, u32)>,
+    sheet: &mut Sheet,
+    style_map: &HashMap<String, usize>,
+    row_styles: &HashMap<String, OdsRowStyle>,
+    date_style: usize,
+    date_1904: bool,
+    seen_merges: &mut HashSet<MergedRange>,
+    total_cells: &mut usize,
+    styled_cells: &mut usize,
+    total_bytes: &mut usize,
+    repeat_work: &mut usize,
+    drawing_bytes_left: &mut u64,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let repeat_rows = attr_local(row_node, "number-rows-repeated")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    if repeat_rows == 0 {
+        return Ok(());
+    }
+    if attr_local(row_node, "visibility") == Some("filter") && *row_cursor <= limits.max_row_index {
+        let end = row_cursor
+            .saturating_add(repeat_rows - 1)
+            .min(limits.max_row_index);
+        filtered.push((*row_cursor, end));
+    }
+    let hidden = matches!(
+        attr_local(row_node, "visibility"),
+        Some("collapse") | Some("filter")
+    );
+    let height_px = attr_local(row_node, "style-name")
+        .and_then(|s| row_styles.get(s))
+        .and_then(|rs| rs.height_px);
+
+    let OdsCells {
+        items: mut parsed_items,
+        nodes: node_count,
+        has_content,
+        has_styled,
+        lost_drawings,
+    } = read_ods_cells(
+        row_node,
+        style_map,
+        date_style,
+        date_1904,
+        total_bytes,
+        drawing_bytes_left,
+        limits,
+    )?;
+    sheet.lost_drawings |= lost_drawings;
+
     // Empty row (common trailing LibreOffice 1,048,500-row repeat):
     let styled_only = !has_content && has_styled;
     if !has_content && !has_styled {
@@ -1411,9 +1605,6 @@ fn parse_ods_row(
         return Ok(());
     }
 
-    // Budget `repeat_rows * node_count` (counting empty cells as work!) so hostile
-    // 50,000-empty-cell rows repeated 1,000x fail fast instead of stalling CPU.
-    //
     // A formatting-only run (LibreOffice writes one for every "format the whole column")
     // is expanded for a bounded number of rows and must never make the file fail to
     // open: when a budget would be exceeded the run is cut short and the sheet is
@@ -1431,35 +1622,19 @@ fn parse_ods_row(
                 sheet.hidden_row_ranges.push((start, end));
             }
         }
-        let per_row_cells: usize = parsed_items
-            .iter()
-            .map(|item| match item {
-                ParsedOdsCellItem::Cell {
-                    repeat, style_id, ..
-                } if *style_id != 0 => (*repeat).min(STYLED_CELL_REPEAT_CAP) as usize,
-                _ => 0,
-            })
-            .sum::<usize>()
-            .max(1);
-        // Formatting has its own allowance, so real data that follows still fits.
-        let cells_room = styled_cell_budget(limits).saturating_sub(*styled_cells);
-        let work_room = limits.max_ods_repeat_work.saturating_sub(*repeat_work);
-        let fit = (cells_room / per_row_cells)
-            .min(work_room / node_count.max(1))
-            .min(STYLED_ROW_REPEAT_CAP as usize) as u32;
+        let fit = styled_rows_that_fit(
+            &parsed_items,
+            node_count,
+            *styled_cells,
+            *repeat_work,
+            limits,
+        );
         if fit < repeat_rows {
             sheet.formatting_truncated = true;
             repeat_rows_to_expand = fit;
         }
     }
-    let work_for_row = (repeat_rows_to_expand as usize).saturating_mul(node_count.max(1));
-    *repeat_work = repeat_work.saturating_add(work_for_row);
-    if *repeat_work > limits.max_ods_repeat_work {
-        return Err(JadawelError::SecurityLimit(format!(
-            "ODS repeated-row work ({}) exceeds limit {}",
-            *repeat_work, limits.max_ods_repeat_work
-        )));
-    }
+    account_work(repeat_work, repeat_rows_to_expand, node_count, limits)?;
 
     // Strip trailing empty items once so we don't iterate empty cells on each repeat.
     while matches!(
@@ -1528,13 +1703,7 @@ fn parse_ods_row(
                     frames,
                 } => {
                     for f in frames {
-                        account_bytes(
-                            total_bytes,
-                            128 + f.name.len()
-                                + f.description.as_ref().map_or(0, String::len)
-                                + f.files.iter().map(String::len).sum::<usize>(),
-                            limits,
-                        )?;
+                        account_bytes(total_bytes, f.size(), limits)?;
                         f.add(sheet, r, c_cursor, false);
                     }
 
@@ -1598,10 +1767,7 @@ fn parse_ods_row(
                         } else {
                             *total_cells += 1;
                             if *total_cells > limits.max_materialized_cells {
-                                return Err(JadawelError::SecurityLimit(format!(
-                                    "ODS exceeds materialized cell cap {}",
-                                    limits.max_materialized_cells
-                                )));
+                                return Err(too_many_cells(limits));
                             }
                         }
                         if let Some((text, author)) = note {
@@ -1847,7 +2013,7 @@ fn ods_endpoint(text: &str) -> (Option<&str>, &str) {
 #[allow(clippy::too_many_arguments)]
 fn collect_ods_styles(
     root: Node<'_, '_>,
-    wb: &mut Workbook,
+    add_style: &mut dyn FnMut(CellStyle) -> usize,
     style_map: &mut HashMap<String, usize>,
     col_styles: &mut HashMap<String, OdsColStyle>,
     row_styles: &mut HashMap<String, OdsRowStyle>,
@@ -2046,7 +2212,7 @@ fn collect_ods_styles(
                     }
                 }
 
-                let id = wb.add_style(CellStyle {
+                let id = add_style(CellStyle {
                     font,
                     fill,
                     borders,

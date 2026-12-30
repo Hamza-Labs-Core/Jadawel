@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! OpenDocument spreadsheet package (`.ods`, `.ots`) and Flat XML (`.fods`) writer.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
@@ -876,12 +877,40 @@ fn write_automatic_styles(out: &mut String, wb: &Workbook) {
     out.push_str("</office:automatic-styles>");
 }
 
+/// Where the text of the cells goes while it is made, so that it is never there as a whole.
+struct Drain<'a> {
+    /// Without one, the text stays where it is.
+    sink: Option<&'a mut dyn std::io::Write>,
+    written: u64,
+    /// The most bytes of all together.
+    limit: u64,
+}
+
+impl Drain<'_> {
+    /// Pass on what is there, if it is worth it. Nobody changes that any more.
+    fn pass(&mut self, out: &mut String) -> Result<()> {
+        if out.len() as u64 > self.left() {
+            return Err(JadawelError::SecurityLimit("ODS content too large".into()));
+        }
+        if let Some(sink) = self.sink.as_mut().filter(|_| out.len() >= 64 * 1024) {
+            sink.write_all(out.as_bytes())?;
+            self.written += out.len() as u64;
+            out.clear();
+        }
+        Ok(())
+    }
+
+    fn left(&self) -> u64 {
+        self.limit.saturating_sub(self.written)
+    }
+}
+
 fn write_spreadsheet_body(
     out: &mut String,
     wb: &Workbook,
     paths: &MediaPaths,
     embed_binary: bool,
-    limit: u64,
+    drain: &mut Drain<'_>,
 ) -> Result<()> {
     out.push_str("<office:body><office:spreadsheet>");
     let c = wb.calculation;
@@ -1020,7 +1049,7 @@ fn write_spreadsheet_body(
         detail_coords.extend(merge_anchors.keys().copied());
         detail_coords.extend(covered_by_row.keys().map(|&r| (r, 0)));
         let mut details = detail_coords.into_iter().peekable();
-        let mut cells = sheet.cells.iter().peekable();
+        let mut cells = sheet.cells.scan().peekable();
         let mut frames = pictures.into_iter().peekable();
         let empty = Cell::default();
         loop {
@@ -1040,7 +1069,7 @@ fn write_spreadsheet_body(
             let cell = if cell_at == Some(pos) {
                 cells.next().unwrap().1
             } else {
-                &empty
+                Cow::Borrowed(&empty)
             };
             let note = (note_at == Some(pos)).then(|| notes.next().unwrap().1);
             let picture = (frame_at == Some(pos)).then(|| frames.next().unwrap().1);
@@ -1087,7 +1116,7 @@ fn write_spreadsheet_body(
             cell_xml(
                 out,
                 wb,
-                cell,
+                &cell,
                 operations.get(&pos).map(String::as_str),
                 merge_anchors.get(&pos).copied(),
             );
@@ -1159,9 +1188,7 @@ fn write_spreadsheet_body(
                 out.push_str("</table:table-cell>");
             }
             next_col = col + 1;
-            if out.len() as u64 > limit {
-                return Err(JadawelError::SecurityLimit("ODS content too large".into()));
-            }
+            drain.pass(out)?;
         }
         if next_row == 0 {
             out.push_str("<table:table-row><table:table-cell/>");
@@ -1173,17 +1200,17 @@ fn write_spreadsheet_body(
         }
         out.push_str("</table:table-row>");
         rows.change(out, 0, 0);
-        write_names(out, &sheet.name, sheet.local_names.iter(), limit)?;
+        write_names(out, &sheet.name, sheet.local_names.iter(), drain.left())?;
         out.push_str("</table:table>");
     }
     if let Some(sheet) = wb.sheets.first() {
-        write_names(out, &sheet.name, wb.defined_names.iter(), limit)?;
+        write_names(out, &sheet.name, wb.defined_names.iter(), drain.left())?;
     }
     out.push_str("</office:spreadsheet></office:body>");
     Ok(())
 }
 
-fn content(wb: &Workbook, paths: &MediaPaths) -> Result<String> {
+fn content(wb: &Workbook, paths: &MediaPaths, sink: &mut dyn std::io::Write) -> Result<()> {
     let mut out = format!(
         r#"<office:document-content office:version="1.3" xmlns:office="{OFFICE}"
 xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
@@ -1198,10 +1225,15 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
 "#
     );
     write_automatic_styles(&mut out, wb);
-    let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
-    write_spreadsheet_body(&mut out, wb, paths, false, limit)?;
+    let mut drain = Drain {
+        sink: Some(&mut *sink),
+        written: 0,
+        limit: wb.limits.max_entry_uncompressed_bytes,
+    };
+    write_spreadsheet_body(&mut out, wb, paths, false, &mut drain)?;
     out.push_str("</office:document-content>");
-    Ok(out)
+    sink.write_all(out.as_bytes())?;
+    Ok(())
 }
 
 fn failed(e: zip::result::ZipError) -> JadawelError {
@@ -1247,9 +1279,14 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
     let view = view_settings_set(wb, None)?;
     write!(out, "<office:settings>{view}</office:settings>").unwrap();
     write_automatic_styles(&mut out, wb);
-    let limit = SecurityLimits::default().max_input_bytes;
+    let limit = wb.limits.max_input_bytes;
     let empty_paths = MediaPaths::new();
-    write_spreadsheet_body(&mut out, wb, &empty_paths, true, limit)?;
+    let mut drain = Drain {
+        sink: None,
+        written: 0,
+        limit,
+    };
+    write_spreadsheet_body(&mut out, wb, &empty_paths, true, &mut drain)?;
     out.push_str("</office:document>");
     if out.len() as u64 > limit {
         return Err(JadawelError::SecurityLimit(
@@ -1282,7 +1319,7 @@ fn write_odf_package(wb: &Workbook, mime: &str, label: &'static str) -> Result<V
     let mut has_meta = false;
     if let Some(bytes) = &wb.ods_package {
         let mut old = ZipArchive::new(Cursor::new(bytes.as_ref())).map_err(failed)?;
-        let mut safe = SafeZip::open(bytes, SecurityLimits::default())?;
+        let mut safe = SafeZip::open_shared(bytes.clone(), SecurityLimits::clone(&wb.limits))?;
         settings = safe.read_utf8("settings.xml")?;
         if let Some(xml) = safe.read_utf8(MANIFEST)? {
             let doc = crate::security::parse_xml_safe(MANIFEST, &xml, &SecurityLimits::default())?;
@@ -1364,14 +1401,13 @@ fn write_odf_package(wb: &Workbook, mime: &str, label: &'static str) -> Result<V
             r#"<manifest:file-entry manifest:full-path="{name}" manifest:media-type="text/xml"/>"#
         )
         .unwrap();
-        if !present {
-            let xml = if kind == "content" {
-                content(wb, &paths)?
-            } else {
-                format!(
-                    r#"<office:document-{kind} xmlns:office="{OFFICE}" office:version="1.3"><office:{kind}/></office:document-{kind}>"#
-                )
-            };
+        if kind == "content" {
+            let packed = crate::write::packed_part(&mut |sink| content(wb, &paths, sink))?;
+            crate::write::add_packed_part(&mut zip, name, &packed)?;
+        } else if !present {
+            let xml = format!(
+                r#"<office:document-{kind} xmlns:office="{OFFICE}" office:version="1.3"><office:{kind}/></office:document-{kind}>"#
+            );
             crate::write::write_drawing_part(&mut zip, name, xml.as_bytes())?;
         }
     }

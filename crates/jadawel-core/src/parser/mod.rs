@@ -2,9 +2,11 @@ mod binary;
 pub mod csv;
 pub mod markdown;
 pub mod ods;
+pub(crate) mod pieces;
 pub mod xlsx;
 
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info};
 
 use crate::error::{JadawelError, Result};
@@ -25,6 +27,91 @@ pub fn parse_bytes(
 /// A region is an explicit choice of semicolon CSV (or tab-separated TSV)
 /// with decimal commas. Package detection and file limits stay the same.
 pub fn parse_bytes_with_csv_region(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    limits: &SecurityLimits,
+    csv_region: Option<crate::typing::Region>,
+) -> Result<Workbook> {
+    let mut wb = read_bytes(bytes, filename_hint, limits, csv_region)?;
+    wb.limits = Arc::new(limits.for_editing());
+    wb.pack_cells();
+    info!(
+        bytes = bytes.len(),
+        sheets = wb.sheets.len(),
+        cells = wb
+            .sheets
+            .iter()
+            .map(|sheet| sheet.cells.len())
+            .sum::<usize>(),
+        most_cells = limits.max_materialized_cells,
+        "opened a workbook"
+    );
+    Ok(wb)
+}
+
+/// Up to these a saved file is opened again as a whole.
+const CHECKED_BYTES: usize = 8 * 1024 * 1024;
+const CHECKED_CELLS: usize = 500_000;
+
+/// Check that what was just written for a workbook with `cells` cells opens again. A large
+/// one does not become a second workbook, because that takes as much memory as opening it:
+/// its cells and their text are only counted, a few rows at a time, by the same rules.
+pub fn check_saved(
+    bytes: &[u8],
+    filename_hint: &str,
+    cells: usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let is_large = bytes.len() > CHECKED_BYTES || cells > CHECKED_CELLS;
+    debug!(
+        bytes = bytes.len(),
+        cells, is_large, "checking a saved workbook"
+    );
+    if !is_large {
+        return parse_bytes(bytes, Some(filename_hint), limits).map(drop);
+    }
+    check_large(bytes, filename_hint, limits)
+}
+
+/// The formats are told apart as in [`read_bytes`].
+fn check_large(bytes: &[u8], filename_hint: &str, limits: &SecurityLimits) -> Result<()> {
+    if matches!(bytes, [b'P', b'K', 3 | 5, _, ..]) {
+        let mut zip = SafeZip::open(bytes, limits.clone())?;
+        if zip.contains("xl/workbook.xml") {
+            return crate::keep::again::check(&mut zip, limits);
+        }
+        if zip.contains("content.xml") {
+            return ods::check_package(&mut zip, limits);
+        }
+        return Err(JadawelError::MalformedArchive(
+            "the saved package has no workbook".into(),
+        ));
+    }
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "saved size {} exceeds max {} bytes",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let extension = Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("xls" | "xlsb" | "xlsx" | "xlsm" | "xltx" | "xltm" | "ods" | "ots") => Err(
+            JadawelError::MalformedArchive("the saved workbook is no package".into()),
+        ),
+        Some("fods") => ods::check_flat(bytes, limits),
+        Some("md" | "markdown") => markdown::check(bytes, limits),
+        Some("tsv" | "tab") => csv::check(bytes, Some(b'\t'), limits),
+        _ if ods::looks_like_fods(bytes) => ods::check_flat(bytes, limits),
+        None if markdown::looks_like_markdown_table(bytes) => markdown::check(bytes, limits),
+        _ => csv::check(bytes, None, limits),
+    }
+}
+
+fn read_bytes(
     bytes: &[u8],
     filename_hint: Option<&str>,
     limits: &SecurityLimits,
@@ -55,7 +142,8 @@ pub fn parse_bytes_with_csv_region(
         return binary::read_xls(bytes, &title, limits);
     }
     if is_zip {
-        let mut zip = SafeZip::open(bytes, limits.clone())?;
+        let bytes: Arc<[u8]> = bytes.into();
+        let mut zip = SafeZip::open_shared(Arc::clone(&bytes), limits.clone())?;
         if zip.contains("xl/workbook.bin") {
             if bytes.len() as u64 > limits.max_input_bytes {
                 return Err(JadawelError::SecurityLimit(
@@ -67,6 +155,8 @@ pub fn parse_bytes_with_csv_region(
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
             let mut wb = xlsx::parse_xlsx_from_zip(&mut zip, &title, limits)?;
+            // The opened file is looked at again right away, and for every save.
+            wb.limits = Arc::new(limits.for_editing());
             crate::keep::read_results(&mut wb, &mut zip, limits);
             crate::keep::remember(&mut wb, bytes);
             return Ok(wb);
@@ -90,7 +180,7 @@ pub fn parse_bytes_with_csv_region(
                 "detected OpenDocument spreadsheet package"
             );
             let mut wb = ods::parse_ods_from_zip_with_format(&mut zip, &title, format, limits)?;
-            wb.ods_package = Some(bytes.into());
+            wb.ods_package = Some(bytes);
             return Ok(wb);
         }
         return Err(JadawelError::MalformedArchive(

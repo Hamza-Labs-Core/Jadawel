@@ -2,12 +2,19 @@
 //! The shared strings of the file, with new ones added.
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
+
+use roxmltree::Node;
 
 use super::plan::Plan;
 use super::xml::{elements, raw, Edits};
 use super::{address, MAIN};
 use crate::model::CellValue;
+use crate::parser::pieces::{self, Pieces};
+use crate::security::SecurityLimits;
 use crate::xml_text::from_file;
+
+const PART: &str = "xl/sharedStrings.xml";
 
 pub(super) struct Strings {
     /// The strings of the file, by the address of their `Arc`.
@@ -20,6 +27,7 @@ pub(super) struct Strings {
     /// New strings by their place, as XML.
     added: HashMap<usize, String>,
     rebuilt: Vec<Rebuilt>,
+    limits: Arc<SecurityLimits>,
     /// What the file calls a formula that fills the cells it needs.
     pub spills: usize,
 }
@@ -36,7 +44,7 @@ struct Rebuilt {
 impl Strings {
     /// `xml` has the strings of the file and `rebuilt` those of the new one.
     pub fn new(plan: &Plan<'_>, xml: Option<&str>, rebuilt: &str) -> Option<Self> {
-        let doc = roxmltree::Document::parse(rebuilt).ok()?;
+        let limits = plan.wb.limits.clone();
         let mut strings = Self {
             kept: HashMap::new(),
             plain: HashMap::new(),
@@ -44,22 +52,31 @@ impl Strings {
             count: 0,
             added: HashMap::new(),
             spills: 1,
-            rebuilt: elements(doc.root_element())
-                .map(|si| Rebuilt {
-                    xml: raw(si).to_owned(),
-                    text: elements(si)
-                        .next()
-                        .filter(|part| part.tag_name().name() == "t")
-                        .map(|part| from_file(part.text().unwrap_or_default()).into_owned()),
-                    place: None,
-                })
-                .collect(),
+            rebuilt: Vec::new(),
+            limits,
         };
+        let new = strings.pieces(rebuilt)?;
+        new.each(new.document().ok()?.root_element(), &mut |si| {
+            strings.rebuilt.push(Rebuilt {
+                xml: raw(si).to_owned(),
+                text: elements(si)
+                    .next()
+                    .filter(|part| part.tag_name().name() == "t")
+                    .map(|part| from_file(part.text().unwrap_or_default()).into_owned()),
+                place: None,
+            });
+            Ok(())
+        })
+        .ok()?;
         let Some(xml) = xml else {
             return Some(strings);
         };
-        let doc = roxmltree::Document::parse(xml).ok()?;
-        for (index, item) in items(&doc).enumerate() {
+        let old = strings.pieces(xml)?;
+        let see = &mut |item: Node<'_, '_>| {
+            if !is_item(item) {
+                return Ok(());
+            }
+            let index = strings.count;
             strings.count += 1;
             let mut parts = elements(item);
             if let (Some(text), None) = (parts.next(), parts.next()) {
@@ -68,7 +85,9 @@ impl Strings {
                     strings.plain.entry(text).or_insert(index);
                 }
             }
-        }
+            Ok(())
+        };
+        old.each(old.document().ok()?.root_element(), see).ok()?;
         let values = plan.source.strings.iter().enumerate();
         strings.kept = values
             .filter_map(|(index, value)| Some((address(value)?, index)))
@@ -81,7 +100,7 @@ impl Strings {
                 }
                 continue;
             }
-            for cell in sheet.cells.values().filter(|c| c.formula.is_none()) {
+            for (_, cell) in sheet.cells.scan().filter(|(_, c)| c.formula.is_none()) {
                 let index = address(&cell.value).and_then(|at| strings.kept.get(&at));
                 let index = index.or_else(|| match &cell.value {
                     CellValue::Text(text) => strings.plain.get(&**text),
@@ -96,6 +115,10 @@ impl Strings {
         let free = |index: &usize| !used[*index];
         strings.plain.retain(|_, index| !free(index));
         Some(strings)
+    }
+
+    fn pieces<'a>(&self, xml: &'a str) -> Option<Pieces<'a>> {
+        Pieces::new(PART, xml, pieces::is_shared_string, &self.limits).ok()
     }
 
     /// The place of a string that has the number `index` in the rebuilt file, and that
@@ -145,22 +168,29 @@ impl Strings {
         if !edited {
             return Some(None);
         }
-        let doc = roxmltree::Document::parse(xml).ok()?;
+        let pieces = self.pieces(xml)?;
+        let doc = pieces.document().ok()?;
         let root = doc.root_element();
         let item = |si: String| super::xml::adopt(&si, root);
-        let mut edits = Edits::new(xml);
+        let mut edits = Edits::new(pieces.text());
         let mut old = 0;
         let mut changed = false;
-        for (index, node) in items(&doc).enumerate() {
+        let see = &mut |node: Node<'_, '_>, place| {
+            if !is_item(node) {
+                return Ok(());
+            }
+            let index = old;
             old += 1;
             if let Some(new) = self.added.remove(&index) {
                 changed = true;
-                edits.replace(node.range(), item(new));
+                edits.replace(place, item(new));
             } else if self.free.contains_sorted(index) && node.descendants().any(|n| n.is_text()) {
                 changed = true;
-                edits.replace(node.range(), item("<si><t/></si>".into()));
+                edits.replace(place, item("<si><t/></si>".into()));
             }
-        }
+            Ok(())
+        };
+        pieces.each_with_place(root, see).ok()?;
         let new: String = (old..self.count)
             .filter_map(|i| self.added.remove(&i))
             .map(item)
@@ -168,24 +198,28 @@ impl Strings {
         if !changed && new.is_empty() {
             return Some(None);
         }
-        edits.append(root, &new);
-        edits.attribute(root, "count", None);
-        edits.attribute(root, "uniqueCount", None);
+        edits.append_in(pieces.origin(root.range()), &new);
+        for name in ["count", "uniqueCount"] {
+            if let Some(count) = root.attribute_node(name) {
+                edits.replace(pieces.origin(count.range()), "");
+            }
+        }
         Some(Some(edits.finish()))
     }
 
-    /// Move the cells of the rebuilt file to the strings of this one.
+    /// Move the cells of the rebuilt file to the strings of this one, and give them to `out`
+    /// one after the other. The same cells always become the same.
     pub fn translate(
         &mut self,
         cells: &str,
         sheet: &crate::Sheet,
         special: Option<&super::Special>,
-    ) -> Option<String> {
-        let mut out = String::with_capacity(cells.len() + cells.len() / 16);
+        out: &mut dyn FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
         let mut rest = cells;
         while let Some(at) = rest.find("<c r=\"") {
             let (before, cell) = rest.split_at(at);
-            out.push_str(before);
+            out(before)?;
             let tag = super::xml::tag_len(cell);
             let end = if cell[..tag].ends_with("/>") {
                 tag
@@ -196,7 +230,8 @@ impl Strings {
             rest = after;
             let name = &cell[6..6 + cell[6..].find('"')?];
             let place = crate::model::parse_cell_ref(name)?;
-            let model = sheet.cells.get(&place);
+            let model = sheet.cells.look(&place);
+            let model = model.as_deref();
             let extra = special.and_then(|list| list.get(&place));
             let extra = extra.filter(|e| model.is_some_and(|cell| e.fits(cell)));
             let mut cell = cell.to_owned();
@@ -228,10 +263,9 @@ impl Strings {
                 }
                 cell.insert_str(6 + name.len() + 1, &extra.attributes);
             }
-            out.push_str(&cell);
+            out(&cell)?;
         }
-        out.push_str(rest);
-        Some(out)
+        out(rest)
     }
 }
 
@@ -243,12 +277,9 @@ fn shared(cell: &str, tag: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
-fn items<'a, 'i>(
-    doc: &'a roxmltree::Document<'i>,
-) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
-    // The same ones that the reader counts.
-    let root = doc.root_element();
-    root.children().filter(|n| n.tag_name().name() == "si")
+/// Whether this is one of the strings that the reader counts.
+fn is_item(node: Node<'_, '_>) -> bool {
+    node.tag_name().name() == "si"
 }
 
 trait Sorted {

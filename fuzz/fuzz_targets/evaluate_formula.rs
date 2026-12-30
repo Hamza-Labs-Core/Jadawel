@@ -184,6 +184,7 @@ fuzz_target!(|data: &[u8]| {
         max_depth: 32,
         max_duration: Duration::from_millis(50),
         max_range_elements: 2_000,
+        max_aggregate_elements: None,
     };
     if let CellValue::Number(n) = evaluate_formula_str(&book, 0, 9, 9, &formula, &limits) {
         assert!(!n.is_infinite(), "{formula} is {n}");

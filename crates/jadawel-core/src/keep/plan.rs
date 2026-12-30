@@ -338,7 +338,7 @@ impl<'a> Plan<'a> {
             wb,
             source,
             kind,
-            archive: Archive::open(&source.bytes)?,
+            archive: Archive::open(&source.bytes, &wb.limits)?,
             sheets: Vec::new(),
             dropped: HashSet::new(),
             edited: HashMap::new(),
@@ -1036,7 +1036,7 @@ fn hyperlinks(
     }
     let mut ids: HashSet<String> = links.iter().map(|l| l.id.to_ascii_lowercase()).collect();
     let mut made: HashMap<String, String> = HashMap::new();
-    for (&(r, c), cell) in &sheet.cells {
+    for (&(r, c), cell) in sheet.cells.busy() {
         let Some(link) = cell
             .hyperlink
             .as_deref()

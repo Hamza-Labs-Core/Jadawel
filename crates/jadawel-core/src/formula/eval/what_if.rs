@@ -21,8 +21,8 @@ pub(super) fn calculate(
         .enumerate()
         .flat_map(|(i, s)| {
             s.cells
-                .values()
-                .filter_map(DataTable::of)
+                .busy()
+                .filter_map(|(_, cell)| DataTable::of(cell))
                 .map(move |t| (i, t))
         })
         .collect();
@@ -49,7 +49,7 @@ pub(super) fn calculate(
     let mut report = pass(&mut staged, 0)?;
     let mut done = BTreeSet::new();
     let cells: usize = wb.sheets.iter().map(|s| s.cells.len()).sum();
-    let mut room = crate::edit::MAX_EDIT_WORKBOOK_CELLS.saturating_sub(cells);
+    let mut room = wb.max_cells().saturating_sub(cells);
     for _ in 0..tables.len() {
         if report.timed_out {
             break;
@@ -130,7 +130,7 @@ pub(super) fn calculate(
             .enumerate()
             .flat_map(|(i, s)| {
                 s.cells
-                    .iter()
+                    .busy()
                     .filter(|(_, c)| c.formula.is_some())
                     .map(move |(&(r, c), _)| (i, r, c))
             })

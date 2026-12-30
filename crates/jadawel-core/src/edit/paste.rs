@@ -350,7 +350,7 @@ impl EditSession {
                 return refuse("Copy columns in this workbook first.");
             }
             // The journal keeps column metadata in its workbook shell. No cell inputs change.
-            self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+            self.edit_cells(ArrayBudgetProjection::None, |wb| {
                 for (i, col) in cols.enumerate() {
                     let spec = wb.sheets[sheet_idx].columns.entry(col).or_default();
                     spec.width_px = Some(clip.widths[i % clip.widths.len()]);
@@ -588,7 +588,7 @@ impl EditSession {
         {
             for (&(row, col), old) in sheet
                 .cells
-                .range((target.start_row, 0)..=(target.end_row, u32::MAX))
+                .scan_range((target.start_row, 0)..=(target.end_row, u32::MAX))
             {
                 let Ok(i) = rows.binary_search(&row) else {
                     continue;
@@ -601,7 +601,7 @@ impl EditSession {
                 let next = if formatted {
                     None
                 } else {
-                    kept_format(Some(old))
+                    kept_format(Some(&old))
                 };
                 net_added -= isize::from(next.is_none());
                 planned.push(((row, col), next));
@@ -612,7 +612,7 @@ impl EditSession {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
-        if self.total_cells().saturating_add_signed(net_added) > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells().saturating_add_signed(net_added) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));

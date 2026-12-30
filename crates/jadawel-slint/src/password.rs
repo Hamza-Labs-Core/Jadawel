@@ -50,15 +50,14 @@ pub(crate) fn readable_as(data: &[u8], sheets: usize, hint: &str, single_sheet: 
     if single_sheet && data.is_empty() {
         return true;
     }
-    jadawel_core::edit::EditSession::open(data, Some(hint), &Default::default()).is_ok_and(
-        |saved| {
-            if single_sheet {
-                !saved.workbook().sheets.is_empty()
-            } else {
-                saved.workbook().sheets.len() == sheets
-            }
-        },
-    )
+    let limits = jadawel_core::SecurityLimits::desktop();
+    jadawel_core::edit::EditSession::open(data, Some(hint), &limits).is_ok_and(|saved| {
+        if single_sheet {
+            !saved.workbook().sheets.is_empty()
+        } else {
+            saved.workbook().sheets.len() == sheets
+        }
+    })
 }
 
 /// Plain BIFF workbooks share the compound-file signature with protected OOXML.

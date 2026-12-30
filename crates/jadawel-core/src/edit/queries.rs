@@ -354,7 +354,7 @@ impl EditSession {
             self.check_content_edit(index, area)?;
             if !s.tables.is_empty()
                 || !s.merged_cells.is_empty()
-                || s.cells.iter().any(|(&(r, c), cell)| {
+                || s.cells.scan().any(|(&(r, c), cell)| {
                     c < old.columns
                         && r <= area.end_row
                         && (cell.formula.is_some() || (r > old.rows && !cell.value.is_empty()))

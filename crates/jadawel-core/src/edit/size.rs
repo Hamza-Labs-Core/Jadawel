@@ -186,7 +186,7 @@ impl Fitter<'_> {
     fn widths(&self, rules: Option<&SheetRules>, cols: &RangeInclusive<u32>) -> BTreeMap<u32, f32> {
         let looks = rules.map_or_else(HashMap::new, |rules| self.looks(rules, cols));
         let mut texts: BTreeMap<u32, HashSet<Sample>> = BTreeMap::new();
-        for (&(row, col), cell) in &self.sheet.cells {
+        for (&(row, col), cell) in self.sheet.cells.scan() {
             if !cols.contains(&col) || cell.value.is_empty() || self.sheet.is_row_hidden(row) {
                 continue;
             }
@@ -238,7 +238,7 @@ impl Fitter<'_> {
         let numbers: Vec<(u32, u32)> = self
             .sheet
             .cells
-            .iter()
+            .scan()
             .filter(|(&(_, col), cell)| cols.contains(&col) && is_number(cell))
             .map(|(&at, _)| at)
             .take(MAX_RULED)
@@ -673,7 +673,7 @@ impl EditSession {
         found.extend(
             sheet
                 .cells
-                .range((first, 0)..=(last, u32::MAX))
+                .scan_range((first, 0)..=(last, u32::MAX))
                 .map(|(&(row, _), _)| row),
         );
         let fitter = self.fitter(sheet_idx);

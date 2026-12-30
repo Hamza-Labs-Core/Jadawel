@@ -74,8 +74,8 @@ impl EvalCtx<'_, '_> {
         self.reads((sheet, row, col));
         wb.sheets
             .get(sheet)
-            .and_then(|sheet| sheet.get_cell(row, col))
-            .map(|cell| cell.value.clone())
+            .and_then(|sheet| sheet.cells.look(&(row, col)))
+            .map(|cell| cell.into_owned().value)
             .unwrap_or_default()
     }
 

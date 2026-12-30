@@ -58,24 +58,59 @@ pub(super) struct CellChange {
     cells: Vec<Changed>,
 }
 
-/// The cells of `old` that `new` does not have like that, and `None` for the new ones.
-fn changed(old: &Sheet, new: &Sheet) -> Changed {
-    let gone = old
-        .cells
-        .iter()
-        .filter(|(at, cell)| new.cells.get(*at) != Some(*cell));
-    let mut out: Changed = gone
-        .map(|(&at, cell)| (at, Some(Saved::pack(cell.clone()))))
-        .collect();
-    let added = new.cells.keys().filter(|at| !old.cells.contains_key(*at));
-    out.extend(added.map(|&at| (at, None)));
-    out
+/// About how many bytes one cell of a change takes.
+fn record_size(cell: Option<&Saved>) -> usize {
+    let retained = |cell: &Saved| {
+        let (value, formula) = cell.input();
+        let extra = match cell {
+            Saved::Plain(..) => 0,
+            Saved::Full(cell) => {
+                let link = cell.hyperlink.as_ref().map_or(0, |link| link.bytes());
+                std::mem::size_of::<Cell>() + link
+            }
+        };
+        let value = match value {
+            CellValue::Text(text) => text.len(),
+            CellValue::RichText(runs) => runs.iter().map(|run| 64 + run.text.len()).sum(),
+            _ => 0,
+        };
+        extra + value + formula.map_or(0, str::len)
+    };
+    std::mem::size_of::<Record>() + cell.map_or(0, retained)
+}
+
+/// The cells of `old` that `new` does not have like that, and `None` for the new ones. This
+/// only looks at the pages that the two do not share. There are none if they take more bytes
+/// than are `left`.
+fn changed(old: &Sheet, new: &Sheet, left: &mut usize) -> Option<Changed> {
+    let gone = (old.cells.apart(&new.cells))
+        .filter(|(at, cell)| new.cells.get(at) != Some(&**cell))
+        .map(|(&at, cell)| (at, Some(cell)));
+    let added = (new.cells.apart(&old.cells))
+        .filter(|(at, _)| !old.cells.contains_key(at))
+        .map(|(&at, _)| (at, None));
+    let mut out = Changed::new();
+    for (at, cell) in gone.chain(added) {
+        let cell = cell.map(|cell| Saved::pack(cell.into_owned()));
+        *left = left.checked_sub(record_size(cell.as_ref()))?;
+        out.push((at, cell));
+    }
+    out.shrink_to_fit();
+    Some(out)
+}
+
+/// A workbook without its cells.
+fn shell_of(mut wb: Workbook) -> Workbook {
+    for sheet in &mut wb.sheets {
+        sheet.cells.clear();
+    }
+    wb
 }
 
 impl CellChange {
     /// Save only cells owned by a report. The caller has ruled out dependent formulas.
     pub(super) fn report(
-        wb: &mut Workbook,
+        wb: &Workbook,
         index: usize,
         at: impl IntoIterator<Item = (u32, u32)>,
     ) -> Self {
@@ -85,26 +120,25 @@ impl CellChange {
             .into_iter()
             .map(|key| (key, sheet.cells.get(&key).cloned().map(Saved::pack)))
             .collect();
-        let maps: Vec<_> = wb
-            .sheets
-            .iter_mut()
-            .map(|s| std::mem::take(&mut s.cells))
-            .collect();
-        let shell = wb.clone();
-        for (s, map) in wb.sheets.iter_mut().zip(maps) {
-            s.cells = map;
+        Self {
+            shell: shell_of(wb.clone()),
+            cells,
         }
-        Self { shell, cells }
     }
 
     /// What leads from `new` back to `old`. Both have the same sheets.
-    pub(super) fn between(mut old: Workbook, new: &Workbook) -> Self {
+    pub(super) fn between(old: Workbook, new: &Workbook) -> Self {
+        Self::within(old, new, usize::MAX).expect("everything fits")
+    }
+
+    /// The same, unless its cells take more bytes than this.
+    pub(super) fn within(old: Workbook, new: &Workbook, mut most: usize) -> Option<Self> {
         let sheets = old.sheets.iter().zip(&new.sheets);
-        let cells = sheets.map(|(old, new)| changed(old, new)).collect();
-        for sheet in &mut old.sheets {
-            sheet.cells.clear();
-        }
-        Self { shell: old, cells }
+        let cells = sheets.map(|(old, new)| changed(old, new, &mut most));
+        Some(Self {
+            cells: cells.collect::<Option<_>>()?,
+            shell: shell_of(old),
+        })
     }
 
     /// Put the other state in place, and keep this one.
@@ -120,27 +154,15 @@ impl CellChange {
             }
             self.shell.sheets[i].cells = cells;
         }
+        // How large the workbook may become is no part of an edit.
+        let limits = wb.limits.clone();
         std::mem::swap(wb, &mut self.shell);
+        wb.limits = limits;
     }
 
     pub(super) fn size(&self) -> usize {
-        let retained = |cell: &Saved| {
-            let (value, formula) = cell.input();
-            let extra = match cell {
-                Saved::Plain(..) => 0,
-                Saved::Full(_) => std::mem::size_of::<Cell>(),
-            };
-            let value = match value {
-                CellValue::Text(text) => text.len(),
-                CellValue::RichText(runs) => runs.iter().map(|run| 64 + run.text.len()).sum(),
-                _ => 0,
-            };
-            extra + value + formula.map_or(0, str::len)
-        };
-        let cells = self.cells.iter().flatten().map(|(_, cell)| {
-            let own = std::mem::size_of::<Record>();
-            own + cell.as_ref().map_or(0, retained)
-        });
+        let cells = self.cells.iter().flatten();
+        let cells = cells.map(|(_, cell)| record_size(cell.as_ref()));
         approx_workbook_bytes(&self.shell).saturating_add(cells.sum())
     }
 }
@@ -150,88 +172,14 @@ pub const UNDO_WARNING: &str = "This edit cannot be undone and will clear undo h
 
 pub(super) struct Pending {
     change: CellChange,
+    /// How many the workbook has after the edit.
+    cells: usize,
     report: RecalcReport,
     revision: u64,
     next_revision: u64,
 }
 
-// Keep the original cells that a range operation or recalculation can write.
-// Temporarily detach the maps so cloning the metadata never clones their contents.
-fn capture(wb: &mut Workbook, targets: &[(usize, MergedRange)]) -> Workbook {
-    let maps: Vec<_> = wb
-        .sheets
-        .iter_mut()
-        .map(|s| std::mem::take(&mut s.cells))
-        .collect();
-    let mut old = wb.clone();
-    for (i, cells) in maps.into_iter().enumerate() {
-        let page = &mut wb.sheets[i];
-        page.cells = cells;
-        let saved = &mut old.sheets[i];
-        for area in page
-            .cells
-            .values()
-            .filter_map(|cell| cell.array_range)
-            .filter(|area| area.start_row <= area.end_row && area.start_col <= area.end_col)
-        {
-            for (&at, cell) in page
-                .cells
-                .range((area.start_row, area.start_col)..=(area.end_row, area.end_col))
-            {
-                if area.contains(at.0, at.1) {
-                    saved.cells.insert(at, cell.clone());
-                }
-            }
-        }
-        let targeted = targets.iter().any(|(sheet, _)| *sheet == i);
-        for (&at, cell) in &page.cells {
-            if cell.formula.is_some()
-                || cell.hyperlink.is_some()
-                || cell.spill.is_some()
-                || targets
-                    .iter()
-                    .any(|(sheet, area)| *sheet == i && area.contains(at.0, at.1))
-                || (targeted
-                    && page.tables.iter().any(|t| {
-                        t.range.start_row <= at.0
-                            && t.range.start_col <= at.1
-                            && at.1 <= t.range.end_col
-                    }))
-                || cell.value.is_empty()
-            {
-                saved.cells.insert(at, cell.clone());
-            }
-        }
-    }
-    old
-}
-
 impl CellChange {
-    // Untouched cells are absent from the sparse snapshot. Only a previously
-    // absent key needs a tombstone, including results of a newly spilled array.
-    fn finish(mut shell: Workbook, wb: &Workbook, keys: Vec<Vec<(u32, u32)>>) -> Self {
-        let mut cells = Vec::new();
-        for ((old, new), keys) in shell.sheets.iter_mut().zip(&wb.sheets).zip(keys) {
-            let mut edits: Changed = std::mem::take(&mut old.cells)
-                .into_iter()
-                .filter(|(at, cell)| new.cells.get(at) != Some(cell))
-                .map(|(at, cell)| (at, Some(Saved::pack(cell))))
-                .collect();
-            let mut previous = keys.into_iter().peekable();
-            for &at in new.cells.keys() {
-                while previous.peek().is_some_and(|key| *key < at) {
-                    previous.next();
-                }
-                if previous.peek() != Some(&at) {
-                    edits.push((at, None));
-                }
-            }
-            edits.shrink_to_fit();
-            cells.push(edits);
-        }
-        Self { shell, cells }
-    }
-
     pub(super) fn originals(
         &self,
         sheet: usize,
@@ -245,16 +193,27 @@ impl CellChange {
 }
 
 impl EditSession {
-    /// Accept the exact staged range edit, or discard it. A later edit invalidates it.
-    pub fn confirm_range_edit(&mut self, accept: bool) -> bool {
+    /// Accept the exact staged range edit, or discard it. A later edit invalidates it. It is an
+    /// error if the workbook may not have so many cells any more, and the edit is discarded.
+    pub fn confirm_range_edit(&mut self, accept: bool) -> Result<bool> {
         let Some(mut pending) = self.pending_range.take() else {
-            return false;
+            return Ok(false);
         };
         if !accept
             || pending.revision != self.revision
             || pending.next_revision != self.next_revision
         {
-            return false;
+            return Ok(false);
+        }
+        if pending.cells > self.wb.max_cells() {
+            tracing::debug!(
+                cells = pending.cells,
+                most = self.wb.max_cells(),
+                "refused an edit that was made with other limits"
+            );
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".into(),
+            ));
         }
         pending.change.swap(&mut self.wb);
         self.recalc = pending.report;
@@ -262,7 +221,8 @@ impl EditSession {
         self.redo_stack.clear();
         self.history_bytes = 0;
         self.revision = self.alloc_revision();
-        true
+        self.wb.pack_cells();
+        Ok(true)
     }
 
     /// A floating picture never changes cells or formula results. Use the same reversible
@@ -272,15 +232,9 @@ impl EditSession {
         index: usize,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<()> {
-        let maps: Vec<_> = self
-            .wb
-            .sheets
-            .iter_mut()
-            .map(|s| std::mem::take(&mut s.cells))
-            .collect();
         let mut change = CellChange {
-            shell: self.wb.clone(),
-            cells: vec![Vec::new(); maps.len()],
+            shell: shell_of(self.wb.clone()),
+            cells: vec![Vec::new(); self.wb.sheets.len()],
         };
         apply(&mut self.wb.sheets[index]);
         // Check both directions, including the media that only redo would retain.
@@ -288,20 +242,15 @@ impl EditSession {
         let before = self
             .retained_parts(std::iter::once(&change.shell))
             .saturating_add(approx_bytes);
-        std::mem::swap(&mut *self.wb, &mut change.shell);
+        change.swap(&mut self.wb);
         let after = self
             .retained_parts(std::iter::once(&change.shell))
             .saturating_add(change.size());
         let fits = before.max(after) <= MAX_HISTORY_BYTES;
-        if fits {
-            std::mem::swap(&mut *self.wb, &mut change.shell);
-        }
-        for (sheet, map) in self.wb.sheets.iter_mut().zip(maps) {
-            sheet.cells = map;
-        }
         if !fits {
             return Err(drawings_too_large());
         }
+        change.swap(&mut self.wb);
         for ev in self.redo_stack.drain(..) {
             self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
         }
@@ -319,7 +268,6 @@ impl EditSession {
 
     pub(super) fn edit_cells(
         &mut self,
-        targets: &[(usize, MergedRange)],
         proj: ArrayBudgetProjection,
         mutate: impl FnOnce(&mut Workbook),
     ) -> Result<RecalcReport> {
@@ -332,14 +280,9 @@ impl EditSession {
                 proj,
             )?;
         }
-        let keys = self
-            .wb
-            .sheets
-            .iter()
-            .map(|sheet| sheet.cells.keys().copied().collect())
-            .collect();
-        let old = capture(&mut self.wb, targets);
         self.note_inputs();
+        // The copy shares all cells but those of the pages that this edit changes.
+        let old = self.wb.clone();
         let totals = totals::Totals::of(&self.wb);
         if !self.deferred() {
             spill::retract(&mut self.wb);
@@ -351,28 +294,30 @@ impl EditSession {
         } else {
             Err(drawings_too_large())
         };
-        let mut change = CellChange::finish(old, &self.wb, keys);
         let report = match result {
-            Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => report,
+            Ok(report) if self.total_cells() <= self.wb.max_cells() => report,
             Ok(_) => {
-                change.swap(&mut self.wb);
+                *self.wb = old;
                 return Err(JadawelError::SecurityLimit(
                     "recalculation exceeded session cell budget".into(),
                 ));
             }
             Err(error) => {
-                change.swap(&mut self.wb);
+                *self.wb = old;
                 return Err(error);
             }
         };
+        let mut change = CellChange::between(old, &self.wb);
         let approx_bytes = change.size();
         if !self.trial
             && approx_bytes.saturating_add(self.retained_parts(std::iter::once(&change.shell)))
                 > MAX_HISTORY_BYTES
         {
+            let cells = self.total_cells();
             change.swap(&mut self.wb);
             self.pending_range = Some(Box::new(Pending {
                 change,
+                cells,
                 report,
                 revision: self.revision,
                 next_revision: self.next_revision,
@@ -394,6 +339,7 @@ impl EditSession {
         }
         self.recalc = report.clone();
         self.revision = self.alloc_revision();
+        self.wb.pack_cells();
         Ok(report)
     }
 }
@@ -432,8 +378,8 @@ mod tests {
                     matches!(result,Err(JadawelError::SecurityLimit(message)) if message==UNDO_WARNING)
                 );
                 assert!(s.can_undo());
-                assert!(!s.confirm_range_edit(false));
-                assert!(!s.confirm_range_edit(true));
+                assert!(!s.confirm_range_edit(false).unwrap());
+                assert!(!s.confirm_range_edit(true).unwrap());
             }
             assert_eq!(s.revision(), revision);
             assert_eq!(
@@ -442,7 +388,7 @@ mod tests {
             );
             if bytes > MAX_HISTORY_BYTES {
                 assert!(s.paste(0, at, &clip, PasteMode::Values).is_err());
-                assert!(s.confirm_range_edit(true));
+                assert!(s.confirm_range_edit(true).unwrap());
                 assert!(!s.can_undo() && !s.can_redo());
                 assert_eq!(s.wb.sheets[0].cells[&(0, 0)].value, CellValue::text("new"));
             }

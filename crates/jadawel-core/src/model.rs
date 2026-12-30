@@ -5,7 +5,16 @@ use std::sync::Arc;
 use crate::columns::Columns;
 use crate::numfmt;
 pub use crate::search::{FindMatcher, FindOptions};
+use crate::security::SecurityLimits;
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
+
+mod cell_store;
+pub use cell_store::{
+    CellIntoIter, CellIter, CellIterMut, CellKey, CellKeys, CellRange, CellScan, CellStore,
+};
+
+/// How many cells a workbook has at least that is worth packing after each edit.
+const PACKED_FROM: usize = 50_000;
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
 pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
@@ -584,6 +593,14 @@ pub struct Hyperlink {
     pub is_external: bool,
 }
 
+impl Hyperlink {
+    /// How many bytes its texts have.
+    pub(crate) fn bytes(&self) -> usize {
+        let others = [&self.display, &self.tooltip].into_iter().flatten();
+        self.target.len() + others.map(|text| text.len()).sum::<usize>()
+    }
+}
+
 /// Whether the value of a formula was worked out here, and is not the one of the file. It
 /// goes out of date when the formula cannot be worked out any more. Two cells that only
 /// differ in this are the same.
@@ -1033,7 +1050,7 @@ pub(crate) struct DrawingParts {
 
 /// A single worksheet inside a [`Workbook`].
 ///
-/// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
+/// Cells are stored sparsely in a [`CellStore`] so a sheet with
 /// cells at row 1,000,000 uses O(populated cells) memory.
 #[derive(Debug, Clone)]
 pub struct Sheet {
@@ -1066,7 +1083,7 @@ pub struct Sheet {
     pub formatting_truncated: bool,
     pub tab_color: Option<Color>,
     pub(crate) excel_view: crate::sheet_view::ExcelView,
-    pub cells: BTreeMap<(u32, u32), Cell>,
+    pub cells: CellStore,
     pub merged_cells: Vec<MergedRange>,
     pub columns: Columns,
     pub rows: BTreeMap<u32, RowSpec>,
@@ -1260,7 +1277,7 @@ impl Sheet {
             scenarios: Vec::new(),
             summaries: BTreeMap::new(),
             controls: BTreeMap::new(),
-            cells: BTreeMap::new(),
+            cells: CellStore::new(),
             merged_cells: Vec::new(),
             columns: Columns::default(),
             rows: BTreeMap::new(),
@@ -1398,7 +1415,7 @@ impl Sheet {
     /// The cells that a formula fills with its result, if this cell is one of them.
     pub fn filled_by(&self, row: u32, col: u32) -> Option<MergedRange> {
         self.get_cell(row, col)?;
-        let mut before = self.cells.range(..=(row, u32::MAX)).rev();
+        let mut before = (self.cells.busy().rev()).skip_while(|(place, _)| place.0 > row);
         before.find_map(|(_, cell)| {
             let range = cell.array_range.filter(|_| cell.spill.is_some())?;
             let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
@@ -1584,9 +1601,9 @@ impl Sheet {
         if matcher.is_empty() {
             return hits;
         }
-        for (&(r, c), cell) in &self.cells {
+        for (&(r, c), cell) in self.cells.scan() {
             if !self.filtered_out(r)
-                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+                && matcher.matches_visible(&cell, wb, self.hides_formula(wb, &cell))
             {
                 hits.push((r, c));
             }
@@ -1629,14 +1646,14 @@ impl Sheet {
                 } else {
                     (r, c + 1)
                 };
-                self.cells.range(start..)
+                self.cells.scan_range(start..)
             }
-            None => self.cells.range(..),
+            None => self.cells.scan(),
         };
 
         for (&(r, c), cell) in range_iter {
             if !self.filtered_out(r)
-                && matcher.matches_visible(cell, wb, self.hides_formula(wb, cell))
+                && matcher.matches_visible(&cell, wb, self.hides_formula(wb, &cell))
             {
                 hits.push((r, c));
             }
@@ -1753,6 +1770,10 @@ pub struct Workbook {
     pub(crate) old_results: crate::formula::OldResults,
     /// How numbers and dates are typed on this computer. It is not in the file.
     pub region: crate::typing::Region,
+    /// How large the workbook may become, and the file that a save makes of it.
+    pub(crate) limits: Arc<SecurityLimits>,
+    /// Its formulas that were read, so that nobody reads them again for each edit.
+    pub(crate) formulas: crate::formula::known::KnownFormulas,
 }
 
 /// A number for a new state of references that no other state has.
@@ -1774,7 +1795,8 @@ impl Workbook {
         formula: &str,
         max_depth: usize,
     ) -> crate::error::Result<crate::formula::Expr> {
-        crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
+        let formula = self.own_functions.marked(formula);
+        self.formulas.parse(&formula, max_depth)
     }
 
     /// Whether this is a whole formula that is typed here, such as `=SUM(A1)`, and not the
@@ -1874,7 +1896,28 @@ impl Workbook {
             references: (0, 0),
             old_results: Default::default(),
             region: Default::default(),
+            limits: Arc::default(),
+            formulas: Default::default(),
         }
+    }
+
+    /// How large the workbook may become while it is edited.
+    pub fn limits(&self) -> &SecurityLimits {
+        &self.limits
+    }
+
+    /// Take back the room of cells that were read or changed one by one. A small workbook
+    /// does not need this.
+    pub(crate) fn pack_cells(&mut self) {
+        let cells: usize = self.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+        if cells >= PACKED_FROM {
+            self.sheets.iter_mut().for_each(|sheet| sheet.cells.pack());
+        }
+    }
+
+    /// The most cells that an edit may leave in the workbook.
+    pub(crate) fn max_cells(&self) -> usize {
+        self.limits.max_materialized_cells
     }
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {

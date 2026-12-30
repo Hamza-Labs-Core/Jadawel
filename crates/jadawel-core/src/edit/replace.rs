@@ -159,14 +159,14 @@ impl EditSession {
                 continue;
             }
             let cells = match place {
-                ReplaceIn::Cell(_, row, col) => sheet.cells.range((row, col)..=(row, col)),
-                _ => sheet.cells.range(..),
+                ReplaceIn::Cell(_, row, col) => sheet.cells.scan_range((row, col)..=(row, col)),
+                _ => sheet.cells.scan(),
             };
             let arrays = sheet
                 .cells
-                .values()
-                .filter(|cell| cell.formula.is_some())
-                .filter_map(|cell| cell.array_range)
+                .busy()
+                .filter(|(_, cell)| cell.formula.is_some())
+                .filter_map(|(_, cell)| cell.array_range)
                 .filter(|range| {
                     (range.start_row, range.start_col) != (range.end_row, range.end_col)
                 })
@@ -174,7 +174,11 @@ impl EditSession {
             let arrays = size::Merges::new(arrays);
             for (&(row, col), cell) in cells {
                 if sheet.filtered_out(row)
-                    || !matcher.matches_visible(cell, &self.wb, sheet.hides_formula(&self.wb, cell))
+                    || !matcher.matches_visible(
+                        &cell,
+                        &self.wb,
+                        sheet.hides_formula(&self.wb, &cell),
+                    )
                 {
                     continue;
                 }
@@ -183,11 +187,11 @@ impl EditSession {
                 let style = self.wb.style(cell.style_id);
                 let change = if is_result
                     || (sheet.protected && !style.unlocked)
-                    || sheet.hides_formula(&self.wb, cell)
+                    || sheet.hides_formula(&self.wb, &cell)
                 {
                     None
                 } else {
-                    self.replace_in(cell, &matcher, with, options)?
+                    self.replace_in(&cell, &matcher, with, options)?
                 };
                 let Some((mut change, format)) = change else {
                     report.left += 1;

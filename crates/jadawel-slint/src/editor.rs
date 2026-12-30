@@ -228,7 +228,7 @@ impl OpenedFile {
     ) -> Result<Option<Self>> {
         use std::io::Read;
         crate::store::restore_missing(path);
-        let limits = jadawel_core::SecurityLimits::default();
+        let limits = jadawel_core::SecurityLimits::desktop();
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
             .take(limits.max_package_bytes() + 1)
@@ -375,6 +375,8 @@ pub(crate) fn bind_editor_inner(
     } else {
         session
     };
+    // Also a new workbook may become as large as one that is opened here.
+    session.set_workbook_limits(&jadawel_core::SecurityLimits::desktop());
     set_up(&mut session);
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -735,7 +737,7 @@ pub(crate) fn bind_editor_inner(
             {
                 return Err(bad());
             }
-            let limits = jadawel_core::SecurityLimits::default();
+            let limits = jadawel_core::SecurityLimits::desktop();
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
                 .take(limits.max_package_bytes() + 1)
@@ -1049,13 +1051,19 @@ pub(crate) fn bind_editor_inner(
             return;
         };
         let mut e = model.borrow_mut();
-        if e.session.confirm_range_edit(accept) {
-            if w.get_moving_cut() {
-                if let Some(copied) = &mut e.copied {
-                    copied.cut = Cut::Done;
+        match e.session.confirm_range_edit(accept) {
+            Ok(true) => {
+                if w.get_moving_cut() {
+                    if let Some(copied) = &mut e.copied {
+                        copied.cut = Cut::Done;
+                    }
                 }
+                e.finish(&w, Ok(()));
             }
-            e.finish(&w, Ok(()));
+            Ok(false) => {}
+            Err(err) => {
+                e.finish(&w, Err(err));
+            }
         }
     });
     let weak = win.as_weak();
@@ -1441,7 +1449,7 @@ fn statistics(
     let mut largest = (f64::NEG_INFINITY, None);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
-        let cells = sheet.cells.range((top, left)..=(bottom, right));
+        let cells = sheet.cells.scan_range((top, left)..=(bottom, right));
         // A cell in several areas counts once.
         let before = areas[..at].iter().filter(|other| {
             other.start_row <= bottom
@@ -2421,7 +2429,7 @@ impl Editor {
                 if self.password.is_some() {
                     return Err(JadawelError::MalformedContent("protected export".into()));
                 }
-                write_markdown(book, self.sheet, MarkdownExportOptions::default())
+                write_markdown(book, self.sheet, MarkdownExportOptions::for_workbook(book))
             }
             SaveFormat::Csv | SaveFormat::Tsv => {
                 if self.password.is_some() {
@@ -2470,7 +2478,7 @@ impl Editor {
                     CsvExportOptions {
                         decimal_comma: w.get_csv_comma(),
                         neutralize_formula_injection: true,
-                        ..Default::default()
+                        ..CsvExportOptions::for_workbook(book)
                     },
                 )
             }
@@ -2519,7 +2527,9 @@ impl Editor {
             (Some(fmt), false) => {
                 let bytes = self.serialize_format(fmt, path, w, false)?;
                 if !(fmt.is_flat() && bytes.is_empty()) {
-                    EditSession::open(&bytes, Some(fmt.hint_name()), &Default::default())?;
+                    let limits = jadawel_core::SecurityLimits::desktop();
+                    let cells = book.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+                    jadawel_core::parser::check_saved(&bytes, fmt.hint_name(), cells, &limits)?;
                 }
                 let bytes = if fmt.is_excel() {
                     self.encode(bytes)?
@@ -3615,14 +3625,14 @@ impl Editor {
             (true, true) => Box::new(
                 sheet
                     .cells
-                    .range((r.saturating_add(1), 0)..)
+                    .scan_range((r.saturating_add(1), 0)..)
                     .filter(|(&(_, k), cell)| k == c && filled(cell))
                     .map(|(&(i, _), _)| i),
             ),
             (true, false) => Box::new(
                 sheet
                     .cells
-                    .range(..(r, 0))
+                    .scan_range(..(r, 0))
                     .rev()
                     .filter(|(&(_, k), cell)| k == c && filled(cell))
                     .map(|(&(i, _), _)| i),
@@ -3630,14 +3640,14 @@ impl Editor {
             (false, true) => Box::new(
                 sheet
                     .cells
-                    .range((r, c.saturating_add(1))..=(r, u32::MAX))
+                    .scan_range((r, c.saturating_add(1))..=(r, u32::MAX))
                     .filter(|(_, cell)| filled(cell))
                     .map(|(&(_, i), _)| i),
             ),
             (false, false) => Box::new(
                 sheet
                     .cells
-                    .range((r, 0)..(r, c))
+                    .scan_range((r, 0)..(r, c))
                     .rev()
                     .filter(|(_, cell)| filled(cell))
                     .map(|(&(_, i), _)| i),
@@ -3717,7 +3727,7 @@ impl Editor {
             }
         }
         let mut size = (0, 0);
-        for (&(r, c), cell) in &self.current().cells {
+        for (&(r, c), cell) in self.current().cells.scan() {
             if !cell.value.is_empty() || cell.formula.is_some() {
                 size = (r + 1, size.1.max(c + 1));
             }

@@ -203,7 +203,7 @@ impl Sheet {
     }
     fn automatic(&mut self) -> Result<()> {
         let mut groups = BTreeSet::new();
-        for (&(r, c), cell) in &self.cells {
+        for (&(r, c), cell) in self.cells.busy() {
             let Some(f) = cell.formula.as_deref() else {
                 continue;
             };
@@ -371,7 +371,7 @@ impl EditSession {
                 from = row + 1;
             }
         }
-        if self.total_cells() + 2 * (totals.len() + 1) > MAX_EDIT_WORKBOOK_CELLS
+        if self.total_cells() + 2 * (totals.len() + 1) > self.wb.max_cells()
             || (a.end_row - a.start_row) as usize + totals.len() > MAX_RANGE_EDIT_CELLS
         {
             return Err(bad());
@@ -434,7 +434,7 @@ impl EditSession {
         let sh = &self.wb.sheets[sheet];
         let mut rows = BTreeSet::new();
         let mut spans = Vec::new();
-        for (&(r, c), cell) in &sh.cells {
+        for (&(r, c), cell) in sh.cells.busy() {
             let Some(args) = cell
                 .formula
                 .as_deref()
@@ -615,7 +615,7 @@ impl EditSession {
         let end_row = row + output.keys().map(|k| k.0).max().ok_or_else(bad)?;
         let end_col = col + output.keys().map(|k| k.1).max().ok_or_else(bad)?;
         self.check_coords(sheet, end_row, end_col)?;
-        if self.total_cells() + output.len() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + output.len() > self.wb.max_cells() {
             return Err(bad());
         }
         let dest = MergedRange::clamped(row, col, end_row, end_col);
@@ -628,7 +628,7 @@ impl EditSession {
             || sh.tables.iter().any(|t| ranges_intersect(t.range, dest))
             || sh
                 .cells
-                .range((row, 0)..=(end_row, u32::MAX))
+                .scan_range((row, 0)..=(end_row, u32::MAX))
                 .any(|(&(_, c), v)| {
                     (col..=end_col).contains(&c) && (!v.value.is_empty() || v.formula.is_some())
                 })

@@ -542,7 +542,7 @@ impl EditSession {
                 .wb
                 .sheets
                 .iter()
-                .all(|sh| sh.cells.values().all(|cell| cell.formula.is_none()))
+                .all(|sh| sh.cells.busy().all(|(_, cell)| cell.formula.is_none()))
             {
                 let mut keys: BTreeSet<_> = out.cells.keys().copied().collect();
                 if let Some(old) = prior {
@@ -556,13 +556,12 @@ impl EditSession {
                 }
                 let replaced = keys
                     .iter()
-                    .filter(|key| self.wb.sheets[index].cells.contains_key(*key))
+                    .filter(|key| self.wb.sheets[index].cells.contains_key(key))
                     .count();
-                if self.total_cells() - replaced + out.cells.len() > MAX_EDIT_WORKBOOK_CELLS {
+                if self.total_cells() - replaced + out.cells.len() > self.wb.max_cells() {
                     return Err(bad());
                 }
-                let change =
-                    crate::edit::cell_change::CellChange::report(&mut self.wb, index, keys);
+                let change = crate::edit::cell_change::CellChange::report(&self.wb, index, keys);
                 if change.size() > MAX_HISTORY_BYTES {
                     return Err(bad());
                 }
@@ -603,9 +602,7 @@ impl EditSession {
                     _ => 0,
                 })
                 .sum::<usize>();
-        if self.total_cells() + out.cells.len() > MAX_EDIT_WORKBOOK_CELLS
-            || size > MAX_HISTORY_BYTES
-        {
+        if self.total_cells() + out.cells.len() > self.wb.max_cells() || size > MAX_HISTORY_BYTES {
             return Err(bad());
         }
         self.record_summary(UndoState::AppendPivot(None), size);

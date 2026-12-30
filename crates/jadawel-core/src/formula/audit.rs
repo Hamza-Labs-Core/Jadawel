@@ -94,7 +94,7 @@ pub fn precedents(wb: &Workbook, at: CellCoord) -> Vec<Target> {
 pub fn dependents(wb: &Workbook, (sheet, r, c): CellCoord) -> Vec<Target> {
     let mut results = Vec::new();
     for (s, page) in wb.sheets.iter().enumerate() {
-        for (&(row, col), cell) in &page.cells {
+        for (&(row, col), cell) in page.cells.busy() {
             let at = (s, row, col);
             if cell.formula.is_some()
                 && precedents(wb, at)
@@ -112,7 +112,8 @@ pub fn dependents(wb: &Workbook, (sheet, r, c): CellCoord) -> Vec<Target> {
 /// Preserve saved error codes when the engine cannot calculate a replacement.
 pub fn check(wb: &Workbook, cycles_only: bool) -> Vec<(CellCoord, CellError)> {
     let mut scratch = wb.clone();
-    let report = super::recalculate_workbook(&mut scratch, &EvalLimits::default());
+    let limits = EvalLimits::for_security_limits(&wb.limits);
+    let report = super::recalculate_workbook(&mut scratch, &limits);
     if cycles_only {
         if let Ok(report) = report {
             if !report.circular_coords.is_empty() {
@@ -140,7 +141,7 @@ pub fn check(wb: &Workbook, cycles_only: bool) -> Vec<(CellCoord, CellError)> {
 fn errors(wb: &Workbook) -> Vec<(CellCoord, CellError)> {
     let mut results = Vec::new();
     for (s, page) in wb.sheets.iter().enumerate() {
-        for (&(row, col), cell) in &page.cells {
+        for (&(row, col), cell) in page.cells.busy() {
             if let (Some(_), CellValue::Error(err)) = (&cell.formula, &cell.value) {
                 results.push(((s, row, col), *err));
             }
@@ -159,7 +160,7 @@ pub fn steps(wb: &Workbook, at: CellCoord) -> Vec<String> {
         wb,
         at,
         text,
-        &EvalLimits::default(),
+        &EvalLimits::for_security_limits(&wb.limits),
         super::eval::local_now(),
         Some(&mut log),
     );

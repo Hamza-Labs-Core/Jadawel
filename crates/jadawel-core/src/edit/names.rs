@@ -272,7 +272,7 @@ impl EditSession {
         let cell =
             |row: u32, col: u32| format!("${}${}", crate::model::col_index_to_name(col), row + 1);
         let qualifier = format_sheet_qualifier(&on.name);
-        for (&(row, col), data) in &on.cells {
+        for (&(row, col), data) in on.cells.scan() {
             let (first, last) = if ((edges.top && row == r) || (edges.bottom && row == y))
                 && (b..=e).contains(&col)
             {

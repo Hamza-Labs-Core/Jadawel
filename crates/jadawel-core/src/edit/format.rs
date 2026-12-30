@@ -409,7 +409,7 @@ impl EditSession {
 
         let mut cells: Vec<(u32, u32)> = sheet
             .cells
-            .range((range.start_row, 0)..=(range.end_row, u32::MAX))
+            .scan_range((range.start_row, 0)..=(range.end_row, u32::MAX))
             .map(|(&at, _)| at)
             .filter(|(row, col)| cols.contains(col) && !sheet.filtered_out(*row))
             .collect();
@@ -453,7 +453,7 @@ impl EditSession {
         let new = cells
             .iter()
             .filter(|(r, c)| sheet.get_cell(*r, *c).is_none());
-        if self.total_cells() + new.count() + keep.len() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + new.count() + keep.len() > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -530,11 +530,11 @@ impl EditSession {
         }
         let existing = self.wb.sheets[sheet_idx]
             .cells
-            .range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
+            .scan_range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
             .filter(|(&(r, c), _)| range.contains(r, c))
             .count();
         let new_cells = (area as usize).saturating_sub(existing);
-        if self.total_cells().saturating_add(new_cells) > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells().saturating_add(new_cells) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));

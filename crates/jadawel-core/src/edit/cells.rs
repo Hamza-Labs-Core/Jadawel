@@ -85,8 +85,7 @@ impl EditSession {
                 }
             }
         }
-        let targets: Vec<_> = areas.iter().map(|&area| (index, area)).collect();
-        self.edit_cells(&targets, ArrayBudgetProjection::None, |wb| {
+        self.edit_cells(ArrayBudgetProjection::None, |wb| {
             if kind == All {
                 clear_cells(wb, index, areas);
             }
@@ -195,7 +194,7 @@ impl EditSession {
             }
             check(tbl.range, "The shift would change part of a table.")?;
         }
-        for (&pos, cell) in &sheet.cells {
+        for (&pos, cell) in sheet.cells.busy() {
             if let Some(r) = cell
                 .array_range
                 .or_else(|| cell.spill.as_ref().map(|s| s.range(pos)))
@@ -228,7 +227,7 @@ impl EditSession {
             delete,
         };
         let pass = self.filter_pass(Pass::AFTER_EDIT);
-        self.edit_cells(&[(index, band)], ArrayBudgetProjection::None, |wb| {
+        self.edit_cells(ArrayBudgetProjection::None, |wb| {
             let follow = |r: MergedRange| match step.reference(&name, r) {
                 Moved::Stays(r) => Some(r),
                 _ => None,

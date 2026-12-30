@@ -53,7 +53,7 @@ If a file was moved or deleted, Jadawel says so and offers to remove it from the
 
 Some files open for reading only. A line at the bottom of the grid says why:
 
-- **Read only: this workbook is too large to edit in Jadawel.** The workbook has more than 500,000 cells, or it was too large to load in full.
+- **Read only: this workbook is too large to edit in Jadawel.** The workbook has more than 4,000,000 cells, or it was too large to load in full.
 - **Read only: every sheet in this workbook is hidden.**
 
 In a read-only workbook you can look, search and copy cells. You cannot change, save or export it.

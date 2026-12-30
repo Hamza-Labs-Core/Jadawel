@@ -93,7 +93,8 @@ pub fn open(bytes: &[u8], title: &str) -> Result<Workbook> {
 }
 
 fn read(bytes: &[u8]) -> Result<Workbook> {
-    let usual = SecurityLimits::default();
+    // More than a workbook on a desktop may have, so nothing of it is left out here.
+    let usual = SecurityLimits::desktop();
     let limits = SecurityLimits {
         max_input_bytes: 1 << 30,
         max_zip_entries: 65_536,

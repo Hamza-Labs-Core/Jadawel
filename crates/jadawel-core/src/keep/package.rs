@@ -5,6 +5,7 @@ mod notes;
 mod pivots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
+use std::ops::Range;
 
 use roxmltree::Document;
 use zip::{ZipArchive, ZipWriter};
@@ -132,6 +133,8 @@ pub(super) struct Archive<'a> {
     unpacked: (HashSet<usize>, u64),
     /// The most to unpack. The sizes that a file declares may be false.
     pub limit: u64,
+    /// The most for one part.
+    part_limit: u64,
     /// The limit is reached, so some parts look as if they were not there.
     pub exhausted: bool,
 }
@@ -145,8 +148,7 @@ pub(super) fn sizes(bytes: &[u8]) -> Option<Vec<u64>> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn open(bytes: &'a [u8]) -> Option<Self> {
-        let limits = SecurityLimits::default();
+    pub fn open(bytes: &'a [u8], limits: &SecurityLimits) -> Option<Self> {
         let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
         let mut parts = HashMap::new();
         let mut order = Vec::new();
@@ -169,6 +171,7 @@ impl<'a> Archive<'a> {
             limit: limits
                 .max_total_uncompressed_bytes
                 .saturating_add(limits.max_drawing_bytes),
+            part_limit: limits.max_entry_uncompressed_bytes,
             exhausted: false,
         })
     }
@@ -189,7 +192,7 @@ impl<'a> Archive<'a> {
 
     pub fn bytes(&mut self, path: &str) -> Option<Vec<u8>> {
         let &(_, index) = self.parts.get(&path.to_ascii_lowercase())?;
-        let limit = SecurityLimits::default().max_entry_uncompressed_bytes;
+        let limit = self.part_limit;
         let mut bytes = Vec::new();
         let entry = self.zip.by_index(index).ok()?;
         entry.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -264,6 +267,8 @@ enum Body {
     /// It is copied without unpacking it.
     Source,
     New(Vec<u8>),
+    /// A sheet that was compressed while it was made, see [`crate::write::packed_part`].
+    Packed(Vec<u8>),
 }
 
 /// The package that is being put together.
@@ -425,7 +430,7 @@ fn extension(path: &str) -> &str {
 
 /// Put the changes into the opened package. `None` if that does not work.
 pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
-    let mut rebuilt = Archive::open(rebuilt)?;
+    let mut rebuilt = Archive::open(rebuilt, &plan.wb.limits)?;
     let wb = plan.wb;
     pivots::update(&mut plan)?;
     let old_book = plan.archive.links(BOOK);
@@ -453,8 +458,8 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let metadata_path = old_link
         .and_then(|link| link.part.clone())
         .unwrap_or_else(|| METADATA.to_owned());
-    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
-    let new_metadata = match cells.any(|cell| cell.spill.is_some()) {
+    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.busy());
+    let new_metadata = match cells.any(|(_, cell)| cell.spill.is_some()) {
         true => {
             let old = plan.archive.text(&metadata_path);
             let found = old.and_then(|xml| metadata::extend(&xml));
@@ -662,24 +667,26 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
                 Body::Source
             }
             kept => {
-                let cells = match kept.filter(|_| own.same_cells) {
-                    Some(kept) => {
-                        let xml = plan.archive.text(&kept.path)?;
-                        Some(xml.get(kept.cells.clone())?.to_owned())
-                    }
+                // The cells of a sheet may take most of the memory, so they are there once.
+                let kept = kept.filter(|_| own.same_cells);
+                let new = super::sheet::Rebuilt::new(rebuilt.text(&new_path)?, kept.is_none())?;
+                let old = match kept {
+                    Some(kept) => Some((plan.archive.text(&kept.path)?, &kept.cells)),
                     None => None,
                 };
-                let new = rebuilt.text(&new_path)?;
-                let xml = super::sheet::write(
+                let cells = match &old {
+                    Some((xml, cells)) => Some(xml.get(Range::clone(cells))?),
+                    None => None,
+                };
+                Body::Packed(super::sheet::write(
                     wb,
                     sheet,
                     own,
-                    cells.as_deref(),
+                    cells,
                     &new,
                     &ids,
                     &mut strings,
-                )?;
-                Body::New(xml.into_bytes())
+                )?)
             }
         };
         let old_link = old_path.filter(|_| !own.copy).and_then(|old| {
@@ -711,7 +718,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let changed = strings.is_some()
         || styles.is_some()
         || new_metadata.is_some()
-        || sheets.iter().any(|s| matches!(s.body, Body::New(_)));
+        || sheets.iter().any(|s| !matches!(s.body, Body::Source));
     let sheet_kinds = ["worksheet", "chartsheet", "dialogsheet", "macrosheet"];
     let mut book_links: Vec<Link> = Vec::new();
     let mut gone = HashSet::new();
@@ -956,6 +963,7 @@ impl Package<'_, '_> {
                 let xml = match body {
                     Body::Source => self.plan.archive.text(lower),
                     Body::New(bytes) => String::from_utf8(bytes.clone()).ok(),
+                    Body::Packed(_) => None,
                 };
                 if let Some(rest) = xml.and_then(|xml| without(&xml, object)) {
                     *body = Body::New(rest.into_bytes());
@@ -1058,6 +1066,9 @@ impl Package<'_, '_> {
                 }
                 Body::New(bytes) => {
                     crate::write::write_drawing_part(&mut zip, &name, &bytes).ok()?;
+                }
+                Body::Packed(part) => {
+                    crate::write::add_packed_part(&mut zip, &name, &part).ok()?;
                 }
             }
         }

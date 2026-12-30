@@ -42,7 +42,7 @@ pub fn special_cells(
     // Looked up once, because there can be thousands of areas.
     let (hidden_rows, hidden_cols) = (hidden_rows(sheet), hidden_cols(sheet));
     let results = |cell: &Cell| cell.array_range.filter(|_| cell.formula.is_some());
-    let arrays = Ranges::new(sheet.cells.values().filter_map(results));
+    let arrays = Ranges::new(sheet.cells.busy().filter_map(|(_, cell)| results(cell)));
     let merges = Ranges::new(sheet.merged_cells.iter().copied());
     for area in within {
         let mut area = *area;
@@ -159,7 +159,7 @@ fn is_filled(cell: &Cell) -> bool {
 
 /// The last row and the last column with something in them.
 fn filled(sheet: &Sheet) -> Option<(u32, u32)> {
-    let cells = sheet.cells.iter().filter(|(_, cell)| is_filled(cell));
+    let cells = sheet.cells.scan().filter(|(_, cell)| is_filled(cell));
     cells.fold(None, |last, (&(row, col), _)| {
         let (r, c) = last.unwrap_or((0, 0));
         Some((row.max(r), col.max(c)))

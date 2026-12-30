@@ -19,13 +19,13 @@ impl EditSession {
         let arrays = size::Merges::new(
             sheet
                 .cells
-                .values()
-                .filter(|c| c.formula.is_some())
-                .filter_map(|c| c.array_range)
+                .busy()
+                .filter(|(_, c)| c.formula.is_some())
+                .filter_map(|(_, c)| c.array_range)
                 .collect(),
         );
         let mut out = Vec::new();
-        for (&(r, c), cell) in &sheet.cells {
+        for (&(r, c), cell) in sheet.cells.scan() {
             if cell.formula.is_none()
                 && matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_))
                 && (!sheet.protected || self.wb.style(cell.style_id).unlocked)

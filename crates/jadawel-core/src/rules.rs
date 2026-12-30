@@ -629,7 +629,7 @@ impl SheetRules {
             let mut at = (area.start_row, area.start_col);
             // Past the last column of the range, go on with the next row.
             'rows: while at.0 <= area.end_row {
-                for (&(row, col), cell) in cells.range(at..=(area.end_row, area.end_col)) {
+                for (&(row, col), cell) in cells.scan_range(at..=(area.end_row, area.end_col)) {
                     if !checks.look() {
                         return false;
                     }

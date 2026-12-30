@@ -106,7 +106,7 @@ impl EditSession {
             .iter()
             .filter(|((_, r, c), _)| sheet.get_cell(*r, *c).is_none())
             .count();
-        if self.total_cells() + added > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + added > self.wb.max_cells() {
             return Err(bad());
         }
         self.apply_replacements(

@@ -299,24 +299,9 @@ impl EditSession {
             return result;
         }
         self.undo_stack = undo;
-        self.redo_stack.clear();
-        let dropped: usize = redo.iter().map(|entry| entry.approx_bytes).sum();
-        self.history_bytes = bytes.saturating_sub(dropped);
-        let size = approx_workbook_bytes(&wb);
-        if size <= MAX_HISTORY_BYTES {
-            self.history_bytes += size;
-            self.undo_stack.push_back(UndoEntry {
-                state: UndoState::Full(Box::new(wb)),
-                recalc,
-                revision,
-                approx_bytes: size,
-            });
-            self.trim_history();
-        } else {
-            // Undo must not jump over a step that it cannot take back.
-            self.undo_stack.clear();
-            self.history_bytes = 0;
-        }
+        self.redo_stack = redo;
+        self.history_bytes = bytes;
+        self.remember(wb, recalc, revision);
         result
     }
 
@@ -468,7 +453,7 @@ impl EditSession {
         if self.wb.styles.len() > formats && self.wb.styles.len() > MAX_CELL_FORMATS {
             return Err(too_many_formats());
         }
-        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".into(),
             ));
@@ -519,8 +504,8 @@ impl EditSession {
         });
         let shown = !page.filtered_out(row) && !page.is_row_hidden(row);
         if under && shown {
-            let below = || page.cells.range((row, 0)..);
-            let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(cell));
+            let below = || page.cells.scan_range((row, 0)..);
+            let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(&cell));
             if others && self.insert_cells(sheet, row, cols).is_ok() {
                 return Ok(());
             }

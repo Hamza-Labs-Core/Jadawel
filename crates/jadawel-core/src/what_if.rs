@@ -152,7 +152,7 @@ impl DataTable {
 pub(crate) fn operations(sheet: &Sheet) -> BTreeMap<Address, String> {
     let mut out = BTreeMap::new();
     let mut left = crate::edit::MAX_EDIT_WORKBOOK_CELLS;
-    for table in sheet.cells.values().filter_map(DataTable::of) {
+    for table in (sheet.cells.busy()).filter_map(|(_, cell)| DataTable::of(cell)) {
         for at in table.positions() {
             if left == 0 {
                 return out;
@@ -199,7 +199,7 @@ fn operation(at: Address, formula: &str) -> Option<DataTable> {
 
 pub(crate) fn read_operations(sheet: &mut Sheet) {
     let mut groups = BTreeMap::new();
-    for (&at, cell) in &sheet.cells {
+    for (&at, cell) in sheet.cells.busy() {
         let Some(t) = cell.formula.as_deref().and_then(|f| operation(at, f)) else {
             continue;
         };

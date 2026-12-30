@@ -289,7 +289,9 @@ fn an_undo_step_of_a_large_workbook_has_all_that_was_replaced() {
     s.set_cell_input(0, 700, 0, "old").unwrap();
     s.set_cell_input(0, 701, 0, "a word").unwrap();
     s.set_cell_input(0, 0, 0, "=LEN(A702)&A701").unwrap();
-    assert!(!s.can_undo(), "too large to be kept as a whole");
+    // The workbook is too large to be kept as a whole, but not what one edit changes.
+    assert!(s.undo() && s.workbook().sheets[0].cells[&(0, 0)].formula.is_none());
+    assert!(s.redo());
     let revision = s.revision();
     assert_eq!(swap(&mut s, "word", "text", VALUES, SHEET), report(1, 0));
     assert_eq!(typed(&s, 0, 701, 0), "a text");
@@ -302,7 +304,7 @@ fn an_undo_step_of_a_large_workbook_has_all_that_was_replaced() {
         (typed(&s, 0, 701, 0), s.revision()),
         ("a word".into(), revision)
     );
-    assert!(s.redo() && s.undo() && !s.undo());
+    assert!(s.redo() && s.undo());
 
     // Too much to be undone is not done.
     assert!(s.replace("old", "new", VALUES, SHEET).is_err());

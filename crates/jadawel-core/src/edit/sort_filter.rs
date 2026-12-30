@@ -240,7 +240,7 @@ impl EditSession {
                 return Ok(());
             }
             let pass = self.filter_pass(Pass::ON_REQUEST);
-            self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+            self.edit_cells(ArrayBudgetProjection::None, |wb| {
                 let table = &mut wb.sheets[index].tables[i];
                 let cleared = table.autofilter.as_mut().and_then(|f| f.clear_criteria());
                 table.dirty |= cleared.is_some();
@@ -279,7 +279,7 @@ impl EditSession {
         if sheet.protected {
             let (left, right) = sheet
                 .cells
-                .range((first, 0)..=(last, u32::MAX))
+                .scan_range((first, 0)..=(last, u32::MAX))
                 .fold((key, key), |(lo, hi), (&(_, col), _)| {
                     (lo.min(col), hi.max(col))
                 });
@@ -308,8 +308,8 @@ impl EditSession {
         if sheet.merged_cells.iter().any(overlaps)
             || sheet
                 .cells
-                .values()
-                .any(|c| c.array_range.as_ref().is_some_and(overlaps))
+                .busy()
+                .any(|(_, c)| c.array_range.as_ref().is_some_and(overlaps))
             || sheet
                 .hidden_row_ranges
                 .iter()
@@ -319,7 +319,7 @@ impl EditSession {
                 "Cannot sort merged cells, array formulas or hidden row runs.",
             ));
         }
-        if sheet.cells.values().any(|c| c.hyperlink.is_some()) {
+        if sheet.cells.busy().any(|(_, c)| c.hyperlink.is_some()) {
             return Err(invalid("Sorting cannot preserve hyperlinks."));
         }
         if !crate::keep::can_sort(&self.wb, index, first, last) {
@@ -439,7 +439,7 @@ impl EditSession {
         }
         let result = self.recalculate();
         let report = match result {
-            Ok(r) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => r,
+            Ok(r) if self.total_cells() <= self.wb.max_cells() => r,
             other => {
                 change.swap(&mut self.wb);
                 self.wb.old_results = self.recalc.old_results.clone();
@@ -498,7 +498,7 @@ impl RowChange {
             vec![]
         } else {
             sh.cells
-                .iter()
+                .busy()
                 .filter(|&(&(r, c), _)| {
                     bounds.map_or(r >= first && r < first + order.len() as u32, |(b, _)| {
                         b.contains(r, c)

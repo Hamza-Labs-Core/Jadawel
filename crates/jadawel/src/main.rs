@@ -211,7 +211,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             ) => ext.to_string(),
             _ => "csv".to_string(),
         });
-    let wb = parse_file(&input, &SecurityLimits::default()).map_err(|e| e.to_string())?;
+    let wb = parse_file(&input, &SecurityLimits::desktop()).map_err(|e| e.to_string())?;
     let sheets = wb.sheets.len();
     let result = match fmt.as_str() {
         "xlsx" | "ods" | "ots" | "fods" => {
@@ -273,7 +273,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     utf8_bom: true,
                     neutralize_formula_injection: true,
                     allow_partial,
-                    ..Default::default()
+                    ..CsvExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -288,7 +288,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     utf8_bom: true,
                     neutralize_formula_injection: true,
                     allow_partial,
-                    ..Default::default()
+                    ..CsvExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -300,7 +300,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                 sheet_idx.unwrap_or(0),
                 MarkdownExportOptions {
                     allow_partial,
-                    ..Default::default()
+                    ..MarkdownExportOptions::for_workbook(&wb)
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -564,6 +564,25 @@ mod tests {
     }
 
     #[test]
+    fn cli_exports_more_cells_than_an_attachment_may_have() {
+        let dir = std::env::temp_dir().join(format!("jadawel-large-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("large.csv"), dir.join("large.tsv"));
+        std::fs::write(&from, "7\n".repeat(500_001)).unwrap();
+        run_cli_export(&[
+            "--format=tsv".into(),
+            from.to_string_lossy().into_owned(),
+            "-o".into(),
+            to.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let written = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(written.lines().count(), 500_001);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cli_new_and_export_open_document_and_markdown_formats() {
         let dir = std::env::temp_dir().join(format!("jadawel-openfmt-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -577,7 +596,7 @@ mod tests {
         ] {
             let out = dir.join(format!("new.{ext}"));
             run_cli_new(&["--rtl".into(), out.to_string_lossy().into_owned()]).unwrap();
-            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            let wb = parse_file(&out, &SecurityLimits::desktop()).unwrap();
             assert_eq!(wb.source_format, expected_fmt, "new.{ext}");
             assert!(wb.sheets[0].right_to_left, "new.{ext}");
         }
@@ -607,7 +626,7 @@ mod tests {
                 out.to_string_lossy().into_owned(),
             ])
             .unwrap();
-            let wb = parse_file(&out, &SecurityLimits::default()).unwrap();
+            let wb = parse_file(&out, &SecurityLimits::desktop()).unwrap();
             assert_eq!(wb.source_format, expected_fmt, "export {fmt}");
             assert_eq!(
                 wb.sheets[0].get_cell(1, 0).unwrap().value.to_plain_string(),
@@ -880,7 +899,7 @@ mod tests {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             let name = path.to_string_lossy().into_owned();
-            match parse_file(&path, &SecurityLimits::default()) {
+            match parse_file(&path, &SecurityLimits::desktop()) {
                 Ok(_) => {
                     let win = start(&[&name]).unwrap_or_else(|e| panic!("{name}: {e}"));
                     opened += 1;

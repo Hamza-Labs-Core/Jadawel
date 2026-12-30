@@ -99,18 +99,17 @@ fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValu
 }
 
 fn update_extents(sheet: &mut Sheet) {
-    sheet.max_row = sheet.cells.keys().map(|&(r, _)| r).max().unwrap_or(0);
-    sheet.max_col = sheet.cells.keys().map(|&(_, c)| c).max().unwrap_or(0);
+    (sheet.max_row, sheet.max_col) = sheet.cells.extent();
 }
 
 /// Take all results back into their formulas.
 pub(crate) fn retract(wb: &mut Workbook) {
     // Only a damaged file has claims on more cells than a workbook can have here.
-    let mut room = crate::edit::MAX_EDIT_WORKBOOK_CELLS;
+    let mut room = wb.max_cells();
     for sheet in &mut wb.sheets {
         let out: Vec<((u32, u32), MergedRange)> = sheet
             .cells
-            .iter()
+            .busy()
             .filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some())
             .filter_map(|(&at, cell)| Some((at, cell.array_range?)))
             .collect();
@@ -153,7 +152,7 @@ pub(crate) fn put_back(wb: &mut Workbook) {
     for sheet in &mut wb.sheets {
         let taken: Vec<((u32, u32), Arc<Spill>)> = sheet
             .cells
-            .iter()
+            .busy()
             .filter_map(|(&at, cell)| Some((at, cell.spill.clone().filter(|s| s.out)?)))
             .collect();
         for (at, spill) in taken {
@@ -212,7 +211,7 @@ impl Spills {
         let mut cells = 0;
         for (index, sheet) in wb.sheets.iter().enumerate() {
             cells += sheet.cells.len();
-            for (&(row, col), cell) in &sheet.cells {
+            for (&(row, col), cell) in sheet.cells.busy() {
                 if cell.formula.is_none() {
                     continue;
                 }
@@ -247,7 +246,7 @@ impl Spills {
                 held.told = free_cells(wb, at, held.most, &out.fixed);
             }
         }
-        out.room = crate::edit::MAX_EDIT_WORKBOOK_CELLS.saturating_sub(cells);
+        out.room = wb.max_cells().saturating_sub(cells);
         out
     }
 
@@ -436,7 +435,7 @@ pub(super) fn settle(
         .iter()
         .enumerate()
         .flat_map(|(index, sheet)| {
-            let cells = sheet.cells.iter();
+            let cells = sheet.cells.busy();
             cells
                 .filter(|(_, cell)| cell.formula.is_some())
                 .map(move |(&(row, col), cell)| ((index, row, col), Original::of(cell)))
@@ -608,7 +607,7 @@ impl Spills {
             return Some(CellError::Spill);
         }
         let mut seen = 0;
-        for (&(r, c), cell) in sheet.cells.range((row, 0)..=(range.end_row, u32::MAX)) {
+        for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(range.end_row, u32::MAX)) {
             seen += 1;
             if seen % 4096 == 0 && spend(4096) {
                 return Some(CellError::Limit);
@@ -667,7 +666,7 @@ pub(super) fn free_cells(
             *free = (*free).min(range.start_col.saturating_sub(col));
         }
     }
-    for (&(r, c), cell) in sheet.cells.range((row, 0)..=(whole.end_row, u32::MAX)) {
+    for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(whole.end_row, u32::MAX)) {
         let is_taken = cell.formula.is_some() || !cell.value.is_empty();
         if is_taken && (r, c) != (row, col) && c >= col {
             let free = &mut free[(r - row) as usize];

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
@@ -13,17 +14,23 @@ use crate::text::strong_direction;
 /// or without BOM, plain valid UTF-8, and legacy encodings (e.g. Windows-1256
 /// Arabic, Windows-1252, ISO-8859-6) via `chardetng` + `encoding_rs`.
 pub fn decode_text_auto(bytes: &[u8]) -> (String, &'static str) {
+    let (text, encoding) = decode_auto(bytes);
+    (text.into_owned(), encoding)
+}
+
+/// The same without a copy of text that is UTF-8 already.
+pub(super) fn decode_auto(bytes: &[u8]) -> (Cow<'_, str>, &'static str) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let (cow, _, _) = UTF_8.decode(rest);
-        return (cow.into_owned(), "utf-8-bom");
+        return (cow, "utf-8-bom");
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (cow, _, _) = UTF_16LE.decode(rest);
-        return (cow.into_owned(), "utf-16le");
+        return (cow, "utf-16le");
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let (cow, _, _) = UTF_16BE.decode(rest);
-        return (cow.into_owned(), "utf-16be");
+        return (cow, "utf-16be");
     }
 
     // Heuristic UTF-16 LE / BE detection without BOM:
@@ -36,11 +43,11 @@ pub fn decode_text_auto(bytes: &[u8]) -> (String, &'static str) {
             Utf16Endian::Be => (UTF_16BE, "utf-16be-nobom"),
         };
         let (cow, _, _) = enc.decode(bytes);
-        return (cow.into_owned(), label);
+        return (cow, label);
     }
 
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return (s.to_string(), "utf-8");
+        return (s.into(), "utf-8");
     }
 
     // Short Arabic headers often give the statistical detector too little
@@ -57,13 +64,13 @@ pub fn decode_text_auto(bytes: &[u8]) -> (String, &'static str) {
         })
     {
         let (text, _, _) = encoding_rs::WINDOWS_1256.decode(bytes);
-        return (text.into_owned(), "windows-1256");
+        return (text, "windows-1256");
     }
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     detector.feed(bytes, true);
     let enc = detector.guess(None, Utf8Detection::Allow);
     let (cow, _, _) = enc.decode(bytes);
-    (cow.into_owned(), enc.name())
+    (cow, enc.name())
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +351,141 @@ pub fn preview(decoded: &str, options: &TextImport) -> Result<Workbook> {
     )
 }
 
+/// The cells of a text file that were read so far.
+pub(super) struct Filled {
+    format: &'static str,
+    pub(super) cells: usize,
+    bytes: usize,
+}
+
+impl Filled {
+    pub(super) fn new(format: &'static str) -> Self {
+        Self {
+            format,
+            cells: 0,
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn check_place(&self, row: u32, col: u32, limits: &SecurityLimits) -> Result<()> {
+        if row > limits.max_row_index || col > limits.max_col_index {
+            return Err(JadawelError::SecurityLimit(format!(
+                "{} coordinates ({row}, {col}) exceed limits",
+                self.format
+            )));
+        }
+        Ok(())
+    }
+
+    /// Count a cell with this many bytes of text.
+    pub(super) fn add(&mut self, bytes: usize, limits: &SecurityLimits) -> Result<()> {
+        self.cells += 1;
+        if self.cells > limits.max_materialized_cells {
+            return Err(JadawelError::SecurityLimit(format!(
+                "{} materialized cell count exceeds limit {}",
+                self.format, limits.max_materialized_cells
+            )));
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > limits.max_materialized_bytes {
+            return Err(JadawelError::SecurityLimit(format!(
+                "{} materialized bytes exceed limit {}",
+                self.format, limits.max_materialized_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Check that [`parse_delimited`] would take this file, without making its cells.
+pub(super) fn check(bytes: &[u8], delimiter: Option<u8>, limits: &SecurityLimits) -> Result<()> {
+    let (text, _) = decode_auto(bytes);
+    let delimiter = delimiter.map_or_else(|| detect_delimiter(&text), char::from);
+    let mut filled = Filled::new("CSV");
+    each_field(&text, delimiter, u32::MAX, |row, col, _, raw| {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        filled.check_place(row, col, limits)?;
+        filled.add(raw.len(), limits)
+    })?;
+    debug!(
+        bytes = bytes.len(),
+        cells = filled.cells,
+        text = filled.bytes,
+        "counted the cells of a saved text file"
+    );
+    Ok(())
+}
+
+/// Go through the fields of the first `rows` rows, with their row and column, whether they
+/// were in quotes, and their text. Only one of them is in memory.
+fn each_field(
+    text: &str,
+    delimiter: char,
+    rows: u32,
+    mut see: impl FnMut(u32, u32, bool, &str) -> Result<()>,
+) -> Result<()> {
+    let mut row: u32 = 0;
+    let mut col: u32 = 0;
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    let mut row_has_fields = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '"' && field.is_empty() {
+            quoted = true;
+            in_quotes = true;
+            row_has_fields = true;
+        } else if ch == delimiter {
+            row_has_fields = true;
+            see(row, col, quoted, &field)?;
+            field.clear();
+            quoted = false;
+            col = col.saturating_add(1);
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if row_has_fields || !field.is_empty() {
+                see(row, col, quoted, &field)?;
+                field.clear();
+            }
+            // Always advance the row counter on newline so blank lines are preserved!
+            row = row.saturating_add(1);
+            if row == rows {
+                return Ok(());
+            }
+            quoted = false;
+            col = 0;
+            row_has_fields = false;
+        } else {
+            row_has_fields = true;
+            field.push(ch);
+        }
+    }
+
+    if row_has_fields || !field.is_empty() {
+        see(row, col, quoted, &field)?;
+    }
+    Ok(())
+}
+
 fn parse_decoded(
     decoded: &str,
     encoding_name: &str,
@@ -400,73 +542,35 @@ fn parse_decoded(
         sheet_name
     });
 
-    let mut row: u32 = 0;
-    let mut col: u32 = 0;
-    let mut materialized: usize = 0;
-    let mut materialized_bytes: usize = 0;
+    let mut filled = Filled::new("CSV");
     let mut rtl_chars: usize = 0;
     let mut ltr_chars: usize = 0;
 
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-    let mut row_has_fields = false;
-
-    let flush_cell = |sheet: &mut Sheet,
-                      row: u32,
-                      col: u32,
-                      quoted: bool,
-                      raw: &mut String,
-                      materialized: &mut usize,
-                      materialized_bytes: &mut usize,
-                      rtl_chars: &mut usize,
-                      ltr_chars: &mut usize|
-     -> Result<()> {
+    let rows = if preview { 8 } else { u32::MAX };
+    each_field(text, delimiter, rows, |row, col, quoted, raw| {
         let kind = options
             .columns
             .get(col as usize)
             .copied()
             .unwrap_or_default();
-        if !preview && kind == ColumnType::Skip {
-            raw.clear();
+        if raw.is_empty() || (!preview && kind == ColumnType::Skip) {
             return Ok(());
         }
-        if raw.is_empty() {
-            return Ok(());
-        }
-        if row > limits.max_row_index || col > limits.max_col_index {
-            return Err(JadawelError::SecurityLimit(format!(
-                "CSV coordinates ({row}, {col}) exceed limits"
-            )));
-        }
+        filled.check_place(row, col, limits)?;
         let col = if preview {
             col
         } else {
             col - skipped.partition_point(|&i| i < col) as u32
         };
-        *materialized += 1;
-        if *materialized > limits.max_materialized_cells {
-            return Err(JadawelError::SecurityLimit(format!(
-                "CSV materialized cell count exceeds limit {}",
-                limits.max_materialized_cells
-            )));
-        }
-        *materialized_bytes = materialized_bytes.saturating_add(raw.len());
-        if *materialized_bytes > limits.max_materialized_bytes {
-            return Err(JadawelError::SecurityLimit(format!(
-                "CSV materialized bytes exceed limit {}",
-                limits.max_materialized_bytes
-            )));
-        }
+        filled.add(raw.len(), limits)?;
         if row < 20 {
             for ch in raw.chars() {
                 // Only strong characters vote: Arabic-Indic digits, Arabic separators
                 // and marks are not right-to-left text, and letters of any
                 // left-to-right script (not just ASCII) count against it.
                 match strong_direction(ch) {
-                    Some(true) => *rtl_chars += 1,
-                    Some(false) => *ltr_chars += 1,
+                    Some(true) => rtl_chars += 1,
+                    Some(false) => ltr_chars += 1,
                     None => {}
                 }
             }
@@ -477,7 +581,7 @@ fn parse_decoded(
         } else if kind != ColumnType::General
             || (quoted && raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_digit()))
         {
-            CellValue::text(raw.as_str())
+            CellValue::text(raw)
         } else {
             match region {
                 Some(region) => regional_number(raw, region)
@@ -486,7 +590,6 @@ fn parse_decoded(
                 None => parse_csv_scalar(raw, true),
             }
         };
-        raw.clear();
         sheet.set_cell(
             row,
             col,
@@ -503,87 +606,7 @@ fn parse_decoded(
             },
         );
         Ok(())
-    };
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-            continue;
-        }
-
-        if ch == '"' && field.is_empty() {
-            quoted = true;
-            in_quotes = true;
-            row_has_fields = true;
-        } else if ch == delimiter {
-            row_has_fields = true;
-            flush_cell(
-                &mut sheet,
-                row,
-                col,
-                quoted,
-                &mut field,
-                &mut materialized,
-                &mut materialized_bytes,
-                &mut rtl_chars,
-                &mut ltr_chars,
-            )?;
-            quoted = false;
-            col = col.saturating_add(1);
-        } else if ch == '\r' || ch == '\n' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            if row_has_fields || !field.is_empty() {
-                flush_cell(
-                    &mut sheet,
-                    row,
-                    col,
-                    quoted,
-                    &mut field,
-                    &mut materialized,
-                    &mut materialized_bytes,
-                    &mut rtl_chars,
-                    &mut ltr_chars,
-                )?;
-            }
-            // Always advance the row counter on newline so blank lines are preserved!
-            row = row.saturating_add(1);
-            if preview && row == 8 {
-                row_has_fields = false;
-                break;
-            }
-            quoted = false;
-            col = 0;
-            row_has_fields = false;
-        } else {
-            row_has_fields = true;
-            field.push(ch);
-        }
-    }
-
-    if row_has_fields || !field.is_empty() {
-        flush_cell(
-            &mut sheet,
-            row,
-            col,
-            quoted,
-            &mut field,
-            &mut materialized,
-            &mut materialized_bytes,
-            &mut rtl_chars,
-            &mut ltr_chars,
-        )?;
-    }
+    })?;
 
     if rtl_chars > ltr_chars && rtl_chars > 0 {
         sheet.right_to_left = true;
@@ -601,6 +624,7 @@ fn parse_decoded(
         });
     }
     wb.sheets.push(sheet);
+    wb.limits = Arc::new(limits.for_editing());
     Ok(wb)
 }
 

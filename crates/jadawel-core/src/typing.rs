@@ -459,7 +459,7 @@ pub(crate) fn sum_format(
             Some(name) => wb.sheet_index_by_name(name)?,
             None => at.0,
         };
-        for (&(_, col), cell) in wb.sheets.get(index)?.cells.range((r1, c1)..=(r2, c2)) {
+        for (&(_, col), cell) in wb.sheets.get(index)?.cells.scan_range((r1, c1)..=(r2, c2)) {
             budget = budget.checked_sub(1)?;
             if !(c1..=c2).contains(&col) || !matches!(cell.value, CellValue::Number(_)) {
                 continue;

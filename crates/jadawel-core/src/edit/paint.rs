@@ -222,7 +222,7 @@ impl CellLook {
         // Cells with a format of their own, or that of a line in the other direction.
         let mut at: BTreeSet<(u32, u32)> = sheet
             .cells
-            .range((range.start_row, 0)..=(range.end_row, u32::MAX))
+            .scan_range((range.start_row, 0)..=(range.end_row, u32::MAX))
             .map(|(&at, _)| at)
             .filter(|(_, col)| cols.contains(col))
             .collect();
@@ -397,7 +397,7 @@ impl EditSession {
             if after > before && after > format::MAX_CELL_FORMATS {
                 return Err(format::too_many_formats());
             }
-            if edit.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+            if edit.total_cells() > edit.wb.max_cells() {
                 return Err(JadawelError::SecurityLimit(
                     "workbook cell budget exceeded".to_string(),
                 ));
@@ -717,6 +717,6 @@ fn can_merge(sheet: &Sheet, merge: MergedRange) -> bool {
         && check_opaque_table_collision(sheet, |table| table.range_hint.is_none_or(meets)).is_ok()
         && sheet
             .cells
-            .range((merge.start_row, 0)..=(merge.end_row, u32::MAX))
-            .all(is_free)
+            .scan_range((merge.start_row, 0)..=(merge.end_row, u32::MAX))
+            .all(|(at, cell)| is_free((at, &cell)))
 }

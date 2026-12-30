@@ -392,7 +392,7 @@ impl Clip {
         let left = cols.runs.first().map_or(0, |run| run.0);
         let right = cols.runs.last().map_or(0, |run| run.1);
         let filled = (rows.runs.iter())
-            .flat_map(|&(first, last, _)| sheet.cells.range((first, left)..=(last, right)));
+            .flat_map(|&(first, last, _)| sheet.cells.scan_range((first, left)..=(last, right)));
         for (&(r, c), cell) in filled {
             let (Some(row), Some(col)) = (rows.place(r), cols.place(c)) else {
                 continue;
@@ -414,7 +414,7 @@ impl Clip {
             let formula = cell
                 .formula
                 .as_ref()
-                .filter(|_| !sheet.hides_formula(wb, cell))
+                .filter(|_| !sheet.hides_formula(wb, &cell))
                 .filter(|_| array.as_ref().is_none_or(whole))
                 .map(|text| ClipFormula {
                     text: text.clone(),
@@ -445,7 +445,7 @@ impl Clip {
         }
         for (&(row, col), cell) in sheet
             .cells
-            .iter()
+            .busy()
             .filter(|(_, cell)| cell.formula.is_some())
         {
             let Some(range) = cell.array_range else {

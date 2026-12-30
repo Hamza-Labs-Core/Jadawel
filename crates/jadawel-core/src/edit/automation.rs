@@ -277,7 +277,7 @@ impl EditSession {
                 if let SheetAction::SortRows { first, last, .. } = action {
                     let cells = &edit.wb.sheets[sheet].cells;
                     work += cells
-                        .range((*first, 0)..=(*last, u32::MAX))
+                        .scan_range((*first, 0)..=(*last, u32::MAX))
                         .take(MAX_WORK as usize + 1)
                         .count() as u64;
                     if work > MAX_WORK {

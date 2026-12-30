@@ -207,7 +207,7 @@ impl EvalCtx<'_, '_> {
                 if let Some(error) = self.charge_work(sheet.cells.len() as u64) {
                     return Err(error);
                 }
-                let all = sheet.cells.iter();
+                let all = sheet.cells.busy();
                 let all = all.filter(|(_, c)| c.array_range.is_some() || c.spill.is_some());
                 let known: Arc<[(u32, u32)]> = all.map(|(&place, _)| place).collect();
                 self.fillers.insert(index, known.clone());

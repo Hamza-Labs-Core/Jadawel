@@ -427,7 +427,7 @@ fn columns(wb: &Workbook, sheet: usize, sees_hidden: bool) -> BTreeMap<u32, Colu
         return out;
     };
     let mut now = (0, 1u64, false);
-    for (&(row, col), cell) in &sheet.cells {
+    for (&(row, col), cell) in sheet.cells.scan() {
         if row != now.0 {
             let factor = now.1.wrapping_mul(FACTOR.wrapping_pow(row - now.0));
             now = (row, factor, false);
@@ -461,7 +461,7 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
     let mut inputs = Inputs::new(wb);
     let mut found = Vec::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
-        for (&(row, col), cell) in &sheet.cells {
+        for (&(row, col), cell) in sheet.cells.busy() {
             let Some(formula) = &cell.formula else {
                 continue;
             };

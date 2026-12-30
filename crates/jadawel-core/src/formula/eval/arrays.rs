@@ -1383,7 +1383,7 @@ impl EvalCtx<'_, '_> {
             self.reads_range(range);
             let (s, r1, c1, r2, c2) = range;
             let sheet = wb.sheets.get(s).ok_or(CellError::Ref)?;
-            for (&(row, col), _) in sheet.cells.range((r1, 0)..=(r2, u32::MAX)) {
+            for (&(row, col), _) in sheet.cells.scan_range((r1, 0)..=(r2, u32::MAX)) {
                 if !(c1..=c2).contains(&col) {
                     if let Some(error) = self.tick_skip() {
                         return Err(error);

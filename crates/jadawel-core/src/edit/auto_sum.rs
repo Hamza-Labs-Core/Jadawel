@@ -456,7 +456,7 @@ impl EditSession {
         self.check_content_edits(sheet, &cells.collect::<Vec<_>>())?;
         let page = &self.wb.sheets[sheet];
         let is_new = |&&(row, col, _): &&(u32, u32, MergedRange)| page.get_cell(row, col).is_none();
-        if self.total_cells() + totals.iter().filter(is_new).count() > MAX_EDIT_WORKBOOK_CELLS {
+        if self.total_cells() + totals.iter().filter(is_new).count() > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".into(),
             ));

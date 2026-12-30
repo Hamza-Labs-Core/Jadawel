@@ -272,7 +272,7 @@ impl Work {
 
     fn look(&mut self, wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Known> {
         let (mut cells, mut passed, mut formulas) = (0usize, 0usize, 0usize);
-        for (&(_, col), cell) in wb.sheets[sheet].cells.range((r1, 0)..=(r2, u32::MAX)) {
+        for (&(_, col), cell) in wb.sheets[sheet].cells.scan_range((r1, 0)..=(r2, u32::MAX)) {
             self.looks = self.looks.checked_sub(1)?;
             if (c1..=c2).contains(&col) {
                 cells += 1;
@@ -298,8 +298,8 @@ fn key(sheet: usize, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> RangeKey {
 }
 
 fn has_arrays(wb: &Workbook) -> bool {
-    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
-    cells.any(|cell| {
+    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.busy());
+    cells.any(|(_, cell)| {
         let area = cell.array_range.filter(|_| cell.formula.is_some());
         area.is_some_and(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col))
     })

@@ -147,7 +147,7 @@ impl EditSession {
         if at > sheet.images.len() {
             return refuse("Cannot add a picture to this drawing.");
         }
-        self.edit_cells(&[], ArrayBudgetProjection::None, |wb| {
+        self.edit_cells(ArrayBudgetProjection::None, |wb| {
             if wb.drawing_change == DrawingChange::None {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
