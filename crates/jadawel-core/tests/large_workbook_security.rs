@@ -3,6 +3,7 @@
 mod large;
 mod package;
 
+use jadawel_core::calculation::{Calculation, Mode};
 use jadawel_core::model::MergedRange;
 use jadawel_core::parser::check_saved;
 use jadawel_core::{
@@ -598,6 +599,39 @@ fn check_saved_counts_names_and_tables_of_open_documents_like_the_reader() {
     }
 }
 
+/// One filled cell that is repeated can be the names of many columns, and many cells.
+#[test]
+fn check_saved_rejects_too_many_repeated_cells_in_the_header_of_a_table() {
+    let repeated = |rows: u32, cols: u32| {
+        format!(
+            r#"<table:table-row table:number-rows-repeated="{rows}"><table:table-cell office:value-type="string" table:number-columns-repeated="{cols}"><text:p>x</text:p></table:table-cell></table:table-row>"#
+        )
+    };
+    // Tables below each other, whose first rows are all in the repeated one.
+    let tables = |last: &str| -> String {
+        let table = |row: u32| {
+            let range = format!("a.A{row}:a.{last}{}", row + 1);
+            database("", &range, "")
+        };
+        (1..=99).step_by(2).map(table).collect()
+    };
+    let limits = small(50);
+    for (rows, cols) in [(1, 16_384), (100, 1), (100, 16_384), (1_000_000, 1_000)] {
+        for (bytes, name) in open_document(&repeated(rows, cols), &tables("ALL")) {
+            assert!(!opens(&bytes, name, &limits), "{name}: {rows} x {cols}");
+            let checked = check_saved(&bytes, name, MANY, &limits);
+            let Err(JadawelError::SecurityLimit(message)) = checked else {
+                panic!("{name}: {rows} x {cols}: {checked:?}");
+            };
+            assert!(message.contains("cell cap 50"), "{name}: {message}");
+        }
+    }
+    // As many as there may be are no problem.
+    for (bytes, name) in open_document(&repeated(5, 10), &tables("J")) {
+        assert_eq!(needs(&bytes, name).0, 50, "{name}");
+    }
+}
+
 /// A workbook with a link to another one, which has this name for its sheet and a value for
 /// the cell `at`.
 fn with_link(file: Package, name: &str, at: &str) -> Package {
@@ -1035,4 +1069,54 @@ fn undo_rejects_restoring_snapshot_above_tightened_limit() {
     s.set_workbook_limits(&small(6));
     assert!(s.redo());
     assert_eq!(large::number(s.workbook(), 0, 9, 0), 6.);
+}
+
+/// The same for a sort, which keeps only the order of the rows. While nothing is worked out
+/// by itself, a step that is refused does not say either that something is out of date.
+#[test]
+fn undo_rejects_a_sort_above_tightened_limit() {
+    let mut book = five_cells("نص");
+    let sixth = Cell {
+        value: CellValue::Number(5.),
+        ..Cell::default()
+    };
+    book.sheets[0].set_cell(5, 0, sixth);
+    let mut s = EditSession::from_workbook(book);
+    s.set_calculation(Calculation {
+        mode: Mode::Manual,
+        ..Calculation::default()
+    })
+    .unwrap();
+    let before = s.workbook().sheets[0].cells.clone();
+    s.sort_rows(0, 0, 5, 0, true).unwrap();
+    let sorted = s.workbook().sheets[0].cells.clone();
+    assert!(sorted != before);
+    s.recalculate_in_place_with_date(None).unwrap();
+    assert!(!s.workbook().needs_calculation);
+
+    let revision = s.revision();
+    s.set_workbook_limits(&small(5));
+    for _ in 0..2 {
+        assert!(!s.undo());
+        assert!(s.workbook().sheets[0].cells == sorted);
+        assert!(!s.workbook().needs_calculation);
+        assert_eq!(s.revision(), revision);
+        assert!(s.can_undo() && !s.can_redo());
+    }
+    s.set_workbook_limits(&small(6));
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].cells == before);
+
+    // The same forward.
+    s.recalculate_in_place_with_date(None).unwrap();
+    let revision = s.revision();
+    s.set_workbook_limits(&small(5));
+    assert!(!s.redo());
+    assert!(s.workbook().sheets[0].cells == before);
+    assert!(!s.workbook().needs_calculation);
+    assert_eq!(s.revision(), revision);
+    assert!(s.can_redo());
+    s.set_workbook_limits(&small(6));
+    assert!(s.redo());
+    assert!(s.workbook().sheets[0].cells == sorted);
 }
