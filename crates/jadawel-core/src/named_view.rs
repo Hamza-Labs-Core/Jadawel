@@ -7,7 +7,7 @@ use std::fmt::Write;
 use roxmltree::{Document, Node};
 
 use crate::custom_view::{hidden_cols, hidden_rows, is_guid, new_guid, spans};
-use crate::edit::{SortLevel, SortOn};
+use crate::edit::{ranges_intersect, SortLevel, SortOn};
 use crate::filter::{AutoFilter, FilterRule};
 use crate::keep::{child, declares, elements, is_on, raw, tag_len, tag_name, MAIN};
 use crate::model::{
@@ -123,12 +123,12 @@ impl NamedSheetView {
         })
     }
 
-    /// `filter` is the identity of the filter of the sheet.
-    fn xml(&self, filter: &str) -> String {
+    /// `filter` is the identity of the filter of the sheet, and `range` has its cells.
+    fn xml(&self, filter: &str, range: Option<MergedRange>) -> String {
         match &self.body {
             Body::Look(look) => {
                 let name = escape_xml_attr(&crate::xml_text::to_attribute(&self.name));
-                let own = look.xml(filter);
+                let own = look.xml(filter, range);
                 format!(
                     r#"<namedSheetView name="{name}" id="{}">{own}</namedSheetView>"#,
                     self.id
@@ -182,6 +182,13 @@ fn alone(node: Node<'_, '_>) -> String {
         }
     }
     format!("{}{names}{}", &xml[..at], &xml[at..])
+}
+
+/// What only Jadawel says about a view or about all views of a sheet.
+fn extension(attributes: &str, inner: &str) -> String {
+    format!(
+        r#"<extLst><ext xmlns="{MAIN}" uri="{EXTENSION}"><lines xmlns="{OWN}"{attributes}>{inner}</lines></ext></extLst>"#
+    )
 }
 
 /// An element of a worksheet inside one of a view.
@@ -330,6 +337,8 @@ impl Look {
         if let Some(own) = own {
             look.rows = read_list(own.attribute("rows"), true);
             look.cols = read_list(own.attribute("columns"), false);
+            // One that does not fit the filter of the sheet.
+            found = found.or_else(|| child(own, "nsvFilter"));
         }
         let Some(node) = found else {
             return Some(look);
@@ -338,16 +347,25 @@ impl Look {
             return None;
         }
         let range = parse_range_ref(node.attribute("ref")?)?;
-        let mut filter = AutoFilter::new(range);
-        let width = range.end_col - range.start_col;
+        // The columns count from the first one here, whatever the view itself filters.
         let column = |node: Node<'_, '_>| {
             let id = node.attribute("colId")?.parse::<u32>().ok()?;
-            (id <= width).then_some(id)
+            range
+                .start_col
+                .checked_add(id)
+                .filter(|c| *c <= range.end_col)
         };
+        let said = own.and_then(|own| own.attribute("filter"));
+        let mut filter = AutoFilter::new(match said {
+            None | Some("0") => range,
+            Some(other) => parse_range_ref(other)?,
+        });
+        let first = filter.range.start_col;
+        let width = filter.range.end_col - first;
         for part in elements(node) {
             match part.tag_name().name() {
                 "columnFilter" => {
-                    let id = column(part)?;
+                    let id = column(part)?.checked_sub(first).filter(|id| *id <= width)?;
                     let mut rules = 0;
                     for inner in elements(part) {
                         match inner.tag_name().name() {
@@ -374,17 +392,20 @@ impl Look {
                         return None;
                     }
                     let place = own.and_then(|own| parse_range_ref(own.attribute("sorted")?));
-                    let first = range.end_row.min(range.start_row + 1);
+                    let below = range.end_row.min(range.start_row + 1);
                     let mut sort = SheetSort {
                         range: place.unwrap_or(MergedRange {
-                            start_row: first,
+                            start_row: below,
                             ..range
                         }),
                         case_sensitive: is_on(part.attribute("caseSensitive")),
                         levels: Vec::new(),
                     };
                     for rule in elements(part) {
-                        let key = range.start_col + column(rule)?;
+                        let key = column(rule)?;
+                        if !(sort.range.start_col..=sort.range.end_col).contains(&key) {
+                            return None;
+                        }
                         let format = child(rule, "dxf");
                         let condition = child(rule, "sortCondition")?;
                         if elements(rule).count() > 1 + usize::from(format.is_some()) {
@@ -402,78 +423,129 @@ impl Look {
                 _ => return None,
             }
         }
-        let is_off = own.is_some_and(|own| own.attribute("filter") == Some("0"));
-        look.filter = (!is_off).then_some(filter);
+        // Somebody can have added rules in Excel since.
+        let is_empty = filter.columns.is_empty() && look.colors.is_empty();
+        look.filter = (said != Some("0") || !is_empty).then_some(filter);
         Some(look)
     }
 
-    fn xml(&self, id: &str) -> String {
-        let mut xml = String::new();
-        let sorted = self.sort.as_ref().map(|sort| sort.range);
-        // With its row of titles, if there is one.
-        let titled = sorted.map(|range| MergedRange {
-            start_row: range.start_row.saturating_sub(1),
-            ..range
+    /// The columns that it filters and sorts by.
+    fn keys(&self) -> Vec<u32> {
+        let mut keys = Vec::new();
+        if let Some(filter) = &self.filter {
+            let ids = filter.columns.keys().chain(self.colors.keys());
+            keys.extend(ids.map(|id| filter.range.start_col + id));
+        }
+        if let Some(sort) = &self.sort {
+            keys.extend(sort.levels.iter().map(|level| level.key));
+        }
+        keys
+    }
+
+    /// The smallest filter that can say all of it. `None` if it neither filters nor sorts.
+    fn place(&self) -> Option<MergedRange> {
+        // With the row of titles above the sorted rows, if there is one.
+        let titled = self.sort.as_ref().map(|sort| MergedRange {
+            start_row: sort.range.start_row.saturating_sub(1),
+            ..sort.range
         });
-        let range = self.filter.as_ref().map(|filter| filter.range).or(titled);
-        if let Some(range) = range {
-            let place = area_text(&[range]);
-            let _ = write!(
-                xml,
-                r#"<nsvFilter filterId="{id}" ref="{place}" tableId="0">"#
-            );
-            let rules = self.filter.iter().flat_map(|filter| &filter.columns);
-            let mut columns: BTreeMap<u32, String> = rules
-                .filter_map(|(&id, rule)| {
-                    let rule = in_main(&rule.xml()?);
-                    let own = format!(r#"<filter colId="{id}">{rule}</filter>"#);
-                    Some((id, own))
-                })
-                .collect();
-            for (&id, &(color, font)) in &self.colors {
-                let is_cell = if font { r#" cellColor="0""# } else { "" };
-                let rule = in_main(&format!(r#"<colorFilter dxfId="0"{is_cell}/>"#));
-                let format = format_xml(color, font);
-                let own = format!(r#"{format}<filter colId="{id}">{rule}</filter>"#);
-                columns.insert(id, own);
-            }
-            for (id, own) in columns {
-                let _ = write!(xml, r#"<columnFilter colId="{id}">{own}</columnFilter>"#);
-            }
-            if let Some(sort) = &self.sort {
-                xml.push_str(match sort.case_sensitive {
-                    true => r#"<sortRules caseSensitive="1">"#,
-                    false => "<sortRules>",
-                });
-                for level in &sort.levels {
-                    let _ = write!(
-                        xml,
-                        r#"<sortRule colId="{}">{}</sortRule>"#,
-                        level.key.saturating_sub(range.start_col),
-                        level_xml(level, sort.range)
-                    );
-                }
-                xml.push_str("</sortRules>");
-            }
-            xml.push_str("</nsvFilter>");
+        let filter = self.filter.as_ref().map(|filter| filter.range);
+        let mut place = filter.or(titled)?;
+        for key in self.keys() {
+            place.start_col = place.start_col.min(key);
+            place.end_col = place.end_col.max(key);
         }
+        Some(place)
+    }
+
+    /// Whether a filter over these cells can say all of it.
+    fn fits(&self, range: MergedRange) -> bool {
+        let has_titles = |filter: &AutoFilter| filter.range.start_row == range.start_row;
+        let columns = range.start_col..=range.end_col;
+        self.filter.as_ref().is_none_or(has_titles)
+            && self.keys().iter().all(|key| columns.contains(key))
+    }
+
+    /// `range` has every column of the view, and the numbers of the columns count from its
+    /// first one.
+    fn filter_xml(&self, id: &str, range: MergedRange) -> String {
+        let place = area_text(&[range]);
+        let mut xml = format!(r#"<nsvFilter filterId="{id}" ref="{place}" tableId="0">"#);
+        let first = self.filter.as_ref().map_or(0, |own| own.range.start_col);
+        let number = |id: u32| first + id - range.start_col;
+        let rules = self.filter.iter().flat_map(|filter| &filter.columns);
+        let mut columns: BTreeMap<u32, String> = rules
+            .filter_map(|(&id, rule)| {
+                let (id, rule) = (number(id), in_main(&rule.xml()?));
+                let own = format!(r#"<filter colId="{id}">{rule}</filter>"#);
+                Some((id, own))
+            })
+            .collect();
+        for (&id, &(color, font)) in &self.colors {
+            let id = number(id);
+            let is_cell = if font { r#" cellColor="0""# } else { "" };
+            let rule = in_main(&format!(r#"<colorFilter dxfId="0"{is_cell}/>"#));
+            let format = format_xml(color, font);
+            let own = format!(r#"{format}<filter colId="{id}">{rule}</filter>"#);
+            columns.insert(id, own);
+        }
+        for (id, own) in columns {
+            let _ = write!(xml, r#"<columnFilter colId="{id}">{own}</columnFilter>"#);
+        }
+        if let Some(sort) = &self.sort {
+            xml.push_str(match sort.case_sensitive {
+                true => r#"<sortRules caseSensitive="1">"#,
+                false => "<sortRules>",
+            });
+            for level in &sort.levels {
+                let _ = write!(
+                    xml,
+                    r#"<sortRule colId="{}">{}</sortRule>"#,
+                    level.key - range.start_col,
+                    level_xml(level, sort.range)
+                );
+            }
+            xml.push_str("</sortRules>");
+        }
+        xml.push_str("</nsvFilter>");
+        xml
+    }
+
+    /// `id` and `range` are those of the filter that the sheet has in the file.
+    fn xml(&self, id: &str, range: Option<MergedRange>) -> String {
         let mut own = String::new();
-        if self.filter.is_none() && range.is_some() {
-            own.push_str(r#" filter="0""#);
+        let mut inner = String::new();
+        let mut xml = String::new();
+        if let Some(place) = self.place() {
+            // Excel counts the columns from the first one of the filter of the sheet. What it
+            // cannot count so is only for Jadawel.
+            let is_apart = range.is_some_and(|range| !self.fits(range));
+            let place = range.filter(|_| !is_apart).unwrap_or(place);
+            let filter = self.filter_xml(id, place);
+            if is_apart {
+                let named = format!(r#"<nsvFilter xmlns="{NS}""#);
+                inner = filter.replacen("<nsvFilter", &named, 1);
+            } else {
+                xml = filter;
+            }
+            match self.filter.as_ref().map(|filter| filter.range) {
+                None => own.push_str(r#" filter="0""#),
+                Some(range) if range != place => {
+                    let _ = write!(own, r#" filter="{}""#, area_text(&[range]));
+                }
+                Some(_) => {}
+            }
         }
-        if let Some(range) = sorted {
-            let _ = write!(own, r#" sorted="{}""#, area_text(&[range]));
+        if let Some(sort) = &self.sort {
+            let _ = write!(own, r#" sorted="{}""#, area_text(&[sort.range]));
         }
         for (name, spans, rows) in [("rows", &self.rows, true), ("columns", &self.cols, false)] {
             if !spans.is_empty() {
                 let _ = write!(own, r#" {name}="{}""#, list(spans, rows));
             }
         }
-        if !own.is_empty() {
-            let _ = write!(
-                xml,
-                r#"<extLst><ext xmlns="{MAIN}" uri="{EXTENSION}"><lines xmlns="{OWN}"{own}/></ext></extLst>"#
-            );
+        if !own.is_empty() || !inner.is_empty() {
+            xml.push_str(&extension(&own, &inner));
         }
         xml
     }
@@ -640,8 +712,62 @@ impl Sheet {
                 self.named_views.extend(NamedSheetView::read(node));
             }
         }
+        self.hide_made_filter(root);
         let own = self.named_views.iter();
         own.filter(|view| !view.is_understood()).count()
+    }
+
+    /// Forget the filter that a save made for the views alone. Nobody filters the sheet by it.
+    fn hide_made_filter(&mut self, root: Node<'_, '_>) {
+        let parts = elements(root).filter(|part| part.tag_name().name() == "extLst");
+        let mut parts = parts.flat_map(elements);
+        let own = parts.find(|part| part.attribute("uri") == Some(EXTENSION));
+        let own = own.and_then(|own| elements(own).next());
+        let made = own.and_then(|own| own.attribute("made"));
+        let (id, is_known) = self.filter_id();
+        if !is_known || made != Some(id.as_str()) {
+            return;
+        }
+        // It is a real one as soon as somebody uses it.
+        let is_used = |xml: &String| xml.contains("filterColumn") || xml.contains("sortState");
+        if self.filter_parts.filter.as_ref().is_some_and(is_used) {
+            return;
+        }
+        if let Some(filter) = self.auto_filter.take() {
+            self.made_filter = Some(filter.range);
+            self.filter_parts.filter = None;
+        }
+    }
+
+    /// The cells of the filter that a save has to make for the views. Excel only knows a view
+    /// that filters or sorts together with a filter of its sheet.
+    pub(crate) fn filter_to_make(&self) -> Option<MergedRange> {
+        if self.auto_filter.is_some() {
+            return None;
+        }
+        let is_free = |range: &MergedRange| {
+            let tables = self.tables.iter().map(|table| table.range);
+            let mut all = tables.chain(self.summaries.values().map(|pivot| pivot.output));
+            self.opaque_tables.is_empty() && !all.any(|other| ranges_intersect(other, *range))
+        };
+        let looks = || self.named_views.iter().filter_map(NamedSheetView::look);
+        let filtered = looks().filter(|look| look.filter.is_some());
+        let sorted = looks().filter(|look| look.filter.is_none());
+        let mut places = filtered.chain(sorted).filter_map(Look::place);
+        let mut range = places.find(is_free)?;
+        // Those with the same titles can have it together.
+        for place in places {
+            let both = MergedRange {
+                start_col: range.start_col.min(place.start_col),
+                end_col: range.end_col.max(place.end_col),
+                end_row: range.end_row.max(place.end_row),
+                ..range
+            };
+            if place.start_row == range.start_row && is_free(&both) {
+                range = both;
+            }
+        }
+        Some(range)
     }
 
     /// The identity of the filter of the sheet, and whether the filter says it already.
@@ -669,9 +795,14 @@ impl Sheet {
             return String::new();
         }
         let filter = self.filter_id().0;
+        let made = self.filter_to_make();
+        let range = self.auto_filter.as_ref().map(|own| own.range).or(made);
         let views = self.named_views.iter();
-        let views: String = views.map(|view| view.xml(&filter)).collect();
-        format!(r#"<namedSheetViews xmlns="{NS}">{views}</namedSheetViews>"#)
+        let views: String = views.map(|view| view.xml(&filter, range)).collect();
+        // So that nobody finds a filter in the sheet that is only there for the views.
+        let mark = made.map(|_| extension(&format!(r#" made="{filter}""#), ""));
+        let mark = mark.unwrap_or_default();
+        format!(r#"<namedSheetViews xmlns="{NS}">{views}{mark}</namedSheetViews>"#)
     }
 
     /// Let the named views follow the cells.

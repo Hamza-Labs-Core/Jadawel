@@ -50,7 +50,8 @@ impl Link {
     }
 
     pub fn is(&self, kind: &str) -> bool {
-        self.kind.rsplit('/').next() == Some(kind)
+        let own = self.kind.rsplit('/').next();
+        own.is_some_and(|own| own.eq_ignore_ascii_case(kind))
     }
 
     fn lower(&self) -> Option<String> {

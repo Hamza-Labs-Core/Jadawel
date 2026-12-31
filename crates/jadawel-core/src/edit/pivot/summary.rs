@@ -440,17 +440,7 @@ impl EditSession {
         let mut measures = vec![];
         let mut filters = vec![];
         // The other words name them by their numbers.
-        let mut calculated = Vec::new();
-        for word in spec.split_whitespace() {
-            let Some(own) = word.strip_prefix("calc=") else {
-                continue;
-            };
-            let (name, formula) = own.split_once(':').ok_or_else(bad)?;
-            calculated.push(CalculatedField {
-                name: unpacked(name).ok_or_else(bad)?,
-                formula: unpacked(formula).ok_or_else(bad)?,
-            });
-        }
+        let calculated = super::setup::calculated_in(spec).ok_or_else(bad)?;
         let width = a.end_col - a.start_col + 1;
         let any = |n: &str| {
             let made = n.parse::<u32>().ok().and_then(|n| n.checked_sub(width + 1));

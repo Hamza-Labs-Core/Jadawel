@@ -192,10 +192,20 @@ impl Workbook {
             let rows = area.start_row + 1..=area.end_row;
             let values = rows.map(|r| cell(r, slicer.field));
             let periods = crate::timeline::periods(values, dates.level, self.date_1904);
+            // Somebody can choose single dates in the report itself.
+            let is_single = dates.range.is_none() && !chosen.is_empty();
+            let single: BTreeSet<String> = (area.start_row + 1..=area.end_row)
+                .map(|r| cell(r, slicer.field))
+                .filter(|v| is_single && chosen.contains(&v.to_plain_string()))
+                .filter_map(name_of)
+                .collect();
             let items = periods.into_iter().map(|day| {
                 let name = dates.level.name(day);
                 SlicerItem {
-                    selected: dates.has(day),
+                    selected: match is_single {
+                        true => single.contains(&name),
+                        false => dates.has(day),
+                    },
                     has_data: with_data.contains(&name),
                     name,
                 }
@@ -207,7 +217,7 @@ impl Workbook {
                 sheet,
                 items: items.collect(),
                 targets: pivots.len(),
-                is_filtered: dates.range.is_some(),
+                is_filtered: dates.range.is_some() || is_single,
                 level: Some(dates.level),
             });
         }

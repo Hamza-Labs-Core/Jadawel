@@ -78,6 +78,7 @@ fn show(form: &CellThread, e: &Editor) -> bool {
     let posts: Vec<CommentRow> = posts.collect();
     form.set_posts(ModelRc::from(Rc::new(VecModel::from(posts))));
     form.set_resolved(thread.is_resolved());
+    form.set_plain(!thread.is_conversation);
     let people = e.session.workbook().comment_people();
     form.set_people(super::bench::strings(people_names(&people)));
     if form.get_person() >= people.len() as i32 {
@@ -162,6 +163,8 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         form.set_status("".into());
         form.set_failed(false);
         match kind.as_str() {
+            // A simple note keeps its text alone.
+            "mention" if form.get_plain() && form.get_editing() == 0 => return false,
             "mention" => {
                 let people = model.borrow().session.workbook().comment_people();
                 let Some(person) = usize::try_from(at).ok().and_then(|at| people.get(at)) else {

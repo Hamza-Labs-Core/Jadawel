@@ -57,7 +57,7 @@ pub(super) fn choice(
     });
     let mut filter = String::new();
     for (at, target) in targets.iter().enumerate() {
-        let id = write_filter(parts, &target.table, (place, &field), days, true)?;
+        let id = write_filter(parts, &target.table, (place, &field), days)?;
         if let (0, Some(id)) = (at, id) {
             filter = format!(
                 r#" filterId="{id}" filterPivotName="{}" filterTabId="{}""#,
@@ -127,20 +127,19 @@ fn bounds(
 }
 
 /// Give the pivot table a filter with these days for the field at `place`, or take the one that
-/// a timeline had away. Returns the number of the filter. The marks of single items go when
-/// `is_whole`, for the days say everything.
+/// a timeline had away. Returns the number of the filter. With days, the marks of single items
+/// go, for the days say everything. Without them, the marks are what somebody chose.
 pub(super) fn write_filter(
     parts: &mut Parts<'_>,
     table: &str,
     (place, name): (usize, &str),
     days: Option<(f64, f64)>,
-    is_whole: bool,
 ) -> Option<Option<u32>> {
     let xml = parts.text(table)?;
     let doc = Document::parse(&xml).ok()?;
     let root = doc.root_element();
     let mut edits = Edits::new(&xml);
-    if is_whole {
+    if days.is_some() {
         let own = elements(child(root, "pivotFields")?).nth(place)?;
         for item in child(own, "items").into_iter().flat_map(elements) {
             edits.attribute(item, "h", None);

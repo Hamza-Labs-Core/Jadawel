@@ -48,7 +48,7 @@ impl EditSession {
     }
 
     /// Whether every sheet lets people change its pivot tables.
-    fn check_pivot_sheets(&self, sheets: impl IntoIterator<Item = usize>) -> Result<()> {
+    pub(super) fn check_pivot_sheets(&self, sheets: impl IntoIterator<Item = usize>) -> Result<()> {
         let sheets: BTreeSet<usize> = sheets.into_iter().collect();
         for sheet in sheets {
             self.check_permission(sheet, SheetPermission::PivotTables)?;

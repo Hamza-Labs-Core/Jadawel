@@ -113,7 +113,7 @@ impl<'a> Lines<'a> {
                 return Compared::Nothing;
             };
             let base = match item {
-                BaseItem::Named(_) | BaseItem::Typed(_) => match certain {
+                BaseItem::Named(_) | BaseItem::Typed(_) | BaseItem::Exact(..) => match certain {
                     Some(certain) => Some(certain),
                     None => return Compared::Unknown,
                 },

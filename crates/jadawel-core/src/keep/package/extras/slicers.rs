@@ -2,7 +2,7 @@
 //! Slicers and timelines of pivot tables: their choice, their cards and the links to them.
 mod dates;
 
-use super::{appended, with_child, Parts, BOOK, R};
+use super::{appended, with_child, Link, Parts, BOOK, R};
 use crate::keep::xml::{child, elements, escape, Edits};
 use crate::keep::{sheet, workbook};
 use crate::model::{format_cell_ref, PivotSummary, Workbook};
@@ -136,6 +136,11 @@ pub(super) fn are_needed(wb: &Workbook) -> bool {
         || (has_any && wb.source.as_ref().is_some_and(|s| s.names.len() > wb.sheets.len()))
 }
 
+/// Whether a link leads to a part of this kind. Some files name it in the plural.
+fn is_link(link: &Link, kind: &str) -> bool {
+    link.is(kind) || link.is(&format!("{kind}s"))
+}
+
 /// A pivot table as the package has it.
 struct Target {
     sheet: String,
@@ -159,7 +164,7 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
                 }
                 if let Some(own) = target(parts, sheets.get(at)?, pivot) {
                     let place = (field - pivot.range.start_col) as usize;
-                    dates::write_filter(parts, &own.table, (place, ""), None, false)?;
+                    dates::write_filter(parts, &own.table, (place, ""), None)?;
                 }
             }
         }
@@ -362,7 +367,7 @@ fn card(
     (kind, name): (&Kind, &str),
 ) -> Option<(String, String)> {
     for link in parts.links(sheet) {
-        let Some(list) = link.part.clone().filter(|_| link.is(kind.card)) else {
+        let Some(list) = link.part.clone().filter(|_| is_link(&link, kind.card)) else {
             continue;
         };
         let Some(xml) = parts.text(&list) else {
@@ -381,7 +386,7 @@ fn card(
 /// The part with the choice that has this name.
 fn cache_part(parts: &mut Parts<'_>, kind: &Kind, name: &str) -> Option<String> {
     for link in parts.links(BOOK) {
-        let Some(path) = link.part.clone().filter(|_| link.is(kind.cache)) else {
+        let Some(path) = link.part.clone().filter(|_| is_link(&link, kind.cache)) else {
             continue;
         };
         let Some(xml) = parts.text(&path) else {
@@ -507,7 +512,7 @@ fn add(
         escape(&slicer.caption)
     );
     let links = parts.links(sheet);
-    let list = links.iter().find(|link| link.is(card));
+    let list = links.iter().find(|link| is_link(link, card));
     match list.and_then(|link| link.part.clone()) {
         Some(list) => {
             let xml = appended(&parts.text(&list)?, &node)?;
@@ -648,7 +653,7 @@ fn remove(
         let mut is_used = false;
         for (_, sheet) in sheets {
             for link in parts.links(sheet) {
-                let part = link.part.clone().filter(|_| link.is(kind.card));
+                let part = link.part.clone().filter(|_| is_link(&link, kind.card));
                 if let Some(xml) = part.and_then(|part| parts.text(&part)) {
                     let doc = Document::parse(&xml).ok()?;
                     let mut all = elements(doc.root_element());

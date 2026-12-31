@@ -3,7 +3,7 @@
 use super::{EditSession, MergedRange, Result};
 use crate::model::PivotSummary;
 use crate::pivot_calc::{renumbered, CalculatedField};
-use crate::pivot_show::{exact, key, packed, packed_item, BaseItem, ShowAs};
+use crate::pivot_show::{exact, key, packed, packed_item, unpacked, BaseItem, ShowAs};
 use crate::{CellValue, JadawelError};
 use std::collections::BTreeSet;
 
@@ -347,7 +347,7 @@ impl EditSession {
 
     /// Change one report, and the calculated fields of all that have the same numbers in the
     /// file with it.
-    pub(super) fn pivot_with_mates(
+    pub(in crate::edit) fn pivot_with_mates(
         &mut self,
         index: usize,
         area: MergedRange,
@@ -376,6 +376,10 @@ impl EditSession {
             return self.pivot_summary(index, area, command, rtl);
         }
         let old = own.calculated.clone();
+        // They get the calculated fields too, so nothing happens if one of them cannot.
+        if calculated_in(command).as_ref() != Some(&old) {
+            self.check_pivot_sheets(mates.iter().map(|(at, _)| *at))?;
+        }
         self.as_one_step(|edit| {
             let done = edit.pivot_summary(index, area, command, rtl)?;
             let new = edit.wb.sheets[index].summaries.get(&key);
@@ -406,6 +410,21 @@ impl EditSession {
             Ok(done)
         })
     }
+}
+
+/// The calculated fields that a command asks for. `None` if it does not say them right.
+pub(super) fn calculated_in(command: &str) -> Option<Vec<CalculatedField>> {
+    let words = command.split_whitespace();
+    let words = words.filter_map(|word| word.strip_prefix("calc="));
+    words
+        .map(|own| {
+            let (name, formula) = own.split_once(':')?;
+            Some(CalculatedField {
+                name: unpacked(name)?,
+                formula: unpacked(formula)?,
+            })
+        })
+        .collect()
 }
 
 impl PivotSummary {

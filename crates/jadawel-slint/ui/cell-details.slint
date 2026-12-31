@@ -100,6 +100,8 @@ export global CellThread {
     in property <bool> resolved;
     /// The entry whose text is in the field, or -1 for a new reply.
     in property <int> editing: -1;
+    /// Whether the first entry is a simple note. Its text mentions nobody.
+    in property <bool> plain;
     in-out property <string> draft;
     in-out property <string> author;
     /// Who can be mentioned. People with one name have more than the name here.
@@ -118,6 +120,7 @@ export component ThreadDialog inherits FocusScope {
     in property <bool> locked;
     callback done();
     private property <bool> picking;
+    private property <bool> can-mention: !root.locked && !(CellThread.plain && CellThread.editing == 0);
     init => { draft.start(); }
     function mention(i: int) { root.picking = false; CellThread.run("mention", i); draft.finish(); }
     function send() { if !root.locked && CellThread.draft != "" && CellThread.run("send", 0) { posts.content-y = min(0px, posts.height - posts.content-height); draft.start(); } }
@@ -131,7 +134,7 @@ export component ThreadDialog inherits FocusScope {
             if (ev.modifiers.shift || ev.text == Key.Backtab) && draft.has-focus { frame.focus-end(); return accept; }
             // A tab is not a part of a comment.
             if !ev.modifiers.shift && ev.text == Key.Tab && draft.has-focus {
-                if CellThread.editing >= 0 { mention-button.start(); } else { author.start(); }
+                if CellThread.editing < 0 { author.start(); } else if root.can-mention { mention-button.start(); } else { stop-button.start(); }
                 return accept;
             }
             if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { draft.start(); return accept; }
@@ -203,7 +206,7 @@ export component ThreadDialog inherits FocusScope {
             name: Tokens.rtl ? "اسمك" : "Your name"; text <=> CellThread.author; accepted => { root.send(); }
         }
         mention-button := Chip {
-            x: Bench.at(540px, 182px, 110px); y: 400px; width: 110px; height: 26px; available: !root.locked; checkable: !root.picking; on: root.picking;
+            x: Bench.at(540px, 182px, 110px); y: 400px; width: 110px; height: 26px; available: root.can-mention; checkable: !root.picking; on: root.picking;
             label: root.picking ? (Tokens.rtl ? "إضافة الاسم" : "Add the name") : (Tokens.rtl ? "@ إشارة" : "@ Mention");
             description: root.picking ? (Tokens.rtl ? "إضافة الشخص المختار إلى النص" : "Add the chosen person to the text") : (Tokens.rtl ? "الإشارة إلى شخص في النص" : "Mention a person in the text");
             clicked => {
@@ -211,8 +214,9 @@ export component ThreadDialog inherits FocusScope {
                 else { root.picking = !root.picking; }
             }
         }
-        if CellThread.editing >= 0: Chip {
-            x: Bench.at(540px, 300px, 108px); y: 400px; width: 108px; height: 26px; label: Tokens.rtl ? "ترك التعديل" : "Stop editing";
+        stop-button := Chip {
+            visible: CellThread.editing >= 0; available: CellThread.editing >= 0;
+            x: Bench.at(540px, 300px, 108px); y: 400px; width: self.visible ? 108px : 0px; height: 26px; label: Tokens.rtl ? "ترك التعديل" : "Stop editing";
             clicked => { CellThread.run("stop", 0); draft.start(); }
         }
         Chip {

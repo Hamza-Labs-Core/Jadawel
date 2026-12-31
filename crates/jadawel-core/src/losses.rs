@@ -1622,7 +1622,7 @@ pub(crate) fn relationship(kind: &str) -> KindSet {
         "comments" | "threadedcomment" => K::Comments,
         "printersettings" => K::PrinterSettings,
         "pivottable" => K::PivotTables,
-        "slicer" | "timeline" => K::Slicers,
+        "slicer" | "timeline" | "timelines" => K::Slicers,
         "oleobject" | "package" => K::EmbeddedObjects,
         "control" | "ctrlprop" | "activexcontrolbinary" => K::Controls,
         "customproperty" => K::CustomXml,

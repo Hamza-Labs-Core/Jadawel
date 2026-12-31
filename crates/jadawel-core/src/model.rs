@@ -1060,6 +1060,8 @@ pub struct Sheet {
     pub(crate) named_views: Vec<crate::named_view::NamedSheetView>,
     /// Somebody made, changed or deleted one of these, or they followed their cells.
     pub(crate) named_views_changed: bool,
+    /// The cells of a filter in the opened file that only its named views need.
+    pub(crate) made_filter: Option<MergedRange>,
     /// One could not be read, or could not follow its cells.
     pub(crate) lost_views: bool,
     pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
@@ -1374,6 +1376,7 @@ impl Sheet {
             views: Default::default(),
             named_views: Vec::new(),
             named_views_changed: false,
+            made_filter: None,
             lost_views: false,
             summaries: BTreeMap::new(),
             slicers: Vec::new(),

@@ -4,6 +4,10 @@
 use super::*;
 use crate::keep::{child, elements};
 
+/// The last words of the relationships. Files write those of timelines in several ways.
+const CACHES: [&str; 3] = ["slicerCache", "timelineCache", "timelineCaches"];
+const CARDS: [&str; 3] = ["slicer", "timeline", "timelines"];
+
 /// `paths` are the parts of the sheets, and `numbers` has the place of each sheet by the
 /// number that the file gives it.
 pub(super) fn read(
@@ -14,15 +18,16 @@ pub(super) fn read(
     numbers: &HashMap<String, usize>,
     limits: &SecurityLimits,
 ) {
-    let part = |rel: &RelEntry, kind: &str, dir: &str| {
-        let fits = !rel.external && rel.rel_type.ends_with(kind);
+    let part = |rel: &RelEntry, kinds: &[&str], dir: &str| {
+        let own = rel.rel_type.rsplit('/').next().unwrap_or_default();
+        let is_one = kinds.iter().any(|kind| own.eq_ignore_ascii_case(kind));
+        let fits = !rel.external && is_one;
         fits.then(|| resolve_ooxml_target(dir, &rel.target).ok())
             .flatten()
     };
     let mut caches = Vec::new();
     for rel in book.values() {
-        let path = part(rel, "/slicerCache", "xl");
-        let Some(path) = path.or_else(|| part(rel, "/timelineCache", "xl")) else {
+        let Some(path) = part(rel, &CACHES, "xl") else {
             continue;
         };
         if let Ok(Some(xml)) = zip.read_utf8(&path) {
@@ -49,13 +54,13 @@ pub(super) fn read(
         let dir = path.rsplit_once('/').map_or("", |p| p.0);
         let mut lists: Vec<_> = rels
             .values()
-            .filter_map(|rel| part(rel, "/slicer", dir).or_else(|| part(rel, "/timeline", dir)))
+            .filter_map(|rel| part(rel, &CARDS, dir))
             .collect();
         if lists.is_empty() {
             continue;
         }
         lists.sort();
-        let drawing = rels.values().find_map(|rel| part(rel, "/drawing", dir));
+        let drawing = rels.values().find_map(|rel| part(rel, &["drawing"], dir));
         let drawing = drawing.and_then(|path| {
             let xml = zip.read_utf8(&path).ok().flatten()?;
             Some(anchors(&path, &xml, limits))

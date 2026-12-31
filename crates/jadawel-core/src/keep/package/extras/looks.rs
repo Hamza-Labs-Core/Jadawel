@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The named views of single sheets. Those of a sheet that did not change stay as they are.
-use super::Parts;
+use super::{with_child, Parts};
+use crate::keep::sheet::ORDER;
 use crate::keep::xml::{child, escape, tag_name, Edits};
 use crate::model::{Sheet, Workbook};
 use crate::named_view::UID;
+use crate::page_setup::area_text;
 use roxmltree::Document;
 
 const LINK: &str = "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView";
@@ -13,7 +15,11 @@ const MARKUP: &str = "http://schemas.openxmlformats.org/markup-compatibility/200
 fn is_written(wb: &Workbook, sheet: &Sheet) -> bool {
     // A new sheet has its views only in the model.
     let is_new = wb.source.is_none() || sheet.kept.is_none() || sheet.copied.is_some();
-    sheet.named_views_changed || (!sheet.named_views().is_empty() && (is_new || sheet.moved))
+    // The filter that a save made for them cannot stay beside a new filter or a new table.
+    let is_past = sheet.made_filter.is_some() && sheet.made_filter != sheet.filter_to_make();
+    sheet.named_views_changed
+        || is_past
+        || (!sheet.named_views().is_empty() && (is_new || sheet.moved))
 }
 
 pub(super) fn are_needed(wb: &Workbook) -> bool {
@@ -46,6 +52,14 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
                 parts.remove(&part)?;
             }
         }
+        let (id, is_known) = sheet.filter_id();
+        let made = sheet.filter_to_make();
+        if sheet.auto_filter.is_none() && (made.is_some() || sheet.made_filter.is_some()) {
+            let own = made.map(|range| format!(r#"<autoFilter ref="{}"/>"#, area_text(&[range])));
+            let new = own.unwrap_or_default();
+            let own = with_child(&parts.text(path)?, &ORDER, "autoFilter", &new)?;
+            parts.put(path, with_id(&own, &id)?);
+        }
         let xml = sheet.named_views_xml();
         if xml.is_empty() {
             continue;
@@ -54,7 +68,6 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
         let part = parts.free("xl/namedSheetViews/namedSheetView", "xml")?;
         parts.add(&part, TYPE, xml)?;
         parts.link(path, LINK, &part)?;
-        let (id, is_known) = sheet.filter_id();
         if !is_known && sheet.auto_filter.is_some() {
             let own = parts.text(path)?;
             parts.put(path, with_id(&own, &id)?);

@@ -249,7 +249,12 @@ impl Changed {
 
 fn kind_of(link: &Link) -> String {
     let kind = link.kind.rsplit('/').next().unwrap_or_default();
-    kind.to_ascii_lowercase()
+    let kind = kind.to_ascii_lowercase();
+    // Some files name the cards of timelines in the plural.
+    match kind.as_str() {
+        "timelines" => "timeline".to_owned(),
+        _ => kind,
+    }
 }
 
 /// Links that the XML of a sheet does not mention, to parts that belong to one sheet only.

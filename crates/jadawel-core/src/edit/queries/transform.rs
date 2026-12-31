@@ -682,8 +682,12 @@ impl Data {
         let before = self.headers.len();
         for row in std::mem::take(&mut self.rows) {
             let found = places.get(&own_key(&row, &left));
-            for at in found.into_iter().flatten() {
-                is_found[*at] = true;
+            // The rows with one key are found together, so each of them is marked only once.
+            // The same key on both sides would make very many steps, also without new rows.
+            if let Some(all) = found.filter(|all| !is_found[all[0]]) {
+                for at in all {
+                    is_found[*at] = true;
+                }
             }
             let shows_found = !matches!(kind, JoinKind::LeftAnti | JoinKind::RightAnti);
             match found {
