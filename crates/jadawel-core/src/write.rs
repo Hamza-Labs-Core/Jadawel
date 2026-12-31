@@ -1765,20 +1765,13 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     if has_items {
                         let mut ids = HashMap::new();
                         let mut values = Vec::new();
-                        for r in a.start_row + 1..=a.end_row {
-                            let v = source
-                                .get_cell(r, c)
-                                .map_or(&CellValue::Empty, |cell| &cell.value);
-                            let key = v.to_plain_string();
-                            if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
-                            {
-                                slot.insert(values.len());
-                                values.push(v.clone());
-                            }
-                        }
+                        let cells = (a.start_row + 1..=a.end_row).map(|r| {
+                            let cell = source.get_cell(r, c);
+                            cell.map_or(&CellValue::Empty, |cell| &cell.value)
+                        });
                         // Items that left keep their places, and the kind of value they are.
-                        for v in pivot.order_of(c) {
-                            let key = v.to_plain_string();
+                        for v in cells.chain(pivot.order_of(c)) {
+                            let key = crate::pivot_show::item_key(v);
                             if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
                             {
                                 slot.insert(values.len());
@@ -1787,12 +1780,17 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         }
                         // Values can be compared with an item that is gone.
                         for name in compared {
-                            if !ids.contains_key(name) {
-                                ids.insert(name.to_owned(), values.len());
-                                values.push(CellValue::text(name));
+                            if !ids.keys().any(|(_, text)| text == name) {
+                                let gone = CellValue::text(name);
+                                ids.insert(crate::pivot_show::item_key(&gone), values.len());
+                                values.push(gone);
                             }
                         }
                         let list = crate::pivot_show::arranged(&values, pivot.order_of(c));
+                        let list: Vec<_> = list
+                            .into_iter()
+                            .map(|i| (i, crate::pivot_show::key(&values[i])))
+                            .collect();
                         w.charge_nodes(1 + values.len())?;
                         w.push_str(&format!(r#""><sharedItems count="{}">"#, values.len()))?;
                         for v in values {
@@ -1833,11 +1831,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     w.push_str("<r>")?;
                     for c in a.start_col..=a.end_col {
                         if let Some((ids, _)) = shared.get(&c) {
-                            let key = source
-                                .get_cell(r, c)
-                                .map(|cell| cell.value.to_plain_string())
-                                .unwrap_or_default();
-                            w.push_str(&format!(r#"<x v="{}"/>"#, ids[&key]))?;
+                            let cell = source.get_cell(r, c);
+                            let v = cell.map_or(&CellValue::Empty, |cell| &cell.value);
+                            let id = ids[&crate::pivot_show::item_key(v)];
+                            w.push_str(&format!(r#"<x v="{id}"/>"#))?;
                             continue;
                         }
                         match source.get_cell(r, c).map(|cell| &cell.value) {
@@ -1887,21 +1884,18 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     if pivot.measures.iter().any(|m| m.field == c) {
                         w.push_str(r#" dataField="1""#)?;
                     }
-                    if let Some((ids, list)) = shared.get(&c) {
-                        w.charge_nodes(1 + ids.len())?;
+                    if let Some((_, list)) = shared.get(&c) {
+                        w.charge_nodes(1 + list.len())?;
                         if pivot.order_of(c).is_empty() {
                             w.push_str(r#" sortType="ascending""#)?;
                         }
-                        w.push_str(&format!(r#"><items count="{}">"#, ids.len()))?;
-                        let selected = pivot.filters.get(&c).map_or(&[][..], Vec::as_slice);
-                        let mut visible = vec![selected.is_empty(); ids.len()];
-                        for v in selected {
-                            if let Some(&i) = ids.get(v) {
-                                visible[i] = true;
-                            }
-                        }
-                        for &i in list {
-                            let hides = u8::from(!visible[i]);
+                        w.push_str(&format!(r#"><items count="{}">"#, list.len()))?;
+                        let selected = pivot.filters.get(&c).into_iter().flatten();
+                        let selected: HashSet<&str> = selected.map(String::as_str).collect();
+                        for (i, key) in list {
+                            // A filter has names, which can be those of two kinds of values.
+                            let shows = selected.is_empty() || selected.contains(key.2.as_str());
+                            let hides = u8::from(!shows);
                             w.push_str(&format!(r#"<item x="{i}" h="{hides}"/>"#))?;
                         }
                         w.push_str("</items></pivotField>")?;
@@ -1948,9 +1942,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     };
                     let item = show.named_item();
                     let item = item.and_then(|(c, name)| {
-                        let (ids, list) = shared.get(&c)?;
-                        let own = ids.get(name)?;
-                        list.iter().position(|at| at == own)
+                        let (_, list) = shared.get(&c)?;
+                        let keys = list.iter().map(|(_, key)| Some(key));
+                        crate::pivot_show::place_named(keys, name)
                     });
                     let field = show.field.map(|c| c - a.start_col);
                     let (attributes, inner) = show.xml(field, item);

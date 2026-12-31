@@ -4,7 +4,8 @@ use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
     pivot_show::{
-        items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side,
+        item_key, items_of, key, origins, place_of, places, BaseItem, Frame, Key, PivotMeasure,
+        PivotShow, ShowAs, Side,
     },
     CellError, CellStyle, JadawelError,
 };
@@ -224,8 +225,8 @@ fn ordered(mut items: BTreeSet<Axis>, orders: &[&[V]]) -> Vec<Axis> {
     items.insert(vec![]);
     let orders: Vec<_> = orders.iter().map(|order| places(order)).collect();
     let place = |level: usize, key: &Key| {
-        let own = orders.get(level).and_then(|own| own.get(key.2.as_str()));
-        own.copied().unwrap_or(usize::MAX)
+        let own = orders.get(level);
+        own.map_or(usize::MAX, |own| place_of(own, key))
     };
     let mut items: Vec<_> = items.into_iter().collect();
     items.sort_by(|a, b| {
@@ -504,17 +505,20 @@ impl EditSession {
         // New items go behind the others in an order that somebody made. They stay there when
         // more come, as they do in a file.
         for (&c, list) in &mut order {
-            let mut known: HashSet<String> = list.iter().map(V::to_plain_string).collect();
+            let mut known: HashSet<_> = list.iter().map(item_key).collect();
             let mut new = Vec::new();
             for r in a.start_row + 1..=a.end_row {
                 let v = value(s, r, c);
-                if known.insert(v.to_plain_string()) {
+                if known.insert(item_key(v)) {
                     new.push(v.clone());
                 }
             }
             for name in items_of(&measures, c) {
-                if known.insert(name.to_owned()) {
-                    new.push(V::text(name));
+                // A name does not say what kind of value it is, so any will do.
+                if !known.iter().any(|(_, text)| text == name) {
+                    let gone = V::text(name);
+                    known.insert(item_key(&gone));
+                    new.push(gone);
                 }
             }
             new.sort_by_cached_key(key);

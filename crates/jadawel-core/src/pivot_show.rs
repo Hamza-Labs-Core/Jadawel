@@ -85,6 +85,8 @@ pub(crate) struct Frame {
 pub(crate) type Key = (u8, u64, String);
 
 pub(crate) fn numeric_key(n: f64) -> u64 {
+    // There is one zero, with a sign or without.
+    let n = if n == 0.0 { 0.0 } else { n };
     let bits = n.to_bits();
     if n.is_sign_negative() {
         !bits
@@ -104,22 +106,55 @@ pub(crate) fn key(v: &CellValue) -> Key {
     (kind, number, v.to_plain_string())
 }
 
+/// What an item is known by in the lists of its field: its kind and its text, so that the text
+/// `45300` is not the number. The bits of a number do not count, because a date with a time in
+/// a file is not always the same as the one in the cell to the last bit.
+pub(crate) type ItemKey = (u8, String);
+
+pub(crate) fn item_key(v: &CellValue) -> ItemKey {
+    let (kind, _, text) = key(v);
+    (kind, text)
+}
+
+/// The places of the items with a text, one for each kind of value.
+pub(crate) type Places = HashMap<String, [usize; 5]>;
+
 /// Where each item is in an order that a file has for its field.
-pub(crate) fn places(order: &[CellValue]) -> HashMap<String, usize> {
-    let mut places = HashMap::new();
-    for (at, item) in order.iter().enumerate() {
-        places.entry(item.to_plain_string()).or_insert(at);
+pub(crate) fn places(order: &[CellValue]) -> Places {
+    let mut places = Places::new();
+    for (at, v) in order.iter().enumerate() {
+        let (kind, text) = item_key(v);
+        let own = places.entry(text).or_insert([usize::MAX; 5]);
+        let own = &mut own[usize::from(kind)];
+        *own = at.min(*own);
     }
     places
+}
+
+/// Items that are not in the order come after all others.
+pub(crate) fn place_of(places: &Places, key: &Key) -> usize {
+    let own = places.get(key.2.as_str());
+    own.map_or(usize::MAX, |own| own[usize::from(key.0)])
+}
+
+/// The place of the item with this name in a list of a file, where totals are `None`. If two
+/// kinds of values have the name, it is the first one of them when sorted, as in the results.
+pub(crate) fn place_named<'a>(
+    list: impl Iterator<Item = Option<&'a Key>>,
+    name: &str,
+) -> Option<usize> {
+    let all = list.enumerate().filter_map(|(at, key)| Some((key?, at)));
+    let found = all.filter(|(key, _)| key.2 == name).min();
+    found.map(|(_, at)| at)
 }
 
 /// The numbers of these items in the order that a report shows them. Those that `order` does
 /// not have come last, sorted.
 pub(crate) fn arranged(values: &[CellValue], order: &[CellValue]) -> Vec<usize> {
     let places = places(order);
-    let place = |key: &Key| places.get(key.2.as_str()).copied().unwrap_or(usize::MAX);
     let keys = values.iter().map(key).enumerate();
-    let mut all: Vec<(usize, Key, usize)> = keys.map(|(at, key)| (place(&key), key, at)).collect();
+    let keys = keys.map(|(at, key)| (place_of(&places, &key), key, at));
+    let mut all: Vec<(usize, Key, usize)> = keys.collect();
     all.sort();
     all.into_iter().map(|(_, _, at)| at).collect()
 }
@@ -276,6 +311,10 @@ pub(crate) fn item_value(item: Node<'_, '_>, date_1904: bool) -> CellValue {
         "d" => parse_iso_datetime_to_serial(v, date_1904)
             .map_or_else(|| CellValue::text(v), CellValue::Number),
         "m" => CellValue::Empty,
+        "e" => crate::CellError::from_code(v).map_or_else(
+            || CellValue::text(crate::xml_text::from_file(v)),
+            CellValue::Error,
+        ),
         _ => CellValue::text(crate::xml_text::from_file(v)),
     }
 }

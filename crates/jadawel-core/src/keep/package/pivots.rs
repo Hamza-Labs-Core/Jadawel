@@ -5,7 +5,8 @@ use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
 use crate::pivot_show::{
-    arranged, extension, item_value, items_of, measure_in, mode_in, newer_in, PivotMeasure,
+    arranged, extension, item_key, item_value, items_of, key, measure_in, mode_in, newer_in,
+    place_named, ItemKey, Key, PivotMeasure,
 };
 use crate::CellValue;
 use roxmltree::Node;
@@ -83,8 +84,9 @@ fn patch(
     let fields = child(root, "pivotFields")?;
     let cached = elements(child(definition, "cacheFields")?).collect::<Vec<_>>();
     let mut pages = vec![];
-    // Where the items are that values are compared with, in the list of their field.
-    let mut places: HashMap<u32, Vec<String>> = HashMap::new();
+    // Where the items are that values are compared with, in the list of their field. Totals in
+    // the list are no items.
+    let mut places: HashMap<u32, Vec<Option<Key>>> = HashMap::new();
     for (i, node) in elements(fields).enumerate() {
         let c = p.range.start_col + i as u32;
         let axis = if p.rows.contains(&c) {
@@ -117,6 +119,10 @@ fn patch(
             continue;
         }
         let field = *cached.get(i)?;
+        let in_cell = |r: u32| {
+            let cell = source.get_cell(r, c);
+            cell.map_or(&CellValue::Empty, |cell| &cell.value)
+        };
         let shared = child(field, "sharedItems");
         let mut values = shared
             .into_iter()
@@ -128,62 +134,53 @@ fn patch(
             let listed = child(node, "items").into_iter().flat_map(elements);
             let listed = listed.map(|item| {
                 let at = item.attribute("x")?.parse::<usize>().ok()?;
-                values.get(at).map(CellValue::to_plain_string)
+                values.get(at).map(key)
             });
-            // Totals in the list are no items, and nothing is compared with them.
-            let listed: Vec<Option<String>> = listed.collect();
+            let listed: Vec<Option<Key>> = listed.collect();
             let is_whole = {
-                let names = listed.iter().flatten().map(String::as_str);
+                let names = listed.iter().flatten().map(|key| key.2.as_str());
                 let names: HashSet<&str> = names.collect();
-                let has = |r: u32| {
-                    let v = source
-                        .get_cell(r, c)
-                        .map(|cell| cell.value.to_plain_string());
-                    names.contains(v.unwrap_or_default().as_str())
-                };
                 let is_there = |name: &&str| !name.is_empty() && names.contains(*name);
+                let own = listed.iter().flatten();
+                let own: HashSet<ItemKey> = own.map(|key| (key.0, key.2.clone())).collect();
+                let has = |v: &CellValue| own.contains(&item_key(v));
                 // An order that somebody made says where new items go: behind the others.
                 // One that was new and left again has its place there too.
                 let order = p.order_of(c);
-                let mut order_names = order.iter().map(CellValue::to_plain_string);
+                let mut rows = p.range.start_row + 1..=p.range.end_row;
                 compared.iter().all(is_there)
-                    && order_names.all(|name| names.contains(name.as_str()))
-                    && (order.is_empty() || (p.range.start_row + 1..=p.range.end_row).all(has))
+                    && order.iter().all(has)
+                    && (order.is_empty() || rows.all(|r| has(in_cell(r))))
             };
             if is_whole {
                 show_all(&mut changes);
-                let listed = listed.into_iter().map(Option::unwrap_or_default);
-                places.insert(c, listed.collect());
+                places.insert(c, listed);
                 continue;
             }
         }
         let selected = selected.map_or(&[][..], Vec::as_slice);
-        let known = values.iter().map(CellValue::to_plain_string);
-        let mut known = known.collect::<HashSet<_>>();
+        let mut known: HashSet<ItemKey> = values.iter().map(item_key).collect();
         let mut extra = String::new();
         for r in p.range.start_row + 1..=p.range.end_row {
-            let v = source
-                .get_cell(r, c)
-                .map_or(&CellValue::Empty, |cell| &cell.value);
-            let text = v.to_plain_string();
-            if !known.insert(text) {
-                continue;
+            let v = in_cell(r);
+            if known.insert(item_key(v)) {
+                push_value(&mut extra, v)?;
+                values.push(v.clone());
             }
-            push_value(&mut extra, v)?;
-            values.push(v.clone());
         }
         // Items that left keep their places in an order that somebody made. They are before
         // the names below, which do not say what kind of value they are.
         for v in p.order_of(c) {
-            if known.insert(v.to_plain_string()) {
+            if known.insert(item_key(v)) {
                 push_value(&mut extra, v)?;
                 values.push(v.clone());
             }
         }
         // Values can be compared with an item that is gone.
         for name in compared {
-            if known.insert(name.to_owned()) {
+            if !known.iter().any(|(_, text)| text == name) {
                 let gone = CellValue::text(name);
+                known.insert(item_key(&gone));
                 push_value(&mut extra, &gone)?;
                 values.push(gone);
             }
@@ -215,8 +212,8 @@ fn patch(
         let mut items = format!(r#"<items count="{}">"#, values.len() + totals.len());
         let mut listed = Vec::with_capacity(values.len());
         for j in arranged(&values, p.order_of(c)) {
-            let v = values[j].to_plain_string();
-            let hides = !selected.is_empty() && !selected.contains(&v);
+            let own_key = key(&values[j]);
+            let hides = !selected.is_empty() && !selected.contains(&own_key.2);
             if let Some(item) = known_items.get(&j) {
                 // Its caption stays, and whether it is open.
                 let mut own = Edits::new(xml);
@@ -227,7 +224,7 @@ fn patch(
             } else {
                 write!(items, r#"<item x="{j}" h="{}"/>"#, u8::from(hides)).ok()?;
             }
-            listed.push(v);
+            listed.push(Some(own_key));
         }
         for item in totals {
             items.push_str(&xml[item.range()]);
@@ -311,7 +308,7 @@ fn patch(
         let show = measure.show.as_ref();
         let place = show.and_then(|show| {
             let (c, name) = show.named_item()?;
-            places.get(&c)?.iter().position(|own| own == name)
+            place_named(places.get(&c)?.iter().map(Option::as_ref), name)
         });
         let base = show.and_then(|show| show.field);
         let base = base.map(|c| c - p.range.start_col);
