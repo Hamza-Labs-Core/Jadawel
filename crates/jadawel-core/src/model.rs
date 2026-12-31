@@ -1063,8 +1063,9 @@ pub struct Sheet {
     pub protected: bool,
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
-    /// The OpenDocument file has a password here, which is not kept.
-    pub(crate) ods_protection_key: bool,
+    /// The password of an OpenDocument file, as its attributes have it. Nobody can check it
+    /// here.
+    pub(crate) ods_keys: Vec<(String, String)>,
     pub(crate) protected_ranges: Option<Arc<str>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
@@ -1166,10 +1167,20 @@ pub(crate) struct PivotSummary {
     pub output: MergedRange,
     pub rows: Vec<u32>,
     pub columns: Vec<u32>,
-    pub measures: Vec<(u32, String, String)>,
+    pub measures: Vec<crate::pivot_show::PivotMeasure>,
+    /// The items of a field in the order of the file, if it is another than the usual one.
+    pub order: BTreeMap<u32, Vec<String>>,
+    /// Whether the last row and the last columns have grand totals.
+    pub grand_totals: (bool, bool),
+    /// `None` if the results in the file are not laid out as they are here.
+    pub frame: Option<crate::pivot_show::Frame>,
 }
 
 impl PivotSummary {
+    pub(crate) fn order_of(&self, field: u32) -> &[String] {
+        self.order.get(&field).map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn command(&self) -> String {
         let number = |c: &u32| (c - self.range.start_col + 1).to_string();
         let fields = |cs: &[u32]| cs.iter().map(number).collect::<Vec<_>>().join(",");
@@ -1187,11 +1198,17 @@ impl PivotSummary {
         let values = self
             .measures
             .iter()
-            .map(|(c, op, _)| {
+            .map(|measure| {
+                let op = match measure.op.as_str() {
+                    "countNums" => "numbers",
+                    op => op,
+                };
+                let show = measure.show.as_ref();
+                let show = show.map(|show| show.command(|c| c - self.range.start_col + 1));
                 format!(
-                    "{}:{}",
-                    number(c),
-                    if op == "countNums" { "numbers" } else { op }
+                    "{}:{op}{}",
+                    number(&measure.field),
+                    show.unwrap_or_default()
                 )
             })
             .collect::<Vec<_>>();
@@ -1263,7 +1280,7 @@ impl Sheet {
             protected: false,
             visibility: None,
             protection: None,
-            ods_protection_key: false,
+            ods_keys: Vec::new(),
             protected_ranges: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
@@ -1718,6 +1735,8 @@ pub struct Workbook {
     pub source_format: SourceFormat,
     pub date_1904: bool,
     pub(crate) workbook_protection: Option<Vec<(String, String)>>,
+    /// The password for the structure of an OpenDocument file, as its attributes have it.
+    pub(crate) ods_keys: Vec<(String, String)>,
     pub(crate) structure_locked: bool,
     pub sheets: Vec<Sheet>,
     pub styles: Vec<CellStyle>,
@@ -1860,6 +1879,7 @@ impl Workbook {
             needs_calculation: false,
             circular_path: Vec::new(),
             workbook_protection: None,
+            ods_keys: Vec::new(),
             structure_locked: false,
             sheets: Vec::new(),
             styles: vec![CellStyle::default()],

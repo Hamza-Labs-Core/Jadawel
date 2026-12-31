@@ -18,6 +18,7 @@ use crate::table::DxfStyle;
 
 mod icons;
 mod read;
+mod report;
 mod spec;
 pub(crate) mod typed;
 mod xml;

@@ -10,6 +10,7 @@ use crate::edit::{check_formula_length, shift_formula_relative};
 use crate::keep::{child, elements, is_on, raw, tag_name, write_areas, Edits};
 use crate::model::{CellError, CellValue, Color, MergedRange, Workbook};
 use crate::parser::xlsx::parse_color_node;
+use crate::pivot_show::Frame;
 use crate::table::DxfStyle;
 use crate::table_xml::{escape_xml_attr, escape_xml_text};
 use crate::write::{argb_hex, cell_ref_a1, number};
@@ -949,6 +950,84 @@ impl Draft {
         let new = edits.finish();
         drop(doc);
         self.0 = new;
+        Ok(())
+    }
+
+    /// Stretch or shrink the rules of a pivot table, whose results went from the cells `old`
+    /// to the cells `new`. Its other rules stay, and so do the rules of other tables.
+    pub fn follow_report(
+        &mut self,
+        old: (MergedRange, Frame),
+        new: (MergedRange, Frame),
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let mut has_gone = false;
+        self.change(|root, edits| {
+            let blocks = root.descendants().filter(|n| {
+                n.is_element() && n.tag_name().name() == BLOCK && is_on(n.attribute("pivot"))
+            });
+            for block in blocks {
+                let list = child(block, "sqref");
+                let areas = match list {
+                    Some(list) => text(list),
+                    None => block.attribute("sqref").map(str::to_owned),
+                };
+                let areas = areas.as_deref().and_then(crate::keep::read_areas);
+                let areas = areas.unwrap_or_default();
+                let is_inside = |a: &MergedRange| {
+                    old.0.contains(a.start_row, a.start_col) && old.0.contains(a.end_row, a.end_col)
+                };
+                if areas.is_empty() || !areas.iter().all(is_inside) {
+                    continue;
+                }
+                let Some(now) = super::report::follow(&areas, old, new) else {
+                    continue;
+                };
+                if now.is_empty() {
+                    edits.remove(block);
+                    has_gone = true;
+                    continue;
+                }
+                let formulas: Vec<_> = block
+                    .descendants()
+                    .filter(|n| n.is_element() && matches!(n.tag_name().name(), "formula" | "f"))
+                    .filter_map(|n| Some((n, text(n)?)))
+                    .collect();
+                let ends = (crate::keep::anchor(&areas), crate::keep::anchor(&now));
+                let moves = |formula: &str, from, to| {
+                    let moved = crate::keep::relative(formula, from, to);
+                    (!moved.eq_ignore_ascii_case(formula)).then_some(moved)
+                };
+                match ends {
+                    (Some(from), Some(to)) => {
+                        for (node, formula) in &formulas {
+                            if let Some(moved) = moves(formula, from, to) {
+                                edits.text(*node, &moved);
+                            }
+                        }
+                    }
+                    // Nobody knows which cell such formulas are written for.
+                    _ if formulas
+                        .iter()
+                        .any(|(_, f)| moves(f, (0, 0), (1, 1)).is_some()) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                let sqref = write_areas(&now);
+                match list {
+                    Some(list) => edits.text(list, &sqref),
+                    None => edits.attribute(block, "sqref", Some(&sqref)),
+                }
+            }
+            Ok(())
+        })?;
+        if has_gone {
+            self.0 = crate::keep::tidy_rules(std::mem::take(&mut self.0));
+        }
         Ok(())
     }
 

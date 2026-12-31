@@ -551,18 +551,7 @@ fn parse_odf_document(
         .descendants()
         .find(|n| n.has_tag_name((OFFICE_NS, "spreadsheet")))
     {
-        wb.structure_locked = book
-            .attribute((TABLE_NS, "structure-protected"))
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let has_key = has_protection_key(book);
-        if wb.structure_locked && !has_key {
-            // Without a password anybody can take it away.
-            wb.workbook_protection = Some(vec![("lockStructure".into(), "1".into())]);
-        }
-        debug!(
-            structure_locked = wb.structure_locked,
-            has_key, "read workbook protection of an open document"
-        );
+        wb.read_ods_protection(book);
     }
 
     let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
@@ -576,6 +565,10 @@ fn parse_odf_document(
     // Dates are serial numbers in the model, even without an explicit ODF style.
     let date_style = wb.add_style(date_format());
 
+    let roots = styles_root.into_iter().chain([content_root]);
+    let hiding: HashSet<&str> = roots.flat_map(styles_that_hide).collect();
+    let entries = crate::validation::OdsDefinitions::of(content_root);
+    let mut entry_places = Vec::new();
     for table in content_root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "table")
@@ -586,13 +579,7 @@ fn parse_odf_document(
 
         let name = attr_local(table, "name").unwrap_or("Sheet").to_string();
         let mut sheet = Sheet::new(name.clone());
-        if attr_local(table, "protected")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        {
-            sheet.protected = true;
-            // Only that there is one. Nobody can check it here, or write it again.
-            sheet.ods_protection_key = has_protection_key(table);
-        }
+        sheet.read_ods_protection(table);
 
         if let Some(ts_name) = attr_local(table, "style-name") {
             if let Some(ts) = table_styles.get(ts_name) {
@@ -603,11 +590,16 @@ fn parse_odf_document(
             view.apply(&mut sheet);
         }
 
+        sheet.sparklines = crate::sparkline::read_ods(table);
+
+        let mut places = crate::validation::Places::default();
         let mut filtered = Vec::new();
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
 
+        // Many rows are not in this tree, and are looked at on their own below.
+        let mut hides_cells = uses_style(table, &hiding);
         // Descend only through table line containers, never into nested cell tables.
         let mut closed = HashMap::new();
         let mut stack = vec![table.children()];
@@ -745,6 +737,8 @@ fn parse_odf_document(
                     limits,
                 )?;
                 let end = row_cursor.min(MAX_EXCEL_ROWS);
+                places.row(&entries, row, start, end);
+                hides_cells = hides_cells || uses_style(row, &hiding);
                 closed.extend(shut.iter().map(|&group| (group, (false, end))));
                 for index in outline.lines(start, end)? {
                     let spec = sheet.rows.entry(index).or_default();
@@ -778,8 +772,12 @@ fn parse_odf_document(
             merged = sheet.merged_cells.len(),
             "parsed ODS worksheet"
         );
+        if hides_cells {
+            sheet.unkept.insert(crate::losses::LossKind::CellProtection);
+        }
         crate::what_if::read_operations(&mut sheet);
         filter_runs.push(filtered);
+        entry_places.push(places);
         wb.sheets.push(sheet);
     }
 
@@ -788,6 +786,7 @@ fn parse_odf_document(
     }
 
     read_names(content_root, &mut wb, &mut total_bytes, limits)?;
+    crate::validation::read_ods(&mut wb, &entries, entry_places);
     if let Some(zip) = zip {
         read_pictures(zip, &mut wb, limits);
     }
@@ -1224,7 +1223,7 @@ fn parse_ods_database_ranges(
 
 /// Parses an ODF cell range address like `Sheet1.A1:Sheet1.C5`, `$Sheet1.$A$1:$C$5`,
 /// or `'My Sheet'.A1:'My Sheet'.C5`.
-fn parse_ods_range_address(raw: &str) -> Option<(String, MergedRange)> {
+pub(crate) fn parse_ods_range_address(raw: &str) -> Option<(String, MergedRange)> {
     let trimmed = raw.trim();
     let (left, right_opt) = match trimmed.split_once(':') {
         Some((a, b)) => (a.trim(), Some(b.trim())),
@@ -1249,7 +1248,7 @@ fn parse_ods_range_address(raw: &str) -> Option<(String, MergedRange)> {
     ))
 }
 
-fn parse_ods_cell_address(raw: &str) -> Option<(String, (u32, u32))> {
+pub(crate) fn parse_ods_cell_address(raw: &str) -> Option<(String, (u32, u32))> {
     let s = raw.trim().trim_start_matches('$');
     let (sheet, cell_part) = if let Some(rest) = s.strip_prefix('\'') {
         let mut sheet = String::new();
@@ -1301,6 +1300,24 @@ const STYLED_CELL_REPEAT_CAP: u32 = 256;
 /// data needs.
 fn styled_cell_budget(limits: &SecurityLimits) -> usize {
     limits.max_materialized_cells / 2
+}
+
+/// The text of a paragraph, with its spaces and breaks.
+pub(crate) fn line_text(p: Node<'_, '_>) -> String {
+    let mut line = String::new();
+    for d in p.descendants() {
+        if d.is_text() {
+            line.push_str(d.text().unwrap_or_default());
+        } else if d.has_tag_name("line-break") {
+            line.push('\n');
+        } else if d.has_tag_name("tab") {
+            line.push('\t');
+        } else if d.has_tag_name("s") {
+            let count = attr_local(d, "c").and_then(|v| v.parse().ok());
+            line.extend(std::iter::repeat_n(' ', count.unwrap_or(1).min(256)));
+        }
+    }
+    line
 }
 
 /// The cells of one row, which may be repeated.
@@ -1373,24 +1390,7 @@ fn read_ods_cells(
                 .unwrap_or("Jadawel");
             let mut lines = Vec::new();
             for p in node.children().filter(|n| n.has_tag_name("p")) {
-                let mut line = String::new();
-                for d in p.descendants() {
-                    if d.is_text() {
-                        line.push_str(d.text().unwrap_or_default());
-                    } else if d.has_tag_name("line-break") {
-                        line.push('\n');
-                    } else if d.has_tag_name("tab") {
-                        line.push('\t');
-                    } else if d.has_tag_name("s") {
-                        line.extend(std::iter::repeat_n(
-                            ' ',
-                            attr_local(d, "c")
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(1)
-                                .min(256),
-                        ));
-                    }
-                }
+                let line = line_text(p);
                 account_bytes(total_bytes, line.len() + 1, limits)?;
                 lines.push(line);
             }
@@ -1935,7 +1935,7 @@ pub fn convert_ods_formula(raw: &str) -> String {
     convert_expression(raw, None)
 }
 
-fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
+pub(crate) fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
     let stripped = raw
         .trim()
         .strip_prefix("of:=")
@@ -2008,6 +2008,37 @@ fn ods_endpoint(text: &str) -> (Option<&str>, &str) {
         Some((sheet, cell)) => (Some(sheet.trim_start_matches('$')), cell),
         None => (None, text),
     }
+}
+
+/// The formats of cells that hide the values too, and not only the formulas. Excel cannot do
+/// that.
+fn styles_that_hide<'a>(root: Node<'a, '_>) -> Vec<&'a str> {
+    let styles = root.descendants().filter(|n| n.has_tag_name("style"));
+    let named = styles.filter_map(|style| {
+        let mut parts = style.children().filter(|n| n.is_element());
+        let hides = parts.any(|part| {
+            let lock = part.attributes().find(|a| a.name() == "cell-protect");
+            let mut words = lock.iter().flat_map(|lock| lock.value().split_whitespace());
+            words.any(|word| word == "hidden-and-protected")
+        });
+        let name = style.attributes().find(|a| a.name() == "name");
+        name.filter(|_| hides).map(|name| name.value())
+    });
+    named.collect()
+}
+
+/// Whether a sheet has cells, rows or columns with one of these formats.
+fn uses_style(table: Node<'_, '_>, names: &HashSet<&str>) -> bool {
+    !names.is_empty()
+        && table.descendants().any(|n| {
+            let key = match n.tag_name().name() {
+                "table-cell" | "covered-table-cell" => "style-name",
+                "table-row" | "table-column" => "default-cell-style-name",
+                _ => return false,
+            };
+            let mut own = n.attributes().filter(|a| a.name() == key);
+            own.any(|a| names.contains(a.value()))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2117,6 +2148,7 @@ fn collect_ods_styles(
                 let mut fill = FillStyle::default();
                 let mut borders = Borders::default();
                 let mut alignment = Alignment::default();
+                let (mut unlocked, mut hidden_formula) = (false, false);
                 for props in node.children().filter(|n| n.is_element()) {
                     alignment.reading_order = match attr_local(props, "writing-mode") {
                         Some("rl" | "rl-tb") => 2,
@@ -2182,6 +2214,12 @@ fn collect_ods_styles(
                             if let Some(b) = attr_local(ch, "border-bottom") {
                                 borders.bottom = parse_ods_border(b);
                             }
+                            if let Some(lock) = attr_local(ch, "cell-protect") {
+                                let has = |word: &str| lock.split_whitespace().any(|w| w == word);
+                                hidden_formula =
+                                    has("formula-hidden") || has("hidden-and-protected");
+                                unlocked = !has("protected") && !has("hidden-and-protected");
+                            }
                             if attr_local(ch, "wrap-option") == Some("wrap") {
                                 alignment.wrap_text = true;
                             }
@@ -2220,6 +2258,8 @@ fn collect_ods_styles(
                     num_fmt_id: 0,
                     num_fmt_code,
                     quote_prefix: false,
+                    unlocked,
+                    hidden_formula,
                     ..Default::default()
                 });
                 style_map.insert(name.to_string(), id);
@@ -2354,13 +2394,6 @@ fn parse_ods_views_node(root: Node<'_, '_>) -> HashMap<String, OdsView> {
         map.insert(name.to_owned(), view);
     }
     map
-}
-
-/// Whether a sheet or a workbook is protected with a password.
-fn has_protection_key<'a>(node: Node<'a, 'a>) -> bool {
-    ["protection-key", "protection-key-digest-algorithm"]
-        .iter()
-        .any(|name| attr_local(node, name).is_some_and(|value| !value.is_empty()))
 }
 
 fn attr_local<'a>(node: Node<'a, 'a>, local: &str) -> Option<&'a str> {

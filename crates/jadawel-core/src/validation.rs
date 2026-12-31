@@ -16,8 +16,13 @@ use crate::model::{CellValue, MergedRange, Workbook};
 use crate::rules::{Compare, Operand};
 use crate::typing::typed;
 
+mod ods;
 mod spec;
 mod xml;
+pub(crate) use ods::{
+    name as ods_name, read as read_ods, write as write_ods, Definitions as OdsDefinitions, Marks,
+    Part, Places,
+};
 pub use spec::*;
 pub(crate) use xml::{copied, is_long, Copied, Draft};
 

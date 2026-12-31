@@ -13,17 +13,24 @@ use crate::model::{
     Workbook,
 };
 use crate::security::{SafeZip, SecurityLimits};
+use crate::validation::{Marks, Part};
 use crate::{JadawelError, Result};
 
 const MIME_ODS: &str = "application/vnd.oasis.opendocument.spreadsheet";
 const MIME_OTS: &str = "application/vnd.oasis.opendocument.spreadsheet-template";
 const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
+/// What no other program has a name for.
+pub(crate) const EXTRA: &str = "https://github.com/Hamza-Labs-Core/Jadawel/open-document";
+/// The names that LibreOffice has for what the format does not say, and our own.
+const OWN_NAMES: &str = r#"xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0"
+xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
+xmlns:jadawel="https://github.com/Hamza-Labs-Core/Jadawel/open-document""#;
 const MANIFEST: &str = "META-INF/manifest.xml";
 /// How many rows of merged cells, after the first of each, are marked as covered.
 pub(crate) const MAX_COVERED_MERGE_ROWS: usize = 100_000;
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
@@ -47,7 +54,7 @@ fn formula(text: &str) -> String {
     expression(text, false)
 }
 
-fn expression(text: &str, in_name: bool) -> String {
+pub(crate) fn expression(text: &str, in_name: bool) -> String {
     let input = format!("={text}");
     let mut out = String::from("of:=");
     let mut at = 1;
@@ -96,7 +103,7 @@ fn expression(text: &str, in_name: bool) -> String {
     out
 }
 
-fn ods_sheet(sheet: &str) -> String {
+pub(crate) fn ods_sheet(sheet: &str) -> String {
     format!("'{}'", sheet.replace('\'', "''"))
 }
 
@@ -412,14 +419,38 @@ fn write_border_attr(out: &mut String, attr: &str, edge: BorderEdge) {
     write!(out, r##" fo:{attr}="{width} {kind} #{color}""##).unwrap();
 }
 
+/// The text of a paragraph. Programs only keep one of several spaces that are not marked.
+pub(crate) fn push_text(out: &mut String, text: &str) {
+    for part in text.split_inclusive([' ', '\n', '\t']) {
+        let body = part.trim_end_matches([' ', '\n', '\t']);
+        out.push_str(&escape(body));
+        out.push_str(match &part[body.len()..] {
+            " " => "<text:s/>",
+            "\n" => "<text:line-break/>",
+            "\t" => "<text:tab/>",
+            _ => "",
+        });
+    }
+}
+
+/// The attribute of a cell that has this validation rule.
+fn entry_mark(rule: Option<usize>) -> String {
+    rule.map_or(String::new(), |rule| {
+        let name = crate::validation::ods_name(rule);
+        format!(r#" table:content-validation-name="{name}""#)
+    })
+}
+
 fn cell_xml(
     out: &mut String,
     wb: &Workbook,
     cell: &Cell,
     operation: Option<&str>,
     span: Option<(u32, u32)>,
+    entry: Option<usize>,
 ) {
     out.push_str("<table:table-cell");
+    out.push_str(&entry_mark(entry));
     if let Some((rows, cols)) = span {
         if cols > 1 {
             write!(out, r#" table:number-columns-spanned="{cols}""#).unwrap();
@@ -474,16 +505,7 @@ fn cell_xml(
         _ => {
             out.push_str(" office:value-type=\"string\"><text:p>");
             let text = cell.value.to_plain_string();
-            for part in text.split_inclusive([' ', '\n', '\t']) {
-                let body = part.trim_end_matches([' ', '\n', '\t']);
-                out.push_str(&escape(body));
-                out.push_str(match &part[body.len()..] {
-                    " " => "<text:s/>",
-                    "\n" => "<text:line-break/>",
-                    "\t" => "<text:tab/>",
-                    _ => "",
-                });
-            }
+            push_text(out, &text);
             out.push_str("</text:p></table:table-cell>");
         }
     }
@@ -495,7 +517,37 @@ fn is_col_covered(intervals: &[(u32, u32)], col: u32) -> bool {
         .any(|&(start, end)| col >= start && col <= end)
 }
 
-fn emit_gap_with_covered(out: &mut String, from_col: u32, to_col: u32, covered: &[(u32, u32)]) {
+/// Cells without any content, up to `to_col`. Some of them can have validation rules.
+fn emit_gap(
+    out: &mut String,
+    from_col: u32,
+    to_col: u32,
+    covered: &[(u32, u32)],
+    entries: &[Part],
+) {
+    let mut at = from_col;
+    for &(first, last, rule) in entries {
+        let (first, end) = (first.max(at), (last + 1).min(to_col));
+        if first < end {
+            emit_gap_with_covered(out, at, first, covered, None);
+            emit_gap_with_covered(out, first, end, covered, Some(rule));
+            at = end;
+        }
+    }
+    emit_gap_with_covered(out, at, to_col, covered, None);
+}
+
+fn emit_gap_with_covered(
+    out: &mut String,
+    from_col: u32,
+    to_col: u32,
+    covered: &[(u32, u32)],
+    entry: Option<usize>,
+) {
+    if from_col >= to_col {
+        return;
+    }
+    let mark = entry_mark(entry);
     let mut cur = from_col;
     for &(start, end) in covered {
         if end < cur {
@@ -507,7 +559,7 @@ fn emit_gap_with_covered(out: &mut String, from_col: u32, to_col: u32, covered: 
         if start > cur {
             write!(
                 out,
-                r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
+                r#"<table:table-cell{mark} table:number-columns-repeated="{}"/>"#,
                 start - cur
             )
             .unwrap();
@@ -516,11 +568,11 @@ fn emit_gap_with_covered(out: &mut String, from_col: u32, to_col: u32, covered: 
         let cov_end = end.min(to_col.saturating_sub(1));
         let count = cov_end - cur + 1;
         if count == 1 {
-            out.push_str("<table:covered-table-cell/>");
+            write!(out, "<table:covered-table-cell{mark}/>").unwrap();
         } else {
             write!(
                 out,
-                r#"<table:covered-table-cell table:number-columns-repeated="{count}"/>"#
+                r#"<table:covered-table-cell{mark} table:number-columns-repeated="{count}"/>"#
             )
             .unwrap();
         }
@@ -529,21 +581,38 @@ fn emit_gap_with_covered(out: &mut String, from_col: u32, to_col: u32, covered: 
     if cur < to_col {
         write!(
             out,
-            r#"<table:table-cell table:number-columns-repeated="{}"/>"#,
+            r#"<table:table-cell{mark} table:number-columns-repeated="{}"/>"#,
             to_col - cur
         )
         .unwrap();
     }
 }
 
-fn emit_trailing_covered(out: &mut String, from_col: u32, covered: &[(u32, u32)]) {
-    let Some(&(_, last_end)) = covered.last() else {
-        return;
-    };
-    if last_end < from_col {
-        return;
+/// The rest of a row after its last cell with content.
+fn emit_trailing(out: &mut String, from_col: u32, covered: &[(u32, u32)], entries: &[Part]) {
+    let covered_to = covered.last().map_or(0, |last| last.1.saturating_add(1));
+    let entries_to = entries.last().map_or(0, |last| last.1 + 1);
+    emit_gap(out, from_col, covered_to.max(entries_to), covered, entries);
+}
+
+/// Rows without any content, up to `to`. The cells of some can have validation rules.
+fn empty_rows(out: &mut String, from: u32, to: u32, entries: &Marks) {
+    let mut at = from;
+    while at < to {
+        let end = entries.until(at, to);
+        write!(
+            out,
+            r#"<table:table-row table:number-rows-repeated="{}">"#,
+            end - at
+        )
+        .unwrap();
+        match entries.row(at) {
+            [] => out.push_str("<table:table-cell/>"),
+            parts => emit_trailing(out, 0, &[], parts),
+        }
+        out.push_str("</table:table-row>");
+        at = end;
     }
-    emit_gap_with_covered(out, from_col, last_end.saturating_add(1), covered);
 }
 
 /// Open and close nested groups at sparse row and column boundaries.
@@ -787,8 +856,15 @@ fn write_automatic_styles(out: &mut String, wb: &Workbook) {
             || style.borders.right.style != BorderLineStyle::None
             || style.borders.top.style != BorderLineStyle::None
             || style.borders.bottom.style != BorderLineStyle::None;
+        let lock = match (style.unlocked, style.hidden_formula) {
+            (false, false) => None,
+            (true, false) => Some("none"),
+            (true, true) => Some("formula-hidden"),
+            (false, true) => Some("protected formula-hidden"),
+        };
         let has_cell_props = style.fill.background.is_some()
             || has_borders
+            || lock.is_some()
             || style.alignment.wrap_text
             || matches!(
                 style.alignment.vertical,
@@ -803,6 +879,9 @@ fn write_automatic_styles(out: &mut String, wb: &Workbook) {
                     crate::chart_parts::rgb(color)
                 )
                 .unwrap();
+            }
+            if let Some(lock) = lock {
+                write!(out, r#" style:cell-protect="{lock}""#).unwrap();
             }
             write_border_attr(out, "border-left", style.borders.left);
             write_border_attr(out, "border-right", style.borders.right);
@@ -905,6 +984,13 @@ impl Drain<'_> {
     }
 }
 
+/// The password of a protected sheet or structure, as the file had it.
+fn push_keys(out: &mut String, keys: &[(String, String)]) {
+    for (name, value) in keys {
+        write!(out, r#" {name}="{}""#, escape(value)).unwrap();
+    }
+}
+
 fn write_spreadsheet_body(
     out: &mut String,
     wb: &Workbook,
@@ -912,7 +998,12 @@ fn write_spreadsheet_body(
     embed_binary: bool,
     drain: &mut Drain<'_>,
 ) -> Result<()> {
-    out.push_str("<office:body><office:spreadsheet>");
+    out.push_str("<office:body><office:spreadsheet");
+    if wb.structure_locked {
+        out.push_str(r#" table:structure-protected="true""#);
+        push_keys(out, &wb.ods_keys);
+    }
+    out.push('>');
     let c = wb.calculation;
     write!(
         out,
@@ -923,6 +1014,9 @@ fn write_spreadsheet_body(
         c.delta
     )
     .unwrap();
+    let (rules, entries) = crate::validation::write_ods(wb);
+    out.push_str(&rules);
+    drain.pass(out)?;
     for (index, sheet) in wb.sheets.iter().enumerate() {
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
@@ -978,8 +1072,10 @@ fn write_spreadsheet_body(
             .chain(notes.keys())
             .map(|&(_, c)| c + 1)
             .chain(sheet.merged_cells.iter().map(|m| m.end_col + 1))
+            .chain([entries[index].cols()])
             .max()
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .max(1);
         write!(
             out,
             r#"<table:table table:name="{}" table:style-name="{direction}""#,
@@ -988,8 +1084,10 @@ fn write_spreadsheet_body(
         .unwrap();
         if sheet.protected {
             out.push_str(r#" table:protected="true""#);
+            push_keys(out, &sheet.ods_keys);
         }
         out.push('>');
+        out.push_str(&sheet.ods_protection());
         if !absolute.is_empty() {
             write!(out, "<table:shapes>{absolute}</table:shapes>").unwrap();
         }
@@ -1077,19 +1175,13 @@ fn write_spreadsheet_body(
             if row >= next_row {
                 if next_row != 0 {
                     let prev_row = next_row - 1;
-                    if let Some(prev_cov) = covered_by_row.get(&prev_row) {
-                        emit_trailing_covered(out, next_col, prev_cov);
-                    }
+                    let covered = covered_by_row.get(&prev_row).map_or(&[][..], Vec::as_slice);
+                    emit_trailing(out, next_col, covered, entries[index].row(prev_row));
                     out.push_str("</table:table-row>");
                 }
                 if row > next_row {
                     rows.change(out, next_row, 0);
-                    write!(
-                        out,
-                        r#"<table:table-row table:number-rows-repeated="{}"><table:table-cell/></table:table-row>"#,
-                        row - next_row
-                    )
-                    .unwrap();
+                    empty_rows(out, next_row, row, &entries[index]);
                 }
                 rows.change(out, row, sheet.outline_line(false, row).0);
                 out.push_str("<table:table-row");
@@ -1110,7 +1202,7 @@ fn write_spreadsheet_body(
                 continue;
             }
             if col > next_col {
-                emit_gap_with_covered(out, next_col, col, covered_here);
+                emit_gap(out, next_col, col, covered_here, entries[index].row(row));
             }
             let start = out.len();
             cell_xml(
@@ -1119,6 +1211,7 @@ fn write_spreadsheet_body(
                 &cell,
                 operations.get(&pos).map(String::as_str),
                 merge_anchors.get(&pos).copied(),
+                entries[index].at(row, col),
             );
             if note.is_some() || cell.hyperlink.is_some() {
                 let tag = start + out[start..].find('>').unwrap();
@@ -1190,17 +1283,19 @@ fn write_spreadsheet_body(
             next_col = col + 1;
             drain.pass(out)?;
         }
-        if next_row == 0 {
-            out.push_str("<table:table-row><table:table-cell/>");
-        } else {
+        let entries = &entries[index];
+        if next_row > 0 {
             let last_row = next_row - 1;
-            if let Some(last_cov) = covered_by_row.get(&last_row) {
-                emit_trailing_covered(out, next_col, last_cov);
-            }
+            let covered = covered_by_row.get(&last_row).map_or(&[][..], Vec::as_slice);
+            emit_trailing(out, next_col, covered, entries.row(last_row));
+            out.push_str("</table:table-row>");
+        } else if entries.rows() == 0 {
+            out.push_str("<table:table-row><table:table-cell/></table:table-row>");
         }
-        out.push_str("</table:table-row>");
         rows.change(out, 0, 0);
+        empty_rows(out, next_row, entries.rows(), entries);
         write_names(out, &sheet.name, sheet.local_names.iter(), drain.left())?;
+        crate::sparkline::write_ods(out, sheet);
         out.push_str("</table:table>");
     }
     if let Some(sheet) = wb.sheets.first() {
@@ -1221,7 +1316,8 @@ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
-xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
+xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"
+{OWN_NAMES}>
 "#
     );
     write_automatic_styles(&mut out, wb);
@@ -1273,7 +1369,8 @@ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
-xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2">
+xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"
+{OWN_NAMES}>
 "#
     );
     let view = view_settings_set(wb, None)?;

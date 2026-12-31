@@ -23,13 +23,13 @@ const LIST: &str = "dataValidations";
 /// The format allows no more.
 pub(crate) const MAX_ENTRIES: usize = 65_534;
 /// What Excel takes for a list that is typed.
-const MAX_ITEMS: usize = 255;
+pub(super) const MAX_ITEMS: usize = 255;
 /// What Excel takes for a formula in such a rule.
 const MAX_FORMULA: usize = 255;
 const COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const QUOTED: &str = "http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac";
 /// The attributes that say what a rule does. All others stay when it is changed.
-const KNOWN: [&str; 13] = [
+pub(super) const KNOWN: [&str; 13] = [
     "type",
     "errorStyle",
     "operator",
@@ -105,7 +105,7 @@ pub(super) fn items_in(formula: &str) -> Option<Vec<String>> {
 
 /// The items of a list that has some in quotes, because they have commas. Excel keeps it in an
 /// element of its own, with a text for older programs beside it.
-fn quoted_items(node: Node<'_, '_>) -> Option<Vec<String>> {
+pub(super) fn quoted_items(node: Node<'_, '_>) -> Option<Vec<String>> {
     if node.attribute("type") != Some("list") || child(node, "formula1").is_some() {
         return None;
     }
@@ -123,7 +123,7 @@ fn quoted_items(node: Node<'_, '_>) -> Option<Vec<String>> {
 }
 
 /// The same element for these items.
-fn quoted_list(items: &[String], own: &str) -> String {
+pub(super) fn quoted_list(items: &[String], own: &str) -> String {
     let list = items_text(items, ",", &[',', '"']);
     let list = escape_xml_text(&crate::xml_text::to_file(&list));
     let plain = format!("\"{}\"", items.join(",").replace('"', "\"\""));
@@ -137,7 +137,7 @@ fn quoted_list(items: &[String], own: &str) -> String {
 }
 
 /// What a rule has besides its cells and formulas, which only its own program understands.
-fn others<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+pub(super) fn others<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
     let is_quoted = quoted_items(node).is_some();
     elements(node)
         .filter(|part| match part.tag_name().name() {

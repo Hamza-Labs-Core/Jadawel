@@ -5,7 +5,7 @@ use crate::formula::ast::{CellCoord, Expr};
 use crate::formula::over_sheets::{self, Allowance};
 use crate::model::Workbook;
 use crate::table::{column_text, Table};
-use crate::table_xml::{parse_sref_items, SrefItem};
+use crate::table_xml::{scan_balanced_brackets, sref_parts, SrefItem};
 
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!a.is_ascii() && a.to_lowercase() == b.to_lowercase())
@@ -19,11 +19,18 @@ pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u3
         let (first, last) = this_row()?;
         return Some((first, table.range.start_col, last, table.range.end_col));
     }
-    let mut rows: Option<(u32, u32)> = None;
-    let mut columns = Vec::new();
-    for item in parse_sref_items(spec)? {
+    let mut parts = Vec::new();
+    let mut columns: Vec<u32> = Vec::new();
+    for (index, (before, item)) in sref_parts(spec)?.into_iter().enumerate() {
+        // A comma comes after each part of the table, and a colon between two columns. Columns
+        // that are apart are two references.
+        let is_first = index == 0 && matches!(before, "" | "@");
         match item {
             SrefItem::Column(name) => {
+                let wanted = if columns.is_empty() { "," } else { ":" };
+                if !is_first && before != wanted {
+                    return None;
+                }
                 let find = |name: &str| {
                     let mut names = table.columns.iter().map(|c| column_text(&c.name));
                     names.position(|c| same(&c, name))
@@ -33,28 +40,36 @@ pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u3
                 columns.push(table.range.start_col + index as u32);
             }
             SrefItem::Special(part) => {
-                let (first, last) = match part.to_ascii_lowercase().as_str() {
-                    "#data" => table.data_row_bounds()?,
-                    "#all" => (table.range.start_row, table.range.end_row),
-                    "#headers" if table.header_row => {
-                        (table.range.start_row, table.range.start_row)
-                    }
-                    "#totals" if table.total_row => (table.range.end_row, table.range.end_row),
-                    "#this row" => this_row()?,
-                    _ => return None,
-                };
-                // Headers with data, or data with totals, are one block.
-                rows = Some(rows.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+                if !columns.is_empty() || !(is_first || before == ",") {
+                    return None;
+                }
+                parts.push(part.to_ascii_lowercase());
             }
         }
     }
-    let (first, last) = if spec.starts_with("[@") {
-        this_row()?
-    } else {
-        match rows {
-            Some(rows) => rows,
-            None => table.data_row_bounds()?,
+    let part = |name: &str| match name {
+        "#data" => table.data_row_bounds(),
+        "#all" => Some((table.range.start_row, table.range.end_row)),
+        "#headers" => {
+            let row = table.range.start_row;
+            table.header_row.then_some((row, row))
         }
+        "#totals" => {
+            let row = table.range.end_row;
+            table.total_row.then_some((row, row))
+        }
+        "#this row" => this_row(),
+        _ => None,
+    };
+    let names: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let (first, last) = match names.as_slice() {
+        _ if spec.starts_with("[@") => this_row().filter(|_| names.is_empty())?,
+        [] => table.data_row_bounds()?,
+        [one] => part(one)?,
+        // Only these are one block.
+        ["#headers", "#data"] | ["#data", "#headers"] => (part("#headers")?.0, part("#data")?.1),
+        ["#data", "#totals"] | ["#totals", "#data"] => (part("#data")?.0, part("#totals")?.1),
+        _ => return None,
     };
     let (left, right) = match columns.as_slice() {
         [] => (table.range.start_col, table.range.end_col),
@@ -82,9 +97,25 @@ fn named<'a>(wb: &'a Workbook, at: CellCoord, name: &str) -> Option<(usize, &'a 
 /// The range that a reference in the cell `at` means, or nothing when it means none.
 fn range(wb: &Workbook, at: CellCoord, name: &str, spec: &str) -> Option<Expr> {
     let (index, table) = named(wb, at, name)?;
-    let (start_row, start_col, end_row, end_col) = cells(table, at.1, spec)?;
+    // `Sales[Units]:Sales[Amount]` has a second one after a colon.
+    let end = scan_balanced_brackets(spec, 0)?;
+    let (spec, more) = spec.split_at(end);
+    let (mut start_row, mut start_col, mut end_row, mut end_col) = cells(table, at.1, spec)?;
+    if let Some(more) = more.strip_prefix(':') {
+        let (name, spec) = more.split_at(more.find('[')?);
+        let (other, table) = named(wb, at, name)?;
+        if other != index {
+            return None;
+        }
+        let (top, left, bottom, right) = cells(table, at.1, spec)?;
+        (start_row, start_col) = (start_row.min(top), start_col.min(left));
+        (end_row, end_col) = (end_row.max(bottom), end_col.max(right));
+    } else if !more.trim().is_empty() {
+        return None;
+    }
     let sheet = (index != at.0).then(|| wb.sheets[index].name.clone());
-    Some(if spec.starts_with("[@") && start_col == end_col {
+    let is_one = (start_row, start_col) == (end_row, end_col);
+    Some(if is_one && spec.starts_with("[@") {
         Expr::CellRef {
             sheet,
             row: start_row,

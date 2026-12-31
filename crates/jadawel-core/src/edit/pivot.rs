@@ -5,11 +5,13 @@ use super::{ArrayBudgetProjection, EditSession, MAX_SHEETS};
 use crate::{
     col_index_to_letters as col, hijri,
     model::{ChartKind, MergedRange},
+    pivot_show::numeric_key,
     validation::{EntryRule, EntryTest, ListSource},
     Cell, CellStyle, CellValue as V, JadawelError, Result, Sheet,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod show;
 mod summary;
 const MARKER: &str = "Jadawel Pivot 1";
 fn bad() -> JadawelError {
@@ -133,14 +135,6 @@ impl Spec {
 // Keep sort keys independent of translated captions.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key(u64, String);
-fn numeric_key(n: f64) -> u64 {
-    let bits = n.to_bits();
-    if n.is_sign_negative() {
-        !bits
-    } else {
-        bits ^ (1 << 63)
-    }
-}
 fn plain(v: &V) -> Key {
     Key(
         if let V::Number(n) = v {
@@ -248,7 +242,9 @@ impl EditSession {
         rtl: bool,
     ) -> Result<usize> {
         self.check_permission(index, crate::edit::SheetPermission::PivotTables)?;
-        if command.starts_with("rows=") || command == "refresh" || command.starts_with("edit ") {
+        // The other kind of report starts with the number of a field.
+        let starts = ["rows=", "columns=", "values=", "edit "];
+        if command == "refresh" || starts.iter().any(|start| command.starts_with(start)) {
             return self.pivot_summary(index, a, command, rtl);
         }
         let mut out = self.report_sheet(if rtl { "محور" } else { "Pivot" }, rtl)?;

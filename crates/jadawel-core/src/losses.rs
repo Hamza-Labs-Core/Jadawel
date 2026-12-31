@@ -63,6 +63,8 @@ kinds! {
     CellProtection,
     /// Ranges of a protected sheet that some people may edit.
     ProtectedRanges,
+    /// The password of a sheet from an OpenDocument file. The sheet stays protected.
+    SheetPassword,
     WorkbookProtection,
     /// Outline groups of rows and columns.
     Groups,
@@ -155,13 +157,14 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
     {
         lost.insert(LossKind::Names);
     }
-    if wb.structure_locked || wb.workbook_protection.is_some() {
+    if wb.has_excel_protection() {
         lost.insert(LossKind::WorkbookProtection);
     }
     if !wb.connections.is_empty() {
         lost.insert(LossKind::DataConnections);
     }
-    for sheet in &wb.sheets {
+    let (_, entries) = crate::validation::write_ods(wb);
+    for (sheet, entries) in wb.sheets.iter().zip(entries) {
         if !sheet.summaries.is_empty() {
             lost.insert(LossKind::PivotTables);
         }
@@ -180,10 +183,8 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         };
         let of_lines = sheet.columns.values().map(|line| line.default_style_id);
         let of_lines = of_lines.chain(sheet.rows.values().map(|line| line.default_style_id));
-        if sheet.protected
-            && (sheet.cells.scan().any(|(_, cell)| own_lock(cell.style_id))
-                || of_lines.flatten().any(own_lock))
-        {
+        // Cells keep theirs, but whole rows and columns have no format in the file.
+        if sheet.protected && of_lines.flatten().any(own_lock) {
             lost.insert(LossKind::CellProtection);
         }
         if sheet
@@ -193,23 +194,31 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         {
             lost.insert(LossKind::CellCheckboxes);
         }
-        lost.add(sheet.unkept.kinds);
-        lost.add(sheet.unkept.extensions);
-        lost.add(sheet.unkept.rows);
+        let mut kinds = sheet.unkept.kinds;
+        kinds.add(sheet.unkept.extensions);
+        kinds.add(sheet.unkept.rows);
+        // The rules and the small charts are written in another form.
+        if !entries.lost && (sheet.kept.is_some() || sheet.entry_rules.is_some()) {
+            kinds.remove(LossKind::DataValidation);
+        }
+        if entries.lost {
+            kinds.insert(LossKind::DataValidation);
+        }
+        if sheet.sparks_changed || !sheet.sparklines.is_empty() {
+            kinds.remove(LossKind::Sparklines);
+        }
+        if crate::sparkline::ods_loses(sheet) {
+            kinds.insert(LossKind::Sparklines);
+        }
+        lost.add(kinds);
         if sheet.loses_ods_drawings() {
             lost.insert(LossKind::Drawings);
         }
         if !sheet.scenarios.is_empty() {
             lost.insert(LossKind::Scenarios);
         }
-        if !sheet.sparklines.is_empty() {
-            lost.insert(LossKind::Sparklines);
-        }
         if sheet.has_conditional_formats || sheet.rules.is_some() {
             lost.insert(LossKind::ConditionalFormatting);
-        }
-        if sheet.entry_rules.is_some() {
-            lost.insert(LossKind::DataValidation);
         }
         let covered = Covered::of(wb, sheet);
         if covered.links {
@@ -380,7 +389,7 @@ pub struct OdsGaps {
     /// Charts, and pictures in cells.
     pub charts: bool,
     pub tables: bool,
-    /// The password of a sheet, and what is allowed on it.
+    /// The password of a sheet, if it is one of an Excel file.
     pub protection: bool,
     /// Functions that only Excel has, and formulas in several cells.
     pub formulas: bool,
@@ -415,7 +424,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
         gaps.tables |= !sheet.tables.is_empty()
             || !sheet.opaque_tables.is_empty()
             || sheet.auto_filter.is_some();
-        gaps.protection |= sheet.has_protection_details();
+        gaps.protection |= sheet.has_excel_password();
         gaps.page_setup |= sheet.has_page_setup();
         let covered = Covered::of(wb, sheet);
         gaps.covered_cells |= covered.values;
@@ -517,6 +526,11 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
             },
             LossKind::ConditionalFormatting,
         );
+        // Excel has no way to check the password of an OpenDocument file.
+        also(
+            sheet.protected && !sheet.ods_keys.is_empty(),
+            LossKind::SheetPassword,
+        );
         also(
             sheet.loses_drawings() || (!sheet.images.is_empty() && !sheet.keeps_pictures()),
             LossKind::Drawings,
@@ -526,6 +540,10 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
         }
     }
     let mut book = wb.unkept.kinds;
+    if !wb.ods_keys.is_empty() {
+        // The password of the structure has the same problem.
+        book.insert(LossKind::WorkbookProtection);
+    }
     if wb.omitted_names && wb.source_format == SourceFormat::Xlsx {
         book.insert(LossKind::Names);
     }
@@ -1282,6 +1300,11 @@ impl Unkept {
     pub(crate) fn missing(&mut self, path: &str) {
         let kind = part_kind(&path.to_ascii_lowercase());
         self.kinds.insert(kind.unwrap_or(K::Other));
+    }
+
+    /// Note something else that is missing.
+    pub(crate) fn insert(&mut self, kind: LossKind) {
+        self.kinds.insert(kind);
     }
 
     /// What was on the sheet that the model does not have.

@@ -371,6 +371,8 @@ Select a range with unique headings or one cell in a table. Press <kbd>Ctrl+Shif
 
 For Region, Product and Sales, enter `rows=1,2 values=3:sum,3:average`. Swap the row numbers to group by product first. Try `rows=1 columns=2 values=3:sum filter=1:East at=F1` for one region on the same sheet. Omit `at=F1` for a new sheet. Separate filter items with a vertical bar. Use `count` for nonempty records, `numbers` for numeric records, or `min` and `max` for extremes.
 
+Other summaries are `product`, `stdDev`, `stdDevp`, `var` and `varp`. Add a third part to show values in another way: `values=3:sum:percentOfTotal`, or `percentOfRow`, `percentOfCol`, `percentOfParentRow`, `percentOfParentCol` and `index`. To go along a field, add its number: `values=3:sum:runTotal:1`, or `percentOfRunTotal`, `rankAscending` and `rankDescending`. `values=3:sum:diffFrom:1:East` compares each region with East, and so does `percentDiffFrom` in percent. Leave out the item to compare with the one before. The first item has none, so it stays blank.
+
 Select the first cell marked Pivot/2 and reopen the command. Type `refresh` after source edits or `edit rows=2 values=3:max` to replace the layout. Keep the marker, sheet order and source coordinates unchanged. Undo reverses one report change. If the destination is occupied, choose another area.
 Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose a heading. Press <kbd>Ctrl+1</kbd> for Rows, <kbd>Ctrl+2</kbd> for Columns, <kbd>Ctrl+3</kbd> for Values or <kbd>Ctrl+4</kbd> for Filters. Assign a field again to move it to the end. Enter filter items after the colon, using `%20` for spaces or `*` for all items.
 

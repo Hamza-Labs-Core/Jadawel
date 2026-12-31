@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     keep::{child, elements},
     model::{PivotOrigin, PivotSummary},
+    pivot_show::{item_in, mode_in, BaseItem, FileItem, Frame, PivotMeasure, PivotShow, Side},
 };
 use std::collections::BTreeMap;
 
@@ -62,28 +63,80 @@ fn summary(
     };
     let rows = axis("rowFields")?;
     let columns = axis("colFields")?;
+    let fields = elements(child(root, "pivotFields")?).collect::<Vec<_>>();
+    let cached = elements(child(cache, "cacheFields")?).collect::<Vec<_>>();
     let mut measures = vec![];
     for n in elements(child(root, "dataFields")?) {
         let op = n.attribute("subtotal").unwrap_or("sum");
         if !matches!(
             op,
-            "countNums" | "count" | "average" | "sum" | "min" | "max"
-        ) || n.attribute("showDataAs").is_some_and(|v| v != "normal")
-        {
+            "countNums"
+                | "count"
+                | "average"
+                | "sum"
+                | "min"
+                | "max"
+                | "product"
+                | "stdDev"
+                | "stdDevp"
+                | "var"
+                | "varp"
+        ) {
             return None;
         }
-        measures.push((
-            field(n.attribute("fld")?)?,
-            op.to_owned(),
-            n.attribute("name").unwrap_or(op).to_owned(),
-        ));
+        let show = match mode_in(n) {
+            Ok(None) => None,
+            Ok(Some(mode)) => {
+                let place = n.attribute("baseField").unwrap_or("0");
+                let base = match mode.needs_field() {
+                    true => Some(field(place)?),
+                    false => None,
+                };
+                let item = match mode.needs_item() {
+                    true => match item_in(n)? {
+                        FileItem::None => Some(BaseItem::Previous),
+                        FileItem::Item(item) => Some(item),
+                        FileItem::At(at) => {
+                            let index = place.parse::<usize>().ok()?;
+                            let list = child(*fields.get(index)?, "items")?;
+                            let item = elements(list).nth(at)?.attribute("x")?;
+                            Some(BaseItem::Named(shared_text(*cached.get(index)?, item)?))
+                        }
+                    },
+                    false => None,
+                };
+                Some(PivotShow {
+                    mode,
+                    field: base,
+                    item,
+                })
+            }
+            Err(()) => {
+                tracing::debug!("a pivot table shows its values in a way that is not known");
+                return None;
+            }
+        };
+        measures.push(PivotMeasure {
+            field: field(n.attribute("fld")?)?,
+            op: op.to_owned(),
+            name: n.attribute("name").unwrap_or(op).to_owned(),
+            show,
+        });
     }
     if measures.is_empty() {
         return None;
     }
+    let mut order = BTreeMap::new();
+    for (i, (own, cache)) in fields.iter().zip(&cached).enumerate() {
+        if let Some(items) = order_in(*own, *cache) {
+            order.insert(field(&i.to_string())?, items);
+        }
+    }
+    let shows = |name: &str| root.attribute(name).is_none_or(|v| is_xml_true(Some(v)));
+    // The one for the rows is the last column.
+    let grand_totals = (shows("colGrandTotals"), shows("rowGrandTotals"));
+    let frame = frame(root, (&rows, &columns), measures.len(), grand_totals);
     let mut filters = BTreeMap::new();
-    let fields = elements(child(root, "pivotFields")?).collect::<Vec<_>>();
-    let cached = elements(child(cache, "cacheFields")?).collect::<Vec<_>>();
     for page in child(root, "pageFields").into_iter().flat_map(elements) {
         filters.insert(field(page.attribute("fld")?)?, Vec::new());
     }
@@ -114,13 +167,8 @@ fn summary(
             let Some(x) = item.attribute("x") else {
                 continue;
             };
-            let n = values.get(x.parse::<usize>().ok()?)?;
-            let v = n.attribute("v").unwrap_or_default();
-            selected.push(match n.tag_name().name() {
-                "b" => CellValue::Bool(is_xml_true(Some(v))).to_plain_string(),
-                "n" => CellValue::Number(v.parse().ok()?).to_plain_string(),
-                _ => from_file(v).into_owned(),
-            });
+            let n = *values.get(x.parse::<usize>().ok()?)?;
+            selected.push(item_text(n)?);
         }
         if selected.is_empty() {
             return None;
@@ -136,5 +184,81 @@ fn summary(
         columns,
         measures,
         filters,
+        order,
+        grand_totals,
+        frame,
     })
+}
+
+/// The items of a field in the order that somebody gave them. `None` if they are sorted from
+/// the lowest to the highest, like those without any order.
+fn order_in(field: Node<'_, '_>, cache: Node<'_, '_>) -> Option<Vec<String>> {
+    // The items of a group have another list.
+    if field.attribute("sortType") == Some("ascending") || child(cache, "fieldGroup").is_some() {
+        return None;
+    }
+    let list = child(field, "items")?;
+    let shared: Vec<_> = elements(child(cache, "sharedItems")?).collect();
+    let named = |item: Node<'_, '_>| {
+        let item = *shared.get(item.attribute("x")?.parse::<usize>().ok()?)?;
+        if item.tag_name().name() != "d" {
+            return item_text(item);
+        }
+        // A date is a number in the cells.
+        let date = crate::hijri::parse_iso_datetime_to_serial(item.attribute("v")?, false)?;
+        Some(CellValue::Number(date).to_plain_string())
+    };
+    // Totals are in the list too, and have no name.
+    let items: Vec<String> = elements(list).filter_map(named).collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Where the titles and the totals of the results are. `None` if the kinds of values are below
+/// each other, which this program does not do.
+fn frame(
+    root: Node<'_, '_>,
+    (rows, columns): (&[u32], &[u32]),
+    measures: usize,
+    (last_row, last_col): (bool, bool),
+) -> Option<Frame> {
+    let place = child(root, "location")?;
+    let titles = |name: &str| place.attribute(name)?.parse::<u32>().ok();
+    let mut fields = child(root, "rowFields").into_iter().flat_map(elements);
+    if measures > 1 && fields.any(|n| n.attribute("x") == Some("-2")) {
+        return None;
+    }
+    let group = u32::try_from(measures).ok()?;
+    // Without a field on a side, the totals are all there is.
+    let has_last_row = last_row || rows.is_empty();
+    let has_last_col = last_col || columns.is_empty();
+    Some(Frame {
+        rows: Side {
+            titles: titles("firstDataRow")?,
+            group: 1,
+            totals: u32::from(has_last_row),
+        },
+        cols: Side {
+            titles: titles("firstDataCol")?,
+            group,
+            totals: if has_last_col { group } else { 0 },
+        },
+    })
+}
+
+/// An item of a field as the cells of the source show it.
+fn item_text(item: Node<'_, '_>) -> Option<String> {
+    let v = item.attribute("v").unwrap_or_default();
+    Some(match item.tag_name().name() {
+        "b" => CellValue::Bool(is_xml_true(Some(v))).to_plain_string(),
+        "n" => CellValue::Number(v.parse().ok()?).to_plain_string(),
+        _ => from_file(v).into_owned(),
+    })
+}
+
+/// The one with this number in the list of a field.
+fn shared_text(field: Node<'_, '_>, number: &str) -> Option<String> {
+    let mut items = elements(child(field, "sharedItems")?);
+    let item = items.nth(number.parse().ok()?)?;
+    // A date is a number in the cells.
+    (item.tag_name().name() != "d").then(|| item_text(item))?
 }

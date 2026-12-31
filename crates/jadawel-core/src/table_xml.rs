@@ -174,6 +174,12 @@ fn has_unescaped_open_bracket(s: &str) -> bool {
 /// `[A'[B']]`, `[@[ Cost ]]`, `[[#This Row],['#Data]]`, `[[Qty]:[Cost]]`, etc.) into
 /// its constituent [`SrefItem`] tokens using Excel's `'` escape rules.
 pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
+    let parts = sref_parts(bracket_part)?;
+    Some(parts.into_iter().map(|(_, item)| item).collect())
+}
+
+/// The same items, each with what is written between it and the one before.
+pub(crate) fn sref_parts(bracket_part: &str) -> Option<Vec<(&str, SrefItem)>> {
     let inner = bracket_part.strip_prefix('[')?.strip_suffix(']')?;
     if inner.is_empty() {
         return Some(Vec::new());
@@ -182,14 +188,16 @@ pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
         // Simple form: `[Col]`, `[@Col]`, `['#Data]`, `[A'[B']]`, `[#Data]`, `[@'#Data]`.
         let raw_item = inner.strip_prefix('@').unwrap_or(inner);
         if is_raw_special_item(raw_item) {
-            return Some(vec![SrefItem::Special(raw_item.to_string())]);
+            return Some(vec![("", SrefItem::Special(raw_item.to_string()))]);
         }
-        return Some(vec![SrefItem::Column(unescape_sref_item(raw_item))]);
+        let column = SrefItem::Column(unescape_sref_item(raw_item));
+        return Some(vec![("", column)]);
     }
     // Compound / nested form: `[[#This Row],['#Data]]`, `[@[ Cost ]]`, `[[Qty]:[Cost]]`, etc.
     let bytes = inner.as_bytes();
     let mut items = Vec::new();
     let mut i = 0usize;
+    let mut last_end = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\'' => {
@@ -201,12 +209,14 @@ pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
             b'[' => {
                 let end = scan_balanced_brackets(inner, i)?;
                 let sub_raw = &inner[i + 1..end - 1];
-                if is_raw_special_item(sub_raw) {
-                    items.push(SrefItem::Special(sub_raw.to_string()));
+                let item = if is_raw_special_item(sub_raw) {
+                    SrefItem::Special(sub_raw.to_string())
                 } else {
-                    items.push(SrefItem::Column(unescape_sref_item(sub_raw)));
-                }
+                    SrefItem::Column(unescape_sref_item(sub_raw))
+                };
+                items.push((inner[last_end..i].trim(), item));
                 i = end;
+                last_end = end;
             }
             _ => {
                 let ch = inner[i..].chars().next()?;
@@ -214,7 +224,8 @@ pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
             }
         }
     }
-    Some(items)
+    // Nothing can come after the last one.
+    inner[last_end..].trim().is_empty().then_some(items)
 }
 
 /// Scan a balanced `[...]` starting at `bytes[start] == b'['`, honoring Excel's `'` escape.
