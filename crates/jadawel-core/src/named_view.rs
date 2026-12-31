@@ -9,7 +9,7 @@ use roxmltree::{Document, Node};
 use crate::custom_view::{hidden_cols, hidden_rows, is_guid, new_guid, spans};
 use crate::edit::{ranges_intersect, SortLevel, SortOn};
 use crate::filter::{AutoFilter, FilterRule};
-use crate::keep::{child, declares, elements, is_on, raw, tag_len, tag_name, MAIN};
+use crate::keep::{child, declares, elements, is_on, raw, tag_len, tag_name, Edits, MAIN};
 use crate::model::{
     col_index_to_name, parse_range_ref, Color, MergedRange, Sheet, Workbook, MAX_EXCEL_COLS,
     MAX_EXCEL_ROWS,
@@ -123,8 +123,21 @@ impl NamedSheetView {
         })
     }
 
-    /// `filter` is the identity of the filter of the sheet, and `range` has its cells.
-    fn xml(&self, filter: &str, range: Option<MergedRange>) -> String {
+    /// The cells that the filter of the sheet needs for it. `None` if it needs none.
+    fn place(&self) -> Option<MergedRange> {
+        match &self.body {
+            Body::Look(look) => look.place(),
+            Body::Kept(xml) => {
+                let doc = Document::parse(xml).ok()?;
+                let node = sheet_filter(doc.root_element())?;
+                parse_range_ref(node.attribute("ref")?)
+            }
+        }
+    }
+
+    /// `filter` is the identity of the filter of the sheet, and `range` has its cells. `is_new`
+    /// says that it is another one than in the opened file.
+    fn xml(&self, filter: &str, range: Option<MergedRange>, is_new: bool) -> String {
         match &self.body {
             Body::Look(look) => {
                 let name = escape_xml_attr(&crate::xml_text::to_attribute(&self.name));
@@ -134,7 +147,11 @@ impl NamedSheetView {
                     self.id
                 )
             }
-            Body::Kept(xml) => xml.clone(),
+            Body::Kept(xml) => {
+                let range = range.filter(|_| is_new);
+                let new = range.and_then(|range| about_filter(xml, filter, range));
+                new.unwrap_or_else(|| xml.clone())
+            }
         }
     }
 
@@ -187,8 +204,49 @@ fn alone(node: Node<'_, '_>) -> String {
 /// What only Jadawel says about a view or about all views of a sheet.
 fn extension(attributes: &str, inner: &str) -> String {
     format!(
-        r#"<extLst><ext xmlns="{MAIN}" uri="{EXTENSION}"><lines xmlns="{OWN}"{attributes}>{inner}</lines></ext></extLst>"#
+        r#"<ext xmlns="{MAIN}" uri="{EXTENSION}"><lines xmlns="{OWN}"{attributes}>{inner}</lines></ext>"#
     )
+}
+
+/// What a view says about the filter of the sheet itself, and not about that of a table.
+fn sheet_filter<'a, 'i>(view: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    elements(view).find(|node| {
+        node.tag_name().name() == "nsvFilter"
+            && matches!(node.attribute("tableId"), None | Some("0"))
+    })
+}
+
+/// A view that Jadawel does not understand, for another filter of its sheet. `None` if it says
+/// nothing about such a filter.
+fn about_filter(xml: &str, id: &str, range: MergedRange) -> Option<String> {
+    let doc = Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    let node = sheet_filter(root)?;
+    let own = parse_range_ref(node.attribute("ref")?)?;
+    let mut edits = Edits::new(xml);
+    let fits = own.start_row == range.start_row
+        && own.start_col >= range.start_col
+        && own.end_col <= range.end_col;
+    if fits {
+        edits.attribute(node, "filterId", Some(id));
+        edits.attribute(node, "ref", Some(&area_text(&[range])));
+        for part in node.descendants() {
+            if let Some(at) = part.attribute("colId") {
+                let at = at.parse::<u32>().ok()?;
+                let at = at.checked_add(own.start_col - range.start_col)?;
+                edits.attribute(part, "colId", Some(&at.to_string()));
+            }
+        }
+        return Some(edits.finish());
+    }
+    // Excel would filter and sort by the wrong columns.
+    let apart = extension("", &alone(node));
+    edits.remove(node);
+    match child(root, "extLst") {
+        Some(all) => edits.append(all, &apart),
+        None => edits.append(root, &format!(r#"<extLst xmlns="{NS}">{apart}</extLst>"#)),
+    }
+    Some(edits.finish())
 }
 
 /// An element of a worksheet inside one of a view.
@@ -545,7 +603,7 @@ impl Look {
             }
         }
         if !own.is_empty() || !inner.is_empty() {
-            xml.push_str(&extension(&own, &inner));
+            let _ = write!(xml, "<extLst>{}</extLst>", extension(&own, &inner));
         }
         xml
     }
@@ -742,7 +800,8 @@ impl Sheet {
     /// The cells of the filter that a save has to make for the views. Excel only knows a view
     /// that filters or sorts together with a filter of its sheet.
     pub(crate) fn filter_to_make(&self) -> Option<MergedRange> {
-        if self.auto_filter.is_some() {
+        // One that nobody can read stays too.
+        if self.auto_filter.is_some() || self.filter_parts.filter.is_some() {
             return None;
         }
         let is_free = |range: &MergedRange| {
@@ -750,10 +809,11 @@ impl Sheet {
             let mut all = tables.chain(self.summaries.values().map(|pivot| pivot.output));
             self.opaque_tables.is_empty() && !all.any(|other| ranges_intersect(other, *range))
         };
-        let looks = || self.named_views.iter().filter_map(NamedSheetView::look);
-        let filtered = looks().filter(|look| look.filter.is_some());
-        let sorted = looks().filter(|look| look.filter.is_none());
-        let mut places = filtered.chain(sorted).filter_map(Look::place);
+        // Those that only sort can do with the filter of another one.
+        let only_sorts = |view: &&NamedSheetView| view.is_understood() && !view.has_filter();
+        let filtered = self.named_views.iter().filter(|view| !only_sorts(view));
+        let sorted = self.named_views.iter().filter(only_sorts);
+        let mut places = filtered.chain(sorted).filter_map(NamedSheetView::place);
         let mut range = places.find(is_free)?;
         // Those with the same titles can have it together.
         for place in places {
@@ -768,6 +828,20 @@ impl Sheet {
             }
         }
         Some(range)
+    }
+
+    /// Whether the filter that the views are about is another one than in the opened file, or
+    /// has other cells. Also if there is no opened file.
+    pub(crate) fn has_new_filter(&self) -> bool {
+        let Some(old) = self.kept.as_deref().and_then(|kept| kept.sheet()) else {
+            return true;
+        };
+        let range = |sheet: &Self| sheet.auto_filter.as_ref().map(|own| own.range);
+        let (before, now) = (range(old).or(old.made_filter), range(self));
+        if before.is_none() && now.is_none() {
+            return false;
+        }
+        before != now.or(self.filter_to_make()) || old.filter_id().0 != self.filter_id().0
     }
 
     /// The identity of the filter of the sheet, and whether the filter says it already.
@@ -798,9 +872,13 @@ impl Sheet {
         let made = self.filter_to_make();
         let range = self.auto_filter.as_ref().map(|own| own.range).or(made);
         let views = self.named_views.iter();
-        let views: String = views.map(|view| view.xml(&filter, range)).collect();
+        let is_new = self.has_new_filter();
+        let views: String = views.map(|view| view.xml(&filter, range, is_new)).collect();
         // So that nobody finds a filter in the sheet that is only there for the views.
-        let mark = made.map(|_| extension(&format!(r#" made="{filter}""#), ""));
+        let mark = made.map(|_| {
+            let own = extension(&format!(r#" made="{filter}""#), "");
+            format!("<extLst>{own}</extLst>")
+        });
         let mark = mark.unwrap_or_default();
         format!(r#"<namedSheetViews xmlns="{NS}">{views}{mark}</namedSheetViews>"#)
     }

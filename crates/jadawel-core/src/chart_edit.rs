@@ -1158,7 +1158,6 @@ fn converted(
         title,
         series,
         anchor: old.anchor.clone(),
-        ..Default::default()
     };
     let mut new = model.workbook_cache(book, sheet);
     let is_empty = |s: &ChartSeries| s.too_large || s.missing.len() >= s.cached_values.len();

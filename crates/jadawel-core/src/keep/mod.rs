@@ -400,6 +400,13 @@ pub(crate) struct Kept {
     model: Option<Box<Sheet>>,
 }
 
+impl Kept {
+    /// The sheet as it was read, without its cells.
+    pub(crate) fn sheet(&self) -> Option<&Sheet> {
+        self.model.as_deref()
+    }
+}
+
 impl Workbook {
     /// Read-only pivot results in current sheet coordinates. A copied sheet
     /// only has the values. The pivot and its links stay on the original.

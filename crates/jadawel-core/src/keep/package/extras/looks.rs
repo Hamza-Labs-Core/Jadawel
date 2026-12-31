@@ -15,11 +15,9 @@ const MARKUP: &str = "http://schemas.openxmlformats.org/markup-compatibility/200
 fn is_written(wb: &Workbook, sheet: &Sheet) -> bool {
     // A new sheet has its views only in the model.
     let is_new = wb.source.is_none() || sheet.kept.is_none() || sheet.copied.is_some();
-    // The filter that a save made for them cannot stay beside a new filter or a new table.
-    let is_past = sheet.made_filter.is_some() && sheet.made_filter != sheet.filter_to_make();
-    sheet.named_views_changed
-        || is_past
-        || (!sheet.named_views().is_empty() && (is_new || sheet.moved))
+    let has_any = !sheet.named_views().is_empty() || sheet.made_filter.is_some();
+    // They name the filter of the sheet, and count their columns from its first one.
+    sheet.named_views_changed || (has_any && (is_new || sheet.moved || sheet.has_new_filter()))
 }
 
 pub(super) fn are_needed(wb: &Workbook) -> bool {

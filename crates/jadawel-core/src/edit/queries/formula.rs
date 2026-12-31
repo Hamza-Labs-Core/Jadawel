@@ -12,6 +12,9 @@ const MAX_NODES: usize = 512;
 
 type Found = std::result::Result<Value, CellError>;
 
+/// Finds the place of a column by its name.
+type FindColumn<'a> = &'a dyn Fn(&str) -> Result<usize>;
+
 /// Text that is read from its start.
 #[derive(Clone)]
 pub(super) struct Reader<'a> {
@@ -322,13 +325,13 @@ pub(super) struct Formula {
 
 struct Parser<'a, 'c> {
     reader: Reader<'a>,
-    /// Finds a column. `None` takes any name, for a formula without its table.
-    column: Option<&'c dyn Fn(&str) -> Result<usize>>,
+    /// `None` takes any name, for a formula without its table.
+    column: Option<FindColumn<'c>>,
     nodes: usize,
 }
 
 impl Formula {
-    pub fn parse(text: &str, column: &dyn Fn(&str) -> Result<usize>) -> Result<Self> {
+    pub fn parse(text: &str, column: FindColumn<'_>) -> Result<Self> {
         if text.len() > MAX_FORMULA {
             return Err(bad());
         }

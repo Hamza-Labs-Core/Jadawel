@@ -295,6 +295,10 @@ fn fits(width: usize) -> Result<()> {
         .ok_or_else(bad)
 }
 
+/// The values that the rows of each group share, and how many numbers it has for each new column
+/// with what they make together.
+type Groups = Vec<(Vec<Value>, Vec<(usize, f64)>)>;
+
 /// Finds the other tables of joins.
 type Sources<'a> = &'a dyn Fn(&str) -> Result<Data>;
 
@@ -591,7 +595,7 @@ impl Data {
             .collect();
         let columns = columns?;
         let mut places = HashMap::new();
-        let mut groups: Vec<(Vec<Value>, Vec<(usize, f64)>)> = Vec::new();
+        let mut groups = Groups::new();
         for row in &self.rows {
             let own: Vec<_> = keys.iter().map(|&i| key(&row[i])).collect();
             let at = *places.entry(own).or_insert_with(|| {
