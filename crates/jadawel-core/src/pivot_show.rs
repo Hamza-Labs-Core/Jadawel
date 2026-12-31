@@ -2,6 +2,7 @@
 //! How a pivot table shows its values: as a share, a difference, a running total or a rank.
 //! This has the names in files and in commands. The numbers are in `edit/pivot/show.rs`.
 use roxmltree::Node;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::hijri::parse_iso_datetime_to_serial;
@@ -39,8 +40,10 @@ pub(crate) enum ShowAs {
 pub(crate) enum BaseItem {
     Previous,
     Next,
-    /// As the cells of the source show it.
+    /// As the cells of the source show it. A command only has this.
     Named(String),
+    /// As a file has it, so that the text `45300` is not the number.
+    Typed(CellValue),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +84,9 @@ pub(crate) struct Frame {
     pub cols: Side,
 }
 
-/// What a value is sorted by: its kind, its number and its text.
+/// What an item is known by and sorted by: its kind, its number and its text. Numbers have 15
+/// digits here, like those that people see. The last bits of a sum or of a date with a time
+/// can differ from another number that is the same one.
 pub(crate) type Key = (u8, u64, String);
 
 pub(crate) fn numeric_key(n: f64) -> u64 {
@@ -96,65 +101,33 @@ pub(crate) fn numeric_key(n: f64) -> u64 {
 }
 
 pub(crate) fn key(v: &CellValue) -> Key {
+    let text = v.to_plain_string();
     let (kind, number) = match v {
-        CellValue::Number(n) => (0, numeric_key(*n)),
+        CellValue::Number(n) => (0, numeric_key(text.parse().unwrap_or(*n))),
         CellValue::Bool(_) => (2, 0),
         CellValue::Error(_) => (3, 0),
         CellValue::Empty => (4, 0),
         _ => (1, 0),
     };
-    (kind, number, v.to_plain_string())
+    (kind, number, text)
 }
-
-/// What an item is known by in the lists of its field: its kind and its text, so that the text
-/// `45300` is not the number. The bits of a number do not count, because a date with a time in
-/// a file is not always the same as the one in the cell to the last bit.
-pub(crate) type ItemKey = (u8, String);
-
-pub(crate) fn item_key(v: &CellValue) -> ItemKey {
-    let (kind, _, text) = key(v);
-    (kind, text)
-}
-
-/// The places of the items with a text, one for each kind of value.
-pub(crate) type Places = HashMap<String, [usize; 5]>;
 
 /// Where each item is in an order that a file has for its field.
-pub(crate) fn places(order: &[CellValue]) -> Places {
-    let mut places = Places::new();
-    for (at, v) in order.iter().enumerate() {
-        let (kind, text) = item_key(v);
-        let own = places.entry(text).or_insert([usize::MAX; 5]);
-        let own = &mut own[usize::from(kind)];
-        *own = at.min(*own);
+pub(crate) fn places(order: &[CellValue]) -> HashMap<Key, usize> {
+    let mut places = HashMap::new();
+    for (at, item) in order.iter().enumerate() {
+        places.entry(key(item)).or_insert(at);
     }
     places
-}
-
-/// Items that are not in the order come after all others.
-pub(crate) fn place_of(places: &Places, key: &Key) -> usize {
-    let own = places.get(key.2.as_str());
-    own.map_or(usize::MAX, |own| own[usize::from(key.0)])
-}
-
-/// The place of the item with this name in a list of a file, where totals are `None`. If two
-/// kinds of values have the name, it is the first one of them when sorted, as in the results.
-pub(crate) fn place_named<'a>(
-    list: impl Iterator<Item = Option<&'a Key>>,
-    name: &str,
-) -> Option<usize> {
-    let all = list.enumerate().filter_map(|(at, key)| Some((key?, at)));
-    let found = all.filter(|(key, _)| key.2 == name).min();
-    found.map(|(_, at)| at)
 }
 
 /// The numbers of these items in the order that a report shows them. Those that `order` does
 /// not have come last, sorted.
 pub(crate) fn arranged(values: &[CellValue], order: &[CellValue]) -> Vec<usize> {
     let places = places(order);
+    let place = |key: &Key| places.get(key).copied().unwrap_or(usize::MAX);
     let keys = values.iter().map(key).enumerate();
-    let keys = keys.map(|(at, key)| (place_of(&places, &key), key, at));
-    let mut all: Vec<(usize, Key, usize)> = keys.collect();
+    let mut all: Vec<(usize, Key, usize)> = keys.map(|(at, key)| (place(&key), key, at)).collect();
     all.sort();
     all.into_iter().map(|(_, _, at)| at).collect()
 }
@@ -369,7 +342,7 @@ pub(crate) fn measure_in(
                         let x = elements(list).nth(at)?.attribute("x")?;
                         let shared = child(*cached.get(index)?, "sharedItems")?;
                         let item = elements(shared).nth(x.parse().ok()?)?;
-                        BaseItem::Named(item_value(item, date_1904).to_plain_string())
+                        BaseItem::Typed(item_value(item, date_1904))
                     }
                 }),
                 false => None,
@@ -412,12 +385,16 @@ pub(crate) fn origins(old: &[PivotMeasure], new: &[PivotMeasure]) -> Vec<Option<
 fn is_like(tier: u32, old: &PivotMeasure, new: &PivotMeasure) -> bool {
     let mode = |measure: &PivotMeasure| measure.show.as_ref().map(|show| show.mode);
     let has_op = old.op == new.op;
+    let has_show = match (&old.show, &new.show) {
+        (Some(old), Some(new)) => old.is_like(new),
+        (old, new) => old.is_none() && new.is_none(),
+    };
     old.field == new.field
         && match tier {
-            0 => has_op && old.show == new.show,
+            0 => has_op && has_show,
             1 => has_op && mode(old) == mode(new),
             2 => has_op,
-            3 => old.show == new.show,
+            3 => has_show,
             _ => true,
         }
 }
@@ -433,6 +410,19 @@ fn item_in(node: Node<'_, '_>) -> Option<FileItem> {
 }
 
 impl PivotShow {
+    /// Whether both are the same as far as a command can say it.
+    pub fn is_like(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.field == other.field
+            && match (&self.item, &other.item) {
+                (Some(own), Some(other)) => match (own.name(), other.name()) {
+                    (None, None) => own == other,
+                    (own, other) => own == other,
+                },
+                (own, other) => own.is_none() && other.is_none(),
+            }
+    }
+
     /// The rest of a command after the kind of the values, such as `:difference:2:East`.
     /// `number` counts the fields from one.
     pub fn command(&self, number: impl Fn(u32) -> u32) -> String {
@@ -444,6 +434,9 @@ impl PivotShow {
                 Some(BaseItem::Previous) => out.push_str(":(previous)"),
                 Some(BaseItem::Next) => out.push_str(":(next)"),
                 Some(BaseItem::Named(name)) => out.push_str(&format!(":{}", packed(name))),
+                Some(BaseItem::Typed(v)) => {
+                    out.push_str(&format!(":{}", packed(&v.to_plain_string())));
+                }
             }
         }
         out
@@ -479,27 +472,29 @@ impl PivotShow {
             None => NO_ITEM,
             Some(BaseItem::Previous) => PREVIOUS,
             Some(BaseItem::Next) => NEXT,
-            Some(BaseItem::Named(_)) => place.map_or(NO_ITEM, |at| at as u32),
+            Some(BaseItem::Named(_) | BaseItem::Typed(_)) => place.map_or(NO_ITEM, |at| at as u32),
         }
     }
 
-    /// The name of the item that others are compared with, if it has one.
-    pub fn named_item(&self) -> Option<(u32, &str)> {
+    /// The field and the item that others are compared with, if it is a certain one.
+    pub fn certain_item(&self) -> Option<(u32, &BaseItem)> {
         match (self.field, &self.item) {
-            (Some(field), Some(BaseItem::Named(name))) => Some((field, name)),
+            (Some(field), Some(item @ (BaseItem::Named(_) | BaseItem::Typed(_)))) => {
+                Some((field, item))
+            }
             _ => None,
         }
     }
 }
 
-/// The names of items that the values in a field are compared with.
-pub(crate) fn items_of(measures: &[PivotMeasure], field: u32) -> Vec<&str> {
+/// The items that the values in a field are compared with.
+pub(crate) fn items_of(measures: &[PivotMeasure], field: u32) -> Vec<&BaseItem> {
     let shown = measures
         .iter()
-        .filter_map(|m| m.show.as_ref()?.named_item());
+        .filter_map(|m| m.show.as_ref()?.certain_item());
     shown
         .filter(|(own, _)| *own == field)
-        .map(|(_, name)| name)
+        .map(|(_, item)| item)
         .collect()
 }
 
@@ -510,6 +505,46 @@ impl BaseItem {
             "(next)" => Self::Next,
             _ => Self::Named(unpacked(text)?),
         })
+    }
+
+    /// What a command calls it. `None` if it is not a certain one.
+    fn name(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Previous | Self::Next => None,
+            Self::Named(name) => Some(name.into()),
+            Self::Typed(v) => Some(v.to_plain_string().into()),
+        }
+    }
+
+    /// The value for a list that does not have it. A name does not say which kind it is.
+    pub fn value(&self) -> Option<CellValue> {
+        match self {
+            Self::Previous | Self::Next => None,
+            Self::Named(name) => Some(CellValue::text(name.as_str())),
+            Self::Typed(v) => Some(v.clone()),
+        }
+    }
+
+    /// The first of these items, when sorted, that this can be. Values of two kinds can have
+    /// one name.
+    pub fn found_in<'a>(&self, items: impl Iterator<Item = &'a Key>) -> Option<&'a Key> {
+        match self {
+            Self::Previous | Self::Next => None,
+            Self::Named(name) => items.filter(|own| own.2 == *name).min(),
+            Self::Typed(v) => {
+                let typed = key(v);
+                items.filter(|own| **own == typed).min()
+            }
+        }
+    }
+
+    /// The place of this item in a list of a file, where totals are `None`.
+    pub fn place_in<'a, I>(&self, mut list: I) -> Option<usize>
+    where
+        I: Iterator<Item = Option<&'a Key>> + Clone,
+    {
+        let found = self.found_in(list.clone().flatten())?;
+        list.position(|own| own == Some(found))
     }
 }
 

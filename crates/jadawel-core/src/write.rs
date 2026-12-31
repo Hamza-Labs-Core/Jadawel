@@ -1771,7 +1771,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         });
                         // Items that left keep their places, and the kind of value they are.
                         for v in cells.chain(pivot.order_of(c)) {
-                            let key = crate::pivot_show::item_key(v);
+                            let key = crate::pivot_show::key(v);
                             if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
                             {
                                 slot.insert(values.len());
@@ -1779,10 +1779,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             }
                         }
                         // Values can be compared with an item that is gone.
-                        for name in compared {
-                            if !ids.keys().any(|(_, text)| text == name) {
-                                let gone = CellValue::text(name);
-                                ids.insert(crate::pivot_show::item_key(&gone), values.len());
+                        for item in compared {
+                            if item.found_in(ids.keys()).is_some() {
+                                continue;
+                            }
+                            if let Some(gone) = item.value() {
+                                ids.insert(crate::pivot_show::key(&gone), values.len());
                                 values.push(gone);
                             }
                         }
@@ -1833,7 +1835,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         if let Some((ids, _)) = shared.get(&c) {
                             let cell = source.get_cell(r, c);
                             let v = cell.map_or(&CellValue::Empty, |cell| &cell.value);
-                            let id = ids[&crate::pivot_show::item_key(v)];
+                            let id = ids[&crate::pivot_show::key(v)];
                             w.push_str(&format!(r#"<x v="{id}"/>"#))?;
                             continue;
                         }
@@ -1940,11 +1942,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         w.push_str(r#""/>"#)?;
                         continue;
                     };
-                    let item = show.named_item();
-                    let item = item.and_then(|(c, name)| {
+                    let item = show.certain_item();
+                    let item = item.and_then(|(c, item)| {
                         let (_, list) = shared.get(&c)?;
-                        let keys = list.iter().map(|(_, key)| Some(key));
-                        crate::pivot_show::place_named(keys, name)
+                        item.place_in(list.iter().map(|(_, key)| Some(key)))
                     });
                     let field = show.field.map(|c| c - a.start_col);
                     let (attributes, inner) = show.xml(field, item);

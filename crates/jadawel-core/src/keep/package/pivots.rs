@@ -5,8 +5,8 @@ use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
 use crate::pivot_show::{
-    arranged, extension, item_key, item_value, items_of, key, measure_in, mode_in, newer_in,
-    place_named, ItemKey, Key, PivotMeasure,
+    arranged, extension, item_value, items_of, key, measure_in, mode_in, newer_in, BaseItem, Key,
+    PivotMeasure,
 };
 use crate::CellValue;
 use roxmltree::Node;
@@ -138,12 +138,9 @@ fn patch(
             });
             let listed: Vec<Option<Key>> = listed.collect();
             let is_whole = {
-                let names = listed.iter().flatten().map(|key| key.2.as_str());
-                let names: HashSet<&str> = names.collect();
-                let is_there = |name: &&str| !name.is_empty() && names.contains(*name);
-                let own = listed.iter().flatten();
-                let own: HashSet<ItemKey> = own.map(|key| (key.0, key.2.clone())).collect();
-                let has = |v: &CellValue| own.contains(&item_key(v));
+                let own: HashSet<&Key> = listed.iter().flatten().collect();
+                let is_there = |item: &&BaseItem| item.found_in(own.iter().copied()).is_some();
+                let has = |v: &CellValue| own.contains(&key(v));
                 // An order that somebody made says where new items go: behind the others.
                 // One that was new and left again has its place there too.
                 let order = p.order_of(c);
@@ -159,11 +156,11 @@ fn patch(
             }
         }
         let selected = selected.map_or(&[][..], Vec::as_slice);
-        let mut known: HashSet<ItemKey> = values.iter().map(item_key).collect();
+        let mut known: HashSet<Key> = values.iter().map(key).collect();
         let mut extra = String::new();
         for r in p.range.start_row + 1..=p.range.end_row {
             let v = in_cell(r);
-            if known.insert(item_key(v)) {
+            if known.insert(key(v)) {
                 push_value(&mut extra, v)?;
                 values.push(v.clone());
             }
@@ -171,16 +168,16 @@ fn patch(
         // Items that left keep their places in an order that somebody made. They are before
         // the names below, which do not say what kind of value they are.
         for v in p.order_of(c) {
-            if known.insert(item_key(v)) {
+            if known.insert(key(v)) {
                 push_value(&mut extra, v)?;
                 values.push(v.clone());
             }
         }
         // Values can be compared with an item that is gone.
-        for name in compared {
-            if !known.iter().any(|(_, text)| text == name) {
-                let gone = CellValue::text(name);
-                known.insert(item_key(&gone));
+        for item in compared {
+            if item.found_in(known.iter()).is_none() {
+                let gone = item.value()?;
+                known.insert(key(&gone));
                 push_value(&mut extra, &gone)?;
                 values.push(gone);
             }
@@ -307,8 +304,8 @@ fn patch(
         let op = &measure.op;
         let show = measure.show.as_ref();
         let place = show.and_then(|show| {
-            let (c, name) = show.named_item()?;
-            place_named(places.get(&c)?.iter().map(Option::as_ref), name)
+            let (c, item) = show.certain_item()?;
+            item.place_in(places.get(&c)?.iter().map(Option::as_ref))
         });
         let base = show.and_then(|show| show.field);
         let base = base.map(|c| c - p.range.start_col);

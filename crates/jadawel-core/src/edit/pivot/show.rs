@@ -107,20 +107,14 @@ impl<'a> Lines<'a> {
             places.insert(key, *count);
             *count += 1;
         }
-        let named = match item {
-            BaseItem::Named(name) => {
-                let all = items.values().flatten();
-                all.filter(|key| key.2 == *name).min().copied()
-            }
-            _ => None,
-        };
+        let certain = item.found_in(items.values().flatten().copied());
         let one = |key: &'a Axis| {
             let Some(own) = key.get(level) else {
                 return Compared::Nothing;
             };
             let base = match item {
-                BaseItem::Named(_) => match named {
-                    Some(named) => Some(named),
+                BaseItem::Named(_) | BaseItem::Typed(_) => match certain {
+                    Some(certain) => Some(certain),
                     None => return Compared::Unknown,
                 },
                 BaseItem::Previous | BaseItem::Next => {
