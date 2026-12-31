@@ -1757,33 +1757,55 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             .map(|cell| cell.value.to_plain_string())
                             .unwrap_or_default(),
                     )?;
-                    if pivot.filters.contains_key(&c) {
+                    let compared = crate::pivot_show::items_of(&pivot.measures, c);
+                    // Items are only listed if something about them is not the usual.
+                    let has_items = pivot.filters.contains_key(&c)
+                        || !compared.is_empty()
+                        || !pivot.order_of(c).is_empty();
+                    if has_items {
                         let mut ids = HashMap::new();
                         let mut values = Vec::new();
-                        for r in a.start_row + 1..=a.end_row {
-                            let v = source
-                                .get_cell(r, c)
-                                .map_or(&CellValue::Empty, |cell| &cell.value);
-                            let key = v.to_plain_string();
+                        let cells = (a.start_row + 1..=a.end_row).map(|r| {
+                            let cell = source.get_cell(r, c);
+                            cell.map_or(&CellValue::Empty, |cell| &cell.value)
+                        });
+                        // Items that left keep their places, and the kind of value they are.
+                        for v in cells.chain(pivot.order_of(c)) {
+                            let key = crate::pivot_show::key(v);
                             if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
                             {
                                 slot.insert(values.len());
-                                values.push(v);
+                                values.push(v.clone());
                             }
                         }
+                        // Values can be compared with an item that is gone.
+                        for item in compared {
+                            if item.found_in(ids.keys()).is_some() {
+                                continue;
+                            }
+                            if let Some(gone) = item.value() {
+                                ids.insert(crate::pivot_show::key(&gone), values.len());
+                                values.push(gone);
+                            }
+                        }
+                        let list = crate::pivot_show::arranged(&values, pivot.order_of(c));
+                        let list: Vec<_> = list
+                            .into_iter()
+                            .map(|i| (i, crate::pivot_show::key(&values[i])))
+                            .collect();
                         w.charge_nodes(1 + values.len())?;
                         w.push_str(&format!(r#""><sharedItems count="{}">"#, values.len()))?;
                         for v in values {
                             match v {
                                 CellValue::Empty => w.push_str("<m/>")?,
                                 CellValue::Number(n) => {
-                                    w.push_str(&format!(r#"<n v="{}"/>"#, number(*n)))?
+                                    w.push_str(&format!(r#"<n v="{}"/>"#, number(n)))?
                                 }
                                 CellValue::Bool(b) => {
-                                    w.push_str(&format!(r#"<b v="{}"/>"#, u8::from(*b)))?
+                                    w.push_str(&format!(r#"<b v="{}"/>"#, u8::from(b)))?
                                 }
                                 CellValue::Error(e) => {
-                                    w.push_str(&format!(r#"<e v="{}"/>"#, saved_error(*e)))?
+                                    w.push_str(&format!(r#"<e v="{}"/>"#, saved_error(e)))?
                                 }
                                 _ => {
                                     w.push_str(r#"<s v=""#)?;
@@ -1795,7 +1817,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             }
                         }
                         w.push_str("</sharedItems></cacheField>")?;
-                        shared.insert(c, ids);
+                        shared.insert(c, (ids, list));
                     } else {
                         w.push_str(r#""/>"#)?;
                     }
@@ -1810,12 +1832,11 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 for r in a.start_row + 1..=a.end_row {
                     w.push_str("<r>")?;
                     for c in a.start_col..=a.end_col {
-                        if let Some(ids) = shared.get(&c) {
-                            let key = source
-                                .get_cell(r, c)
-                                .map(|cell| cell.value.to_plain_string())
-                                .unwrap_or_default();
-                            w.push_str(&format!(r#"<x v="{}"/>"#, ids[&key]))?;
+                        if let Some((ids, _)) = shared.get(&c) {
+                            let cell = source.get_cell(r, c);
+                            let v = cell.map_or(&CellValue::Empty, |cell| &cell.value);
+                            let id = ids[&crate::pivot_show::key(v)];
+                            w.push_str(&format!(r#"<x v="{id}"/>"#))?;
                             continue;
                         }
                         match source.get_cell(r, c).map(|cell| &cell.value) {
@@ -1862,20 +1883,22 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         pages.push(c - a.start_col);
                         w.push_str(r#" axis="axisPage" multipleItemSelectionAllowed="1""#)?;
                     }
-                    if pivot.measures.iter().any(|m| m.0 == c) {
+                    if pivot.measures.iter().any(|m| m.field == c) {
                         w.push_str(r#" dataField="1""#)?;
                     }
-                    if let Some(ids) = shared.get(&c) {
-                        w.charge_nodes(1 + ids.len())?;
-                        w.push_str(&format!(r#"><items count="{}">"#, ids.len()))?;
-                        let mut visible = vec![pivot.filters[&c].is_empty(); ids.len()];
-                        for v in &pivot.filters[&c] {
-                            if let Some(&i) = ids.get(v) {
-                                visible[i] = true;
-                            }
+                    if let Some((_, list)) = shared.get(&c) {
+                        w.charge_nodes(1 + list.len())?;
+                        if pivot.order_of(c).is_empty() {
+                            w.push_str(r#" sortType="ascending""#)?;
                         }
-                        for (i, show) in visible.into_iter().enumerate() {
-                            w.push_str(&format!(r#"<item x="{i}" h="{}"/>"#, u8::from(!show)))?;
+                        w.push_str(&format!(r#"><items count="{}">"#, list.len()))?;
+                        let selected = pivot.filters.get(&c).into_iter().flatten();
+                        let selected: HashSet<&str> = selected.map(String::as_str).collect();
+                        for (i, key) in list {
+                            // A filter has names, which can be those of two kinds of values.
+                            let shows = selected.is_empty() || selected.contains(key.2.as_str());
+                            let hides = u8::from(!shows);
+                            w.push_str(&format!(r#"<item x="{i}" h="{hides}"/>"#))?;
                         }
                         w.push_str("</items></pivotField>")?;
                     } else {
@@ -1908,13 +1931,26 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     w.push_str("</pageFields>")?;
                 }
                 w.push_str(&format!(r#"<dataFields count="{}">"#, pivot.measures.len()))?;
-                for (c, op, name) in &pivot.measures {
+                for measure in &pivot.measures {
                     w.push_str(&format!(
-                        r#"<dataField fld="{}" subtotal="{op}" name=""#,
-                        c - a.start_col
+                        r#"<dataField fld="{}" subtotal="{}" name=""#,
+                        measure.field - a.start_col,
+                        measure.op
                     ))?;
-                    w.write_escaped_attr(name)?;
-                    w.push_str(r#""/>"#)?;
+                    w.write_escaped_attr(&measure.name)?;
+                    let Some(show) = &measure.show else {
+                        w.push_str(r#""/>"#)?;
+                        continue;
+                    };
+                    let item = show.certain_item();
+                    let item = item.and_then(|(c, item)| {
+                        let (_, list) = shared.get(&c)?;
+                        item.place_in(list.iter().map(|(_, key)| Some(key)))
+                    });
+                    let field = show.field.map(|c| c - a.start_col);
+                    let (attributes, inner) = show.xml(field, item);
+                    w.charge_nodes(3)?;
+                    w.push_str(&format!(r#""{attributes}>{inner}</dataField>"#))?;
                 }
                 w.push_str("</dataFields></pivotTableDefinition>")?;
             }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Excel stores denied actions. In the editor a checked permission always means allowed.
 use super::{EditSession, JadawelError, Result, Sheet};
+use crate::{model::Workbook, write_ods::EXTRA};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use roxmltree::Node;
 use sha2::{Digest, Sha512};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,59 @@ impl SheetPermission {
             Self::Scenarios => "scenarios",
         }
     }
+
+    /// Whether it is allowed when a file does not say anything about it.
+    fn is_usual(self) -> bool {
+        matches!(
+            self,
+            Self::SelectLockedCells | Self::SelectUnlockedCells | Self::Objects | Self::Scenarios
+        )
+    }
+
+    /// The name that LibreOffice has for it in OpenDocument files.
+    fn ods_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::SelectLockedCells => "select-protected-cells",
+            Self::SelectUnlockedCells => "select-unprotected-cells",
+            Self::InsertColumns => "insert-columns",
+            Self::InsertRows => "insert-rows",
+            Self::DeleteColumns => "delete-columns",
+            Self::DeleteRows => "delete-rows",
+            Self::AutoFilter => "use-autofilter",
+            Self::PivotTables => "use-pivot",
+            _ => return None,
+        })
+    }
+}
+
+const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const LOEXT: &str = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
+
+/// The attributes for the password of a sheet or of the structure of an OpenDocument file.
+fn ods_keys(node: Node<'_, '_>) -> Vec<(String, String)> {
+    let keys = node.attributes().filter_map(|a| {
+        let prefix = match a.namespace()? {
+            TABLE => "table",
+            LOEXT => "loext",
+            _ => return None,
+        };
+        let is_key = a.name().starts_with("protection-key") && !a.value().is_empty();
+        is_key.then(|| (format!("{prefix}:{}", a.name()), a.value().to_owned()))
+    });
+    keys.collect()
+}
+
+fn is_yes(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+/// The attributes of an Excel file that allow just these actions.
+fn denials(allows: impl Fn(SheetPermission) -> bool) -> Vec<(String, String)> {
+    let mut attrs = vec![("sheet".into(), "1".into())];
+    for action in SheetPermission::ALL {
+        attrs.push((action.name().into(), u8::from(!allows(action)).to_string()));
+    }
+    attrs
 }
 
 fn value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -72,33 +127,103 @@ impl Sheet {
         if !self.protected {
             return true;
         }
-        use SheetPermission::*;
         match self
             .protection
             .as_ref()
             .and_then(|a| value(a, action.name()))
         {
             Some(v) => v == "0" || v.eq_ignore_ascii_case("false"),
-            None => matches!(
-                action,
-                SelectLockedCells | SelectUnlockedCells | Objects | Scenarios
-            ),
+            None => action.is_usual(),
         }
     }
 
-    /// Whether the protection has a password or says what is allowed. An OpenDocument file
-    /// from here only has that the sheet is protected.
-    pub(crate) fn has_protection_details(&self) -> bool {
-        use SheetPermission::*;
+    /// Whether the protection has a password of an Excel file. An OpenDocument file has
+    /// another way to write one, which cannot be made from it.
+    pub(crate) fn has_excel_password(&self) -> bool {
         let secret = |(key, _): &(String, String)| SHEET_KEYS.contains(&key.as_str());
-        let differs = |&action: &SheetPermission| match action {
-            SelectLockedCells | SelectUnlockedCells | Objects | Scenarios => !self.allows(action),
-            _ => self.allows(action),
+        self.protected && self.protection.iter().flatten().any(secret)
+    }
+
+    /// Read the protection of a `table:table`.
+    pub(crate) fn read_ods_protection(&mut self, table: Node<'_, '_>) {
+        if !is_yes(table.attribute((TABLE, "protected"))) {
+            return;
+        }
+        self.protected = true;
+        self.ods_keys = ods_keys(table);
+        let found = table.children().find(|n| {
+            matches!(n.tag_name().namespace(), Some(TABLE | LOEXT))
+                && n.tag_name().name() == "table-protection"
+        });
+        let more = found.and_then(|n| n.attribute((EXTRA, "allowed")));
+        let allows = |action: SheetPermission| {
+            let Some(node) = found else {
+                return action.is_usual();
+            };
+            match (action.ods_name(), more) {
+                (Some(name), _) => {
+                    let mut own = node.attributes().filter(|a| a.name() == name);
+                    own.any(|a| is_yes(Some(a.value())))
+                }
+                (None, Some(more)) => more.split(' ').any(|name| name == action.name()),
+                (None, None) => action.is_usual(),
+            }
         };
-        self.protected
-            && (self.ods_protection_key
-                || self.protection.iter().flatten().any(secret)
-                || SheetPermission::ALL.iter().any(differs))
+        self.protection = Some(denials(allows));
+        tracing::debug!(
+            has_key = !self.ods_keys.is_empty(),
+            has_exceptions = found.is_some(),
+            "read sheet protection of an open document"
+        );
+    }
+
+    /// What a protected sheet allows, for an OpenDocument file. Nothing if it is the usual.
+    pub(crate) fn ods_protection(&self) -> String {
+        let is_usual = |action: &SheetPermission| self.allows(*action) == action.is_usual();
+        if !self.protected || SheetPermission::ALL.iter().all(is_usual) {
+            return String::new();
+        }
+        let mut out = String::from("<loext:table-protection");
+        let mut more = Vec::new();
+        for action in SheetPermission::ALL {
+            match action.ods_name() {
+                Some(name) => {
+                    let allowed = self.allows(action);
+                    out.push_str(&format!(r#" loext:{name}="{allowed}""#));
+                }
+                None if self.allows(action) => more.push(action.name()),
+                None => {}
+            }
+        }
+        out.push_str(&format!(r#" jadawel:allowed="{}"/>"#, more.join(" ")));
+        out
+    }
+}
+
+impl Workbook {
+    /// Whether something else than the structure is protected, or with a password of an Excel
+    /// file. See [`Sheet::has_excel_password`].
+    pub(crate) fn has_excel_protection(&self) -> bool {
+        let attrs = self.workbook_protection.iter().flatten();
+        let mut others = attrs.filter(|(key, _)| key != "lockStructure");
+        others.any(|(key, value)| {
+            let is_lock = matches!(key.as_str(), "lockWindows" | "lockRevision");
+            !is_lock || is_yes(Some(value))
+        })
+    }
+
+    /// Read the protection of an `office:spreadsheet`.
+    pub(crate) fn read_ods_protection(&mut self, book: Node<'_, '_>) {
+        self.structure_locked = is_yes(book.attribute((TABLE, "structure-protected")));
+        if !self.structure_locked {
+            return;
+        }
+        self.ods_keys = ods_keys(book);
+        self.workbook_protection = Some(vec![("lockStructure".into(), "1".into())]);
+        tracing::debug!(
+            has_key = !self.ods_keys.is_empty(),
+            "read workbook protection of an open document"
+        );
     }
 }
 
@@ -259,18 +384,12 @@ impl EditSession {
             return Err(denied());
         }
         self.require_unprotected(index)?;
-        let mut attrs = vec![("sheet".into(), "1".into())];
-        for action in SheetPermission::ALL {
-            attrs.push((
-                action.name().into(),
-                u8::from(!allowed.contains(&action)).to_string(),
-            ));
-        }
+        let mut attrs = denials(|action| allowed.contains(&action));
         add_password(&mut attrs, SHEET_KEYS, phrase)?;
         let sheet = &mut self.wb.sheets[index];
         sheet.protected = true;
         sheet.protection = Some(attrs);
-        sheet.ods_protection_key = false;
+        sheet.ods_keys.clear();
         self.protection_changed();
         Ok(())
     }
@@ -285,6 +404,9 @@ impl EditSession {
         if !sheet.protected {
             return Ok(());
         }
+        if !sheet.ods_keys.is_empty() {
+            return Err(wrong());
+        }
         verify(
             sheet.protection.as_ref().ok_or_else(wrong)?,
             SHEET_KEYS,
@@ -292,7 +414,6 @@ impl EditSession {
         )?;
         sheet.protected = false;
         sheet.protection = None;
-        sheet.ods_protection_key = false;
         self.protection_changed();
         Ok(())
     }
@@ -324,6 +445,9 @@ impl EditSession {
         }
         if !self.structure_protected() {
             return Ok(());
+        }
+        if !self.wb.ods_keys.is_empty() {
+            return Err(wrong());
         }
         let mut attrs = self.wb.workbook_protection.clone().ok_or_else(wrong)?;
         verify(&attrs, BOOK_KEYS, phrase)?;

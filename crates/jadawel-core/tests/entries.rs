@@ -363,6 +363,29 @@ fn messages_come_from_the_file() {
     assert!(s.entry_rules(0).unwrap().hint((1, 3)).is_none());
 }
 
+/// An open document can only turn off each hint, and not all of a sheet at once.
+#[test]
+fn hints_that_a_sheet_has_off_stay_off_in_an_open_document() {
+    let text = r#"<dataValidation type="whole" operator="equal" showInputMessage="1" showErrorMessage="1" prompt="Type one." sqref="D2"><formula1>1</formula1></dataValidation>"#;
+    let shown = list(text);
+    let off = shown.replace("count=", r#"disablePrompts="1" count="#);
+    for (rules, is_off) in [(shown, false), (off, true)] {
+        let s = open(&Package::new().after(SALES, "</sheetData>", &rules));
+        for (name, bytes) in [
+            ("a.ods", jadawel_core::write_ods(s.workbook()).unwrap()),
+            ("a.fods", jadawel_core::write_fods(s.workbook()).unwrap()),
+        ] {
+            let mut read = opened(&bytes, name);
+            let rules = read.entry_rules(0).unwrap();
+            assert_eq!(rules.hint((1, 3)).is_none(), is_off, "{name}");
+            // The text is still there, and so are the limit and its message.
+            let rule = &rules.at((1, 3)).unwrap().rule;
+            assert_eq!(rule.hint.text, "Type one.", "{name}");
+            assert!(rule.shows_error, "{name}");
+        }
+    }
+}
+
 #[test]
 fn list_alerts_and_hidden_buttons_round_trip() {
     for severity in [Severity::Stop, Severity::Warning, Severity::Information] {
@@ -856,4 +879,279 @@ fn ignore_blank_opens_a_named_list_but_not_a_direct_range() {
     assert_eq!(listed(&mut s, "D1"), ["Yes", "No"]);
     put(&mut s, "F2", "Maybe");
     assert!(!fits(&mut s, "D1", "Other"));
+}
+
+fn opened(bytes: &[u8], name: &str) -> EditSession {
+    let mut s = EditSession::open(bytes, Some(name), &Default::default()).unwrap();
+    s.set_region(Region {
+        has_decimal_comma: Some(false),
+        ..Default::default()
+    });
+    s
+}
+
+/// The rules with everything that they say.
+fn all(s: &mut EditSession, sheet: usize) -> Vec<(EntryRule, String)> {
+    let rules = s.entry_rules(sheet).unwrap();
+    let rules = rules.rules();
+    rules
+        .map(|info| (info.rule.clone(), rule_areas_text(&info.areas)))
+        .collect()
+}
+
+/// A list can come from cells that a formula or a name finds, and follows them.
+#[test]
+fn lists_follow_names_and_formulas_that_find_their_cells() {
+    let mut s = book();
+    put(&mut s, "F1", "=SEQUENCE(3)");
+    put(&mut s, "G1", "B2:B4");
+    let found = "INDEX(Sales!$A$1:$B$3,0,COUNT(Sales!$G$2:$G$9))";
+    for (name, formula) in [
+        ("Counted", "OFFSET(Sales!$A$1,0,0,COUNT(Sales!$G$2:$G$9),1)"),
+        ("Found", found),
+        ("Spill", "Sales!$F$1#"),
+    ] {
+        s.set_name(None, None, name, formula, "").unwrap();
+    }
+    put(&mut s, "G2", "1");
+    put(&mut s, "G3", "1");
+    let cases: [(&str, &str, &[&str]); 8] = [
+        ("D1", "=$F$1#", &["1", "2", "3"]),
+        ("D2", "=Counted", &["1", "2"]),
+        ("D3", "=Found", &["10", "20", "30"]),
+        ("D4", "=Spill", &["1", "2", "3"]),
+        ("D5", "=INDIRECT($G$1)", &["20", "30", "40"]),
+        ("D6", "=INDEX($A$1:$B$3,0,2)", &["10", "20", "30"]),
+        ("D7", "=OFFSET($B$1,1,0,2,1)", &["20", "30"]),
+        (
+            "D8",
+            "=IF(COUNT($G$2:$G$9)>0,$A$1:$A$2,$B$1:$B$2)",
+            &["1", "2"],
+        ),
+    ];
+    for (cell, formula, _) in cases {
+        add(&mut s, cell, &source(formula));
+    }
+    let mut read = again(&s);
+    for s in [&mut s, &mut read] {
+        for (cell, formula, expected) in cases {
+            assert_eq!(listed(s, cell), expected, "{formula}");
+            assert!(fits(s, cell, expected[0]), "{formula}");
+            assert!(!fits(s, cell, "77"), "{formula}");
+        }
+        let told = told(s, 0);
+        for (at, (_, formula, _)) in cases.iter().enumerate() {
+            let source = ListSource::Cells((*formula).to_owned());
+            assert_eq!(told[at].0, EntryTest::List(source));
+        }
+        // Another count, another place and a longer spill.
+        put(s, "G3", "");
+        put(s, "G1", "A9:A10");
+        put(s, "F1", "=SEQUENCE(4)");
+        assert_eq!(listed(s, "D2"), ["1"]);
+        assert_eq!(listed(s, "D3"), ["1", "2", "3"]);
+        assert_eq!(listed(s, "D5"), ["9", "10"]);
+        assert_eq!(listed(s, "D1"), ["1", "2", "3", "4"]);
+        assert_eq!(listed(s, "D4"), ["1", "2", "3", "4"]);
+    }
+}
+
+#[test]
+fn formulas_of_rules_find_cells_too() {
+    let mut s = book();
+    put(&mut s, "F1", "=SEQUENCE(3)");
+    put(&mut s, "G1", "B2:B4");
+    for (cell, rule, good, bad) in [
+        ("D1", formula("=COUNTIF(INDIRECT($G$1),D1)>0"), "30", "50"),
+        ("D2", formula("=D2<=MAX($F$1#)"), "3", "4"),
+        (
+            "D3",
+            limit(Kind::Whole, Compare::LessOrEqual, "=SUM($F$1#)", ""),
+            "6",
+            "7",
+        ),
+        (
+            "D4",
+            limit(
+                Kind::Decimal,
+                Compare::Between,
+                "=INDEX($A$1:$A$10,2)",
+                "=OFFSET($A$1,4,0)",
+            ),
+            "5",
+            "5.5",
+        ),
+    ] {
+        add(&mut s, cell, &rule);
+        assert!(fits(&mut s, cell, good), "{good} in {cell}");
+        assert!(!fits(&mut s, cell, bad), "{bad} in {cell}");
+    }
+    let mut read = again(&s);
+    assert_eq!(told(&mut read, 0), told(&mut s, 0));
+    assert!(fits(&mut read, "D1", "30") && !fits(&mut read, "D1", "50"));
+}
+
+/// An OpenDocument file says the same with other words.
+#[test]
+fn rules_survive_an_open_document() {
+    use jadawel_core::losses::{ods_omissions, LossKind};
+    let mut s = book();
+    put(&mut s, "F1", "=SEQUENCE(3)");
+    let away = format!("='{ARABIC_NAME}'!$B$2:$B$3");
+    let mut spoken = limit(Kind::Whole, Compare::Between, "1", "10");
+    spoken.hint = Note {
+        title: "Count".into(),
+        text: "From  1\nto 10".into(),
+    };
+    spoken.error = Note {
+        title: "عدد & \"كلمة\"".into(),
+        text: "<no>".into(),
+    };
+    spoken.severity = Severity::Warning;
+    spoken.allows_blank = false;
+    let mut quiet = items(&["a", "b \"c\"", "3"]);
+    quiet.has_button = false;
+    quiet.shows_error = false;
+    quiet.shows_hint = false;
+    let mut told_only = rule(EntryTest::Any);
+    told_only.hint.text = "Type the name.".into();
+    let mut informs = items(&["Tea, green", "Mint"]);
+    informs.severity = Severity::Information;
+    for (cells, rule) in [
+        ("H1:H3", spoken),
+        ("H4", quiet),
+        ("J5:K6", told_only),
+        ("H7", informs),
+        ("H8", source("=$B$1:$B$3")),
+        ("H9", source(&away)),
+        ("H10", source("=$F$1#")),
+        ("H11", source("=INDIRECT(\"A\"&1&\":A3\")")),
+        ("I2:I10", formula("=I2>A2")),
+        (
+            "I11",
+            limit(Kind::Decimal, Compare::NotBetween, "0.5", "=$A$2"),
+        ),
+        (
+            "I12",
+            limit(Kind::Date, Compare::GreaterOrEqual, "2026-01-01", ""),
+        ),
+        ("I13", limit(Kind::Time, Compare::Less, "12:00", "")),
+        ("I14", limit(Kind::Length, Compare::LessOrEqual, "4", "")),
+        (
+            "I15",
+            limit(Kind::Length, Compare::Between, "=MIN($A$1,2)", "4"),
+        ),
+        ("I16", limit(Kind::Whole, Compare::NotEqual, "7", "")),
+        ("I17", limit(Kind::Whole, Compare::Equal, "7", "")),
+        ("I18", limit(Kind::Whole, Compare::Greater, "7", "")),
+        // A whole column, and cells that are apart.
+        ("L1:L1048576", limit(Kind::Whole, Compare::Greater, "0", "")),
+        ("N2:N3 P2:P3", items(&["Yes", "No"])),
+    ] {
+        add(&mut s, cells, &rule);
+    }
+    // Under merged cells, beside a value, and on a sheet of its own.
+    s.merge_cells(0, 1, 7, 2, 7).unwrap();
+    put(&mut s, "I3", "9");
+    s.add_entry_rule(1, &areas("A1:A3"), &items(&["نعم", "لا"]))
+        .unwrap();
+    let mut expected = all(&mut s, 0);
+    expected.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(expected.len(), 19);
+    let lost = |s: &EditSession| ods_omissions(s.workbook()).contains(&LossKind::DataValidation);
+    assert!(!lost(&s));
+    for (name, bytes) in [
+        ("a.ods", jadawel_core::write_ods(s.workbook()).unwrap()),
+        ("a.fods", jadawel_core::write_fods(s.workbook()).unwrap()),
+    ] {
+        assert!(bytes.len() < 200_000, "a column is not a million cells");
+        let mut read = opened(&bytes, name);
+        let mut found = all(&mut read, 0);
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(found, expected, "{name}");
+        assert_eq!(told(&mut read, 1), told(&mut s, 1));
+        assert_eq!(listed(&mut read, "H8"), ["10", "20", "30"]);
+        assert_eq!(listed(&mut read, "H9"), ["20", "30"]);
+        assert!(!fits(&mut read, "I9", "3") && fits(&mut read, "I9", "10"));
+        assert!(!lost(&read));
+        // And from there to an Excel file.
+        let mut excel = opened(&saved(&read), "b.xlsx");
+        let mut found = all(&mut excel, 0);
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(found, expected, "{name} to Excel");
+    }
+}
+
+/// The words that LibreOffice writes, and some that no Excel file has.
+#[test]
+fn rules_of_other_programs_are_read() {
+    use jadawel_core::losses::{ods_omissions, LossKind};
+    let rule = |name: usize, condition: &str, rest: &str| {
+        let condition = condition.replace('"', "&quot;").replace('<', "&lt;");
+        format!(
+            r#"<table:content-validation table:name="val{name}" table:condition="{condition}" table:base-cell-address="One.A1" {rest}/>"#
+        )
+    };
+    let conditions = [
+        r#"of:cell-content-is-in-list("Tea";"Mint; green")"#,
+        "of:cell-content-is-in-list([.$C$1:.$C$2])",
+        "of:cell-content-is-whole-number() and cell-content-is-between(1,[.C1])",
+        "of:cell-content-is-decimal-number() and cell-content()<=2.5",
+        "cell-content-text-length()=3",
+        "of:is-true-formula([.A1]>IF(1;2;3))",
+        // Each cell that is odd here has a rule with no counterpart.
+        "of:cell-content-is-whole-number()",
+        "of:something-else()",
+    ];
+    let rules: String = (conditions.iter().enumerate())
+        .map(|(at, condition)| rule(at, condition, r#"table:allow-empty-cell="false""#))
+        .collect();
+    let rows: String = (0..conditions.len())
+        .map(|at| {
+            format!(
+                r#"<table:table-row><table:table-cell table:content-validation-name="val{at}"/><table:table-cell/><table:table-cell office:value-type="float" office:value="{}"/></table:table-row>"#,
+                at + 3
+            )
+        })
+        .collect();
+    let xml = format!(
+        r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:content-validations>{rules}</table:content-validations><table:table table:name="One">{rows}</table:table></office:spreadsheet></office:body></office:document>"#
+    );
+    let mut s = opened(xml.as_bytes(), "other.fods");
+    let blank = |mut rule: EntryRule| {
+        rule.allows_blank = false;
+        (rule.shows_hint, rule.shows_error) = (false, false);
+        rule
+    };
+    let expected = [
+        blank(items(&["Tea", "Mint; green"])),
+        blank(source("=$C$1:$C$2")),
+        // The formulas count from the base cell, which is not the one with the rule.
+        blank(limit(Kind::Whole, Compare::Between, "1", "=C3")),
+        blank(limit(Kind::Decimal, Compare::LessOrEqual, "2.5", "")),
+        blank(limit(Kind::Length, Compare::Equal, "3", "")),
+        blank(formula("=A6>IF(1,2,3)")),
+    ];
+    let found = all(&mut s, 0);
+    assert_eq!(found.len(), expected.len());
+    for (at, (found, expected)) in found.iter().zip(expected).enumerate() {
+        assert_eq!(found.0, expected, "{}", conditions[at]);
+        assert_eq!(found.1, format!("A{}", at + 1));
+    }
+    assert_eq!(listed(&mut s, "A2"), ["3", "4"]);
+    // What could not be read is named.
+    assert!(ods_omissions(s.workbook()).contains(&LossKind::DataValidation));
+}
+
+#[test]
+fn a_rule_that_no_open_document_has_is_named() {
+    use jadawel_core::losses::{ods_omissions, LossKind};
+    let lost = |s: &EditSession| ods_omissions(s.workbook()).contains(&LossKind::DataValidation);
+    let odd = r#"<dataValidation type="colour" sqref="D1"><formula1>1</formula1></dataValidation>"#;
+    let mut s = with(odd);
+    assert!(lost(&s));
+    s.remove_entry_rules(0, &[0]).unwrap();
+    assert!(!lost(&s));
+    let known = r#"<dataValidation type="whole" operator="equal" sqref="D1"><formula1>1</formula1></dataValidation>"#;
+    assert!(!lost(&with(known)));
 }

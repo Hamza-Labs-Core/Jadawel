@@ -126,6 +126,21 @@ impl Parser {
         })
     }
 
+    /// A reference to a table, up to a second one if a colon follows: `Sales[Units]:Sales[Cost]`.
+    fn table_ref(&mut self, mut first: String) -> Expr {
+        let after = |by: usize| self.tokens.get(self.pos + by);
+        let (name, spec, count) = match (after(0), after(1), after(2)) {
+            (Some(Token::Colon), Some(Token::StructuredRef(spec)), _) => ("", spec, 2),
+            (Some(Token::Colon), Some(Token::Ident(name)), Some(Token::StructuredRef(spec))) => {
+                (name.as_str(), spec, 3)
+            }
+            _ => return Expr::StructuredRef(first),
+        };
+        first.push_str(&format!(":{name}{spec}"));
+        self.pos += count;
+        Expr::StructuredRef(first)
+    }
+
     /// `A1`, or all that the formula in it gives if a `#` follows.
     fn one_or_all(&mut self, cell: Expr) -> Expr {
         if matches!(self.peek(), Token::Hash) {
@@ -338,7 +353,7 @@ impl Parser {
                 }
                 Ok(Expr::ExternalInert(raw))
             }
-            Token::StructuredRef(raw) => Ok(Expr::StructuredRef(raw)),
+            Token::StructuredRef(raw) => Ok(self.table_ref(raw)),
             Token::LParen => {
                 let inner = self.parse_comparison()?;
                 if !matches!(self.advance(), Token::RParen) {
@@ -377,7 +392,7 @@ impl Parser {
                     let Token::StructuredRef(spec) = self.advance() else {
                         unreachable!();
                     };
-                    Ok(Expr::StructuredRef(format!("{ident}{spec}")))
+                    Ok(self.table_ref(format!("{ident}{spec}")))
                 } else if let Some((r1, c1)) = parse_cell_ref(&ident) {
                     if matches!(self.peek(), Token::Colon) {
                         self.advance();

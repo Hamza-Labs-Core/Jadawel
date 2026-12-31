@@ -31,8 +31,8 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
         (gaps.tables, "Tables and filters", "الجداول وعوامل التصفية"),
         (
             gaps.protection,
-            "The password and exceptions of sheet protection",
-            "كلمة مرور حماية الأوراق واستثناءاتها",
+            "The password of sheet protection",
+            "كلمة مرور حماية الأوراق",
         ),
         (
             gaps.formulas,
@@ -412,6 +412,7 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
             "Ranges that some people may edit",
             "النطاقات المسموح لبعض الأشخاص بتعديلها",
         ),
+        SheetPassword => ("The password of sheet protection", "كلمة مرور حماية الأوراق"),
         WorkbookProtection => ("Protection of the workbook", "حماية المصنف"),
         Groups => ("Groups of rows and columns", "مجموعات الصفوف والأعمدة"),
         TabColours => ("Colors of sheet tabs", "ألوان ألسنة الأوراق"),

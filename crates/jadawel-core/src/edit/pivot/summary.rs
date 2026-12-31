@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
-use super::{
-    bad, numeric_key, put, ArrayBudgetProjection, EditSession, MergedRange, Result, Sheet, V,
-};
+use super::{bad, put, show, ArrayBudgetProjection, EditSession, MergedRange, Result, Sheet, V};
 use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
-    CellError, JadawelError,
+    pivot_show::{
+        is_same, items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow,
+        ShowAs, Side,
+    },
+    CellError, CellStyle, JadawelError,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
-struct Stats {
+pub(super) struct Stats {
     count: u32,
     numbers: u32,
     sum: f64,
     min: f64,
     max: f64,
+    product: f64,
+    mean: f64,
+    /// The squares of the distances from the mean, added up.
+    squares: f64,
     error: Option<CellError>,
 }
 impl Stats {
@@ -29,8 +35,13 @@ impl Stats {
                 if self.numbers == 0 {
                     self.min = *n;
                     self.max = *n;
+                    self.product = 1.;
                 }
                 self.numbers += 1;
+                self.product *= n;
+                let distance = n - self.mean;
+                self.mean += distance / f64::from(self.numbers);
+                self.squares += distance * (n - self.mean);
                 self.sum += n;
                 self.min = self.min.min(*n);
                 self.max = self.max.max(*n);
@@ -39,38 +50,144 @@ impl Stats {
             _ => (),
         }
     }
-    fn result(&self, op: &str) -> V {
+    /// `op` has the name that files have for it.
+    pub(super) fn result(&self, op: &str) -> V {
+        // One value is no sample of others.
+        let spread = |but: u32| {
+            let left = self.numbers.saturating_sub(but);
+            // Rounding can leave a bit less than nothing. What is no number stays so.
+            let squares = match self.squares.is_finite() {
+                true => self.squares.max(0.),
+                false => self.squares,
+            };
+            (left > 0).then(|| squares / f64::from(left))
+        };
+        // A cell cannot have a number that is too large, and neither can a file.
+        let shown = |n: f64| match n.is_finite() {
+            true => V::Number(n),
+            false => V::Error(CellError::Num),
+        };
+        let of = |value: Option<f64>| value.map_or(V::Error(CellError::Div0), shown);
         match op {
             "count" => V::Number(self.count.into()),
-            "numbers" => V::Number(self.numbers.into()),
+            "countNums" => V::Number(self.numbers.into()),
             _ if self.error.is_some() => V::Error(self.error.unwrap_or(CellError::Div0)),
             "average" if self.numbers == 0 => V::Error(CellError::Div0),
-            "average" => V::Number(self.sum / f64::from(self.numbers)),
-            "min" => V::Number(self.min),
-            "max" => V::Number(self.max),
-            _ => V::Number(self.sum),
+            "average" => shown(self.sum / f64::from(self.numbers)),
+            "min" => shown(self.min),
+            "max" => shown(self.max),
+            "product" => shown(self.product),
+            "stdDev" => of(spread(1).map(f64::sqrt)),
+            "stdDevp" => of(spread(0).map(f64::sqrt)),
+            "var" => of(spread(1)),
+            "varp" => of(spread(0)),
+            _ => shown(self.sum),
         }
     }
 }
 
-type Axis = Vec<(u8, u64, String)>;
+pub(super) type Axis = Vec<Key>;
+pub(super) type Groups = HashMap<(Axis, Axis), Vec<Stats>>;
+
+/// The name in files and the two titles of what a field is summarized by.
+fn operation(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match name {
+        "sum" => ("sum", "Sum", "المجموع"),
+        "count" => ("count", "Count", "العدد"),
+        "numbers" | "countNums" => ("countNums", "Count Numbers", "عدد الأرقام"),
+        "average" => ("average", "Average", "المتوسط"),
+        "min" => ("min", "Min", "الأدنى"),
+        "max" => ("max", "Max", "الأقصى"),
+        "product" => ("product", "Product", "حاصل الضرب"),
+        "stdDev" => ("stdDev", "StdDev", "الانحراف المعياري للعينة"),
+        "stdDevp" => ("stdDevp", "StdDevp", "الانحراف المعياري"),
+        "var" => ("var", "Var", "تباين العينة"),
+        "varp" => ("varp", "Varp", "التباين"),
+        _ => return None,
+    })
+}
+
+/// A measure of a command, such as `3:sum:difference:2:East`.
+struct Asked {
+    field: u32,
+    op: &'static str,
+    title: &'static str,
+    show: Option<PivotShow>,
+}
+
+fn asked(text: &str, rtl: bool, field: impl Fn(&str) -> Result<u32>) -> Result<Asked> {
+    let mut parts = text.splitn(5, ':');
+    let own = field(parts.next().ok_or_else(bad)?)?;
+    let (op, english, arabic) = operation(parts.next().unwrap_or("sum")).ok_or_else(bad)?;
+    let show = match parts.next() {
+        None | Some("normal") => None,
+        Some(name) => Some(PivotShow {
+            mode: ShowAs::of(name).ok_or_else(bad)?,
+            field: parts.next().map(&field).transpose()?,
+            item: match parts.next() {
+                Some(name) => Some(BaseItem::read(name).ok_or_else(bad)?),
+                None => None,
+            },
+        }),
+    };
+    if show.as_ref().is_some_and(|show| {
+        (show.field.is_some() && !show.mode.needs_field())
+            || (show.item.is_some() && !show.mode.needs_item())
+    }) {
+        return Err(bad());
+    }
+    Ok(Asked {
+        field: own,
+        op,
+        title: if rtl { arabic } else { english },
+        show,
+    })
+}
+
+/// The measures with a field and an item to compare with, and each with a name of its own.
+fn named(
+    asked: Vec<Asked>,
+    first: Option<u32>,
+    rtl: bool,
+    heading: impl Fn(u32) -> String,
+) -> Result<Vec<PivotMeasure>> {
+    let mut names = BTreeSet::new();
+    let mut measures = Vec::with_capacity(asked.len());
+    for mut one in asked {
+        let mut name = format!("{} {}", one.title, heading(one.field));
+        if let Some(show) = &mut one.show {
+            if show.mode.needs_field() && show.field.is_none() {
+                show.field = Some(first.ok_or_else(bad)?);
+            }
+            if show.mode.needs_item() && show.item.is_none() {
+                show.item = Some(BaseItem::Previous);
+            }
+            name.push_str(&format!(" ({})", show.mode.title(rtl)));
+        }
+        // Excel takes no two fields with one name.
+        let whole = name.clone();
+        let mut next = 2;
+        while !names.insert(name.to_lowercase()) {
+            name = format!("{whole} {next}");
+            next += 1;
+        }
+        measures.push(PivotMeasure {
+            field: one.field,
+            op: one.op.to_owned(),
+            name,
+            show: one.show,
+            source: None,
+        });
+    }
+    Ok(measures)
+}
 fn value(s: &Sheet, r: u32, c: u32) -> &V {
     s.get_cell(r, c).map_or(&V::Empty, |cell| &cell.value)
 }
 fn axis(s: &Sheet, r: u32, fields: &[u32]) -> Axis {
     fields
         .iter()
-        .map(|&c| {
-            let v = value(s, r, c);
-            let (kind, key) = match v {
-                V::Number(n) => (0, numeric_key(*n)),
-                V::Bool(_) => (2, 0),
-                V::Error(_) => (3, 0),
-                V::Empty => (4, 0),
-                _ => (1, 0),
-            };
-            (kind, key, v.to_plain_string())
-        })
+        .map(|&c| crate::pivot_show::key(value(s, r, c)))
         .collect()
 }
 fn label(key: &Axis, depth: usize, rtl: bool) -> String {
@@ -102,12 +219,21 @@ fn label(key: &Axis, depth: usize, rtl: bool) -> String {
     }
     name
 }
-fn ordered(mut items: BTreeSet<Axis>) -> Vec<Axis> {
+/// `orders` has the items of each field that have an order of their own. All others come after
+/// them.
+fn ordered(mut items: BTreeSet<Axis>, orders: &[&[V]]) -> Vec<Axis> {
     items.insert(vec![]);
+    let orders: Vec<_> = orders.iter().map(|order| places(order)).collect();
+    let place = |level: usize, key: &Key| {
+        let own = orders.get(level).and_then(|own| own.get(key));
+        own.copied().unwrap_or(usize::MAX)
+    };
     let mut items: Vec<_> = items.into_iter().collect();
     items.sort_by(|a, b| {
-        let n = a.len().min(b.len());
-        a[..n].cmp(&b[..n]).then(b.len().cmp(&a.len()))
+        let both = a.iter().zip(b).enumerate();
+        let mut both = both.map(|(at, (a, b))| place(at, a).cmp(&place(at, b)).then(a.cmp(b)));
+        let first = both.find(|found| found.is_ne());
+        first.unwrap_or_else(|| b.len().cmp(&a.len()))
     });
     items
 }
@@ -175,6 +301,10 @@ impl EditSession {
         let mut prior = None;
         let stored;
         let mut origin = None;
+        let mut order = BTreeMap::new();
+        let mut grand_totals = (true, true);
+        let mut frame = None;
+        let mut old_report = None;
         let mut spec = command;
         if command == "refresh" || command.starts_with("edit ") {
             let sheet = &self.wb.sheets[index];
@@ -212,6 +342,10 @@ impl EditSession {
                     .position(|sh| sh.name == report.source)
                     .ok_or_else(bad)?;
                 a = report.range;
+                order = report.order.clone();
+                grand_totals = report.grand_totals;
+                frame = report.frame;
+                old_report = Some(report);
                 prior = Some(report.output);
                 dest = Some((report.output.start_row, report.output.start_col));
                 stored = report.command();
@@ -249,6 +383,7 @@ impl EditSession {
                 }
                 prior = Some(old);
                 dest = Some((r, c));
+                old_report = sheet.summaries.get(&(r, c));
                 spec = command
                     .strip_prefix("edit ")
                     .unwrap_or(parts.next().ok_or_else(bad)?);
@@ -313,17 +448,7 @@ impl EditSession {
                 }
                 "values" => {
                     for item in v.split(',') {
-                        let (n, op) = item.split_once(':').unwrap_or((item, "sum"));
-                        let title = match op {
-                            "sum" => ("Sum", "المجموع"),
-                            "count" => ("Count", "العدد"),
-                            "numbers" => ("Count Numbers", "عدد الأرقام"),
-                            "average" => ("Average", "المتوسط"),
-                            "min" => ("Min", "الأدنى"),
-                            "max" => ("Max", "الأقصى"),
-                            _ => return Err(bad()),
-                        };
-                        measures.push((field(n)?, op, if rtl { title.1 } else { title.0 }));
+                        measures.push(asked(item, rtl, field)?);
                     }
                 }
                 _ => return Err(bad()),
@@ -343,13 +468,77 @@ impl EditSession {
         if rows.iter().chain(&cols).collect::<BTreeSet<_>>().len() != rows.len() + cols.len() {
             return Err(bad());
         }
-        let mut groups = HashMap::new();
+        let first = rows.first().or(cols.first()).copied();
+        let mut measures = named(measures, first, rtl, heading)?;
+        let old_measures = old_report.map_or(&[][..], |old| old.measures.as_slice());
+        let from = origins(old_measures, &measures);
+        for (measure, was) in measures.iter_mut().zip(&from) {
+            let Some(old) = was.map(|at| &old_measures[at]) else {
+                continue;
+            };
+            measure.source = old.source;
+            // A command only has the name of an item. It is still the one that it was, also if
+            // it is compared in another way now.
+            if let (Some(show), Some(old)) = (&mut measure.show, &old.show) {
+                if show.has_item_of(old) {
+                    show.item = old.item.clone();
+                }
+            }
+        }
+        let is_shown = |r: u32| {
+            filters.iter().all(|(c, items)| {
+                items.is_empty() || items.contains(&value(s, r, *c).to_plain_string())
+            })
+        };
+        // Somebody who edits a report and changes nothing chooses its items again. All other
+        // edits are about something else, and have the names only because they have everything.
+        let chooses_again = command != "refresh"
+            && old_report.is_some_and(|old| {
+                old.rows == rows
+                    && old.columns == cols
+                    && old.filters.len() == filters.len()
+                    && filters
+                        .iter()
+                        .all(|(c, own)| old.filters.get(c) == Some(own))
+                    && old.measures.len() == measures.len()
+                    && old
+                        .measures
+                        .iter()
+                        .zip(&measures)
+                        .all(|(old, own)| is_same(old, own))
+            });
+        // A name can be that of two kinds of values. It means the item that it was, or else one
+        // that the report shows now, or else one that the source has. Files get that one.
+        for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
+            let Some((c, item)) = show.certain_item() else {
+                continue;
+            };
+            let Some(name) = item.name().map(|name| name.into_owned()) else {
+                continue;
+            };
+            let known = match item {
+                BaseItem::Typed(v) => Some(key(v)),
+                _ => None,
+            };
+            if known.is_some() && !chooses_again {
+                continue;
+            }
+            let all = (a.start_row + 1..=a.end_row).map(|r| (r, value(s, r, c)));
+            let named = all.filter(|(_, v)| v.to_plain_string() == name);
+            let found = named.min_by_key(|(r, v)| {
+                let own = key(v);
+                let is_other = known.as_ref().is_some_and(|known| *known != own);
+                (is_other, !is_shown(*r), own)
+            });
+            if let Some((_, v)) = found {
+                show.item = Some(BaseItem::Typed(v.clone()));
+            }
+        }
+        let mut groups = Groups::new();
         let mut vertical = BTreeSet::new();
         let mut horizontal = BTreeSet::new();
         for r in a.start_row + 1..=a.end_row {
-            if filters.iter().any(|(c, items)| {
-                !items.is_empty() && !items.contains(&value(s, r, *c).to_plain_string())
-            }) {
+            if !is_shown(r) {
                 continue;
             }
             let y = axis(s, r, &rows);
@@ -365,8 +554,8 @@ impl EditSession {
                             .map(|_| Stats::default())
                             .collect::<Vec<_>>()
                     });
-                    for (stat, (c, _, _)) in stats.iter_mut().zip(&measures) {
-                        stat.add(value(s, r, *c));
+                    for (stat, measure) in stats.iter_mut().zip(&measures) {
+                        stat.add(value(s, r, measure.field));
                     }
                 }
             }
@@ -376,18 +565,48 @@ impl EditSession {
                 return Err(bad());
             }
         }
-        let ys = ordered(vertical);
-        let xs = ordered(horizontal);
+        // New items go behind the others in an order that somebody made. They stay there when
+        // more come, as they do in a file.
+        for (&c, list) in &mut order {
+            let mut known: HashSet<Key> = list.iter().map(key).collect();
+            let mut new = Vec::new();
+            for r in a.start_row + 1..=a.end_row {
+                let v = value(s, r, c);
+                if known.insert(key(v)) {
+                    new.push(v.clone());
+                }
+            }
+            for item in items_of(&measures, c) {
+                if item.found_in(known.iter()).is_some() {
+                    continue;
+                }
+                if let Some(gone) = item.value() {
+                    known.insert(key(&gone));
+                    new.push(gone);
+                }
+            }
+            new.sort_by_cached_key(key);
+            list.append(&mut new);
+        }
+        let orders = |fields: &[u32]| -> Vec<&[V]> {
+            let order = |c: &u32| order.get(c).map_or(&[][..], Vec::as_slice);
+            fields.iter().map(order).collect()
+        };
+        let ys = ordered(vertical, &orders(&rows));
+        let xs = ordered(horizontal, &orders(&cols));
+        // Grand totals are last. Others need them, also if they are not shown.
+        let shown_rows = ys.len() - usize::from(!grand_totals.0 && ys.len() > 1);
+        let shown_cols = xs.len() - usize::from(!grand_totals.1 && xs.len() > 1);
         let (r, c) = dest.unwrap_or_default();
         let header = r + u32::from(origin.is_none());
-        let last = header + ys.len() as u32;
+        let last = header + shown_rows as u32;
         if prior.is_some_and(|p| {
             u64::from(p.end_row - p.start_row + 1) * u64::from(p.end_col - p.start_col + 1)
                 > MAX_EDIT_WORKBOOK_CELLS as u64
         }) {
             return Err(bad());
         }
-        let end = c + (xs.len() * measures.len()) as u32;
+        let end = c + (shown_cols * measures.len()) as u32;
         if last >= MAX_EXCEL_ROWS
             || end >= MAX_EXCEL_COLS
             || ys.len() * (1 + xs.len() * measures.len()) > MAX_EDIT_WORKBOOK_CELLS
@@ -446,21 +665,20 @@ impl EditSession {
             }
             Sheet::new(String::new())
         };
-        put(
-            &mut out,
-            header,
-            c,
-            V::text(
-                rows.iter()
-                    .map(|&n| heading(n))
-                    .collect::<Vec<_>>()
-                    .join(" / "),
-            ),
-            0,
-        );
+        let title = rows.iter().map(|&n| heading(n)).collect::<Vec<_>>();
+        let source_name = s.name.clone();
+        let is_share = |m: &PivotMeasure| m.show.as_ref().is_some_and(|show| show.mode.is_share());
+        let percent = match measures.iter().any(is_share) {
+            true => self.intern_style(CellStyle {
+                num_fmt_code: Some("0.00%".into()),
+                ..CellStyle::default()
+            }),
+            false => 0,
+        };
+        put(&mut out, header, c, V::text(title.join(" / ")), 0);
         let mut cc = c;
-        for x in &xs {
-            for &(n, _, title) in &measures {
+        for x in &xs[..shown_cols] {
+            for measure in &measures {
                 cc += 1;
                 let prefix = if cols.is_empty() {
                     String::new()
@@ -471,28 +689,34 @@ impl EditSession {
                     &mut out,
                     header,
                     cc,
-                    V::text(format!("{prefix}{title} {}", heading(n))),
+                    V::text(format!("{prefix}{}", measure.name)),
                     0,
                 );
             }
         }
-        for (i, y) in ys.into_iter().enumerate() {
+        for (i, y) in ys[..shown_rows].iter().enumerate() {
             let rr = header + 1 + i as u32;
-            put(&mut out, rr, c, V::text(label(&y, rows.len(), rtl)), 0);
-            for (j, x) in xs.iter().enumerate() {
-                if let Some(stats) = groups.get(&(y.clone(), x.clone())) {
-                    for (k, (stat, (_, op, _))) in stats.iter().zip(&measures).enumerate() {
-                        put(
-                            &mut out,
-                            rr,
-                            c + 1 + (j * measures.len() + k) as u32,
-                            stat.result(op),
-                            0,
-                        );
-                    }
+            put(&mut out, rr, c, V::text(label(y, rows.len(), rtl)), 0);
+        }
+        for (k, measure) in measures.iter().enumerate() {
+            let style = if is_share(measure) { percent } else { 0 };
+            let values = show::Values::of(&groups, (&ys, &rows), (&xs, &cols), k, &measure.op);
+            for (at, value) in values.shown(measure).into_iter().enumerate() {
+                let is_shown = at / xs.len() < shown_rows && at % xs.len() < shown_cols;
+                if let Some(value) = value.filter(|_| is_shown) {
+                    let rr = header + 1 + (at / xs.len()) as u32;
+                    let cc = c + 1 + (at % xs.len() * measures.len() + k) as u32;
+                    put(&mut out, rr, cc, value, style);
                 }
             }
         }
+        tracing::debug!(
+            rows = ys.len(),
+            columns = xs.len(),
+            measures = measures.len(),
+            shown = measures.iter().filter(|m| m.show.is_some()).count(),
+            "worked out a pivot report"
+        );
         let spec = spec
             .split_whitespace()
             .filter(|v| !v.starts_with("at="))
@@ -509,35 +733,47 @@ impl EditSession {
             );
             put(&mut out, r, c, V::text(marker), 0);
         }
+        let group = measures.len() as u32;
+        let new_frame = Frame {
+            rows: Side {
+                titles: 1,
+                group: 1,
+                totals: u32::from(shown_rows == ys.len()),
+            },
+            cols: Side {
+                titles: 1,
+                group,
+                totals: if shown_cols == xs.len() { group } else { 0 },
+            },
+        };
         {
             out.summaries.insert(
                 (r, c),
                 crate::model::PivotSummary {
                     origin,
                     filters: filters.into_iter().collect(),
-                    source: s.name.clone(),
+                    source: source_name,
                     range: a,
                     output: MergedRange::clamped(header, c, last, end),
                     rows,
                     columns: cols,
-                    measures: measures
-                        .iter()
-                        .map(|&(n, op, title)| {
-                            (
-                                n,
-                                match op {
-                                    "numbers" => "countNums",
-                                    other => other,
-                                }
-                                .to_owned(),
-                                format!("{title} {}", heading(n)),
-                            )
-                        })
-                        .collect(),
+                    measures,
+                    order,
+                    grand_totals,
+                    frame: Some(new_frame),
                 },
             );
         }
         if dest.is_some() {
+            // The rules of the table follow its results.
+            let mut rules = None;
+            if let Some(old) = prior.zip(frame).filter(|_| header == r) {
+                let before = crate::keep::alone(&self.wb, index);
+                let mut draft = crate::rules::Draft(before.clone());
+                draft.follow_report(old, (area, new_frame), &from)?;
+                rules = (draft.0 != before).then_some(draft.0);
+            }
+            tracing::debug!(rules_follow = rules.is_some(), "replaced a pivot report");
             let change = if self
                 .wb
                 .sheets
@@ -582,6 +818,9 @@ impl EditSession {
                 }
                 for ((rr, cc), cell) in out.cells {
                     sheet.set_cell(rr, cc, cell);
+                }
+                if let Some(rules) = rules {
+                    crate::keep::set_rules(wb, index, rules);
                 }
             };
             if let Some(change) = change {

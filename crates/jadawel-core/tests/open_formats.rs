@@ -14,8 +14,8 @@ use jadawel_core::model::{
 use jadawel_core::picture::Picture;
 use jadawel_core::write::{write_delimited, CsvExportOptions};
 use jadawel_core::{
-    parse_bytes, write_fods, write_markdown, write_ods, write_ots, EditSession, JadawelError,
-    MarkdownExportOptions, SecurityLimits, SourceFormat,
+    parse_bytes, write_fods, write_markdown, write_ods, write_ots, EditSession, ExcelKind,
+    JadawelError, MarkdownExportOptions, SecurityLimits, SourceFormat,
 };
 
 fn build_rich_odf_session() -> EditSession {
@@ -340,8 +340,9 @@ fn an_open_document_only_loses_what_the_writer_leaves_out() {
         lost(&|s| s.set_tab_color(0, color).unwrap()),
         [K::TabColours]
     );
+    assert_eq!(lost(&|s| s.protect_structure("").unwrap()), none);
     assert_eq!(
-        lost(&|s| s.protect_structure("").unwrap()),
+        lost(&|s| s.protect_structure("secret").unwrap()),
         [K::WorkbookProtection]
     );
     assert_eq!(
@@ -362,7 +363,7 @@ fn an_open_document_only_loses_what_the_writer_leaves_out() {
             s.set_range_style(0, 1, 1, 1, 1, &unlocked).unwrap();
             s.protect_sheet(0, &[], "").unwrap();
         }),
-        [K::CellProtection]
+        none
     );
 }
 
@@ -489,10 +490,10 @@ fn the_page_setup_is_named_before_an_open_document_loses_it() {
     }
 }
 
-/// The password of an OpenDocument file is not kept, and neither is the lock of its sheets.
+/// The password of an OpenDocument file goes back into it, although nobody can check it here.
 #[test]
-fn the_protection_of_an_open_document_is_named_before_it_is_lost() {
-    use jadawel_core::losses::{ods_gaps, ods_omissions, LossKind as K};
+fn the_protection_of_an_open_document_goes_back_into_it() {
+    use jadawel_core::losses::{ods_gaps, ods_omissions};
     let opened = |book: &str, sheet: &str| {
         let xml = format!(
             r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet {book}><table:table table:name="One" {sheet}><table:table-row><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>"#
@@ -504,30 +505,61 @@ fn the_protection_of_an_open_document_is_named_before_it_is_lost() {
         )
         .unwrap()
     };
+    let again = |s: &EditSession| {
+        [
+            write_ods(s.workbook()).unwrap(),
+            write_fods(s.workbook()).unwrap(),
+        ]
+        .map(|bytes| EditSession::open(&bytes, None, &SecurityLimits::default()).unwrap())
+    };
     let key = r#"table:protection-key="c2VjcmV0""#;
+    let how = r#"table:protection-key-digest-algorithm="http://www.w3.org/2000/09/xmldsig#sha256""#;
     let locked = r#"table:protected="true""#;
-    for (sheet, expected) in [
-        (String::new(), false),
-        (locked.to_owned(), false),
-        (format!(r#"{locked} table:protection-key="""#), false),
-        (key.to_owned(), false),
-        (format!("{locked} {key}"), true),
-        (
-            format!(
-                r#"{locked} table:protection-key-digest-algorithm="http://www.w3.org/2000/09/xmldsig#sha256""#
-            ),
-            true,
-        ),
+    // Whether the sheet is protected, and whether that can be taken away without a password.
+    for (sheet, protected, free) in [
+        (String::new(), false, true),
+        (locked.to_owned(), true, true),
+        (format!(r#"{locked} table:protection-key="""#), true, true),
+        (key.to_owned(), false, true),
+        (format!("{locked} {key}"), true, false),
+        (format!("{locked} {key} {how}"), true, false),
     ] {
-        let wb = opened("", &sheet);
-        assert_eq!(ods_gaps(&wb).protection, expected, "{sheet}");
-        assert!(ods_omissions(&wb).is_empty(), "{sheet}");
+        let mut s = EditSession::from_workbook(opened("", &sheet));
+        assert_eq!(s.workbook().sheets[0].protected, protected, "{sheet}");
+        assert!(!ods_gaps(s.workbook()).protection, "{sheet}");
+        assert!(ods_omissions(s.workbook()).is_empty(), "{sheet}");
+        let flat = String::from_utf8(write_fods(s.workbook()).unwrap()).unwrap();
+        assert_eq!(flat.contains(key), !free, "{sheet}");
+        assert_eq!(flat.contains(how), sheet.contains(how), "{sheet}");
+        for mut s in again(&s) {
+            assert_eq!(s.workbook().sheets[0].protected, protected, "{sheet}");
+            assert_eq!(s.unprotect_sheet(0, "").is_ok(), free, "{sheet}");
+        }
+        // Not even with the password, because nobody can say whether it is the right one.
+        assert_eq!(s.unprotect_sheet(0, "secret").is_ok(), free, "{sheet}");
+        assert!(s.workbook().sheets[0].protected != free);
+        let flat = String::from_utf8(write_fods(s.workbook()).unwrap()).unwrap();
+        assert_eq!(flat.contains(locked), !free, "{sheet}");
     }
-    for (value, expected) in [("true", true), ("1", true), ("false", false)] {
-        let wb = opened(&format!(r#"table:structure-protected="{value}""#), "");
-        let kinds = ods_omissions(&wb);
-        assert_eq!(kinds == [K::WorkbookProtection], expected, "{value}");
-        assert_eq!(kinds.is_empty(), !expected, "{value}");
+    for (value, locked) in [("true", true), ("1", true), ("false", false)] {
+        let s = EditSession::from_workbook(opened(
+            &format!(r#"table:structure-protected="{value}""#),
+            "",
+        ));
+        assert!(ods_omissions(s.workbook()).is_empty(), "{value}");
+        for s in again(&s) {
+            assert_eq!(s.structure_protected(), locked, "{value}");
+        }
+    }
+    let book = format!(r#"table:structure-protected="true" {key} {how}"#);
+    let s = EditSession::from_workbook(opened(&book, ""));
+    assert!(ods_omissions(s.workbook()).is_empty());
+    for mut s in again(&s) {
+        assert!(s.structure_protected());
+        assert!(s.unprotect_structure("").is_err());
+        assert!(s.add_sheet("Two", false).is_err());
+        let flat = String::from_utf8(write_fods(s.workbook()).unwrap()).unwrap();
+        assert!(flat.contains(key) && flat.contains(how));
     }
     // Without a password it can be taken away.
     let mut s = EditSession::from_workbook(opened(r#"table:structure-protected="true""#, ""));
@@ -536,31 +568,194 @@ fn the_protection_of_an_open_document_is_named_before_it_is_lost() {
     s.add_sheet("Two", false).unwrap();
 }
 
-/// Only what is allowed by default is in an OpenDocument file from here.
+/// Excel cannot check the password of an open document, so an Excel file is without it.
+#[test]
+fn a_sheet_password_that_excel_cannot_have_is_named() {
+    use jadawel_core::losses::{losses_on_save_as, LossKind};
+    let table = |name: &str, more: &str| {
+        format!(
+            r#"<table:table table:name="{name}" {more}><table:table-row><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"#
+        )
+    };
+    let key = r#"table:protection-key="c2VjcmV0""#;
+    let locked = r#"table:protected="true""#;
+    let sheets = [
+        table("Open", ""),
+        table("Free", locked),
+        table("Closed", &format!("{locked} {key}")),
+        // A key says nothing about a sheet that is not protected.
+        table("Unused", key),
+    ]
+    .concat();
+    let xml = format!(
+        r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet>{sheets}</office:spreadsheet></office:body></office:document>"#
+    );
+    let limits = SecurityLimits::default();
+    let mut s = EditSession::open(xml.as_bytes(), Some("locked.fods"), &limits).unwrap();
+    let named = |s: &EditSession| {
+        let losses = losses_on_save_as(s.workbook(), ExcelKind::Xlsx);
+        let mut losses = losses.into_iter();
+        let loss = losses.find(|loss| loss.kind == LossKind::SheetPassword);
+        loss.map(|loss| loss.sheets)
+    };
+    assert_eq!(named(&s), Some(vec![2]));
+    // The Excel file has the protection, and nothing is left to lose in it.
+    let excel = jadawel_core::write_xlsx(s.workbook()).unwrap();
+    let excel = EditSession::open(&excel, Some("a.xlsx"), &limits).unwrap();
+    let protected = |s: &EditSession| -> Vec<bool> {
+        let sheets = s.workbook().sheets.iter();
+        sheets.map(|sheet| sheet.protected).collect()
+    };
+    assert_eq!(protected(&excel), [false, true, true, false]);
+    assert_eq!(named(&excel), None);
+    // Without the sheet there is nothing to name.
+    s.delete_sheet(2).unwrap();
+    assert_eq!(named(&s), None);
+}
+
+/// `hidden-and-protected` also hides the values of cells, which `formula-hidden` does not.
+#[test]
+fn hidden_formulas_are_not_hidden_cells() {
+    use jadawel_core::losses::{ods_omissions, LossKind};
+    let limits = SecurityLimits::default();
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "=1+1").unwrap();
+    let patch = StylePatch {
+        hidden_formula: Some(true),
+        ..Default::default()
+    };
+    s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+    let flat = String::from_utf8(write_fods(s.workbook()).unwrap()).unwrap();
+    assert!(flat.contains(r#"style:cell-protect="protected formula-hidden""#));
+    assert!(!flat.contains("hidden-and-protected"));
+    for (words, unlocked, hidden_formula, is_lost) in [
+        ("protected formula-hidden", false, true, false),
+        ("  formula-hidden \n protected ", false, true, false),
+        ("formula-hidden", true, true, false),
+        ("protected", false, false, false),
+        ("none", true, false, false),
+        ("hidden-and-protected", false, true, true),
+    ] {
+        let xml = flat.replace("protected formula-hidden", words);
+        let s = EditSession::open(xml.as_bytes(), Some("a.fods"), &limits).unwrap();
+        let book = s.workbook();
+        let style = book.style(book.sheets[0].get_cell(0, 0).unwrap().style_id);
+        let found = (style.unlocked, style.hidden_formula);
+        assert_eq!(found, (unlocked, hidden_formula), "{words:?}");
+        let losses = ods_omissions(book);
+        let has_loss = losses.contains(&LossKind::CellProtection);
+        assert_eq!(has_loss, is_lost, "{words:?}");
+    }
+    // The rows of a large file are read a few at a time.
+    let long = "x".repeat(30_000);
+    let row = |more: &str| {
+        format!(
+            r#"<table:table-row><table:table-cell {more} office:value-type="string"><text:p>{long}</text:p></table:table-cell></table:table-row>"#
+        )
+    };
+    let large = |last: &str| {
+        let rows = row("").repeat(150) + &row(last);
+        format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:automatic-styles><style:style style:name="ce1" style:family="table-cell"><style:table-cell-properties style:cell-protect="hidden-and-protected"/></style:style></office:automatic-styles><office:body><office:spreadsheet><table:table table:name="One">{rows}</table:table></office:spreadsheet></office:body></office:document>"#
+        )
+    };
+    for (last, is_lost) in [("", false), (r#"table:style-name="ce1""#, true)] {
+        let s = EditSession::open(large(last).as_bytes(), Some("a.fods"), &limits).unwrap();
+        let losses = ods_omissions(s.workbook());
+        let has_loss = losses.contains(&LossKind::CellProtection);
+        assert_eq!(has_loss, is_lost, "{last}");
+    }
+}
+
+/// What is allowed on a protected sheet, and which of its cells are open.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn each_permission_that_is_not_the_usual_one_is_named() {
+fn an_open_document_keeps_what_a_protected_sheet_allows() {
     use jadawel_core::edit::SheetPermission as P;
-    use jadawel_core::losses::ods_gaps;
-    let usual = [
+    use jadawel_core::losses::{ods_gaps, ods_omissions};
+    let usual = vec![
         P::SelectLockedCells,
         P::SelectUnlockedCells,
         P::Objects,
         P::Scenarios,
     ];
-    let differs = |allowed: &[P]| {
-        let mut s = EditSession::new_blank(false);
-        s.protect_sheet(0, allowed, "").unwrap();
-        ods_gaps(s.workbook()).protection
-    };
-    assert!(!differs(&usual));
-    for left_out in usual {
-        let rest: Vec<_> = usual.into_iter().filter(|&p| p != left_out).collect();
-        assert!(differs(&rest), "{left_out:?}");
+    let mut choices = vec![usual.clone(), Vec::new(), P::ALL.to_vec()];
+    for one in P::ALL {
+        choices.push(vec![one]);
+        choices.push(P::ALL.into_iter().filter(|&other| other != one).collect());
     }
-    let mut more = usual.to_vec();
-    more.push(P::FormatCells);
-    assert!(differs(&more));
+    for allowed in choices {
+        let mut s = EditSession::new_blank(false);
+        for (col, unlocked, hidden_formula) in [
+            (0, true, false),
+            (1, false, true),
+            (2, true, true),
+            (3, false, false),
+        ] {
+            s.set_cell_input(0, 0, col, "=1+1").unwrap();
+            let patch = StylePatch {
+                unlocked: Some(unlocked),
+                hidden_formula: Some(hidden_formula),
+                ..Default::default()
+            };
+            s.set_range_style(0, 0, col, 0, col, &patch).unwrap();
+        }
+        s.protect_sheet(0, &allowed, "").unwrap();
+        assert!(!ods_gaps(s.workbook()).protection, "{allowed:?}");
+        assert!(ods_omissions(s.workbook()).is_empty(), "{allowed:?}");
+        let flat = write_fods(s.workbook()).unwrap();
+        let has_exceptions = String::from_utf8_lossy(&flat).contains("table-protection");
+        assert_eq!(has_exceptions, allowed != usual, "{allowed:?}");
+        for bytes in [write_ods(s.workbook()).unwrap(), flat] {
+            let mut read = EditSession::open(&bytes, None, &SecurityLimits::default()).unwrap();
+            let book = read.workbook();
+            for action in P::ALL {
+                let is_allowed = book.sheets[0].allows(action);
+                assert_eq!(is_allowed, allowed.contains(&action), "{action:?}");
+            }
+            let locks = [0, 1, 2, 3].map(|col| {
+                let style = book.style(book.sheets[0].get_cell(0, col).unwrap().style_id);
+                (style.unlocked, style.hidden_formula)
+            });
+            let expected = [(true, false), (false, true), (true, true), (false, false)];
+            assert_eq!(locks, expected);
+            // The same in an Excel file, and without a password it can be taken away.
+            let excel = parse_bytes(
+                &jadawel_core::write_xlsx(book).unwrap(),
+                Some("a.xlsx"),
+                &SecurityLimits::default(),
+            )
+            .unwrap();
+            assert!(P::ALL
+                .into_iter()
+                .all(|p| excel.sheets[0].allows(p) == allowed.contains(&p)));
+            read.unprotect_sheet(0, "").unwrap();
+        }
+    }
+    // The password of an Excel file cannot be written.
+    let mut s = EditSession::new_blank(false);
+    s.protect_sheet(0, &usual, "secret").unwrap();
+    assert!(ods_gaps(s.workbook()).protection);
+}
+
+/// What LibreOffice writes for a sheet where only some actions are allowed.
+#[test]
+fn exceptions_of_other_programs_are_read() {
+    use jadawel_core::edit::SheetPermission as P;
+    let xml = r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:table table:name="One" table:protected="true"><loext:table-protection loext:select-unprotected-cells="true" loext:insert-rows="true"/><table:table-row><table:table-cell/></table:table-row></table:table></office:spreadsheet></office:body></office:document>"#;
+    let limits = SecurityLimits::default();
+    let wb = parse_bytes(xml.as_bytes(), Some("a.fods"), &limits).unwrap();
+    let allowed: Vec<_> = P::ALL
+        .into_iter()
+        .filter(|&action| wb.sheets[0].allows(action))
+        .collect();
+    let expected = [
+        P::SelectUnlockedCells,
+        P::InsertRows,
+        P::Objects,
+        P::Scenarios,
+    ];
+    assert_eq!(allowed, expected);
 }
 
 #[test]

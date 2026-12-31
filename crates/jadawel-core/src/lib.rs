@@ -49,6 +49,7 @@ pub mod numfmt;
 pub mod page_setup;
 pub mod parser;
 pub mod picture;
+mod pivot_show;
 pub mod recovery;
 pub mod rules;
 mod search;

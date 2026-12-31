@@ -57,11 +57,15 @@ impl Editor {
             _ => return Err(bad()),
         };
         let marker = format::parse_colour(&w.get_spark_mark()).ok_or_else(bad)?;
-        let mut colors = self
-            .current()
-            .sparkline(at)
-            .map(|(s, _)| s.colors)
-            .unwrap_or_else(|| Style::default().colors);
+        let range = w.get_spark_range();
+        let old = self.current().sparkline(at);
+        // The dates belong to the cells that the chart had.
+        let is_same = old.is_some_and(|(_, source)| source == range.trim());
+        let old = old.map(|(style, _)| style.clone()).unwrap_or_default();
+        // Chosen ends of the axis stay until somebody changes whether it is shared.
+        let shared = Some(w.get_spark_shared());
+        let shared = shared.filter(|on| *on != (old.shared_min && old.shared_max));
+        let mut colors = old.colors;
         if colors[5] != marker {
             colors.fill(marker)
         }
@@ -78,11 +82,14 @@ impl Editor {
                 w.get_spark_negative(),
                 w.get_spark_all(),
             ],
-            shared_min: w.get_spark_shared(),
-            shared_max: w.get_spark_shared(),
+            shared_min: shared.unwrap_or(old.shared_min),
+            shared_max: shared.unwrap_or(old.shared_max),
+            min: old.min.filter(|_| shared.is_none()),
+            max: old.max.filter(|_| shared.is_none()),
             rtl: w.get_spark_rtl(),
+            dates: old.dates.clone().filter(|_| is_same),
+            ..old
         };
-        self.session
-            .set_sparklines(self.sheet, at, &w.get_spark_range(), style)
+        self.session.set_sparklines(self.sheet, at, &range, style)
     }
 }
