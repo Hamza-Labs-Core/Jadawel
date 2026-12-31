@@ -68,8 +68,10 @@ fn summary(
     let fields = elements(child(root, "pivotFields")?).collect::<Vec<_>>();
     let cached = elements(child(cache, "cacheFields")?).collect::<Vec<_>>();
     let mut measures = vec![];
-    for n in elements(child(root, "dataFields")?) {
-        measures.push(measure_in(n, &fields, &cached, date_1904, field)?);
+    for (at, n) in elements(child(root, "dataFields")?).enumerate() {
+        let mut measure = measure_in(n, &fields, &cached, date_1904, field)?;
+        measure.source = Some(at);
+        measures.push(measure);
     }
     if measures.is_empty() {
         return None;

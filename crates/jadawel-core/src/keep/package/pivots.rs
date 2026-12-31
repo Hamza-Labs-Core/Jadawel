@@ -5,7 +5,7 @@ use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
 use crate::pivot_show::{
-    arranged, extension, item_value, items_of, measure_in, mode_in, newer_in, origins, PivotMeasure,
+    arranged, extension, item_value, items_of, measure_in, mode_in, newer_in, PivotMeasure,
 };
 use crate::CellValue;
 use roxmltree::Node;
@@ -273,7 +273,15 @@ fn patch(
         .map(|n| measure_in(*n, &all_fields, &cached, date_1904, column))
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
-    let from = origins(&old_measures, &p.measures);
+    // Each one knows which it was. To compare them again would find another after many edits.
+    let mut used = HashSet::new();
+    let from = p.measures.iter().map(|measure| {
+        measure.source.filter(|at| {
+            let old = old_measures.get(*at);
+            old.is_some_and(|old| old.field == measure.field) && used.insert(*at)
+        })
+    });
+    let from = from.collect::<Vec<_>>();
     // One that still says the same keeps the name that somebody gave it.
     let mut names = HashSet::new();
     let mut keeps_name = vec![false; p.measures.len()];

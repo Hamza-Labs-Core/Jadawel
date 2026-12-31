@@ -3,10 +3,12 @@ use super::{bad, put, show, ArrayBudgetProjection, EditSession, MergedRange, Res
 use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
-    pivot_show::{origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side},
+    pivot_show::{
+        items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side,
+    },
     CellError, CellStyle, JadawelError,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
@@ -173,6 +175,7 @@ fn named(
             op: one.op.to_owned(),
             name,
             show: one.show,
+            source: None,
         });
     }
     Ok(measures)
@@ -464,7 +467,7 @@ impl EditSession {
             return Err(bad());
         }
         let first = rows.first().or(cols.first()).copied();
-        let measures = named(measures, first, rtl, heading)?;
+        let mut measures = named(measures, first, rtl, heading)?;
         let mut groups = Groups::new();
         let mut vertical = BTreeSet::new();
         let mut horizontal = BTreeSet::new();
@@ -497,6 +500,25 @@ impl EditSession {
             {
                 return Err(bad());
             }
+        }
+        // New items go behind the others in an order that somebody made. They stay there when
+        // more come, as they do in a file.
+        for (&c, list) in &mut order {
+            let mut known: HashSet<String> = list.iter().cloned().collect();
+            let mut new = Vec::new();
+            for r in a.start_row + 1..=a.end_row {
+                let v = value(s, r, c);
+                if known.insert(v.to_plain_string()) {
+                    new.push(key(v));
+                }
+            }
+            for name in items_of(&measures, c) {
+                if known.insert(name.to_owned()) {
+                    new.push(key(&V::text(name)));
+                }
+            }
+            new.sort();
+            list.extend(new.into_iter().map(|(_, _, name)| name));
         }
         let orders = |fields: &[u32]| -> Vec<&[String]> {
             let order = |c: &u32| order.get(c).map_or(&[][..], Vec::as_slice);
@@ -644,6 +666,9 @@ impl EditSession {
             put(&mut out, r, c, V::text(marker), 0);
         }
         let from = origins(&old_measures, &measures);
+        for (measure, was) in measures.iter_mut().zip(&from) {
+            measure.source = was.and_then(|at| old_measures[at].source);
+        }
         let group = measures.len() as u32;
         let new_frame = Frame {
             rows: Side {

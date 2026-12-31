@@ -59,6 +59,8 @@ pub(crate) struct PivotMeasure {
     pub op: String,
     pub name: String,
     pub show: Option<PivotShow>,
+    /// Which data field of the opened file this is, also after many edits. `None` for a new one.
+    pub(crate) source: Option<usize>,
 }
 
 /// The parts of a report along one of its sides.
@@ -341,6 +343,7 @@ pub(crate) fn measure_in(
         op: op.to_owned(),
         name: node.attribute("name").unwrap_or(op).to_owned(),
         show,
+        source: None,
     })
 }
 
