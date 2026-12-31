@@ -853,10 +853,32 @@ fn modern_chart_commands_announce_and_edit_in_either_language() {
         assert!(form.get_histogram());
         assert!(form.invoke_run("bins".into(), 1, "".into()));
         assert_eq!(form.get_binning(), 1);
-        assert_eq!(form.get_kinds().row_count(), 7);
-        for i in 2..7 {
+        // Those of the same kind of file are first.
+        assert_eq!(form.get_kinds().row_count(), 32);
+        for i in 2..8 {
             assert!(form.invoke_run("kind".into(), i, "".into()));
             assert_eq!(form.get_kind(), i);
         }
+        assert_eq!(form.get_map_colors().row_count(), 3);
+        let color = |i, text: &str| form.invoke_run("map-color".into(), i, text.into());
+        assert!(color(1, "#112233"));
+        let middle = slint::Color::from_rgb_u8(0x11, 0x22, 0x33);
+        assert_eq!(form.get_map_colors().row_data(1).unwrap(), middle);
+        assert!(!color(1, "no color"));
+        let map = form.get_kinds().row_data(7).unwrap();
+        assert_eq!(
+            map,
+            if ar {
+                "خريطة المناطق"
+            } else {
+                "Region map"
+            }
+        );
+        // Every other kind too, and back.
+        assert!(form.invoke_run("kind".into(), 8, "".into()));
+        assert_eq!((form.get_kind(), form.get_kinds().row_count()), (0, 32));
+        assert_eq!(form.get_map_colors().row_count(), 0);
+        assert!(form.invoke_run("kind".into(), 31, "".into()));
+        assert_eq!(form.get_kind(), 7);
     }
 }

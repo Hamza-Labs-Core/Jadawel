@@ -2467,6 +2467,10 @@ fn toolbar_preserves_quick_commands() {
         (321, "Save recording"),
         (322, "Inspect and run recording"),
         (323, "Cancel recording"),
+        (324, "PivotTable values and calculated fields"),
+        (325, "Slicers"),
+        (326, "Query editor"),
+        (327, "Custom views"),
         (170, "Get Data"),
         (171, "Queries & Connections"),
         (172, "Refresh All"),
@@ -2499,6 +2503,7 @@ fn toolbar_preserves_quick_commands() {
         (304, "Insert Treemap"),
         (305, "Insert Sunburst"),
         (306, "Insert Funnel"),
+        (307, "Insert Region map"),
         (200, "Open a file"),
         (40, "Find in sheet"),
         (206, "Page setup…"),
@@ -2648,7 +2653,7 @@ fn toolbar_preserves_quick_commands() {
 fn every_command_has_an_id_of_its_own() {
     let w = editor(EditSession::new_blank(false));
     let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
-    assert!(files > 323);
+    assert!(files > 327);
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
         // The caption handles CSV and the Kit adds Settings and Help.
@@ -2700,6 +2705,10 @@ fn every_command_has_an_id_of_its_own() {
             (321, "Save recording"),
             (322, "Inspect and run recording"),
             (323, "Cancel recording"),
+            (324, "PivotTable values and calculated fields"),
+            (325, "Slicers"),
+            (326, "Query editor"),
+            (327, "Custom views"),
         ] {
             assert_eq!(names[&id].as_str(), label);
         }
