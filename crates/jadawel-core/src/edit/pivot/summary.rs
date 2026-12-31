@@ -3,7 +3,7 @@ use super::{bad, put, show, ArrayBudgetProjection, EditSession, MergedRange, Res
 use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
-    pivot_show::{places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side},
+    pivot_show::{origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side},
     CellError, CellStyle, JadawelError,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -300,6 +300,7 @@ impl EditSession {
         let mut order = BTreeMap::new();
         let mut grand_totals = (true, true);
         let mut frame = None;
+        let mut old_measures = Vec::new();
         let mut spec = command;
         if command == "refresh" || command.starts_with("edit ") {
             let sheet = &self.wb.sheets[index];
@@ -340,6 +341,7 @@ impl EditSession {
                 order = report.order.clone();
                 grand_totals = report.grand_totals;
                 frame = report.frame;
+                old_measures = report.measures.clone();
                 prior = Some(report.output);
                 dest = Some((report.output.start_row, report.output.start_col));
                 stored = report.command();
@@ -641,6 +643,7 @@ impl EditSession {
             );
             put(&mut out, r, c, V::text(marker), 0);
         }
+        let from = origins(&old_measures, &measures);
         let group = measures.len() as u32;
         let new_frame = Frame {
             rows: Side {
@@ -678,7 +681,7 @@ impl EditSession {
             if let Some(old) = prior.zip(frame).filter(|_| header == r) {
                 let before = crate::keep::alone(&self.wb, index);
                 let mut draft = crate::rules::Draft(before.clone());
-                draft.follow_report(old, (area, new_frame))?;
+                draft.follow_report(old, (area, new_frame), &from)?;
                 rules = (draft.0 != before).then_some(draft.0);
             }
             tracing::debug!(rules_follow = rules.is_some(), "replaced a pivot report");

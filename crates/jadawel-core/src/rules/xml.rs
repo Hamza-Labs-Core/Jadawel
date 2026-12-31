@@ -954,13 +954,18 @@ impl Draft {
     }
 
     /// Stretch or shrink the rules of a pivot table, whose results went from the cells `old`
-    /// to the cells `new`. Its other rules stay, and so do the rules of other tables.
+    /// to the cells `new`. Its other rules stay, and so do the rules of other tables. `from`
+    /// says which of the old values each new one was.
     pub fn follow_report(
         &mut self,
         old: (MergedRange, Frame),
         new: (MergedRange, Frame),
+        from: &[Option<usize>],
     ) -> Result<()> {
-        if old == new {
+        // The same size does not say that the values are in the same places.
+        let mut moves = from.iter().enumerate();
+        let has_all = from.len() == new.1.cols.group as usize;
+        if old == new && has_all && moves.all(|(at, from)| *from == Some(at)) {
             return Ok(());
         }
         let mut has_gone = false;
@@ -982,7 +987,7 @@ impl Draft {
                 if areas.is_empty() || !areas.iter().all(is_inside) {
                     continue;
                 }
-                let Some(now) = super::report::follow(&areas, old, new) else {
+                let Some(now) = super::report::follow(&areas, old, new, from) else {
                     continue;
                 };
                 if now.is_empty() {

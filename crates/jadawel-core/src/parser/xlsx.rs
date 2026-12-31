@@ -2133,9 +2133,9 @@ fn parse_worksheet(
             if let Some(area) = location.attribute("ref").and_then(parse_range_ref) {
                 let protected = crate::keep::pivot_area(location, area);
                 kept.pivots.push(protected);
-                if let Some(summary) =
-                    pivots::read(zip, &path, doc.root_element(), area, protected, limits)?
-                {
+                let root = doc.root_element();
+                let summary = pivots::read(zip, &path, root, area, protected, limits, date_1904)?;
+                if let Some(summary) = summary {
                     sheet
                         .summaries
                         .insert((area.start_row, area.start_col), summary);

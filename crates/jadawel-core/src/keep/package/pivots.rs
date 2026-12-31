@@ -2,8 +2,11 @@
 //! Patch linked parts in place. Leave the package relationships, extension lists,
 //! cache IDs and unedited pivot tables with the original file.
 use super::{child, elements, escape, Document, Edits, Plan};
+use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
-use crate::pivot_show::{arranged, extension, items_of, mode_in, PivotMeasure, EXTENSION};
+use crate::pivot_show::{
+    arranged, extension, item_value, items_of, measure_in, mode_in, newer_in, origins, PivotMeasure,
+};
 use crate::CellValue;
 use roxmltree::Node;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +31,7 @@ pub(super) fn update(plan: &mut Plan<'_>) -> Option<()> {
             .cloned()
             .or_else(|| plan.archive.text(&cache))?;
         let source = wb.sheets.iter().find(|s| s.name == p.source)?;
-        let (new_table, new_cache) = patch(p, source, &original, &cache_xml)?;
+        let (new_table, new_cache) = patch(p, source, &original, &cache_xml, wb.date_1904)?;
         if let Some(records) = plan
             .archive
             .links(&cache)
@@ -51,6 +54,7 @@ fn patch(
     source: &crate::Sheet,
     xml: &str,
     cache: &str,
+    date_1904: bool,
 ) -> Option<(String, String)> {
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
@@ -108,7 +112,7 @@ fn patch(
         };
         if selected.is_some() {
             changes.attribute(node, "multipleItemSelectionAllowed", Some("1"));
-        } else if compared.is_empty() {
+        } else if compared.is_empty() && p.order_of(c).is_empty() {
             show_all(&mut changes);
             continue;
         }
@@ -117,17 +121,7 @@ fn patch(
         let mut values = shared
             .into_iter()
             .flat_map(elements)
-            .map(|item| {
-                let v = item.attribute("v").unwrap_or_default();
-                match item.tag_name().name() {
-                    "b" => CellValue::Bool(crate::keep::is_on(Some(v))),
-                    "n" => v
-                        .parse()
-                        .map_or_else(|_| CellValue::text(v), CellValue::Number),
-                    "m" => CellValue::Empty,
-                    _ => CellValue::text(crate::xml_text::from_file(v)),
-                }
-            })
+            .map(|item| item_value(item, date_1904))
             .collect::<Vec<_>>();
         if selected.is_none() {
             // The list of the file is good if it has them all.
@@ -137,11 +131,26 @@ fn patch(
                 values.get(at).map(CellValue::to_plain_string)
             });
             // Totals in the list are no items, and nothing is compared with them.
-            let listed: Vec<String> = listed.map(Option::unwrap_or_default).collect();
-            let is_there = |name: &&str| !name.is_empty() && listed.iter().any(|own| own == name);
-            if compared.iter().all(is_there) {
+            let listed: Vec<Option<String>> = listed.collect();
+            let is_whole = {
+                let names = listed.iter().flatten().map(String::as_str);
+                let names: HashSet<&str> = names.collect();
+                let has = |r: u32| {
+                    let v = source
+                        .get_cell(r, c)
+                        .map(|cell| cell.value.to_plain_string());
+                    names.contains(v.unwrap_or_default().as_str())
+                };
+                let is_there = |name: &&str| !name.is_empty() && names.contains(*name);
+                // An order that somebody made says where new items go: behind the others.
+                compared.iter().all(is_there)
+                    && (p.order_of(c).is_empty()
+                        || (p.range.start_row + 1..=p.range.end_row).all(has))
+            };
+            if is_whole {
                 show_all(&mut changes);
-                places.insert(c, listed);
+                let listed = listed.into_iter().map(Option::unwrap_or_default);
+                places.insert(c, listed.collect());
                 continue;
             }
         }
@@ -182,17 +191,35 @@ fn patch(
             }
         }
         let selected = selected.iter().collect::<HashSet<_>>();
-        let mut items = format!(r#"<items count="{count}">"#);
+        let mut known_items: HashMap<usize, Node<'_, '_>> = HashMap::new();
+        let mut totals = Vec::new();
+        for item in child(node, "items").into_iter().flat_map(elements) {
+            match item.attribute("x").and_then(|x| x.parse().ok()) {
+                Some(x) => {
+                    known_items.entry(x).or_insert(item);
+                }
+                None => totals.push(item),
+            }
+        }
+        let mut items = format!(r#"<items count="{}">"#, values.len() + totals.len());
         let mut listed = Vec::with_capacity(values.len());
         for j in arranged(&values, p.order_of(c)) {
             let v = values[j].to_plain_string();
-            write!(
-                items,
-                r#"<item x="{j}" h="{}"/>"#,
-                u8::from(!selected.is_empty() && !selected.contains(&v))
-            )
-            .ok()?;
+            let hides = !selected.is_empty() && !selected.contains(&v);
+            if let Some(item) = known_items.get(&j) {
+                // Its caption stays, and whether it is open.
+                let mut own = Edits::new(xml);
+                if is_on(item.attribute("h")) != hides {
+                    own.attribute(*item, "h", hides.then_some("1"));
+                }
+                items.push_str(&own.finish_part(item.range()));
+            } else {
+                write!(items, r#"<item x="{j}" h="{}"/>"#, u8::from(hides)).ok()?;
+            }
             listed.push(v);
+        }
+        for item in totals {
+            items.push_str(&xml[item.range()]);
         }
         items.push_str("</items>");
         if let Some(old) = child(node, "items") {
@@ -235,13 +262,33 @@ fn patch(
         layout.push_str("</pageFields>");
     }
     write!(layout, r#"<dataFields count="{}">"#, p.measures.len()).ok()?;
-    let old_measures = child(root, "dataFields")
+    let old_nodes = child(root, "dataFields")
         .into_iter()
         .flat_map(elements)
         .collect::<Vec<_>>();
+    let all_fields = elements(fields).collect::<Vec<_>>();
+    let column = |raw: &str| p.range.start_col.checked_add(raw.parse().ok()?);
+    let old_measures = old_nodes
+        .iter()
+        .map(|n| measure_in(*n, &all_fields, &cached, date_1904, column))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    let from = origins(&old_measures, &p.measures);
+    // One that still says the same keeps the name that somebody gave it.
+    let mut names = HashSet::new();
+    let mut keeps_name = vec![false; p.measures.len()];
+    for (index, measure) in p.measures.iter().enumerate() {
+        let mode = |measure: &PivotMeasure| measure.show.as_ref().map(|show| show.mode);
+        if let Some(old) = from[index].map(|at| &old_measures[at]) {
+            if old.op == measure.op && mode(old) == mode(measure) {
+                keeps_name[index] = true;
+                names.insert(old.name.to_lowercase());
+            }
+        }
+    }
     for (index, measure) in p.measures.iter().enumerate() {
         let fld = (measure.field - p.range.start_col).to_string();
-        let (op, name) = (&measure.op, &measure.name);
+        let op = &measure.op;
         let show = measure.show.as_ref();
         let place = show.and_then(|show| {
             let (c, name) = show.named_item()?;
@@ -249,17 +296,23 @@ fn patch(
         });
         let base = show.and_then(|show| show.field);
         let base = base.map(|c| c - p.range.start_col);
-        let old = old_measures.get(index).copied();
-        let old = old.filter(|n| n.attribute("fld") == Some(fld.as_str()));
-        if let Some(old) = old {
-            layout.push_str(&patched(xml, old, measure, (base, place)));
+        // Excel takes no two fields with one name.
+        let mut name = measure.name.clone();
+        let mut next = 2;
+        while !keeps_name[index] && !names.insert(name.to_lowercase()) {
+            name = format!("{} {next}", measure.name);
+            next += 1;
+        }
+        if let Some(at) = from[index] {
+            let name = (!keeps_name[index]).then_some(name.as_str());
+            layout.push_str(&patched(xml, old_nodes[at], measure, name, (base, place)));
             continue;
         }
         let (attributes, inner) = show.map(|show| show.xml(base, place)).unwrap_or_default();
         write!(
             layout,
             r#"<dataField fld="{fld}" subtotal="{op}" name="{}"{attributes}"#,
-            escape(name)
+            escape(&name)
         )
         .ok()?;
         match inner.is_empty() {
@@ -281,12 +334,14 @@ fn patch(
     Some((changes.finish(), cache_edits.finish()))
 }
 
-/// The element of a measure with only the changes to it. `base` is the number of the field that
-/// its values are compared in, and `place` that of the item.
+/// The element of a measure with only the changes to it. It gets `name` if there is one.
+/// `base` is the number of the field that its values are compared in, and `place` that of the
+/// item.
 fn patched(
     xml: &str,
     old: Node<'_, '_>,
     measure: &PivotMeasure,
+    name: Option<&str>,
     (base, place): (Option<u32>, Option<usize>),
 ) -> String {
     let show = measure.show.as_ref();
@@ -295,8 +350,8 @@ fn patched(
     let is_same = before == Ok(mode);
     let mut node = Edits::new(xml);
     node.attribute(old, "subtotal", Some(&measure.op));
-    if !is_same || old.attribute("subtotal").unwrap_or("sum") != measure.op {
-        node.attribute(old, "name", Some(&measure.name));
+    if name.is_some() {
+        node.attribute(old, "name", name);
     }
     if let Some(show) = show.filter(|show| show.mode.needs_field()) {
         let base = base.unwrap_or(0).to_string();
@@ -322,26 +377,18 @@ fn patched(
     node.attribute(old, "showDataAs", older.map(|mode| mode.name()));
     let newer = mode.filter(|mode| mode.is_newer()).map(|mode| mode.name());
     let list = child(old, "extLst");
-    let ext = list.into_iter().flat_map(elements).find(|ext| {
-        let uri = ext.attribute("uri").unwrap_or_default();
-        uri.eq_ignore_ascii_case(EXTENSION) || child(*ext, "dataField").is_some()
-    });
-    let field = ext.and_then(|ext| child(ext, "dataField"));
+    let ext = newer_in(old);
     match (newer, list, ext) {
         (Some(name), Some(list), None) => node.append(list, &extension(name)),
         (Some(name), None, _) => {
             node.append(old, &format!("<extLst>{}</extLst>", extension(name)));
         }
-        (Some(name), _, Some(ext)) => match field {
-            Some(field) => node.attribute(field, "pivotShowAs", Some(name)),
-            None => node.replace(ext.range(), extension(name)),
-        },
-        (None, Some(list), Some(ext)) => {
-            let says_more = |field: Node<'_, '_>| {
-                let mut names = field.attributes().map(|a| a.name());
-                names.any(|name| name != "pivotShowAs") || elements(field).next().is_some()
-            };
-            match field.filter(|field| says_more(*field)) {
+        (Some(name), _, Some((_, field))) => node.attribute(field, "pivotShowAs", Some(name)),
+        (None, Some(list), Some((ext, field))) => {
+            let mut names = field.attributes().map(|a| a.name());
+            let says_more =
+                names.any(|name| name != "pivotShowAs") || elements(field).next().is_some();
+            match says_more.then_some(field) {
                 Some(field) => node.attribute(field, "pivotShowAs", None),
                 // Other extensions stay.
                 None if elements(list).count() > 1 => node.remove(ext),

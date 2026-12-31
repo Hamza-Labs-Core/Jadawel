@@ -4,11 +4,12 @@
 use roxmltree::Node;
 use std::collections::HashMap;
 
-use crate::keep::{child, elements};
+use crate::hijri::parse_iso_datetime_to_serial;
+use crate::keep::{child, elements, is_on};
 use crate::CellValue;
 
 /// The extension of a data field with the ways that came with Excel 2010.
-pub(crate) const EXTENSION: &str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}";
+const EXTENSION: &str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 /// Numbers that stand for no certain item.
 const PREVIOUS: u32 = 1_048_828;
@@ -231,27 +232,155 @@ pub(crate) fn extension(name: &str) -> String {
 }
 
 /// What the numbers in a file stand for.
-pub(crate) enum FileItem {
+enum FileItem {
     None,
     Item(BaseItem),
     /// The place of the item in the list of its field.
     At(usize),
 }
 
+/// The extension of a data field that has one of the newer ways, and the element there that
+/// names it. Other programs can have extensions with the same names inside.
+pub(crate) fn newer_in<'a, 'i>(node: Node<'a, 'i>) -> Option<(Node<'a, 'i>, Node<'a, 'i>)> {
+    let list = child(node, "extLst");
+    let mut own = list.into_iter().flat_map(elements).filter(|ext| {
+        let uri = ext.attribute("uri").unwrap_or_default();
+        uri.eq_ignore_ascii_case(EXTENSION)
+    });
+    own.find_map(|ext| {
+        let field = elements(ext).find(|n| n.has_tag_name((X14, "dataField")))?;
+        Some((ext, field))
+    })
+}
+
 /// The way that a data field of a file names. `Err` if it is not known.
 pub(crate) fn mode_in(node: Node<'_, '_>) -> Result<Option<ShowAs>, ()> {
-    let newer = child(node, "extLst")
-        .into_iter()
-        .flat_map(elements)
-        .filter_map(|ext| child(ext, "dataField"))
-        .find_map(|field| field.attribute("pivotShowAs"));
+    let newer = newer_in(node).and_then(|(_, field)| field.attribute("pivotShowAs"));
     match newer.or_else(|| node.attribute("showDataAs")) {
         None | Some("normal") => Ok(None),
         Some(name) => ShowAs::of(name).map(Some).ok_or(()),
     }
 }
 
-pub(crate) fn item_in(node: Node<'_, '_>) -> Option<FileItem> {
+/// One of the shared items of a field, as the cells of the source have it.
+pub(crate) fn item_value(item: Node<'_, '_>, date_1904: bool) -> CellValue {
+    let v = item.attribute("v").unwrap_or_default();
+    match item.tag_name().name() {
+        "b" => CellValue::Bool(is_on(Some(v))),
+        "n" => v
+            .parse()
+            .map_or_else(|_| CellValue::text(v), CellValue::Number),
+        // A date is a number in the cells.
+        "d" => parse_iso_datetime_to_serial(v, date_1904)
+            .map_or_else(|| CellValue::text(v), CellValue::Number),
+        "m" => CellValue::Empty,
+        _ => CellValue::text(crate::xml_text::from_file(v)),
+    }
+}
+
+/// A data field of a file. `fields` are those of the report and `cached` those of its cache,
+/// and `column` gives the column of the source for the number of a field. `None` if this
+/// program does not know what the data field has.
+pub(crate) fn measure_in(
+    node: Node<'_, '_>,
+    fields: &[Node<'_, '_>],
+    cached: &[Node<'_, '_>],
+    date_1904: bool,
+    column: impl Fn(&str) -> Option<u32>,
+) -> Option<PivotMeasure> {
+    let op = node.attribute("subtotal").unwrap_or("sum");
+    let is_known = matches!(
+        op,
+        "countNums"
+            | "count"
+            | "average"
+            | "sum"
+            | "min"
+            | "max"
+            | "product"
+            | "stdDev"
+            | "stdDevp"
+            | "var"
+            | "varp"
+    );
+    if !is_known {
+        return None;
+    }
+    let Ok(mode) = mode_in(node) else {
+        tracing::debug!("a pivot table shows its values in a way that is not known");
+        return None;
+    };
+    let show = match mode {
+        None => None,
+        Some(mode) => {
+            let place = node.attribute("baseField").unwrap_or("0");
+            let field = match mode.needs_field() {
+                true => Some(column(place)?),
+                false => None,
+            };
+            let item = match mode.needs_item() {
+                true => Some(match item_in(node)? {
+                    FileItem::None => BaseItem::Previous,
+                    FileItem::Item(item) => item,
+                    FileItem::At(at) => {
+                        let index = place.parse::<usize>().ok()?;
+                        let list = child(*fields.get(index)?, "items")?;
+                        let x = elements(list).nth(at)?.attribute("x")?;
+                        let shared = child(*cached.get(index)?, "sharedItems")?;
+                        let item = elements(shared).nth(x.parse().ok()?)?;
+                        BaseItem::Named(item_value(item, date_1904).to_plain_string())
+                    }
+                }),
+                false => None,
+            };
+            Some(PivotShow { mode, field, item })
+        }
+    };
+    Some(PivotMeasure {
+        field: column(node.attribute("fld")?)?,
+        op: op.to_owned(),
+        name: node.attribute("name").unwrap_or(op).to_owned(),
+        show,
+    })
+}
+
+/// Which of the old measures each new one was, by what they are and not by where they are.
+/// Each old one is found once at most, and those that are most alike are found first.
+pub(crate) fn origins(old: &[PivotMeasure], new: &[PivotMeasure]) -> Vec<Option<usize>> {
+    let mut found = vec![None; new.len()];
+    let mut is_free = vec![true; old.len()];
+    for tier in 0..5 {
+        for (at, measure) in new.iter().enumerate() {
+            if found[at].is_some() {
+                continue;
+            }
+            let fits = |from: usize| is_free[from] && is_like(tier, &old[from], measure);
+            let same_place = Some(at).filter(|at| *at < old.len() && fits(*at));
+            let from = same_place.or_else(|| (0..old.len()).find(|from| fits(*from)));
+            if let Some(from) = from {
+                is_free[from] = false;
+                found[at] = Some(from);
+            }
+        }
+    }
+    found
+}
+
+/// Whether two measures are alike. A higher tier asks for less.
+fn is_like(tier: u32, old: &PivotMeasure, new: &PivotMeasure) -> bool {
+    let mode = |measure: &PivotMeasure| measure.show.as_ref().map(|show| show.mode);
+    let has_op = old.op == new.op;
+    old.field == new.field
+        && match tier {
+            0 => has_op && old.show == new.show,
+            1 => has_op && mode(old) == mode(new),
+            2 => has_op,
+            3 => old.show == new.show,
+            _ => true,
+        }
+}
+
+fn item_in(node: Node<'_, '_>) -> Option<FileItem> {
     let at = node.attribute("baseItem").unwrap_or("0");
     Some(match at.parse::<u32>().ok()? {
         PREVIOUS => FileItem::Item(BaseItem::Previous),
