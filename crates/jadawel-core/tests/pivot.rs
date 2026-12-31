@@ -1500,9 +1500,10 @@ fn items_that_come_back_have_their_places() {
     assert!(text.contains(r#"baseItem="2""#), "{text}");
 }
 
-/// The table with one way to say that an item is shown.
+/// The table with one way to say that an item is shown. A save can take `h` out of an item.
 fn shown_items(file: &package::Package) -> String {
-    file.text(TABLE).replace(r#" h="0""#, "")
+    let table = file.text(TABLE).replace(r#" h="0""#, "");
+    table.replace(" />", "/>")
 }
 
 /// A text and a number, a logical value or an error are two items, also if they look the same.
@@ -1669,4 +1670,117 @@ fn a_time_keeps_its_place_when_its_last_digits_differ() {
         e = opened(&file);
         e.create_pivot(1, HOME, "refresh", false).unwrap();
     }
+}
+
+/// Numbers that are the same in 15 digits are one item, in the results and in the file.
+#[test]
+fn a_sum_and_the_number_that_it_shows_are_one_item() {
+    let mut e = sales();
+    e.set_cell_input(0, 1, 1, "0.3").unwrap();
+    e.set_cell_input(0, 3, 1, "=0.1+0.2").unwrap();
+    let spec = "rows=2 values=3:sum:difference:2:West";
+    e.create_pivot(0, RANGE, spec, false).unwrap();
+    let records = "xl/pivotCache/pivotCacheRecords1.xml";
+    let text = file_of(&e).text(records).to_owned();
+    let ids = text.split(r#"<x v=""#).skip(1);
+    let ids: Vec<_> = ids.map(|rest| rest.split('"').next().unwrap()).collect();
+    assert_eq!(ids, ["0", "1", "0"], "{text}");
+    let shared = r#"<sharedItems count="2"><n v="0.3"/><s v="West"/></sharedItems>"#;
+    for _ in 0..2 {
+        assert_eq!(column(&e), ["80", "", ""]);
+        let file = file_of(&e);
+        let cache = file.text(CACHE);
+        assert!(cache.contains(shared), "{cache}");
+        assert_eq!(file.text(TABLE).matches("<item ").count(), 2);
+        e = opened(&file);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    }
+
+    // The same in a file whose field has an order of its own.
+    let mut e = by_hand("rows=2");
+    e.set_cell_input(0, 1, 1, "0.3").unwrap();
+    e.set_cell_input(0, 3, 1, "=0.1+0.2").unwrap();
+    let edit = "edit rows=2 values=3:sum:runTotal:2";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    for _ in 0..2 {
+        assert_eq!(column(&e), ["10", "100", ""]);
+        let file = file_of(&e);
+        let cache = file.text(CACHE);
+        assert_eq!(cache.matches(r#"<n v="0.3"#).count(), 1, "{cache}");
+        assert_eq!(file.text(TABLE).matches("<item ").count(), 3);
+        e = opened(&file);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    }
+}
+
+/// A file says which item others are compared with, also if another one has the same name.
+#[test]
+fn values_are_compared_with_the_item_of_the_file() {
+    let mut e = sales();
+    e.set_cell_input(0, 1, 1, "'45300").unwrap();
+    e.set_cell_input(0, 3, 1, "45300").unwrap();
+    let spec = "rows=2 values=3:sum:difference:2:45300";
+    e.create_pivot(0, RANGE, spec, false).unwrap();
+    // The number is the first item and the text the second one.
+    let file = file_of(&e).replace(TABLE, r#"baseItem="0""#, r#"baseItem="1""#);
+    let refresh = |e: &mut EditSession| {
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    };
+    let differences = ["30", "", "-20", ""];
+    let check = |e: &EditSession, step: &str| {
+        assert_eq!(column(e), differences, "{step}");
+        let file = file_of(e);
+        let table = file.text(TABLE);
+        assert_eq!(
+            table.matches(r#"baseItem="1""#).count(),
+            1,
+            "{step}: {table}"
+        );
+        assert!(!table.contains(r#"baseItem="0""#), "{step}: {table}");
+        opened(&file)
+    };
+    let mut start = opened(&file);
+    refresh(&mut start);
+    let mut again = check(&start, "refresh");
+    refresh(&mut again);
+    check(&again, "refresh after a save");
+    for step in [
+        // One more value, and another summary of the same one.
+        "edit rows=2 values=3:sum:difference:2:45300,4",
+        "edit rows=2 values=3:max:difference:2:45300",
+    ] {
+        let mut e = opened(&file);
+        refresh(&mut e);
+        e.create_pivot(1, HOME, step, false).unwrap();
+        for _ in 0..2 {
+            let mut again = check(&e, step);
+            refresh(&mut again);
+            check(&again, step);
+            assert!(e.undo());
+            check(&e, "undo");
+            assert!(e.redo());
+        }
+    }
+
+    // The item stays the same one while it is gone, and when it comes back.
+    let mut e = opened(&file);
+    e.set_cell_input(0, 1, 1, "Aden").unwrap();
+    refresh(&mut e);
+    let table = file_of(&e).text(TABLE).to_owned();
+    assert!(table.contains(r#"baseItem="1""#), "{table}");
+    for mut e in [reopened(&e), e] {
+        e.set_cell_input(0, 1, 1, "'45300").unwrap();
+        refresh(&mut e);
+        check(&e, "back again");
+    }
+
+    // Another one is another one.
+    let mut e = opened(&file);
+    refresh(&mut e);
+    let edit = "edit rows=2 values=3:sum:difference:2:West";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    assert_eq!(column(&e), ["50", "20", "", ""]);
+    assert!(file_of(&e).text(TABLE).contains(r#"baseItem="2""#));
+    assert!(e.undo());
+    check(&e, "undo of another item");
 }
