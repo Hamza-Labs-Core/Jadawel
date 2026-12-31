@@ -887,7 +887,9 @@ impl Sheet {
         let range = |sheet: &Self| sheet.auto_filter.as_ref().map(|own| own.range);
         let (before, now) = (range(old).or(old.made_filter), range(self));
         if before.is_none() && now.is_none() {
-            return false;
+            // A table or a report that was in the way can be gone now. The views of a file that
+            // never had a filter for them stay as they are.
+            return old.filter_to_make() != self.filter_to_make();
         }
         before != now.or(self.filter_to_make()) || old.filter_id() != self.filter_id()
     }

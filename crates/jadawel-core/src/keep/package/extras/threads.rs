@@ -25,7 +25,11 @@ pub(super) fn are_needed(wb: &Workbook) -> bool {
 
 pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
     let sheets = parts.sheets()?;
-    let everybody = wb.comment_people();
+    // With their accounts, which tell two people with one name apart.
+    let everybody = wb.comment_people().into_iter();
+    let everybody: BTreeMap<_, _> = everybody
+        .map(|person| (person.id.to_ascii_lowercase(), person))
+        .collect();
     let mut people = BTreeMap::new();
     let mut count = 0_usize;
     for (sheet, (_, path)) in wb.sheets.iter().zip(&sheets) {
@@ -35,18 +39,18 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
         let changes = changes(sheet);
         count += changes.len();
         for post in changes.values().flat_map(|posts| posts.iter()) {
-            let person = CommentPerson {
+            let id = post.person.to_ascii_lowercase();
+            let person = everybody.get(&id).cloned();
+            let person = person.unwrap_or_else(|| CommentPerson {
                 id: post.person.clone(),
                 name: post.author.clone(),
                 account: String::new(),
-            };
-            people.insert(post.person.to_ascii_lowercase(), person);
+            });
+            people.insert(id, person);
             for mention in &post.mentions {
-                let mut known = everybody.iter();
-                let own = known.find(|own| own.id.eq_ignore_ascii_case(&mention.person));
-                if let Some(own) = own {
-                    let id = own.id.to_ascii_lowercase();
-                    people.entry(id).or_insert_with(|| own.clone());
+                let id = mention.person.to_ascii_lowercase();
+                if let Some(own) = everybody.get(&id) {
+                    people.insert(id, own.clone());
                 }
             }
         }
