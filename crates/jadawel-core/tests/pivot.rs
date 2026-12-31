@@ -1114,6 +1114,23 @@ fn rule(number: u32, area: &str) -> String {
     )
 }
 
+/// Data fields with a name and an extension that somebody gave them.
+fn marked(mut file: package::Package, names: &[(&str, &str)]) -> package::Package {
+    for (name, own) in names {
+        let text = file.text(TABLE);
+        let at = text.find(&format!(r#"name="{name}""#)).unwrap();
+        let from = text[..at].rfind("<dataField ").unwrap();
+        let end = at + text[at..].find("/>").unwrap();
+        let old = text[from..end + 2].to_owned();
+        let head = text[from..end].replace(name, own);
+        let new = format!(
+            r#"{head}><extLst><ext uri="{{00000000-1111-2222-3333-444444444444}}"><o:more xmlns:o="urn:other" mark="{own}"/></ext></extLst></dataField>"#
+        );
+        file = file.replace(TABLE, &old, &new);
+    }
+    file
+}
+
 fn areas_of<const N: usize>(areas: [&str; N]) -> [Option<String>; N] {
     areas.map(|area| Some(area.to_owned()).filter(|area| !area.is_empty()))
 }
@@ -1126,20 +1143,8 @@ fn values_are_known_by_what_they_are() {
     let start = ["B3:B4 D3:D4 F3:F4", "I3:I4", "C3:C4 E3:E4 G3:G4", "B3:G4"];
     let rules = NUMBERS.iter().zip(start);
     let rules: String = rules.map(|(number, area)| rule(*number, area)).collect();
-    let mut file = file_of(&report("rows=2 columns=1 values=3,4", false));
-    // Both have a name and an extension that somebody gave them.
-    for (name, own) in [("Sum Sales", "Income"), ("Sum Cost", "Spent")] {
-        let text = file.text(TABLE);
-        let at = text.find(&format!(r#"name="{name}""#)).unwrap();
-        let from = text[..at].rfind("<dataField ").unwrap();
-        let end = at + text[at..].find("/>").unwrap();
-        let old = text[from..end + 2].to_owned();
-        let head = text[from..end].replace(name, own);
-        let new = format!(
-            r#"{head}><extLst><ext uri="{{00000000-1111-2222-3333-444444444444}}"><o:more xmlns:o="urn:other" mark="{own}"/></ext></extLst></dataField>"#
-        );
-        file = file.replace(TABLE, &old, &new);
-    }
+    let file = file_of(&report("rows=2 columns=1 values=3,4", false));
+    let file = marked(file, &[("Sum Sales", "Income"), ("Sum Cost", "Spent")]);
     let file = file.after(sheet, "</sheetData>", &rules);
     let both = [["2", "Income", "Income"], ["3", "Spent", "Spent"]];
     let [income, spent] = both;
@@ -1261,5 +1266,155 @@ fn extensions_of_other_programs_say_nothing_about_a_value() {
         assert_eq!(own, count, "{way}: {text}");
         e = reopened(&e);
         assert_eq!(layout(&e), spec);
+    }
+}
+
+/// Rules and data fields follow the same value through many edits, with or without a file
+/// between them.
+#[test]
+fn values_are_still_known_after_many_edits() {
+    type State = (&'static str, [&'static str; 2], Vec<[&'static str; 3]>);
+    let sheet = "xl/worksheets/sheet2.xml";
+    let rules = [rule(71, "B3:B4"), rule(72, "C3:C4")].concat();
+    let check = |e: &EditSession, (values, areas, fields): &State| {
+        for e in [e, &reopened(e)] {
+            assert_eq!(rule_areas(e, [71, 72]), areas_of(*areas), "{values}");
+            assert_eq!(data_fields(e), *fields, "{values}");
+        }
+    };
+    let cases: [(_, Vec<State>); 2] = [
+        // Two values of one field, and the first one leaves.
+        (
+            [("Sum Sales", "Income"), ("Max Sales", "Highest")],
+            vec![
+                (
+                    "3:sum,3:max",
+                    ["B3:B4", "C3:C4"],
+                    vec![["2", "Income", "Income"], ["2", "Highest", "Highest"]],
+                ),
+                ("3:max", ["", "B3:B4"], vec![["2", "Highest", "Highest"]]),
+                ("3:min", ["", "B3:B4"], vec![["2", "Min Sales", "Highest"]]),
+            ],
+        ),
+        // One that is gone does not come back with a new one that is like it.
+        (
+            [("Sum Sales", "Income"), ("Sum Cost", "Spent")],
+            vec![
+                (
+                    "3:sum,4:sum",
+                    ["B3:B4", "C3:C4"],
+                    vec![["2", "Income", "Income"], ["3", "Spent", "Spent"]],
+                ),
+                ("4:sum", ["", "B3:B4"], vec![["3", "Spent", "Spent"]]),
+                ("3:sum", ["", ""], vec![["2", "Sum Sales", ""]]),
+                (
+                    "4:sum,3:sum",
+                    ["", ""],
+                    vec![["3", "Sum Cost", ""], ["2", "Sum Sales", ""]],
+                ),
+            ],
+        ),
+    ];
+    for (names, states) in cases {
+        let spec = format!("rows=2 values={}", states[0].0);
+        let file = marked(file_of(&report(&spec, false)), &names);
+        let file = file.after(sheet, "</sheetData>", &rules);
+        let mut e = opened(&file);
+        let mut saved = opened(&file);
+        check(&e, &states[0]);
+        for state in &states[1..] {
+            let edit = format!("edit rows=2 values={}", state.0);
+            e.create_pivot(1, HOME, &edit, false).unwrap();
+            check(&e, state);
+            saved.create_pivot(1, HOME, &edit, false).unwrap();
+            saved = reopened(&saved);
+            check(&saved, state);
+        }
+        for state in states.iter().rev().skip(1) {
+            assert!(e.undo());
+            check(&e, state);
+        }
+        for state in &states[1..] {
+            assert!(e.redo());
+            check(&e, state);
+        }
+    }
+    // The same with nothing else in the table.
+    let file = file_of(&report("rows=2 values=3:sum", false));
+    let mut e = opened(&marked(file, &[("Sum Sales", "Income")]));
+    for (values, field) in [
+        ("4:sum", ["3", "Sum Cost", ""]),
+        ("3:sum", ["2", "Sum Sales", ""]),
+    ] {
+        let edit = format!("edit rows=2 values={values}");
+        e.create_pivot(1, HOME, &edit, false).unwrap();
+        assert_eq!(data_fields(&e), [field], "{values}");
+    }
+    assert!(e.undo() && e.undo());
+    assert_eq!(data_fields(&e), [["2", "Income", "Income"]]);
+}
+
+/// New items stay where they are when more come, as if the file was saved between.
+#[test]
+fn new_items_keep_their_places_after_many_refreshes() {
+    let names = |e: &EditSession| -> Vec<String> {
+        let name = |r| value(e, r, 0).to_plain_string();
+        (2..5).map(name).collect()
+    };
+    let is = |e: &EditSession, items: [&str; 3], totals: [&str; 4]| {
+        assert_eq!(names(e), items);
+        assert_eq!(column(e), totals);
+    };
+    let running = "edit rows=2 values=3:sum:runTotal:2";
+    for has_file_between in [false, true] {
+        let mut e = by_hand("rows=2");
+        e.create_pivot(1, HOME, running, false).unwrap();
+        assert_eq!(column(&e), ["10", "100", ""]);
+        e.set_cell_input(0, 1, 1, "Zulu").unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        let first = (["West", "East", "Zulu"], ["10", "70", "100", ""]);
+        is(&e, first.0, first.1);
+        if has_file_between {
+            e = reopened(&e);
+        }
+        e.set_cell_input(0, 3, 1, "Aden").unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        let second = (["West", "Zulu", "Aden"], ["10", "40", "100", ""]);
+        for _ in 0..2 {
+            is(&e, second.0, second.1);
+            let mut again = reopened(&e);
+            is(&again, second.0, second.1);
+            again.create_pivot(1, HOME, "refresh", false).unwrap();
+            is(&again, second.0, second.1);
+            assert!(e.undo());
+            is(&e, first.0, first.1);
+            assert!(e.redo());
+        }
+        if has_file_between {
+            continue;
+        }
+        // An item whose refresh is undone has no place any more.
+        for _ in 0..4 {
+            assert!(e.undo());
+        }
+        assert_eq!(column(&e), ["10", "100", ""]);
+        e.set_cell_input(0, 1, 1, "Aden").unwrap();
+        e.set_cell_input(0, 3, 1, "Zulu").unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        is(&e, ["West", "Aden", "Zulu"], ["10", "40", "100", ""]);
+    }
+
+    // One that others are compared with has a place too, also before it has any values.
+    for has_file_between in [false, true] {
+        let mut e = by_hand("rows=2");
+        let edit = "edit rows=2 values=3:sum:difference:2:Nizwa";
+        e.create_pivot(1, HOME, edit, false).unwrap();
+        if has_file_between {
+            e = reopened(&e);
+        }
+        e.set_cell_input(0, 1, 1, "Aden").unwrap();
+        e.set_cell_input(0, 3, 1, "Nizwa").unwrap();
+        e.create_pivot(1, HOME, running, false).unwrap();
+        is(&e, ["West", "Nizwa", "Aden"], ["10", "70", "100", ""]);
     }
 }
