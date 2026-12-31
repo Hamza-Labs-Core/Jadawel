@@ -382,6 +382,8 @@ impl EditSession {
                 }
                 prior = Some(old);
                 dest = Some((r, c));
+                let report = sheet.summaries.get(&(r, c));
+                old_measures = report.map(|p| p.measures.clone()).unwrap_or_default();
                 spec = command
                     .strip_prefix("edit ")
                     .unwrap_or(parts.next().ok_or_else(bad)?);
@@ -487,15 +489,30 @@ impl EditSession {
                 items.is_empty() || items.contains(&value(s, r, *c).to_plain_string())
             })
         };
-        // A name can be that of two kinds of values. It means one that the report shows now,
-        // or else one that the source has. Files get that one, and not one that left.
+        // A name can be that of two kinds of values. It means the item that it was, or else one
+        // that the report shows now, or else one that the source has. Files get that one.
         for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
-            let Some((c, BaseItem::Named(name))) = show.certain_item() else {
+            let Some((c, item)) = show.certain_item() else {
                 continue;
             };
+            let Some(name) = item.name().map(|name| name.into_owned()) else {
+                continue;
+            };
+            let known = match item {
+                BaseItem::Typed(v) => Some(key(v)),
+                _ => None,
+            };
+            // Only somebody who edits the report can choose another one.
+            if known.is_some() && command == "refresh" {
+                continue;
+            }
             let all = (a.start_row + 1..=a.end_row).map(|r| (r, value(s, r, c)));
-            let named = all.filter(|(_, v)| v.to_plain_string() == *name);
-            let found = named.min_by_key(|(r, v)| (!is_shown(*r), key(v)));
+            let named = all.filter(|(_, v)| v.to_plain_string() == name);
+            let found = named.min_by_key(|(r, v)| {
+                let own = key(v);
+                let is_other = known.as_ref().is_some_and(|known| *known != own);
+                (is_other, !is_shown(*r), own)
+            });
             if let Some((_, v)) = found {
                 show.item = Some(BaseItem::Typed(v.clone()));
             }

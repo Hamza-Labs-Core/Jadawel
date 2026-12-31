@@ -12,6 +12,9 @@ use crate::CellValue;
 /// The extension of a data field with the ways that came with Excel 2010.
 const EXTENSION: &str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+/// The extension of this program for an item that has only a name yet.
+const OWN_EXTENSION: &str = "{029A8DF5-4F7D-4710-9C1B-78F545002C46}";
+const OWN: &str = "https://github.com/Hamza-Labs-Core/Jadawel/spreadsheet";
 /// Numbers that stand for no certain item.
 const PREVIOUS: u32 = 1_048_828;
 const NEXT: u32 = 1_048_829;
@@ -241,6 +244,28 @@ pub(crate) fn extension(name: &str) -> String {
     )
 }
 
+/// The extension for an item that the source did not have. The list of its field needs a value
+/// for it, but nobody knows yet which kind it is.
+pub(crate) fn name_extension(name: &str) -> String {
+    let name = crate::table_xml::escape_xml_attr(&crate::xml_text::to_file(name));
+    format!(
+        r#"<ext uri="{OWN_EXTENSION}" xmlns:jadawel="{OWN}"><jadawel:baseItem name="{name}"/></ext>"#
+    )
+}
+
+/// That extension of a data field, and the element there with the name.
+pub(crate) fn name_in<'a, 'i>(node: Node<'a, 'i>) -> Option<(Node<'a, 'i>, Node<'a, 'i>)> {
+    let list = child(node, "extLst");
+    let mut own = list.into_iter().flat_map(elements).filter(|ext| {
+        let uri = ext.attribute("uri").unwrap_or_default();
+        uri.eq_ignore_ascii_case(OWN_EXTENSION)
+    });
+    own.find_map(|ext| {
+        let item = elements(ext).find(|n| n.has_tag_name((OWN, "baseItem")))?;
+        Some((ext, item))
+    })
+}
+
 /// What the numbers in a file stand for.
 enum FileItem {
     None,
@@ -342,7 +367,14 @@ pub(crate) fn measure_in(
                         let x = elements(list).nth(at)?.attribute("x")?;
                         let shared = child(*cached.get(index)?, "sharedItems")?;
                         let item = elements(shared).nth(x.parse().ok()?)?;
-                        BaseItem::Typed(item_value(item, date_1904))
+                        let v = item_value(item, date_1904);
+                        // Another program can have chosen another item since.
+                        let name = name_in(node).and_then(|(_, own)| own.attribute("name"));
+                        let name = name.map(crate::xml_text::from_file);
+                        match name.filter(|name| **name == *v.to_plain_string()) {
+                            Some(name) => BaseItem::Named(name.into_owned()),
+                            None => BaseItem::Typed(v),
+                        }
                     }
                 }),
                 false => None,
@@ -469,9 +501,10 @@ impl PivotShow {
             // 0.00%
             attributes.push_str(r#" numFmtId="10""#);
         }
-        let inner = match is_newer {
-            true => format!("<extLst>{}</extLst>", extension(name)),
-            false => String::new(),
+        let inner = match (is_newer, self.open_name()) {
+            (true, _) => format!("<extLst>{}</extLst>", extension(name)),
+            (_, Some(name)) => format!("<extLst>{}</extLst>", name_extension(name)),
+            _ => String::new(),
         };
         (attributes, inner)
     }
@@ -483,6 +516,14 @@ impl PivotShow {
             Some(BaseItem::Previous) => PREVIOUS,
             Some(BaseItem::Next) => NEXT,
             Some(BaseItem::Named(_) | BaseItem::Typed(_)) => place.map_or(NO_ITEM, |at| at as u32),
+        }
+    }
+
+    /// The name of the item that others are compared with, if the source did not have it.
+    pub fn open_name(&self) -> Option<&str> {
+        match &self.item {
+            Some(BaseItem::Named(name)) => Some(name),
+            _ => None,
         }
     }
 
@@ -518,7 +559,7 @@ impl BaseItem {
     }
 
     /// What a command calls it. `None` if it is not a certain one.
-    fn name(&self) -> Option<Cow<'_, str>> {
+    pub fn name(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Previous | Self::Next => None,
             Self::Named(name) => Some(name.into()),

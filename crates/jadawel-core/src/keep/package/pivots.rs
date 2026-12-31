@@ -5,8 +5,8 @@ use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
 use crate::pivot_show::{
-    arranged, extension, item_value, items_of, key, measure_in, mode_in, newer_in, BaseItem, Key,
-    PivotMeasure,
+    arranged, extension, item_value, items_of, key, measure_in, mode_in, name_extension, name_in,
+    newer_in, BaseItem, Key, PivotMeasure,
 };
 use crate::CellValue;
 use roxmltree::Node;
@@ -373,42 +373,60 @@ fn patched(
             node.attribute(old, "baseItem", Some(&show.item_number(place).to_string()));
         }
     }
-    if is_same {
-        return node.finish_part(old.range());
-    }
-    if mode.is_none_or(|mode| !mode.needs_field()) {
-        node.attribute(old, "baseField", None);
-        node.attribute(old, "baseItem", None);
-    }
-    let is_share = mode.is_some_and(|mode| mode.is_share());
-    let was_share = matches!(before, Ok(Some(mode)) if mode.is_share());
-    if is_share != was_share {
-        // 0.00%
-        node.attribute(old, "numFmtId", is_share.then_some("10"));
-    }
-    let older = mode.filter(|mode| !mode.is_newer());
-    node.attribute(old, "showDataAs", older.map(|mode| mode.name()));
-    let newer = mode.filter(|mode| mode.is_newer()).map(|mode| mode.name());
-    let list = child(old, "extLst");
-    let ext = newer_in(old);
-    match (newer, list, ext) {
-        (Some(name), Some(list), None) => node.append(list, &extension(name)),
-        (Some(name), None, _) => {
-            node.append(old, &format!("<extLst>{}</extLst>", extension(name)));
+    // Extensions to take away and to add. All others stay.
+    let mut gone = Vec::new();
+    let mut added = String::new();
+    if !is_same {
+        if mode.is_none_or(|mode| !mode.needs_field()) {
+            node.attribute(old, "baseField", None);
+            node.attribute(old, "baseItem", None);
         }
-        (Some(name), _, Some((_, field))) => node.attribute(field, "pivotShowAs", Some(name)),
-        (None, Some(list), Some((ext, field))) => {
-            let mut names = field.attributes().map(|a| a.name());
-            let says_more =
-                names.any(|name| name != "pivotShowAs") || elements(field).next().is_some();
-            match says_more.then_some(field) {
-                Some(field) => node.attribute(field, "pivotShowAs", None),
-                // Other extensions stay.
-                None if elements(list).count() > 1 => node.remove(ext),
-                None => node.remove(list),
+        let is_share = mode.is_some_and(|mode| mode.is_share());
+        let was_share = matches!(before, Ok(Some(mode)) if mode.is_share());
+        if is_share != was_share {
+            // 0.00%
+            node.attribute(old, "numFmtId", is_share.then_some("10"));
+        }
+        let older = mode.filter(|mode| !mode.is_newer());
+        node.attribute(old, "showDataAs", older.map(|mode| mode.name()));
+        let newer = mode.filter(|mode| mode.is_newer()).map(|mode| mode.name());
+        match (newer, newer_in(old)) {
+            (Some(name), None) => added.push_str(&extension(name)),
+            (Some(name), Some((_, field))) => node.attribute(field, "pivotShowAs", Some(name)),
+            (None, Some((ext, field))) => {
+                let mut names = field.attributes().map(|a| a.name());
+                let says_more =
+                    names.any(|name| name != "pivotShowAs") || elements(field).next().is_some();
+                match says_more {
+                    true => node.attribute(field, "pivotShowAs", None),
+                    false => gone.push(ext),
+                }
             }
+            (None, None) => {}
         }
-        (None, ..) => {}
+    }
+    match (show.and_then(|show| show.open_name()), name_in(old)) {
+        (Some(name), Some((_, own))) => {
+            node.attribute(own, "name", Some(&crate::xml_text::to_file(name)));
+        }
+        (Some(name), None) => added.push_str(&name_extension(name)),
+        (None, Some((ext, _))) => gone.push(ext),
+        (None, None) => {}
+    }
+    match child(old, "extLst") {
+        Some(list)
+            if added.is_empty() && !gone.is_empty() && gone.len() == elements(list).count() =>
+        {
+            node.remove(list);
+        }
+        Some(list) => {
+            for ext in gone {
+                node.remove(ext);
+            }
+            node.append(list, &added);
+        }
+        None if added.is_empty() => {}
+        None => node.append(old, &format!("<extLst>{added}</extLst>")),
     }
     node.finish_part(old.range())
 }
