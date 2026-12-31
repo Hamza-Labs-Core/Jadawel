@@ -105,17 +105,17 @@ pub(crate) fn key(v: &CellValue) -> Key {
 }
 
 /// Where each item is in an order that a file has for its field.
-pub(crate) fn places(order: &[String]) -> HashMap<&str, usize> {
+pub(crate) fn places(order: &[CellValue]) -> HashMap<String, usize> {
     let mut places = HashMap::new();
-    for (at, name) in order.iter().enumerate() {
-        places.entry(name.as_str()).or_insert(at);
+    for (at, item) in order.iter().enumerate() {
+        places.entry(item.to_plain_string()).or_insert(at);
     }
     places
 }
 
 /// The numbers of these items in the order that a report shows them. Those that `order` does
 /// not have come last, sorted.
-pub(crate) fn arranged(values: &[CellValue], order: &[String]) -> Vec<usize> {
+pub(crate) fn arranged(values: &[CellValue], order: &[CellValue]) -> Vec<usize> {
     let places = places(order);
     let place = |key: &Key| places.get(key.2.as_str()).copied().unwrap_or(usize::MAX);
     let keys = values.iter().map(key).enumerate();

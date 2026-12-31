@@ -1169,7 +1169,8 @@ pub(crate) struct PivotSummary {
     pub columns: Vec<u32>,
     pub measures: Vec<crate::pivot_show::PivotMeasure>,
     /// The items of a field in the order of the file, if it is another than the usual one.
-    pub order: BTreeMap<u32, Vec<String>>,
+    /// Those that the source does not have now are there too, and keep their places.
+    pub order: BTreeMap<u32, Vec<CellValue>>,
     /// Whether the last row and the last columns have grand totals.
     pub grand_totals: (bool, bool),
     /// `None` if the results in the file are not laid out as they are here.
@@ -1177,7 +1178,7 @@ pub(crate) struct PivotSummary {
 }
 
 impl PivotSummary {
-    pub(crate) fn order_of(&self, field: u32) -> &[String] {
+    pub(crate) fn order_of(&self, field: u32) -> &[CellValue] {
         self.order.get(&field).map_or(&[], Vec::as_slice)
     }
 

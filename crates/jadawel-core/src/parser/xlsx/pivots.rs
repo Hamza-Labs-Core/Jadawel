@@ -142,7 +142,7 @@ fn summary(
 
 /// The items of a field in the order that somebody gave them. `None` if they are sorted from
 /// the lowest to the highest, like those without any order.
-fn order_in(field: Node<'_, '_>, cache: Node<'_, '_>, date_1904: bool) -> Option<Vec<String>> {
+fn order_in(field: Node<'_, '_>, cache: Node<'_, '_>, date_1904: bool) -> Option<Vec<CellValue>> {
     // The items of a group have another list.
     if field.attribute("sortType") == Some("ascending") || child(cache, "fieldGroup").is_some() {
         return None;
@@ -151,10 +151,10 @@ fn order_in(field: Node<'_, '_>, cache: Node<'_, '_>, date_1904: bool) -> Option
     let shared: Vec<_> = elements(child(cache, "sharedItems")?).collect();
     let named = |item: Node<'_, '_>| {
         let item = *shared.get(item.attribute("x")?.parse::<usize>().ok()?)?;
-        Some(item_value(item, date_1904).to_plain_string())
+        Some(item_value(item, date_1904))
     };
     // Totals are in the list too, and have no name.
-    let items: Vec<String> = elements(list).filter_map(named).collect();
+    let items: Vec<CellValue> = elements(list).filter_map(named).collect();
     (!items.is_empty()).then_some(items)
 }
 

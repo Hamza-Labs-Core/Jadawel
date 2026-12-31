@@ -143,9 +143,12 @@ fn patch(
                 };
                 let is_there = |name: &&str| !name.is_empty() && names.contains(*name);
                 // An order that somebody made says where new items go: behind the others.
+                // One that was new and left again has its place there too.
+                let order = p.order_of(c);
+                let mut order_names = order.iter().map(CellValue::to_plain_string);
                 compared.iter().all(is_there)
-                    && (p.order_of(c).is_empty()
-                        || (p.range.start_row + 1..=p.range.end_row).all(has))
+                    && order_names.all(|name| names.contains(name.as_str()))
+                    && (order.is_empty() || (p.range.start_row + 1..=p.range.end_row).all(has))
             };
             if is_whole {
                 show_all(&mut changes);
@@ -168,6 +171,14 @@ fn patch(
             }
             push_value(&mut extra, v)?;
             values.push(v.clone());
+        }
+        // Items that left keep their places in an order that somebody made. They are before
+        // the names below, which do not say what kind of value they are.
+        for v in p.order_of(c) {
+            if known.insert(v.to_plain_string()) {
+                push_value(&mut extra, v)?;
+                values.push(v.clone());
+            }
         }
         // Values can be compared with an item that is gone.
         for name in compared {

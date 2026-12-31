@@ -1776,6 +1776,15 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                                 values.push(v.clone());
                             }
                         }
+                        // Items that left keep their places, and the kind of value they are.
+                        for v in pivot.order_of(c) {
+                            let key = v.to_plain_string();
+                            if let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(key)
+                            {
+                                slot.insert(values.len());
+                                values.push(v.clone());
+                            }
+                        }
                         // Values can be compared with an item that is gone.
                         for name in compared {
                             if !ids.contains_key(name) {

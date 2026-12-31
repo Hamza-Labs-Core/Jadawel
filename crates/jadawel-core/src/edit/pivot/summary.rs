@@ -220,7 +220,7 @@ fn label(key: &Axis, depth: usize, rtl: bool) -> String {
 }
 /// `orders` has the items of each field that have an order of their own. All others come after
 /// them.
-fn ordered(mut items: BTreeSet<Axis>, orders: &[&[String]]) -> Vec<Axis> {
+fn ordered(mut items: BTreeSet<Axis>, orders: &[&[V]]) -> Vec<Axis> {
     items.insert(vec![]);
     let orders: Vec<_> = orders.iter().map(|order| places(order)).collect();
     let place = |level: usize, key: &Key| {
@@ -504,23 +504,23 @@ impl EditSession {
         // New items go behind the others in an order that somebody made. They stay there when
         // more come, as they do in a file.
         for (&c, list) in &mut order {
-            let mut known: HashSet<String> = list.iter().cloned().collect();
+            let mut known: HashSet<String> = list.iter().map(V::to_plain_string).collect();
             let mut new = Vec::new();
             for r in a.start_row + 1..=a.end_row {
                 let v = value(s, r, c);
                 if known.insert(v.to_plain_string()) {
-                    new.push(key(v));
+                    new.push(v.clone());
                 }
             }
             for name in items_of(&measures, c) {
                 if known.insert(name.to_owned()) {
-                    new.push(key(&V::text(name)));
+                    new.push(V::text(name));
                 }
             }
-            new.sort();
-            list.extend(new.into_iter().map(|(_, _, name)| name));
+            new.sort_by_cached_key(key);
+            list.append(&mut new);
         }
-        let orders = |fields: &[u32]| -> Vec<&[String]> {
+        let orders = |fields: &[u32]| -> Vec<&[V]> {
             let order = |c: &u32| order.get(c).map_or(&[][..], Vec::as_slice);
             fields.iter().map(order).collect()
         };
