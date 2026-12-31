@@ -4,12 +4,12 @@
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::edit::pivot_show_ways;
 use jadawel_core::edit::queries::JoinKind;
-use jadawel_core::model::MergedRange;
+use jadawel_core::model::{format_cell_ref, MergedRange};
 use jadawel_core::table::TableCreateOptions;
 use jadawel_core::{EditSession, StylePatch};
 use jadawel_slint::{
     bind_editor_with_clipboard, CellThread, CustomViews, EditAction as A, JadawelEditor,
-    MemoryClipboard, PivotStudio, QueryStudio, Slicers,
+    MemoryClipboard, PivotStudio, Places, QueryStudio, Slicers,
 };
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
@@ -79,9 +79,17 @@ fn click(w: &JadawelEditor, label: &str) {
     settle();
 }
 
+/// Go to a cell of the open sheet, wherever the selection is.
+fn go(w: &JadawelEditor, row: u32, col: u32) {
+    let name = format_cell_ref(row, col);
+    let is_there = w.global::<Places>().invoke_go(name.as_str().into());
+    assert!(is_there, "{name}: {}", w.get_message());
+    assert_eq!(w.get_address(), name);
+}
+
 /// What a cell of the open sheet has.
-fn cell(w: &JadawelEditor, row: i32, col: i32) -> String {
-    assert!(w.invoke_navigate(row, col, true));
+fn cell(w: &JadawelEditor, row: u32, col: u32) -> String {
+    go(w, row, col);
     w.get_draft().to_string()
 }
 
@@ -122,9 +130,9 @@ fn pivot_values_are_shown_in_another_way_and_calculated() {
         assert_eq!(form.get_values().row_count(), 1);
         assert_eq!(form.get_ways().row_count(), pivot_show_ways().len());
         let list = if rtl {
-            "إظهار القيم كـ"
+            "إظهار القيم كـ · بلا حساب"
         } else {
-            "Show values as"
+            "Show values as · No Calculation"
         };
         click(
             &w,
@@ -230,11 +238,12 @@ fn slicers_filter_the_tables_that_they_are_connected_to() {
         assert_eq!(cell(&w, 3, 1), "90");
         assert!(w.invoke_action(A::SelectSheet, 2));
         assert_eq!(cell(&w, 3, 1), "30");
-        // One step for both tables.
+        // One step for both tables. It goes back to the sheet where somebody chose the item.
         assert!(w.invoke_action(A::Undo, 0));
+        assert_eq!(cell(&w, 3, 1), "10");
+        assert!(w.invoke_action(A::SelectSheet, 2));
         assert_eq!(cell(&w, 3, 1), "2");
         assert!(w.invoke_action(A::SelectSheet, 1));
-        assert_eq!(cell(&w, 3, 1), "10");
         assert!(!card().filtered);
         assert!(pane.invoke_run(id, "remove".into(), 0, false));
         assert_eq!(pane.get_cards().row_count(), 0);
@@ -285,7 +294,7 @@ fn a_conversation_is_answered_changed_and_resolved() {
         close(&w);
 
         // A note becomes a conversation with its first reply.
-        assert!(w.invoke_navigate(1, 0, true));
+        go(&w, 1, 0);
         open(&w, NOTE, "cell-note");
         element(&w, if rtl { "رد" } else { "Reply" }).invoke_accessible_default_action();
         assert_eq!(w.get_dialog(), "comment-thread");
@@ -314,7 +323,7 @@ fn views_are_saved_shown_and_deleted() {
         assert!(form.invoke_run("save".into(), 0), "{}", form.get_status());
         assert!(!form.get_failed());
         close(&w);
-        assert!(w.invoke_navigate(2, 1, true));
+        go(&w, 2, 1);
         w.invoke_run_command(FREEZE);
         assert!(w.get_frozen());
         open(&w, VIEWS, "custom-views");
@@ -718,7 +727,7 @@ fn a_simple_note_mentions_nobody() {
         assert_eq!(form.get_draft(), "Why? @Lee ");
         close(&w);
 
-        assert!(w.invoke_navigate(1, 0, true));
+        go(&w, 1, 0);
         open(&w, NOTE, "cell-note");
         element(&w, if rtl { "رد" } else { "Reply" }).invoke_accessible_default_action();
         assert_eq!(w.get_dialog(), "comment-thread");
