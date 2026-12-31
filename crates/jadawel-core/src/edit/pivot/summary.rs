@@ -4,7 +4,8 @@ use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
     pivot_show::{
-        items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow, ShowAs, Side,
+        is_same, items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow,
+        ShowAs, Side,
     },
     CellError, CellStyle, JadawelError,
 };
@@ -303,7 +304,7 @@ impl EditSession {
         let mut order = BTreeMap::new();
         let mut grand_totals = (true, true);
         let mut frame = None;
-        let mut old_measures = Vec::new();
+        let mut old_report = None;
         let mut spec = command;
         if command == "refresh" || command.starts_with("edit ") {
             let sheet = &self.wb.sheets[index];
@@ -344,7 +345,7 @@ impl EditSession {
                 order = report.order.clone();
                 grand_totals = report.grand_totals;
                 frame = report.frame;
-                old_measures = report.measures.clone();
+                old_report = Some(report);
                 prior = Some(report.output);
                 dest = Some((report.output.start_row, report.output.start_col));
                 stored = report.command();
@@ -382,8 +383,7 @@ impl EditSession {
                 }
                 prior = Some(old);
                 dest = Some((r, c));
-                let report = sheet.summaries.get(&(r, c));
-                old_measures = report.map(|p| p.measures.clone()).unwrap_or_default();
+                old_report = sheet.summaries.get(&(r, c));
                 spec = command
                     .strip_prefix("edit ")
                     .unwrap_or(parts.next().ok_or_else(bad)?);
@@ -470,7 +470,8 @@ impl EditSession {
         }
         let first = rows.first().or(cols.first()).copied();
         let mut measures = named(measures, first, rtl, heading)?;
-        let from = origins(&old_measures, &measures);
+        let old_measures = old_report.map_or(&[][..], |old| old.measures.as_slice());
+        let from = origins(old_measures, &measures);
         for (measure, was) in measures.iter_mut().zip(&from) {
             let Some(old) = was.map(|at| &old_measures[at]) else {
                 continue;
@@ -489,6 +490,23 @@ impl EditSession {
                 items.is_empty() || items.contains(&value(s, r, *c).to_plain_string())
             })
         };
+        // Somebody who edits a report and changes nothing chooses its items again. All other
+        // edits are about something else, and have the names only because they have everything.
+        let chooses_again = command != "refresh"
+            && old_report.is_some_and(|old| {
+                old.rows == rows
+                    && old.columns == cols
+                    && old.filters.len() == filters.len()
+                    && filters
+                        .iter()
+                        .all(|(c, own)| old.filters.get(c) == Some(own))
+                    && old.measures.len() == measures.len()
+                    && old
+                        .measures
+                        .iter()
+                        .zip(&measures)
+                        .all(|(old, own)| is_same(old, own))
+            });
         // A name can be that of two kinds of values. It means the item that it was, or else one
         // that the report shows now, or else one that the source has. Files get that one.
         for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
@@ -502,8 +520,7 @@ impl EditSession {
                 BaseItem::Typed(v) => Some(key(v)),
                 _ => None,
             };
-            // Only somebody who edits the report can choose another one.
-            if known.is_some() && command == "refresh" {
+            if known.is_some() && !chooses_again {
                 continue;
             }
             let all = (a.start_row + 1..=a.end_row).map(|r| (r, value(s, r, c)));

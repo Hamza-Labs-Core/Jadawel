@@ -5,8 +5,8 @@ use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
 use crate::model::{format_cell_ref, PivotSummary};
 use crate::pivot_show::{
-    arranged, extension, item_value, items_of, key, measure_in, mode_in, name_extension, name_in,
-    newer_in, BaseItem, Key, PivotMeasure,
+    arranged, extension, item_value, items_of, key, measure_in, mode_in, name_attributes,
+    name_extension, name_in, newer_in, BaseItem, Key, PivotMeasure,
 };
 use crate::CellValue;
 use roxmltree::Node;
@@ -349,13 +349,13 @@ fn patch(
 
 /// The element of a measure with only the changes to it. It gets `name` if there is one.
 /// `base` is the number of the field that its values are compared in, and `place` that of the
-/// item.
+/// item, with its kind.
 fn patched(
     xml: &str,
     old: Node<'_, '_>,
     measure: &PivotMeasure,
     name: Option<&str>,
-    (base, place): (Option<u32>, Option<usize>),
+    (base, place): (Option<u32>, Option<(usize, u8)>),
 ) -> String {
     let show = measure.show.as_ref();
     let mode = show.map(|show| show.mode);
@@ -405,11 +405,15 @@ fn patched(
             (None, None) => {}
         }
     }
-    match (show.and_then(|show| show.open_name()), name_in(old)) {
-        (Some(name), Some((_, own))) => {
-            node.attribute(own, "name", Some(&crate::xml_text::to_file(name)));
+    let open = show.and_then(|show| show.open_name()).zip(place);
+    let open = open.map(|(name, place)| name_attributes(name, base.unwrap_or(0), place));
+    match (open, name_in(old)) {
+        (Some(open), Some((_, own))) => {
+            for (name, value) in &open {
+                node.attribute(own, name, Some(value));
+            }
         }
-        (Some(name), None) => added.push_str(&name_extension(name)),
+        (Some(open), None) => added.push_str(&name_extension(&open)),
         (None, Some((ext, _))) => gone.push(ext),
         (None, None) => {}
     }

@@ -244,13 +244,32 @@ pub(crate) fn extension(name: &str) -> String {
     )
 }
 
+/// What the extension says about an item that has only a name: the name, its field, and the
+/// place and the kind of the value that stands for it. If another program chooses another item,
+/// these are not the same any more.
+pub(crate) fn name_attributes(
+    name: &str,
+    field: u32,
+    (place, kind): (usize, u8),
+) -> [(&'static str, String); 4] {
+    let kind = ["n", "s", "b", "e", "m"][usize::from(kind)];
+    [
+        ("name", crate::xml_text::to_file(name).into_owned()),
+        ("field", field.to_string()),
+        ("item", place.to_string()),
+        ("kind", kind.to_owned()),
+    ]
+}
+
 /// The extension for an item that the source did not have. The list of its field needs a value
 /// for it, but nobody knows yet which kind it is.
-pub(crate) fn name_extension(name: &str) -> String {
-    let name = crate::table_xml::escape_xml_attr(&crate::xml_text::to_file(name));
-    format!(
-        r#"<ext uri="{OWN_EXTENSION}" xmlns:jadawel="{OWN}"><jadawel:baseItem name="{name}"/></ext>"#
-    )
+pub(crate) fn name_extension(attributes: &[(&str, String)]) -> String {
+    let mut own = String::new();
+    for (name, value) in attributes {
+        let value = crate::table_xml::escape_xml_attr(value);
+        own.push_str(&format!(r#" {name}="{value}""#));
+    }
+    format!(r#"<ext uri="{OWN_EXTENSION}" xmlns:jadawel="{OWN}"><jadawel:baseItem{own}/></ext>"#)
 }
 
 /// That extension of a data field, and the element there with the name.
@@ -368,12 +387,15 @@ pub(crate) fn measure_in(
                         let shared = child(*cached.get(index)?, "sharedItems")?;
                         let item = elements(shared).nth(x.parse().ok()?)?;
                         let v = item_value(item, date_1904);
-                        // Another program can have chosen another item since.
-                        let name = name_in(node).and_then(|(_, own)| own.attribute("name"));
-                        let name = name.map(crate::xml_text::from_file);
-                        match name.filter(|name| **name == *v.to_plain_string()) {
-                            Some(name) => BaseItem::Named(name.into_owned()),
-                            None => BaseItem::Typed(v),
+                        let (kind, _, name) = key(&v);
+                        let is_open = name_in(node).is_some_and(|(_, own)| {
+                            let wanted = name_attributes(&name, index as u32, (at, kind));
+                            let mut wanted = wanted.iter();
+                            wanted.all(|(name, value)| own.attribute(*name) == Some(value.as_str()))
+                        });
+                        match is_open {
+                            true => BaseItem::Named(name),
+                            false => BaseItem::Typed(v),
                         }
                     }
                 }),
@@ -411,6 +433,11 @@ pub(crate) fn origins(old: &[PivotMeasure], new: &[PivotMeasure]) -> Vec<Option<
         }
     }
     found
+}
+
+/// Whether a command says the same about both.
+pub(crate) fn is_same(old: &PivotMeasure, new: &PivotMeasure) -> bool {
+    is_like(0, old, new)
 }
 
 /// Whether two measures are alike. A higher tier asks for less.
@@ -485,37 +512,43 @@ impl PivotShow {
     }
 
     /// The attributes of a data field, and the extension if the way needs one. `field` counts
-    /// from zero, and `item` is the place of a named item in the list of its field.
-    pub fn xml(&self, field: Option<u32>, item: Option<usize>) -> (String, String) {
+    /// from zero, and `item` is the place of a certain item in the list of its field, with its
+    /// kind.
+    pub fn xml(&self, field: Option<u32>, item: Option<(usize, u8)>) -> (String, String) {
         let (_, name, is_newer) = self.mode.entry();
         let mut attributes = match is_newer {
             true => String::new(),
             false => format!(r#" showDataAs="{name}""#),
         };
-        let item = self.item_number(item);
+        let field = field.unwrap_or(0);
         attributes.push_str(&format!(
-            r#" baseField="{}" baseItem="{item}""#,
-            field.unwrap_or(0)
+            r#" baseField="{field}" baseItem="{}""#,
+            self.item_number(item)
         ));
         if self.mode.is_share() {
             // 0.00%
             attributes.push_str(r#" numFmtId="10""#);
         }
-        let inner = match (is_newer, self.open_name()) {
+        let inner = match (is_newer, self.open_name().zip(item)) {
             (true, _) => format!("<extLst>{}</extLst>", extension(name)),
-            (_, Some(name)) => format!("<extLst>{}</extLst>", name_extension(name)),
+            (_, Some((name, item))) => {
+                let own = name_attributes(name, field, item);
+                format!("<extLst>{}</extLst>", name_extension(&own))
+            }
             _ => String::new(),
         };
         (attributes, inner)
     }
 
     /// What a file has for the item. `place` is that of a named one in the list of its field.
-    pub fn item_number(&self, place: Option<usize>) -> u32 {
+    pub fn item_number(&self, place: Option<(usize, u8)>) -> u32 {
         match &self.item {
             None => NO_ITEM,
             Some(BaseItem::Previous) => PREVIOUS,
             Some(BaseItem::Next) => NEXT,
-            Some(BaseItem::Named(_) | BaseItem::Typed(_)) => place.map_or(NO_ITEM, |at| at as u32),
+            Some(BaseItem::Named(_) | BaseItem::Typed(_)) => {
+                place.map_or(NO_ITEM, |(at, _)| at as u32)
+            }
         }
     }
 
@@ -589,13 +622,14 @@ impl BaseItem {
         }
     }
 
-    /// The place of this item in a list of a file, where totals are `None`.
-    pub fn place_in<'a, I>(&self, mut list: I) -> Option<usize>
+    /// The place of this item in a list of a file, where totals are `None`, and its kind.
+    pub fn place_in<'a, I>(&self, mut list: I) -> Option<(usize, u8)>
     where
         I: Iterator<Item = Option<&'a Key>> + Clone,
     {
         let found = self.found_in(list.clone().flatten())?;
-        list.position(|own| own == Some(found))
+        let at = list.position(|own| own == Some(found))?;
+        Some((at, found.0))
     }
 }
 
