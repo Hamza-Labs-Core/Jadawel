@@ -22,10 +22,15 @@ pub mod clipboard;
 pub mod clock;
 pub mod columns;
 mod comment_thread;
-pub use comment_thread::{CommentPost, CommentThread, MAX_POSTS};
+pub use comment_thread::{
+    keep_mentions, CommentMention, CommentPerson, CommentPost, CommentThread, MAX_POSTS,
+};
 pub mod controls;
 mod custom_view;
 pub use custom_view::{CustomView, MAX_CUSTOM_VIEWS};
+mod named_view;
+mod ods_views;
+pub use named_view::{NamedSheetView, SheetSort, MAX_SHEET_VIEWS};
 pub mod decimal;
 mod drawing_shift;
 pub mod edit;
@@ -66,8 +71,10 @@ pub mod security;
 pub mod shapes;
 mod sheet_view;
 mod slicer;
+mod timeline;
 pub use sheet_view::{SheetMode, Split, ViewChange};
 pub use slicer::{SlicerCard, SlicerItem, SlicerTarget, MAX_SLICERS};
+pub use timeline::TimelineLevel;
 mod shown;
 pub mod sparkline;
 mod special;

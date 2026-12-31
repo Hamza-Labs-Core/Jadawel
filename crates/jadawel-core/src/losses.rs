@@ -163,12 +163,6 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
     if !wb.connections.is_empty() {
         lost.insert(LossKind::DataConnections);
     }
-    // The list may be empty by now although the file had one.
-    match wb.custom_views.is_empty() {
-        true if wb.views_changed => lost.remove(LossKind::CustomViews),
-        true => {}
-        false => lost.insert(LossKind::CustomViews),
-    }
     let (_, entries) = crate::validation::write_ods(wb);
     for (sheet, entries) in wb.sheets.iter().zip(entries) {
         if !sheet.summaries.is_empty() {
@@ -237,6 +231,11 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         if covered.notes || sheet.threads.values().any(|posts| posts.len() > 1) {
             lost.insert(LossKind::Comments);
         }
+    }
+    // The views are in the settings of the file, if all of what they say has a place there.
+    match crate::ods_views::write(wb).1 {
+        true => lost.insert(LossKind::CustomViews),
+        false => lost.remove(LossKind::CustomViews),
     }
     let lost: Vec<_> = lost.iter().collect();
     tracing::debug!(
@@ -1619,7 +1618,7 @@ pub(crate) fn relationship(kind: &str) -> KindSet {
     let mut found = KindSet::default();
     let kind = kind.rsplit('/').next().unwrap_or_default();
     found.insert(match kind.to_ascii_lowercase().as_str() {
-        "drawing" | "table" | "hyperlink" | "vmldrawing" => return found,
+        "drawing" | "table" | "hyperlink" | "vmldrawing" | "namedsheetview" => return found,
         "comments" | "threadedcomment" => K::Comments,
         "printersettings" => K::PrinterSettings,
         "pivottable" => K::PivotTables,
@@ -1650,6 +1649,8 @@ fn part(path: &str) -> Part {
         || path == "xl/calcchain.xml"
         // A small picture of the first page, for lists of files.
         || starts(&["docprops/thumbnail"])
+        // They are written again.
+        || starts(&["xl/namedsheetviews/"])
     {
         return Part::Fine;
     }

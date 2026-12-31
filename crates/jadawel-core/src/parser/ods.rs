@@ -796,6 +796,9 @@ fn parse_odf_document(
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
         own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
     }
+    if let Some(settings) = settings_root {
+        crate::ods_views::read(&mut wb, settings, limits);
+    }
     Ok(wb)
 }
 

@@ -248,7 +248,7 @@ Select a series and choose **Trend line**. Try linear, exponential, logarithmic,
 
 ### Switch between kinds of charts
 
-A column chart can become a waterfall, a funnel or a region map, and the other way round. The chart keeps its cells, title, legend, colors and place. Waterfall, funnel, treemap, sunburst, histogram and region map show one series, so a chart with several series keeps the first. Settings that the new type does not have, such as axes and trend lines, go. **Undo** brings the old chart back whole.
+A column chart can become a waterfall, a funnel or a region map, and the other way round. The chart keeps its cells, title, legend, colors and place. Waterfall, funnel, treemap, sunburst, histogram and region map show one series. If the chart has several, Jadawel says how many would go and asks first. Choose **Change type** to keep only the first one. After you save and open the workbook again, the others cannot come back. A box and whisker chart keeps every series. Settings that the new type does not have, such as axes and trend lines, go. **Undo** brings the old chart back whole.
 
 ### Totals, distributions and hierarchies
 
@@ -376,6 +376,15 @@ To add columns from another table, choose **Merge** beside the script. Select th
 
 A merge reads the values that the other table has at that moment. If they change, refresh the query.
 
+### Group and unpivot in a query
+
+The other two tools beside the script change the shape of the table.
+
+- **Group** makes one row for each group. Enter the columns that make the groups, choose a function such as **Sum** and a column, and name the new column. Then choose **Add the group step**. Repeat it with the same groups for another column.
+- **Unpivot** turns columns into rows, for example twelve columns of months into one column of months and one of values. Enter the columns and choose **These columns** to turn them, or **All others** to keep them and turn the rest. Then choose **Add the unpivot step**. Empty cells add no rows.
+
+If the script has remarks after `//` or between `/*` and `*/`, a tool would write the steps again without them. Jadawel asks first. Choose **Remove remarks** to go on or **Keep them** to leave the script alone.
+
 ### Record and replay sheet actions
 
 Choose **Record sheet actions** in the command field. Enter values, clear cells, apply bold or italic, or sort rows from the filter menu on this sheet. Formulas and other commands are skipped. Choose **Save recording**, review the steps and give the recording a new name. **Cancel recording** discards the recording and keeps your edits.
@@ -405,12 +414,13 @@ Excel saves report filters and selected items in the pivot definition for new wo
 
 ### Values and calculated fields
 
-Select a cell in a pivot table, press <kbd>Ctrl+Shift+K</kbd> and choose **PivotTable values and calculated fields**.
+Select a cell in a pivot table, press <kbd>Ctrl+Shift+K</kbd> and choose **PivotTable setup**. It has three parts: **Layout**, **Values** and **Calculated fields**.
 
-- Select a value on the left, then choose its field, how to **Summarize by** and how to **Show values as**, for example as a percentage of the grand total, a running total or a rank.
-- Some ways need a **Base field**, and a difference also needs a **Base item**. Choose **(previous)**, **(next)** or one item, such as a month to compare the others with.
+- Under **Layout**, choose a field and add it to **Rows**, **Columns** or **Filters**. The buttons under each list reorder and remove fields. For a filter, select the items that it keeps.
+- Under **Values**, select a value on the left, then choose its field, how to **Summarize by** and how to **Show values as**, for example as a percentage of the grand total, a running total or a rank.
+- Some ways need a **Base field**, and a difference also needs a **Base item**. Choose **(previous)**, **(next)** or one item, such as a month to compare the others with. If a number and a text look the same, the list says which is which.
 - Use the buttons under the list to add, reorder or delete values.
-- For a calculated field, enter a name and a formula with the names of other fields, such as `=Sales-Cost`, and choose **Save field**. The formula works with the sum of each field, so `=Profit/Sales` gives the margin of the whole group, not a sum of margins. Put a name with spaces between ' marks: `='Net sales'*2`.
+- Under **Calculated fields**, enter a name and a formula with the names of other fields, such as `=Sales-Cost`, and choose **Save field**. The formula works with the sum of each field, so `=Profit/Sales` gives the margin of the whole group, not a sum of margins. Put a name with spaces between ' marks: `='Net sales'*2`.
 
 Choose **Apply** to change the pivot table. One **Undo** takes back everything you changed in the window.
 
@@ -418,12 +428,22 @@ Choose **Apply** to change the pivot table. One **Undo** takes back everything y
 
 A slicer is a card with the items of a field. It can filter several pivot tables together.
 
-1. Select a cell in a pivot table and run **Slicers** from <kbd>Ctrl+Shift+K</kbd>. The pane opens beside the sheet.
+1. Select a cell in a pivot table and run **Slicers and timelines** from <kbd>Ctrl+Shift+K</kbd>. The pane opens beside the sheet.
 2. Select a field and choose **Add slicer**.
 3. Choose an item to see only that one. Hold <kbd>Ctrl</kbd> to choose several. A pale item has no records with the other filters.
 4. To filter other pivot tables too, choose **Connect PivotTables** on the card and select them. They must summarize the same cells.
 
 **Choose all items** removes the filter. Each choice is one step for **Undo**, for all connected tables. Save as XLSX to keep the slicers and use them in Excel. An ODS copy keeps the filtered numbers but not the slicers, and Jadawel says so before it saves.
+
+### Timelines
+
+A timeline is a slicer for dates. It shows the periods in order, and you choose one or a range.
+
+1. In the same pane, select a field that has only dates and choose **Add timeline**.
+2. Choose **Years**, **Quarters**, **Months** or **Days** on the card.
+3. Choose a period. Hold <kbd>Shift</kbd> or <kbd>Ctrl</kbd> and choose another one for everything between them.
+
+**All periods** removes the filter. A timeline can filter several pivot tables too, and is saved in the same way as a slicer.
 
 ## Group rows and columns
 

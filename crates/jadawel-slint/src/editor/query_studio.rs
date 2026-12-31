@@ -4,7 +4,9 @@
 use super::bench::strings;
 use super::*;
 use crate::QueryStudio;
-use jadawel_core::edit::queries::{Import, JoinKind, QueryScript, Transform};
+use jadawel_core::edit::queries::{
+    Aggregate, GroupValue, Import, JoinKind, QueryScript, Transform,
+};
 
 const CHECK: (&str, &str) = (
     "The script did not work. Check the source, the names of the columns and each step. No data changed.",
@@ -18,6 +20,19 @@ const JOIN: (&str, &str) = (
     "Could not add the step. Check the other table and the names of the matching columns.",
     "تعذرت إضافة الخطوة. تحقق من الجدول الآخر وأسماء أعمدة المطابقة.",
 );
+const STEP: (&str, &str) = (
+    "Could not add the step. Check the names of the columns. The new ones must not be there yet.",
+    "تعذرت إضافة الخطوة. تحقق من أسماء الأعمدة، ولا تكرر اسم عمود موجود.",
+);
+
+/// The functions of a group, in the order of the list.
+const FUNCTIONS: [(Aggregate, &str, &str); 5] = [
+    (Aggregate::Sum, "Sum", "المجموع"),
+    (Aggregate::Count, "Count", "العدد"),
+    (Aggregate::Average, "Average", "المتوسط"),
+    (Aggregate::Min, "Min", "الأدنى"),
+    (Aggregate::Max, "Max", "الأقصى"),
+];
 
 fn bad() -> JadawelError {
     invalid("Invalid query script")
@@ -89,7 +104,9 @@ fn show(form: &QueryStudio, e: &Editor, at: usize, ar: bool) {
 /// Read the source of a script and do its steps.
 fn build(e: &Editor, script: &QueryScript) -> Result<Import> {
     let book = e.session.workbook();
-    super::queries::load(book, &script.path, &script.selector, None)?
+    // A folder that is gone is not a file now.
+    let folder = Some(script.folder);
+    super::queries::load(book, &script.path, &script.selector, folder)?
         .transform_in(book, script.steps.clone())
 }
 
@@ -99,6 +116,52 @@ fn words(text: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Group the rows, or add a column to the groups that the last step made.
+fn group(form: &QueryStudio, steps: &mut Vec<Transform>) -> Result<()> {
+    let keys = words(&form.get_group_keys());
+    let at = usize::try_from(form.get_function()).ok();
+    let (op, english, _) = at.and_then(|at| FUNCTIONS.get(at)).ok_or_else(bad)?;
+    let column = form.get_group_column().trim().to_owned();
+    let is_count = *op == Aggregate::Count;
+    if keys.is_empty() || (column.is_empty() && !is_count) {
+        return Err(bad());
+    }
+    let name = form.get_group_name().trim().to_owned();
+    let new = match (name.is_empty(), column.is_empty()) {
+        (false, _) => name,
+        (true, true) => (*english).to_owned(),
+        (true, false) => format!("{english} {column}"),
+    };
+    let value = GroupValue {
+        new,
+        op: op.clone(),
+        column,
+    };
+    match steps.last_mut() {
+        Some(Transform::GroupRows { keys: own, values }) if *own == keys => values.push(value),
+        _ => steps.push(Transform::GroupRows {
+            keys,
+            values: vec![value],
+        }),
+    }
+    Ok(())
+}
+
+fn unpivot(form: &QueryStudio) -> Result<Transform> {
+    let columns = words(&form.get_unpivot_columns());
+    let name = form.get_unpivot_name().trim().to_owned();
+    let value = form.get_unpivot_value().trim().to_owned();
+    if columns.is_empty() || name.is_empty() || value.is_empty() {
+        return Err(bad());
+    }
+    Ok(Transform::Unpivot {
+        columns,
+        others: form.get_unpivot_others() == 1,
+        name,
+        value,
+    })
 }
 
 /// The step that joins the chosen table with rows that have these columns.
@@ -150,12 +213,14 @@ fn run(form: &QueryStudio, e: &mut Editor, kind: &str, ar: bool) -> Result<Strin
             let selector = form.get_selector().trim().to_owned();
             let data = super::queries::load(e.session.workbook(), &path, &selector, None)?;
             let selector = data.selector().to_owned();
+            let folder = data.is_folder();
             let columns = data.headings().join(if ar { "، " } else { ", " });
             form.set_selector(selector.as_str().into());
             let steps = Vec::new();
             let script = QueryScript {
                 path,
                 selector,
+                folder,
                 steps,
             };
             form.set_script(script.write().into());
@@ -164,29 +229,29 @@ fn run(form: &QueryStudio, e: &mut Editor, kind: &str, ar: bool) -> Result<Strin
                 false => format!("Columns: \u{2068}{columns}\u{2069}"),
             })
         }
-        "merge" | "append" => {
+        "merge" | "append" | "group" | "unpivot" => {
             let mut script = QueryScript::parse(&text)?;
-            let was_plain = script.write().trim() == text.trim();
-            let at = usize::try_from(form.get_table()).ok();
-            let source = at.and_then(|at| sources(form, e).into_iter().nth(at));
-            let source = source.ok_or_else(bad)?;
-            script.steps.push(if kind == "merge" {
-                let before = build(e, &script)?.headings();
-                merge(form, e, source, &before)?
-            } else {
-                let sources = vec![source];
-                Transform::Append { sources }
-            });
+            let other = || {
+                let at = usize::try_from(form.get_table()).ok();
+                let source = at.and_then(|at| sources(form, e).into_iter().nth(at));
+                source.ok_or_else(bad)
+            };
+            match kind {
+                "merge" => {
+                    let before = build(e, &script)?.headings();
+                    let step = merge(form, e, other()?, &before)?;
+                    script.steps.push(step);
+                }
+                "append" => {
+                    let sources = vec![other()?];
+                    script.steps.push(Transform::Append { sources });
+                }
+                "group" => group(form, &mut script.steps)?,
+                _ => script.steps.push(unpivot(form)?),
+            }
             let data = build(e, &script)?;
             form.set_script(script.write().into());
-            Ok(match (was_plain, ar) {
-                (true, _) => size(&data, ar),
-                (false, true) => format!("{} أُعيدت كتابة الخطوات دون ملاحظاتك.", size(&data, ar)),
-                (false, false) => format!(
-                    "{} The steps were written anew, without your remarks.",
-                    size(&data, ar)
-                ),
-            })
+            Ok(size(&data, ar))
         }
         "check" => Ok(size(&build(e, &QueryScript::parse(&text)?)?, ar)),
         "apply" => {
@@ -242,6 +307,13 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             (JoinKind::RightAnti, false) => "Rows there with no match",
         });
         form.set_joins(strings(joins));
+        let functions = FUNCTIONS.iter();
+        form.set_functions(strings(functions.map(|own| if ar { own.2 } else { own.1 })));
+        form.set_asking("".into());
+        if form.get_unpivot_name().is_empty() {
+            form.set_unpivot_name(if ar { "السمة" } else { "Attribute" }.into());
+            form.set_unpivot_value(if ar { "القيمة" } else { "Value" }.into());
+        }
         let e = model.borrow();
         let own = sheets(&e).iter().position(|index| *index == e.sheet);
         show(&form, &e, own.map_or(0, |at| at + 1), ar);
@@ -263,6 +335,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         if w.get_read_only() && kind != "check" {
             return false;
         }
+        let writes = matches!(
+            kind.as_str(),
+            "start" | "merge" | "append" | "group" | "unpivot"
+        );
+        // Nothing takes the remarks of somebody away before they say so.
+        if writes && at != 1 && QueryScript::has_remarks(&form.get_script()) {
+            form.set_asking(kind);
+            tracing::debug!("asked about the remarks of a query script");
+            return false;
+        }
         let before = e.place();
         let result = run(&form, &mut e, kind.as_str(), ar);
         tracing::info!(ok = result.is_ok(), "query script command");
@@ -279,6 +361,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
                 let (english, arabic) = match kind.as_str() {
                     "start" => SOURCE,
                     "merge" | "append" => JOIN,
+                    "group" | "unpivot" => STEP,
                     _ => CHECK,
                 };
                 form.set_failed(true);

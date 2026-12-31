@@ -1294,7 +1294,10 @@ fn write_spreadsheet_body(
         }
         rows.change(out, 0, 0);
         empty_rows(out, next_row, entries.rows(), entries);
-        write_names(out, &sheet.name, sheet.local_names.iter(), drain.left())?;
+        // Those of named views are in the settings.
+        let names = sheet.local_names.iter();
+        let names = names.filter(|(name, _)| !crate::custom_view::is_place(&name.to_lowercase()));
+        write_names(out, &sheet.name, names, drain.left())?;
         crate::sparkline::write_ods(out, sheet);
         out.push_str("</table:table>");
     }
@@ -1373,7 +1376,8 @@ xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"
 {OWN_NAMES}>
 "#
     );
-    let view = view_settings_set(wb, None)?;
+    let mut view = view_settings_set(wb, None)?;
+    view.push_str(&crate::ods_views::settings(wb));
     write!(out, "<office:settings>{view}</office:settings>").unwrap();
     write_automatic_styles(&mut out, wb);
     let limit = wb.limits.max_input_bytes;
@@ -1478,6 +1482,7 @@ fn write_odf_package(wb: &Workbook, mime: &str, label: &'static str) -> Result<V
     }
     extra.insert("settings.xml".into(), "text/xml".into());
     let settings = view_settings(wb, settings.as_deref())?;
+    let settings = crate::ods_views::put(wb, settings)?;
     crate::write::write_drawing_part(&mut zip, "settings.xml", settings.as_bytes())?;
     for (path, media) in extra {
         write!(

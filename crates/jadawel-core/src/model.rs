@@ -1057,6 +1057,11 @@ pub struct Sheet {
     pub scenarios: Vec<crate::what_if::Scenario>,
     /// How it looks in the named views of the workbook.
     pub(crate) views: crate::custom_view::SheetViews,
+    pub(crate) named_views: Vec<crate::named_view::NamedSheetView>,
+    /// Somebody made, changed or deleted one of these, or they followed their cells.
+    pub(crate) named_views_changed: bool,
+    /// One could not be read, or could not follow its cells.
+    pub(crate) lost_views: bool,
     pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) slicers: Vec<crate::slicer::Slicer>,
     /// The script of its query as somebody wrote it.
@@ -1165,13 +1170,57 @@ pub(crate) struct PivotOrigin {
     /// What slicers call it.
     pub name: String,
     pub protected: MergedRange,
+    /// The fields that a timeline filtered in the file.
+    pub timelines: Vec<u32>,
     pub dirty: bool,
+}
+
+/// The fields above a report with the items that are left, in the order that they are shown in.
+/// An empty list has all items.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Filters(Vec<(u32, Vec<String>)>);
+
+impl Filters {
+    pub fn get(&self, field: u32) -> Option<&Vec<String>> {
+        let own = self.0.iter().find(|(own, _)| *own == field);
+        own.map(|(_, items)| items)
+    }
+
+    pub fn has(&self, field: u32) -> bool {
+        self.get(field).is_some()
+    }
+
+    /// A field that is there keeps its place.
+    pub fn insert(&mut self, field: u32, items: Vec<String>) {
+        match self.0.iter_mut().find(|(own, _)| *own == field) {
+            Some((_, old)) => *old = items,
+            None => self.0.push((field, items)),
+        }
+    }
+
+    pub fn remove(&mut self, field: u32) {
+        self.0.retain(|(own, _)| *own != field);
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (u32, Vec<String>)> {
+        self.0.iter()
+    }
+}
+
+impl FromIterator<(u32, Vec<String>)> for Filters {
+    fn from_iter<I: IntoIterator<Item = (u32, Vec<String>)>>(all: I) -> Self {
+        let mut own = Self::default();
+        for (field, items) in all {
+            own.insert(field, items);
+        }
+        own
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PivotSummary {
     pub origin: Option<PivotOrigin>,
-    pub filters: BTreeMap<u32, Vec<String>>,
+    pub filters: Filters,
     pub source: String,
     pub range: MergedRange,
     pub output: MergedRange,
@@ -1237,7 +1286,7 @@ impl PivotSummary {
             })
             .collect::<Vec<_>>();
         words.push(format!("values={}", values.join(",")));
-        for (c, items) in &self.filters {
+        for (c, items) in self.filters.iter() {
             if items.is_empty() {
                 words.push(format!("filter={}:*", number(c)));
                 continue;
@@ -1323,6 +1372,9 @@ impl Sheet {
             excel_view: Default::default(),
             scenarios: Vec::new(),
             views: Default::default(),
+            named_views: Vec::new(),
+            named_views_changed: false,
+            lost_views: false,
             summaries: BTreeMap::new(),
             slicers: Vec::new(),
             query_script: None,
@@ -1792,10 +1844,13 @@ pub struct Workbook {
     pub(crate) custom_views: Vec<crate::custom_view::CustomView>,
     /// Somebody made, changed or deleted a named view.
     pub(crate) views_changed: bool,
-    /// The names of the slicers that the opened file has and this program knows.
-    pub(crate) read_slicers: Vec<String>,
+    /// The names of the slicers that the opened file has and this program knows, and whether
+    /// each one is a timeline.
+    pub(crate) read_slicers: Vec<(bool, String)>,
     /// Whether it has others too.
     pub(crate) unread_slicers: bool,
+    /// The people that the opened file knows, for conversations about cells.
+    pub(crate) people: Arc<[crate::CommentPerson]>,
     /// Whether the opened file has scripts of queries.
     pub(crate) has_scripts: bool,
     pub(crate) theme_xml: Option<Arc<str>>,
@@ -1941,6 +1996,7 @@ impl Workbook {
             views_changed: false,
             read_slicers: Vec::new(),
             unread_slicers: false,
+            people: Arc::default(),
             has_scripts: false,
             theme_xml: None,
             indexed_colors: default_indexed_colors(),

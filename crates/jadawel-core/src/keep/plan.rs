@@ -97,6 +97,11 @@ enum Points {
     Anywhere,
 }
 
+/// Whether a part belongs to a slicer or a timeline.
+fn is_sliced(path: &str) -> bool {
+    path.starts_with("xl/slicer") || path.starts_with("xl/timeline")
+}
+
 fn part_points(path: &str) -> Points {
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| path.starts_with(p));
     if starts(&[
@@ -134,6 +139,7 @@ fn part_points(path: &str) -> Points {
             "xl/media/",
             "xl/metadata.xml",
             "xl/model/",
+            "xl/namedsheetviews/",
             "xl/persons/",
             "xl/pivotcache/",
             "xl/printersettings/",
@@ -534,15 +540,12 @@ impl<'a> Plan<'a> {
                 }
             }
             // Slicers name their tables and pivot tables without a link.
-            let sliced = |name: &String| {
-                ["xl/slicer", "xl/timeline"]
-                    .iter()
-                    .any(|p| name.starts_with(p))
-            };
-            let broken = gone.iter().any(|n| n.starts_with("xl/pivot") || sliced(n))
+            let broken = gone
+                .iter()
+                .any(|n| n.starts_with("xl/pivot") || is_sliced(n))
                 || self.a_table_is_gone();
             if broken {
-                gone.extend(names.iter().filter(|n| sliced(n)).cloned());
+                gone.extend(names.iter().filter(|n| is_sliced(n)).cloned());
             }
             if gone.len() == before {
                 break;
@@ -551,7 +554,7 @@ impl<'a> Plan<'a> {
         for name in &gone {
             if !unnamed.contains(name) && !name.ends_with(".rels") {
                 // Known slicers are written again when the rest of the file is finished.
-                let comes_back = name.starts_with("xl/slicer") && !self.wb.loses_slicers();
+                let comes_back = is_sliced(name) && !self.wb.loses_slicers();
                 if let Some(kind) = losses::part_kind(name).filter(|_| !comes_back) {
                     self.lost.insert(kind);
                 }

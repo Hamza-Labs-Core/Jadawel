@@ -134,9 +134,7 @@ fn patch(
             Some("axisRow")
         } else if p.columns.contains(&c) {
             Some("axisCol")
-        } else if p.filters.contains_key(&c)
-            && (!is_sliced || node.attribute("axis") == Some("axisPage"))
-        {
+        } else if p.filters.has(c) && (!is_sliced || node.attribute("axis") == Some("axisPage")) {
             pages.push(i);
             Some("axisPage")
         } else {
@@ -148,7 +146,7 @@ fn patch(
             "dataField",
             p.measures.iter().any(|m| m.field == c).then_some("1"),
         );
-        let selected = p.filters.get(&c);
+        let selected = p.filters.get(c);
         let compared = items_of(&p.measures, c);
         let show_all = |changes: &mut Edits<'_>| {
             for item in child(node, "items").into_iter().flat_map(elements) {
@@ -303,6 +301,10 @@ fn patch(
         write!(layout, "</{tag}>").ok()?;
     }
     if !pages.is_empty() {
+        pages.sort_by_key(|i| {
+            let field = p.range.start_col + *i as u32;
+            p.filters.iter().position(|(own, _)| *own == field)
+        });
         write!(layout, r#"<pageFields count="{}">"#, pages.len()).ok()?;
         for i in pages {
             write!(layout, r#"<pageField fld="{i}" hier="-1"/>"#).ok()?;

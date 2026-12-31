@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Slicers of pivot tables: their choice, their cards and the links to them.
+//! Slicers and timelines of pivot tables: their choice, their cards and the links to them.
+mod dates;
+
 use super::{appended, with_child, Parts, BOOK, R};
 use crate::keep::xml::{child, elements, escape, Edits};
 use crate::keep::{sheet, workbook};
@@ -10,28 +12,111 @@ use roxmltree::Document;
 use std::collections::HashSet;
 
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
-const CACHE: &str = "http://schemas.microsoft.com/office/2007/relationships/slicerCache";
-const CARD: &str = "http://schemas.microsoft.com/office/2007/relationships/slicer";
-const CACHE_TYPE: &str = "application/vnd.ms-excel.slicerCache+xml";
-const CARD_TYPE: &str = "application/vnd.ms-excel.slicer+xml";
+const X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
 const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
 const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 const ART: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
-const FRAME: &str = "http://schemas.microsoft.com/office/drawing/2010/slicer";
 const CHOICE: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-/// The extensions of the workbook, of a sheet and of a pivot cache.
-const IN_BOOK: &str = "{BBE1A952-AA13-448e-AADC-164F8A28A991}";
-const IN_SHEET: &str = "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}";
+/// The extension of a pivot cache.
 const IN_CACHE: &str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}";
 
-fn gone(wb: &Workbook) -> Vec<&String> {
+/// What files call the parts of slicers or of timelines.
+struct Kind {
+    /// The namespace, and what stands for it in the extensions of other parts.
+    space: &'static str,
+    prefix: &'static str,
+    /// The relationships and the types of the part with the choice and of the one with cards.
+    links: &'static str,
+    cache: &'static str,
+    card: &'static str,
+    cache_type: &'static str,
+    card_type: &'static str,
+    /// The address, the list and the entry in the extensions of the workbook and of a sheet.
+    in_book: (&'static str, &'static str, &'static str),
+    in_sheet: (&'static str, &'static str, &'static str),
+    /// How the name of a choice starts.
+    stem: &'static str,
+    /// The namespace and the element of a frame in a drawing, and what a program needs for it.
+    frame: (&'static str, &'static str),
+    needs: (&'static str, &'static str),
+}
+
+const SLICERS: Kind = Kind {
+    space: X14,
+    prefix: "x14",
+    links: "http://schemas.microsoft.com/office/2007/relationships",
+    cache: "slicerCache",
+    card: "slicer",
+    cache_type: "application/vnd.ms-excel.slicerCache+xml",
+    card_type: "application/vnd.ms-excel.slicer+xml",
+    in_book: (
+        "{BBE1A952-AA13-448e-AADC-164F8A28A991}",
+        "slicerCaches",
+        "slicerCache",
+    ),
+    in_sheet: (
+        "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
+        "slicerList",
+        "slicer",
+    ),
+    stem: "Slicer",
+    frame: (
+        "http://schemas.microsoft.com/office/drawing/2010/slicer",
+        "slicer",
+    ),
+    needs: (
+        "a14",
+        "http://schemas.microsoft.com/office/drawing/2010/main",
+    ),
+};
+
+const TIMELINES: Kind = Kind {
+    space: X15,
+    prefix: "x15",
+    links: "http://schemas.microsoft.com/office/2011/relationships",
+    cache: "timelineCache",
+    card: "timeline",
+    cache_type: "application/vnd.ms-excel.timelineCache+xml",
+    card_type: "application/vnd.ms-excel.timeline+xml",
+    in_book: (
+        "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}",
+        "timelineCacheRefs",
+        "timelineCacheRef",
+    ),
+    in_sheet: (
+        "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
+        "timelineRefs",
+        "timelineRef",
+    ),
+    stem: "NativeTimeline",
+    frame: (
+        "http://schemas.microsoft.com/office/drawing/2012/timeslicer",
+        "timeslicer",
+    ),
+    needs: (
+        "tsle",
+        "http://schemas.microsoft.com/office/drawing/2012/timeslicer",
+    ),
+};
+
+impl Kind {
+    fn of(is_timeline: bool) -> &'static Self {
+        match is_timeline {
+            true => &TIMELINES,
+            false => &SLICERS,
+        }
+    }
+}
+
+fn gone(wb: &Workbook) -> Vec<&(bool, String)> {
     let all = wb.sheets.iter().flat_map(|sheet| &sheet.slicers);
-    let here: HashSet<&str> = all
+    let here: HashSet<(bool, &str)> = all
         .filter(|own| !wb.sliced_by(own.id).is_empty())
-        .map(|own| own.name.as_str())
+        .map(|own| (own.dates.is_some(), own.name.as_str()))
         .collect();
     let read = wb.read_slicers.iter();
-    read.filter(|name| !here.contains(name.as_str())).collect()
+    read.filter(|(is_timeline, name)| !here.contains(&(*is_timeline, name.as_str())))
+        .collect()
 }
 
 pub(super) fn are_needed(wb: &Workbook) -> bool {
@@ -60,12 +145,29 @@ struct Target {
 
 pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
     let sheets = parts.sheets()?;
-    for name in gone(wb) {
-        remove(parts, &sheets, name)?;
+    for (is_timeline, name) in gone(wb) {
+        remove(parts, &sheets, (Kind::of(*is_timeline), name))?;
+    }
+    // A pivot table without its timeline has a filter of its own now.
+    for (at, own) in wb.sheets.iter().enumerate() {
+        for pivot in own.summaries.values() {
+            let origin = pivot.origin.as_ref().filter(|origin| origin.dirty);
+            for field in origin.into_iter().flat_map(|own| &own.timelines) {
+                let mut cards = pivot.slicers.iter().filter_map(|id| wb.slicer(*id));
+                if cards.any(|(_, own)| own.dates.is_some() && own.field == *field) {
+                    continue;
+                }
+                if let Some(own) = target(parts, sheets.get(at)?, pivot) {
+                    let place = (field - pivot.range.start_col) as usize;
+                    dates::write_filter(parts, &own.table, (place, ""), None, false)?;
+                }
+            }
+        }
     }
     let mut count = 0_usize;
     for (index, own) in wb.sheets.iter().enumerate() {
         for slicer in &own.slicers {
+            let kind = Kind::of(slicer.dates.is_some());
             let mut targets = Vec::new();
             let mut first = None;
             for (at, cell) in wb.sliced_by(slicer.id) {
@@ -85,15 +187,18 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
                     origin.is_none_or(|origin| origin.dirty)
                 });
             let (_, path) = sheets.get(index)?;
-            let known = card(parts, path, &slicer.name);
+            let known = card(parts, path, (kind, &slicer.name));
             if known.is_some() && !is_changed {
                 continue;
             }
             count += targets.len();
-            let body = choice(wb, parts, slicer, first, &targets)?;
+            let body = match &slicer.dates {
+                Some(dates) => dates::choice(wb, parts, (slicer, dates), first, &targets)?,
+                None => choice(wb, parts, slicer, first, &targets)?,
+            };
             match known {
                 Some((list, cache)) => update(parts, slicer, (&list, &cache), &body)?,
-                None => add(parts, path, slicer, &body)?,
+                None => add(parts, path, (kind, slicer), &body)?,
             }
         }
     }
@@ -143,6 +248,27 @@ struct Choice {
     field: String,
     tables: String,
     data: String,
+    /// The attributes of a card that depend on the choice.
+    look: Vec<(&'static str, String)>,
+}
+
+/// The pivot tables that a slicer filters.
+fn tables(space: &str, targets: &[Target]) -> String {
+    let all = targets.iter().map(|own| {
+        let name = escape(&own.name);
+        format!(r#"<pivotTable tabId="{}" name="{name}"/>"#, own.sheet)
+    });
+    let all: String = all.collect();
+    format!(r#"<pivotTables xmlns="{space}">{all}</pivotTables>"#)
+}
+
+/// The definition of the numbers of a pivot table, and its part.
+fn numbers(parts: &mut Parts<'_>, target: &Target) -> Option<(String, String)> {
+    let links = parts.links(&target.table);
+    let cache = links.iter().find(|link| link.is("pivotCacheDefinition"))?;
+    let cache = cache.part.clone()?;
+    let xml = parts.text(&cache)?;
+    Some((cache, xml))
 }
 
 fn choice(
@@ -152,40 +278,43 @@ fn choice(
     pivot: &PivotSummary,
     targets: &[Target],
 ) -> Option<Choice> {
-    let table = &targets.first()?.table;
-    let links = parts.links(table);
-    let cache = links.iter().find(|link| link.is("pivotCacheDefinition"))?;
-    let cache = cache.part.clone()?;
-    let xml = parts.text(&cache)?;
+    let (cache, xml) = numbers(parts, targets.first()?)?;
     let doc = Document::parse(&xml).ok()?;
     let fields = child(doc.root_element(), "cacheFields")?;
     let at = (slicer.field - pivot.range.start_col) as usize;
     let field = elements(fields).nth(at)?;
     let shared = child(field, "sharedItems").into_iter().flat_map(elements);
     let values: Vec<_> = shared.map(|item| item_value(item, wb.date_1904)).collect();
-    let chosen = pivot.filters.get(&slicer.field);
-    let chosen: HashSet<&str> = chosen.into_iter().flatten().map(String::as_str).collect();
+    let chosen = pivot.filters.get(slicer.field);
+    let chosen = chosen.map_or(&[][..], Vec::as_slice);
+    // What the file says stays until somebody chooses something else.
+    let marks = slicer.marks.as_ref();
+    let known = marks.filter(|marks| marks.filter == chosen);
+    let chosen: HashSet<&str> = chosen.iter().map(String::as_str).collect();
     let mut items = format!(r#"<items count="{}">"#, values.len());
     for index in arranged(&values, pivot.order_of(slicer.field)) {
-        let is_chosen = chosen.is_empty() || chosen.contains(key(&values[index]).2.as_str());
+        let own = key(&values[index]);
+        let (is_chosen, is_empty) = match known.and_then(|marks| marks.items.get(&own)) {
+            Some(mark) => *mark,
+            None => (chosen.is_empty() || chosen.contains(own.2.as_str()), false),
+        };
         let sign = if is_chosen { r#" s="1""# } else { "" };
-        items.push_str(&format!(r#"<i x="{index}"{sign}/>"#));
+        let empty = if is_empty { r#" nd="1""# } else { "" };
+        items.push_str(&format!(r#"<i x="{index}"{sign}{empty}/>"#));
     }
     items.push_str("</items>");
     let number = cache_number(parts, &cache, &xml)?;
-    let tables: String = targets
-        .iter()
-        .map(|own| {
-            let name = escape(&own.name);
-            format!(r#"<pivotTable tabId="{}" name="{name}"/>"#, own.sheet)
-        })
+    let list = marks.into_iter().flat_map(|marks| &marks.list);
+    let list: String = list
+        .map(|(name, value)| format!(r#" {name}="{}""#, escape(value)))
         .collect();
     Some(Choice {
         field: field.attribute("name")?.to_owned(),
-        tables: format!(r#"<pivotTables xmlns="{X14}">{tables}</pivotTables>"#),
+        tables: tables(X14, targets),
         data: format!(
-            r#"<data xmlns="{X14}"><tabular pivotCacheId="{number}">{items}</tabular></data>"#
+            r#"<data xmlns="{X14}"><tabular pivotCacheId="{number}"{list}>{items}</tabular></data>"#
         ),
+        look: Vec::new(),
     })
 }
 
@@ -221,15 +350,19 @@ fn cache_number(parts: &mut Parts<'_>, cache: &str, xml: &str) -> Option<String>
         "extLst",
     ];
     let own = format!(r#"<x14:pivotCacheDefinition pivotCacheId="{number}"/>"#);
-    let new = in_extension(xml, &order, IN_CACHE, None, &own)?;
+    let new = in_extension(xml, &order, (&SLICERS, IN_CACHE, None), &own)?;
     parts.put(cache, new);
     Some(number)
 }
 
 /// The list with a card and the part with its choice, if the package has them.
-fn card(parts: &mut Parts<'_>, sheet: &str, name: &str) -> Option<(String, String)> {
+fn card(
+    parts: &mut Parts<'_>,
+    sheet: &str,
+    (kind, name): (&Kind, &str),
+) -> Option<(String, String)> {
     for link in parts.links(sheet) {
-        let Some(list) = link.part.clone().filter(|_| link.is("slicer")) else {
+        let Some(list) = link.part.clone().filter(|_| link.is(kind.card)) else {
             continue;
         };
         let Some(xml) = parts.text(&list) else {
@@ -239,16 +372,16 @@ fn card(parts: &mut Parts<'_>, sheet: &str, name: &str) -> Option<(String, Strin
         let mut all = elements(doc.root_element());
         if let Some(node) = all.find(|node| node.attribute("name") == Some(name)) {
             let cache = node.attribute("cache")?.to_owned();
-            return Some((list, cache_part(parts, &cache)?));
+            return Some((list, cache_part(parts, kind, &cache)?));
         }
     }
     None
 }
 
 /// The part with the choice that has this name.
-fn cache_part(parts: &mut Parts<'_>, name: &str) -> Option<String> {
+fn cache_part(parts: &mut Parts<'_>, kind: &Kind, name: &str) -> Option<String> {
     for link in parts.links(BOOK) {
-        let Some(path) = link.part.clone().filter(|_| link.is("slicerCache")) else {
+        let Some(path) = link.part.clone().filter(|_| link.is(kind.cache)) else {
             continue;
         };
         let Some(xml) = parts.text(&path) else {
@@ -262,16 +395,23 @@ fn cache_part(parts: &mut Parts<'_>, name: &str) -> Option<String> {
     None
 }
 
-const CACHE_ORDER: [&str; 3] = ["pivotTables", "data", "extLst"];
+const CACHE_ORDER: [&str; 4] = ["pivotTables", "data", "state", "extLst"];
 
 fn update(
     parts: &mut Parts<'_>,
     slicer: &Slicer,
     (list, cache): (&str, &str),
-    Choice { tables, data, .. }: &Choice,
+    Choice {
+        tables, data, look, ..
+    }: &Choice,
 ) -> Option<()> {
     let xml = parts.text(cache)?;
     let connected = with_child(&xml, &CACHE_ORDER, "pivotTables", tables)?;
+    if slicer.dates.is_some() {
+        let new = with_child(&connected, &CACHE_ORDER, "state", data)?;
+        parts.put(cache, new);
+        return card_look(parts, list, slicer, look);
+    }
     let doc = Document::parse(&connected).ok()?;
     let old = child(doc.root_element(), "data").and_then(|data| child(data, "tabular"));
     let fresh = Document::parse(data).ok()?;
@@ -292,12 +432,25 @@ fn update(
         None => with_child(&connected, &CACHE_ORDER, "data", data)?,
     };
     parts.put(cache, new);
+    card_look(parts, list, slicer, look)
+}
+
+/// The title of a card, and what else it shows.
+fn card_look(
+    parts: &mut Parts<'_>,
+    list: &str,
+    slicer: &Slicer,
+    look: &[(&str, String)],
+) -> Option<()> {
     let xml = parts.text(list)?;
     let doc = Document::parse(&xml).ok()?;
     let mut all = elements(doc.root_element());
     let node = all.find(|node| node.attribute("name") == Some(&*slicer.name))?;
     let mut edits = Edits::new(&xml);
     edits.attribute(node, "caption", Some(&slicer.caption));
+    for (name, value) in look {
+        edits.attribute(node, name, Some(value));
+    }
     let new = edits.finish();
     parts.put(list, new);
     Some(())
@@ -306,57 +459,76 @@ fn update(
 fn add(
     parts: &mut Parts<'_>,
     sheet: &str,
-    slicer: &Slicer,
+    (kind, slicer): (&Kind, &Slicer),
     Choice {
         field,
         tables,
         data,
+        look,
     }: &Choice,
 ) -> Option<()> {
-    let name = cache_name(parts, &slicer.name)?;
-    let path = parts.free("xl/slicerCaches/slicerCache", "xml")?;
+    let name = cache_name(parts, kind, &slicer.name)?;
+    let Kind {
+        space,
+        prefix,
+        cache,
+        card,
+        ..
+    } = kind;
+    let path = parts.free(&format!("xl/{cache}s/{cache}"), "xml")?;
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<slicerCacheDefinition xmlns="{X14}" name="{}" sourceName="{}">{tables}{data}</slicerCacheDefinition>"#,
+<{cache}Definition xmlns="{space}" name="{}" sourceName="{}">{tables}{data}</{cache}Definition>"#,
         escape(&name),
         escape(field)
     );
-    parts.add(&path, CACHE_TYPE, xml)?;
-    let id = parts.link(BOOK, CACHE, &path)?;
+    parts.add(&path, kind.cache_type, xml)?;
+    let id = parts.link(BOOK, &format!("{}/{cache}", kind.links), &path)?;
     let book = parts.text(BOOK)?;
-    let own = format!(r#"<x14:slicerCache xmlns:r="{R}" r:id="{id}"/>"#);
-    let book = in_extension(&book, &workbook::ORDER, IN_BOOK, Some("slicerCaches"), &own)?;
+    let (address, all, one) = kind.in_book;
+    let own = format!(r#"<{prefix}:{one} xmlns:r="{R}" r:id="{id}"/>"#);
+    let book = in_extension(&book, &workbook::ORDER, (kind, address, Some(all)), &own)?;
     let book = with_name(&book, &name)?;
     parts.put(BOOK, book);
 
+    let look: String = look
+        .iter()
+        .map(|(name, value)| format!(r#" {name}="{}""#, escape(value)))
+        .collect();
+    // Only slicers have rows.
+    let look = match slicer.dates {
+        Some(_) => look,
+        None => r#" rowHeight="241300""#.to_owned(),
+    };
     let node = format!(
-        r#"<slicer xmlns="{X14}" name="{}" cache="{}" caption="{}" rowHeight="241300"/>"#,
+        r#"<{card} xmlns="{space}" name="{}" cache="{}" caption="{}"{look}/>"#,
         escape(&slicer.name),
         escape(&name),
         escape(&slicer.caption)
     );
     let links = parts.links(sheet);
-    let list = links.iter().find(|link| link.is("slicer"));
+    let list = links.iter().find(|link| link.is(card));
     match list.and_then(|link| link.part.clone()) {
         Some(list) => {
             let xml = appended(&parts.text(&list)?, &node)?;
             parts.put(&list, xml);
         }
         None => {
-            let list = parts.free("xl/slicers/slicer", "xml")?;
+            let list = parts.free(&format!("xl/{card}s/{card}"), "xml")?;
             let xml = format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<slicers xmlns="{X14}">{node}</slicers>"#
+<{card}s xmlns="{space}">{node}</{card}s>"#
             );
-            parts.add(&list, CARD_TYPE, xml)?;
-            let id = parts.link(sheet, CARD, &list)?;
+            parts.add(&list, kind.card_type, xml)?;
+            let id = parts.link(sheet, &format!("{}/{card}", kind.links), &list)?;
             let xml = parts.text(sheet)?;
-            let own = format!(r#"<x14:slicer xmlns:r="{R}" r:id="{id}"/>"#);
-            let new = in_extension(&xml, &sheet::ORDER, IN_SHEET, Some("slicerList"), &own)?;
+            let (address, all, one) = kind.in_sheet;
+            let own = format!(r#"<{prefix}:{one} xmlns:r="{R}" r:id="{id}"/>"#);
+            let new = in_extension(&xml, &sheet::ORDER, (kind, address, Some(all)), &own)?;
             parts.put(sheet, new);
         }
     }
-    frame(parts, sheet, slicer)
+    frame(parts, sheet, (kind, slicer))
 }
 
 /// Excel wants a name in the workbook for each choice.
@@ -376,17 +548,17 @@ fn with_name(book: &str, name: &str) -> Option<String> {
 }
 
 /// A name for the part with the choice. Formulas can have it, so it has no spaces.
-fn cache_name(parts: &mut Parts<'_>, name: &str) -> Option<String> {
+fn cache_name(parts: &mut Parts<'_>, kind: &Kind, name: &str) -> Option<String> {
     let is_plain = |c: char| c.is_alphanumeric() || c == '_';
     let plain: String = name
         .chars()
         .map(|c| if is_plain(c) { c } else { '_' })
         .take(200)
         .collect();
-    let stem = format!("Slicer_{plain}");
+    let stem = format!("{}_{plain}", kind.stem);
     let mut new = stem.clone();
     for next in 1..=crate::MAX_SLICERS {
-        if cache_part(parts, &new).is_none() {
+        if cache_part(parts, kind, &new).is_none() {
             return Some(new);
         }
         new = format!("{stem}{next}");
@@ -395,7 +567,7 @@ fn cache_name(parts: &mut Parts<'_>, name: &str) -> Option<String> {
 }
 
 /// The place of the card in the drawing of its sheet.
-fn frame(parts: &mut Parts<'_>, sheet: &str, slicer: &Slicer) -> Option<()> {
+fn frame(parts: &mut Parts<'_>, sheet: &str, (kind, slicer): (&Kind, &Slicer)) -> Option<()> {
     let links = parts.links(sheet);
     let known = links.iter().find(|link| link.is("drawing"));
     let path = match known.and_then(|link| link.part.clone()) {
@@ -427,19 +599,31 @@ fn frame(parts: &mut Parts<'_>, sheet: &str, slicer: &Slicer) -> Option<()> {
             "<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{tag}>"
         )
     };
+    let (space, element) = kind.frame;
+    let (needs, needed) = kind.needs;
+    // A timeline is wide and low.
+    let (high, wide) = if slicer.dates.is_some() {
+        (8, 5)
+    } else {
+        (13, 2)
+    };
     let body = format!(
-        r#"<xdr:twoCellAnchor xmlns:xdr="{DRAWING}" xmlns:a="{ART}" editAs="absolute">{}{}<mc:AlternateContent xmlns:mc="{CHOICE}" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><mc:Choice Requires="a14"><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{FRAME}"><sle:slicer xmlns:sle="{FRAME}" name="{name}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback/></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor>"#,
+        r#"<xdr:twoCellAnchor xmlns:xdr="{DRAWING}" xmlns:a="{ART}" editAs="absolute">{}{}<mc:AlternateContent xmlns:mc="{CHOICE}" xmlns:{needs}="{needed}"><mc:Choice Requires="{needs}"><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{space}"><own:{element} xmlns:own="{space}" name="{name}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback/></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor>"#,
         corner("from", row, col),
-        corner("to", row + 13, col + 2)
+        corner("to", row + high, col + wide)
     );
     let new = appended(&xml, &body)?;
     parts.put(&path, new);
     Some(())
 }
 
-fn remove(parts: &mut Parts<'_>, sheets: &[(String, String)], name: &str) -> Option<()> {
+fn remove(
+    parts: &mut Parts<'_>,
+    sheets: &[(String, String)],
+    (kind, name): (&Kind, &str),
+) -> Option<()> {
     for (_, sheet) in sheets {
-        let Some((list, cache)) = card(parts, sheet, name) else {
+        let Some((list, cache)) = card(parts, sheet, (kind, name)) else {
             continue;
         };
         let xml = parts.text(&list)?;
@@ -448,7 +632,12 @@ fn remove(parts: &mut Parts<'_>, sheets: &[(String, String)], name: &str) -> Opt
         let node = all.iter().find(|n| n.attribute("name") == Some(name))?;
         let title = node.attribute("cache").unwrap_or_default().to_owned();
         if all.len() == 1 {
-            drop_part(parts, sheet, &list, (&sheet::ORDER, "slicerList"))?;
+            drop_part(
+                parts,
+                sheet,
+                &list,
+                (&sheet::ORDER, kind.space, kind.in_sheet.1),
+            )?;
         } else {
             let mut edits = Edits::new(&xml);
             edits.remove(*node);
@@ -459,7 +648,7 @@ fn remove(parts: &mut Parts<'_>, sheets: &[(String, String)], name: &str) -> Opt
         let mut is_used = false;
         for (_, sheet) in sheets {
             for link in parts.links(sheet) {
-                let part = link.part.clone().filter(|_| link.is("slicer"));
+                let part = link.part.clone().filter(|_| link.is(kind.card));
                 if let Some(xml) = part.and_then(|part| parts.text(&part)) {
                     let doc = Document::parse(&xml).ok()?;
                     let mut all = elements(doc.root_element());
@@ -468,7 +657,12 @@ fn remove(parts: &mut Parts<'_>, sheets: &[(String, String)], name: &str) -> Opt
             }
         }
         if !is_used {
-            drop_part(parts, BOOK, &cache, (&workbook::ORDER, "slicerCaches"))?;
+            drop_part(
+                parts,
+                BOOK,
+                &cache,
+                (&workbook::ORDER, kind.space, kind.in_book.1),
+            )?;
         }
         let links = parts.links(sheet);
         let drawing = links.iter().find(|link| link.is("drawing"));
@@ -477,7 +671,7 @@ fn remove(parts: &mut Parts<'_>, sheets: &[(String, String)], name: &str) -> Opt
             let doc = Document::parse(&xml).ok()?;
             let mut edits = Edits::new(&xml);
             let is_frame = |n: roxmltree::Node<'_, '_>| {
-                n.has_tag_name((FRAME, "slicer")) && n.attribute("name") == Some(name)
+                n.has_tag_name(kind.frame) && n.attribute("name") == Some(name)
             };
             for anchor in elements(doc.root_element()) {
                 if anchor.descendants().any(is_frame) {
@@ -497,7 +691,7 @@ fn drop_part(
     parts: &mut Parts<'_>,
     owner: &str,
     path: &str,
-    (order, list): (&[&str], &str),
+    (order, space, list): (&[&str], &str, &str),
 ) -> Option<()> {
     let links = parts.links(owner);
     let link = links.iter().find(|link| {
@@ -509,7 +703,7 @@ fn drop_part(
     let doc = Document::parse(&xml).ok()?;
     let mut edits = Edits::new(&xml);
     let mut inner = doc.root_element().descendants();
-    let list = inner.find(|n| n.has_tag_name((X14, list)));
+    let list = inner.find(|n| n.has_tag_name((space, list)));
     if let Some(list) = list {
         if elements(list).count() > 1 {
             let mut own = elements(list);
@@ -542,10 +736,10 @@ fn drop_part(
 fn in_extension(
     xml: &str,
     order: &[&str],
-    address: &str,
-    list: Option<&str>,
+    (kind, address, list): (&Kind, &str, Option<&str>),
     body: &str,
 ) -> Option<String> {
+    let Kind { space, prefix, .. } = kind;
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
     let extensions = child(root, "extLst");
@@ -555,28 +749,29 @@ fn in_extension(
         uri.eq_ignore_ascii_case(address)
     });
     let known = match (own, list) {
-        (Some(own), Some(list)) => elements(own).find(|n| n.has_tag_name((X14, list))),
+        (Some(own), Some(list)) => elements(own).find(|n| n.has_tag_name((*space, list))),
         (own, _) => own,
     };
-    let prefixed = body.replacen(' ', &format!(r#" xmlns:x14="{X14}" "#), 1);
+    let prefixed = body.replacen(' ', &format!(r#" xmlns:{prefix}="{space}" "#), 1);
     let mut edits = Edits::new(xml);
     if let Some(known) = known {
         edits.append(known, &prefixed);
         return Some(edits.finish());
     }
     let whole = match list {
-        Some(list) => format!("<x14:{list}>{body}</x14:{list}>"),
+        Some(list) => format!("<{prefix}:{list}>{body}</{prefix}:{list}>"),
         None => body.to_owned(),
     };
     if let Some(own) = own {
         edits.append(
             own,
-            &whole.replacen('>', &format!(r#" xmlns:x14="{X14}">"#), 1),
+            &whole.replacen('>', &format!(r#" xmlns:{prefix}="{space}">"#), 1),
         );
         return Some(edits.finish());
     }
-    let space = root.tag_name().namespace().unwrap_or_default();
-    let new = format!(r#"<ext xmlns="{space}" uri="{address}" xmlns:x14="{X14}">{whole}</ext>"#);
+    let outer = root.tag_name().namespace().unwrap_or_default();
+    let new =
+        format!(r#"<ext xmlns="{outer}" uri="{address}" xmlns:{prefix}="{space}">{whole}</ext>"#);
     match extensions {
         Some(extensions) => {
             edits.append(extensions, &new);
@@ -586,7 +781,7 @@ fn in_extension(
             xml,
             order,
             "extLst",
-            &format!(r#"<extLst xmlns="{space}">{new}</extLst>"#),
+            &format!(r#"<extLst xmlns="{outer}">{new}</extLst>"#),
         ),
     }
 }

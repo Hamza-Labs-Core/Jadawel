@@ -901,6 +901,16 @@ impl EditSession {
         })
     }
 
+    /// How many series a chart loses for good when it becomes one of this kind. Once the
+    /// workbook is saved and opened again, nothing brings them back.
+    pub fn series_lost(&self, index: usize, chart: usize, kind: ChartKind) -> usize {
+        let sheet = self.workbook().sheets.get(index);
+        let model = sheet.and_then(|sheet| sheet.charts.get(chart));
+        model
+            .filter(|model| !model.kind.modern() && has_one_series(kind))
+            .map_or(0, |model| model.series.len().saturating_sub(1))
+    }
+
     /// Apply the same XML edit as commit without changing the workbook or history.
     #[tracing::instrument(skip_all, fields(sheet_index = index, chart_index = chart))]
     pub fn preview_chart(
@@ -1076,6 +1086,11 @@ fn reframed(
     Some((apply_edits(source, vec![(object.range(), text)]), new))
 }
 
+/// Whether the file of such a chart holds only one series.
+fn has_one_series(kind: ChartKind) -> bool {
+    kind.modern() && kind != ChartKind::BoxWhisker
+}
+
 /// The file of a chart that becomes one of the other kind of file. What only the old kind
 /// can have, such as a trend line or an axis of its own, is not in it.
 fn converted(
@@ -1086,7 +1101,7 @@ fn converted(
     kind: ChartKind,
 ) -> Result<String> {
     let mut series = old.series.clone();
-    if kind.modern() && kind != ChartKind::BoxWhisker {
+    if has_one_series(kind) {
         // The others are not drawn in this kind.
         series.truncate(1);
     }

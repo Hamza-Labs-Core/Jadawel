@@ -6,6 +6,7 @@ use super::{
     HashSet, RelEntry, SafeZip, SecurityLimits,
 };
 use crate::keep::Comments;
+use crate::CommentPerson;
 
 pub(super) fn kind(rel: &RelEntry) -> Option<bool> {
     let name = rel.rel_type.rsplit('/').next()?;
@@ -31,7 +32,7 @@ pub(super) fn people(
     rels: &HashMap<String, RelEntry>,
     limits: &SecurityLimits,
     bytes: &mut usize,
-) -> HashMap<String, String> {
+) -> HashMap<String, CommentPerson> {
     let mut people = HashMap::new();
     for rel in rels.values().filter(|r| {
         r.rel_type
@@ -51,10 +52,17 @@ pub(super) fn people(
             .filter(|n| n.has_tag_name("person"))
         {
             if let (Some(id), Some(name)) = (p.attribute("id"), p.attribute("displayName")) {
-                if !account_optional(bytes, id.len() + name.len() + 64, limits) {
+                let account = p.attribute("userId").unwrap_or_default();
+                let len = id.len() + name.len() + account.len();
+                if !account_optional(bytes, 2 * len + 64, limits) {
                     return people;
                 }
-                people.insert(id.to_ascii_lowercase(), name.to_owned());
+                let person = CommentPerson {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    account: account.to_owned(),
+                };
+                people.insert(id.to_ascii_lowercase(), person);
             }
         }
     }
@@ -65,7 +73,7 @@ pub(super) fn read(
     zip: &mut SafeZip,
     path: &str,
     rels: &HashMap<String, RelEntry>,
-    people: &HashMap<String, String>,
+    people: &HashMap<String, CommentPerson>,
     limits: &SecurityLimits,
     bytes: &mut usize,
     comments: &mut Comments,
@@ -123,7 +131,7 @@ pub(super) fn read(
                 let author = if threaded {
                     node.attribute("personId")
                         .and_then(|id| people.get(&id.to_ascii_lowercase()))
-                        .map(String::as_str)
+                        .map(|person| person.name.as_str())
                 } else {
                     node.attribute("authorId")
                         .and_then(|s| s.parse::<usize>().ok())

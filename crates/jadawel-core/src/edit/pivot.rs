@@ -15,8 +15,8 @@ mod setup;
 mod show;
 mod summary;
 pub use setup::{
-    pivot_functions, pivot_show_ways, PivotBase, PivotMeasureSetup, PivotSetup, PivotWay,
-    CALCULATED_USED_MESSAGE,
+    pivot_functions, pivot_show_ways, PivotBase, PivotItem, PivotItemKind, PivotMeasureSetup,
+    PivotSetup, PivotWay, CALCULATED_USED_MESSAGE,
 };
 const MARKER: &str = "Jadawel Pivot 1";
 fn bad() -> JadawelError {
@@ -250,7 +250,7 @@ impl EditSession {
         // The other kind of report starts with the number of a field.
         let starts = ["rows=", "columns=", "values=", "edit "];
         if command == "refresh" || starts.iter().any(|start| command.starts_with(start)) {
-            return self.pivot_with_mates(index, a, command, rtl);
+            return self.pivot_with_slicers(index, a, command, rtl);
         }
         let mut out = self.report_sheet(if rtl { "محور" } else { "Pivot" }, rtl)?;
         if a.start_row >= a.end_row

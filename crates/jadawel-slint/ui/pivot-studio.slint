@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 // What the values of a PivotTable show, the fields that a formula makes, and the slicers.
 import { Tokens, IconButton, AppIcons, EditIcons, Icons } from "@maktab-kit/kit.slint";
-import { Bench, BenchLabel, BenchText, BenchField, BenchList, BenchWindow, Chip, Pill } from "workbench.slint";
+import { Bench, BenchLabel, BenchText, BenchField, BenchList, BenchWindow, Chip, Segments } from "workbench.slint";
+
+export struct SlicerChip { text: string, on: bool, faint: bool }
+export struct SlicerView {
+    id: int, caption: string, note: string, filtered: bool, items: [SlicerChip], targets: [SlicerChip],
+    /// A timeline has periods instead of items: years, quarters, months or days.
+    timeline: bool, level: int,
+}
 
 export global PivotStudio {
+    /// The layout: the fields that make the rows, the columns and the filters of the report.
+    in property <int> layout-field;
+    in property <[string]> rows;
+    in property <int> row;
+    in property <[string]> columns;
+    in property <int> column;
+    in property <[string]> filters;
+    in property <int> filter;
+    /// The items of the chosen filter.
+    in property <[SlicerChip]> filter-items;
     in property <[string]> values;
     in property <int> value;
     /// The columns of the data, and behind them the fields that a formula makes.
@@ -34,9 +51,180 @@ export global PivotStudio {
     callback run(string, int) -> bool;
 }
 
+/// The fields of one part of the report, and what can be done with the chosen one.
+component AreaList inherits Rectangle {
+    in property <string> name;
+    /// The first word of the commands for it.
+    in property <string> kind;
+    in property <[string]> rows;
+    in property <int> current;
+    in property <string> empty;
+    BenchList {
+        width: 100%; height: parent.height - 32px; name: root.name; rows: root.rows; current: root.current; empty: root.empty;
+        pick(i) => { PivotStudio.run(root.kind, i); }
+        opened => { PivotStudio.run(root.kind + "-remove", 0); }
+    }
+    for item[i] in [
+        { key: "-add", ar: "إضافة الحقل المختار إلى ", en: "Add the chosen field to " },
+        { key: "-up", ar: "نقل الحقل إلى أعلى في ", en: "Move the field up in " },
+        { key: "-down", ar: "نقل الحقل إلى أسفل في ", en: "Move the field down in " },
+        { key: "-remove", ar: "إزالة الحقل من ", en: "Remove the field from " },
+    ]: IconButton {
+        x: Bench.at(root.width, i * 32px, 28px); y: root.height - 28px; text: (Tokens.rtl ? item.ar : item.en) + root.name;
+        icon: i == 0 ? EditIcons.new : i == 1 ? EditIcons.move-up : i == 2 ? EditIcons.move-down : EditIcons.delete;
+        destructive: i == 3;
+        enabled: i == 0 || (i == 1 && root.current > 0) || (i == 2 && root.current >= 0 && root.current + 1 < root.rows.length) || (i == 3 && root.current >= 0 && root.current < root.rows.length);
+        clicked => { PivotStudio.run(root.kind + item.key, 0); }
+    }
+}
+
+component LayoutPage inherits Rectangle {
+    BenchList {
+        x: Bench.at(744px, 14px, 190px); y: 0px; width: 190px; height: 338px;
+        name: Tokens.rtl ? "حقول البيانات" : "Fields of the data"; rows: PivotStudio.base-fields; current: PivotStudio.layout-field;
+        pick(i) => { PivotStudio.run("layout-field", i); }
+        opened => { PivotStudio.run("row-add", 0); }
+    }
+    AreaList {
+        x: Bench.at(744px, 216px, 164px); y: 0px; width: 164px; height: 196px; kind: "row";
+        name: Tokens.rtl ? "الصفوف" : "Rows"; rows: PivotStudio.rows; current: PivotStudio.row;
+        empty: Tokens.rtl ? "لا توجد حقول." : "No fields.";
+    }
+    AreaList {
+        x: Bench.at(744px, 391px, 164px); y: 0px; width: 164px; height: 196px; kind: "column";
+        name: Tokens.rtl ? "الأعمدة" : "Columns"; rows: PivotStudio.columns; current: PivotStudio.column;
+        empty: Tokens.rtl ? "لا توجد حقول." : "No fields.";
+    }
+    AreaList {
+        x: Bench.at(744px, 566px, 164px); y: 0px; width: 164px; height: 196px; kind: "filter";
+        name: Tokens.rtl ? "عوامل التصفية" : "Filters"; rows: PivotStudio.filters; current: PivotStudio.filter;
+        empty: Tokens.rtl ? "لا توجد حقول." : "No fields.";
+    }
+    BenchLabel {
+        x: Bench.at(744px, 216px, 400px); y: 206px; width: 400px;
+        text: Tokens.rtl ? "العناصر التي يبقيها عامل التصفية المختار" : "Items that the chosen filter keeps";
+    }
+    Chip {
+        x: Bench.at(744px, 630px, 100px); y: 202px; width: 100px; height: 22px; label: Tokens.rtl ? "كل العناصر" : "All items";
+        available: PivotStudio.filter-items.length > 0; clicked => { PivotStudio.run("filter-all", 0); }
+    }
+    Rectangle {
+        x: Bench.at(744px, 216px, 514px); y: 228px; width: 514px; height: 110px; border-radius: 8px; clip: true;
+        background: Bench.subtle; border-width: 1px; border-color: Bench.line;
+        if PivotStudio.filter-items.length == 0: BenchText {
+            x: 8px; y: 8px; width: parent.width - 16px;
+            text: Tokens.rtl ? "أضف حقلًا إلى عوامل التصفية واختره لتحديد عناصره." : "Add a field to the filters and choose it to select its items.";
+        }
+        items := Flickable {
+            x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
+            content-width: self.width; content-height: max(self.height, ceil(PivotStudio.filter-items.length / 4) * 28px);
+            for item[i] in PivotStudio.filter-items: Chip {
+                x: Bench.at(items.width, mod(i, 4) * 126px, 120px); y: floor(i / 4) * 28px; width: 120px;
+                label: item.text; on: item.on; faint: item.faint; checkable: true;
+                clicked => { PivotStudio.run("filter-item", i); }
+            }
+        }
+    }
+    BenchText {
+        x: Bench.at(744px, 14px, 716px); y: 346px; width: 716px;
+        text: Tokens.rtl ? "اختر حقلًا من البيانات، ثم أضفه إلى الصفوف أو الأعمدة أو عوامل التصفية. لا يتغير الجدول قبل «تطبيق»." : "Choose a field of the data and add it to the rows, the columns or the filters. The table changes when you select Apply.";
+    }
+}
+
+component ValuesPage inherits Rectangle {
+    BenchList {
+        x: Bench.at(744px, 14px, 200px); y: 0px; width: 200px; height: 190px;
+        name: Tokens.rtl ? "القيم" : "Values"; rows: PivotStudio.values; current: PivotStudio.value;
+        empty: Tokens.rtl ? "أضف قيمة لعرضها." : "Add a value to show.";
+        pick(i) => { PivotStudio.run("value", i); }
+    }
+    for item[i] in [
+        { key: "add", ar: "إضافة قيمة", en: "Add value" },
+        { key: "up", ar: "نقل القيمة إلى أعلى", en: "Move value up" },
+        { key: "down", ar: "نقل القيمة إلى أسفل", en: "Move value down" },
+        { key: "remove", ar: "حذف القيمة", en: "Delete value" },
+    ]: IconButton {
+        x: Bench.at(744px, 14px + i * 32px, 28px); y: 196px; text: Tokens.rtl ? item.ar : item.en;
+        icon: i == 0 ? EditIcons.new : i == 1 ? EditIcons.move-up : i == 2 ? EditIcons.move-down : EditIcons.delete;
+        destructive: i == 3;
+        enabled: i == 0 || (i == 1 && PivotStudio.value > 0) || (i == 2 && PivotStudio.value + 1 < PivotStudio.values.length) || (i == 3 && PivotStudio.values.length > 1);
+        clicked => { PivotStudio.run(item.key, 0); }
+    }
+    BenchList {
+        x: Bench.at(744px, 226px, 160px); y: 0px; width: 160px; height: 224px;
+        name: Tokens.rtl ? "الحقل" : "Field"; rows: PivotStudio.fields; current: PivotStudio.field;
+        available: PivotStudio.values.length > 0;
+        pick(i) => { PivotStudio.run("field", i); }
+    }
+    BenchList {
+        x: Bench.at(744px, 396px, 150px); y: 0px; width: 150px; height: 224px;
+        name: Tokens.rtl ? "التلخيص بحسب" : "Summarize by"; rows: PivotStudio.functions; current: PivotStudio.function;
+        available: PivotStudio.has-function && PivotStudio.values.length > 0;
+        pick(i) => { PivotStudio.run("function", i); }
+    }
+    BenchList {
+        x: Bench.at(744px, 556px, 174px); y: 0px; width: 174px; height: 224px;
+        name: Tokens.rtl ? "إظهار القيم كـ" : "Show values as"; rows: PivotStudio.ways; current: PivotStudio.way;
+        available: PivotStudio.values.length > 0;
+        pick(i) => { PivotStudio.run("way", i); }
+    }
+    BenchText {
+        x: Bench.at(744px, 14px, 200px); y: 236px; width: 200px;
+        text: Tokens.rtl ? "اختر كيف تُحسب كل قيمة وكيف تُعرض. لا يتغير الجدول قبل «تطبيق»." : "Choose how each value is worked out and shown. The table changes when you select Apply.";
+    }
+    BenchList {
+        x: Bench.at(744px, 226px, 234px); y: 236px; width: 234px; height: 142px;
+        name: Tokens.rtl ? "الحقل الأساسي" : "Base field"; rows: PivotStudio.base-fields; current: PivotStudio.needs-field ? PivotStudio.base-field : -1;
+        available: PivotStudio.needs-field;
+        pick(i) => { PivotStudio.run("base-field", i); }
+    }
+    BenchList {
+        x: Bench.at(744px, 470px, 260px); y: 236px; width: 260px; height: 142px;
+        name: Tokens.rtl ? "العنصر الأساسي" : "Base item"; rows: PivotStudio.needs-item ? PivotStudio.base-items : []; current: PivotStudio.base-item;
+        available: PivotStudio.needs-item;
+        empty: PivotStudio.needs-item ? "" : (Tokens.rtl ? "لا يحتاج هذا العرض إلى عنصر أساسي." : "This way of showing needs no base item.");
+        pick(i) => { PivotStudio.run("base-item", i); }
+    }
+}
+
+component FormulasPage inherits Rectangle {
+    BenchList {
+        x: Bench.at(744px, 14px, 200px); y: 0px; width: 200px; height: 338px;
+        name: Tokens.rtl ? "الحقول المحسوبة" : "Calculated fields"; rows: PivotStudio.formulas; current: PivotStudio.formula;
+        empty: Tokens.rtl ? "لا توجد حقول محسوبة." : "There are no calculated fields.";
+        pick(i) => { PivotStudio.run("formula", i); }
+    }
+    formula-name := BenchField {
+        x: Bench.at(744px, 226px, 160px); y: 0px; width: 160px; name: Tokens.rtl ? "اسم الحقل" : "Field name"; words: true;
+        text <=> PivotStudio.formula-name; accepted => { formula-text.start(); }
+    }
+    formula-text := BenchField {
+        x: Bench.at(744px, 396px, 334px); y: 0px; width: 334px; name: Tokens.rtl ? "الصيغة، مثل ‎=Sales-Cost" : "Formula, such as =Sales-Cost";
+        text <=> PivotStudio.formula-text; accepted => { PivotStudio.run("formula-save", 0); }
+    }
+    BenchText {
+        x: Bench.at(744px, 226px, 504px); y: 54px; width: 504px;
+        text: Tokens.rtl ? "تعمل الصيغة على مجموع كل حقل. اكتب الأسماء التي فيها مسافات بين علامتي '." : "The formula works with the sum of each field. Put names with spaces between ' marks.";
+    }
+    Chip {
+        x: Bench.at(744px, 226px, 90px); y: 96px; width: 90px; height: 26px; label: Tokens.rtl ? "حقل جديد" : "New field";
+        clicked => { PivotStudio.run("formula-new", 0); formula-name.start(); }
+    }
+    Chip {
+        x: Bench.at(744px, 322px, 90px); y: 96px; width: 90px; height: 26px; label: Tokens.rtl ? "حفظ الحقل" : "Save field";
+        available: PivotStudio.formula-name != "" && PivotStudio.formula-text != "";
+        clicked => { PivotStudio.run("formula-save", 0); }
+    }
+    IconButton {
+        x: Bench.at(744px, 418px, 28px); y: 95px; icon: EditIcons.delete; destructive: true; enabled: PivotStudio.formula >= 0;
+        text: Tokens.rtl ? "حذف الحقل المحسوب" : "Delete calculated field"; clicked => { PivotStudio.run("formula-remove", 0); }
+    }
+}
+
 export component PivotStudioDialog inherits FocusScope {
     callback done();
-    init => { values.focus(); }
+    private property <int> page;
+    init => { tabs.focus(); }
     function submit() { if PivotStudio.run("apply", 0) { root.done(); } }
     capture-key-pressed(ev) => {
         if ev.text == Key.Return && (ev.modifiers.control || ev.modifiers.meta) {
@@ -44,114 +232,25 @@ export component PivotStudioDialog inherits FocusScope {
             return accept;
         }
         if ev.text == Key.Tab || ev.text == Key.Backtab {
-            if (ev.modifiers.shift || ev.text == Key.Backtab) && values.has-focus { apply.start(); return accept; }
-            if !ev.modifiers.shift && ev.text == Key.Tab && apply.has-focus { values.focus(); return accept; }
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && tabs.has-focus { frame.focus-end(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { tabs.focus(); return accept; }
         }
         return reject;
     }
-    BenchWindow {
-        wide: 744px; high: 584px; status: PivotStudio.status; failed: PivotStudio.failed;
-        title: Tokens.rtl ? "قيم الجدول المحوري والحقول المحسوبة" : "PivotTable values and calculated fields";
+    frame := BenchWindow {
+        wide: 744px; high: 516px; status: PivotStudio.status; failed: PivotStudio.failed;
+        title: Tokens.rtl ? "إعداد الجدول المحوري" : "PivotTable setup"; confirm: Tokens.rtl ? "تطبيق" : "Apply";
         done => { root.done(); }
-        values := BenchList {
-            x: Bench.at(744px, 14px, 200px); y: 10px; width: 200px; height: 190px;
-            name: Tokens.rtl ? "القيم" : "Values"; rows: PivotStudio.values; current: PivotStudio.value;
-            empty: Tokens.rtl ? "أضف قيمة لعرضها." : "Add a value to show.";
-            pick(i) => { PivotStudio.run("value", i); }
+        confirmed => { root.submit(); }
+        tabs := Segments {
+            x: Bench.at(744px, 14px, 420px); y: 10px; width: 420px; name: Tokens.rtl ? "إعدادات الجدول" : "Parts of the setup"; current: root.page;
+            options: Tokens.rtl ? ["التخطيط", "القيم", "الحقول المحسوبة"] : ["Layout", "Values", "Calculated fields"];
+            pick(i) => { root.page = i; }
         }
-        for item[i] in [
-            { key: "add", ar: "إضافة قيمة", en: "Add value" },
-            { key: "up", ar: "نقل القيمة إلى أعلى", en: "Move value up" },
-            { key: "down", ar: "نقل القيمة إلى أسفل", en: "Move value down" },
-            { key: "remove", ar: "حذف القيمة", en: "Delete value" },
-        ]: IconButton {
-            x: Bench.at(744px, 14px + i * 32px, 28px); y: 206px; text: Tokens.rtl ? item.ar : item.en;
-            icon: i == 0 ? EditIcons.new : i == 1 ? EditIcons.move-up : i == 2 ? EditIcons.move-down : EditIcons.delete;
-            destructive: i == 3;
-            enabled: i == 0 || (i == 1 && PivotStudio.value > 0) || (i == 2 && PivotStudio.value + 1 < PivotStudio.values.length) || (i == 3 && PivotStudio.values.length > 1);
-            clicked => { PivotStudio.run(item.key, 0); }
-        }
-        BenchList {
-            x: Bench.at(744px, 226px, 160px); y: 10px; width: 160px; height: 224px;
-            name: Tokens.rtl ? "الحقل" : "Field"; rows: PivotStudio.fields; current: PivotStudio.field;
-            available: PivotStudio.values.length > 0;
-            pick(i) => { PivotStudio.run("field", i); }
-        }
-        BenchList {
-            x: Bench.at(744px, 396px, 150px); y: 10px; width: 150px; height: 224px;
-            name: Tokens.rtl ? "التلخيص بحسب" : "Summarize by"; rows: PivotStudio.functions; current: PivotStudio.function;
-            available: PivotStudio.has-function && PivotStudio.values.length > 0;
-            pick(i) => { PivotStudio.run("function", i); }
-        }
-        BenchList {
-            x: Bench.at(744px, 556px, 174px); y: 10px; width: 174px; height: 224px;
-            name: Tokens.rtl ? "إظهار القيم كـ" : "Show values as"; rows: PivotStudio.ways; current: PivotStudio.way;
-            available: PivotStudio.values.length > 0;
-            pick(i) => { PivotStudio.run("way", i); }
-        }
-        BenchList {
-            x: Bench.at(744px, 226px, 234px); y: 242px; width: 234px; height: 122px;
-            name: Tokens.rtl ? "الحقل الأساسي" : "Base field"; rows: PivotStudio.base-fields; current: PivotStudio.needs-field ? PivotStudio.base-field : -1;
-            available: PivotStudio.needs-field;
-            pick(i) => { PivotStudio.run("base-field", i); }
-        }
-        BenchList {
-            x: Bench.at(744px, 470px, 260px); y: 242px; width: 260px; height: 122px;
-            name: Tokens.rtl ? "العنصر الأساسي" : "Base item"; rows: PivotStudio.needs-item ? PivotStudio.base-items : []; current: PivotStudio.base-item;
-            available: PivotStudio.needs-item;
-            empty: PivotStudio.needs-item ? "" : (Tokens.rtl ? "لا يحتاج هذا العرض إلى عنصر أساسي." : "This way of showing needs no base item.");
-            pick(i) => { PivotStudio.run("base-item", i); }
-        }
-        BenchText {
-            x: Bench.at(744px, 14px, 200px); y: 246px; width: 200px;
-            text: Tokens.rtl ? "اختر كيف تُحسب كل قيمة وكيف تُعرض. لا يتغير الجدول قبل «تطبيق»." : "Choose how each value is worked out and shown. The table changes when you select Apply.";
-        }
-        Rectangle { x: 14px; y: 374px; width: 716px; height: 1px; background: Bench.line-panel; }
-        BenchList {
-            x: Bench.at(744px, 14px, 200px); y: 382px; width: 200px; height: 118px;
-            name: Tokens.rtl ? "الحقول المحسوبة" : "Calculated fields"; rows: PivotStudio.formulas; current: PivotStudio.formula;
-            empty: Tokens.rtl ? "لا توجد حقول محسوبة." : "There are no calculated fields.";
-            pick(i) => { PivotStudio.run("formula", i); }
-        }
-        formula-name := BenchField {
-            x: Bench.at(744px, 226px, 160px); y: 382px; width: 160px; name: Tokens.rtl ? "اسم الحقل" : "Field name"; words: true;
-            text <=> PivotStudio.formula-name; accepted => { formula-text.start(); }
-        }
-        formula-text := BenchField {
-            x: Bench.at(744px, 396px, 334px); y: 382px; width: 334px; name: Tokens.rtl ? "الصيغة، مثل ‎=Sales-Cost" : "Formula, such as =Sales-Cost";
-            text <=> PivotStudio.formula-text; accepted => { PivotStudio.run("formula-save", 0); }
-        }
-        BenchText {
-            x: Bench.at(744px, 226px, 360px); y: 434px; width: 360px;
-            text: Tokens.rtl ? "تعمل الصيغة على مجموع كل حقل. اكتب الأسماء التي فيها مسافات بين علامتي '." : "The formula works with the sum of each field. Put names with spaces between ' marks.";
-        }
-        Chip {
-            x: Bench.at(744px, 226px, 90px); y: 476px; width: 90px; label: Tokens.rtl ? "حقل جديد" : "New field";
-            clicked => { PivotStudio.run("formula-new", 0); formula-name.start(); }
-        }
-        Chip {
-            x: Bench.at(744px, 322px, 90px); y: 476px; width: 90px; label: Tokens.rtl ? "حفظ الحقل" : "Save field";
-            available: PivotStudio.formula-name != "" && PivotStudio.formula-text != "";
-            clicked => { PivotStudio.run("formula-save", 0); }
-        }
-        IconButton {
-            x: Bench.at(744px, 418px, 28px); y: 474px; icon: EditIcons.delete; destructive: true; enabled: PivotStudio.formula >= 0;
-            text: Tokens.rtl ? "حذف الحقل المحسوب" : "Delete calculated field"; clicked => { PivotStudio.run("formula-remove", 0); }
-        }
-        Chip {
-            x: Bench.at(744px, 540px, 90px); y: 476px; width: 90px; height: 26px; label: Tokens.rtl ? "إلغاء" : "Cancel";
-            clicked => { root.done(); }
-        }
-        apply := Chip {
-            x: Bench.at(744px, 640px, 90px); y: 476px; width: 90px; height: 26px; primary: true; label: Tokens.rtl ? "تطبيق" : "Apply";
-            clicked => { root.submit(); }
-        }
+        if root.page == 0: LayoutPage { x: 0px; y: 46px; width: 744px; height: 388px; }
+        if root.page == 1: ValuesPage { x: 0px; y: 46px; width: 744px; height: 388px; }
+        if root.page == 2: FormulasPage { x: 0px; y: 46px; width: 744px; height: 388px; }
     }
-}
-
-export struct SlicerChip { text: string, on: bool, faint: bool }
-export struct SlicerView {
-    id: int, caption: string, note: string, filtered: bool, items: [SlicerChip], targets: [SlicerChip],
 }
 
 export global Slicers {
@@ -163,7 +262,8 @@ export global Slicers {
     in property <string> message;
     callback show();
     /// Do something with the card `id`: "item" and "target" with a place in its list and
-    /// whether the others stay, "clear", "remove", and "add" for a field.
+    /// whether the others stay, "clear", "remove", "level" for a timeline, and "add" and
+    /// "timeline" for a field.
     callback run(int, string, int, bool) -> bool;
 }
 
@@ -189,11 +289,11 @@ component SlicerBox inherits Rectangle {
             }
             IconButton {
                 x: Bench.at(198px, 141px, 28px); picture: Icons.clear-filter; enabled: root.enabled && root.card.filtered;
-                text: Tokens.rtl ? "اختيار كل العناصر" : "Choose all items"; clicked => { Slicers.run(root.card.id, "clear", 0, false); }
+                text: root.card.timeline ? (Tokens.rtl ? "كل الفترات" : "All periods") : (Tokens.rtl ? "اختيار كل العناصر" : "Choose all items"); clicked => { Slicers.run(root.card.id, "clear", 0, false); }
             }
             IconButton {
                 x: Bench.at(198px, 170px, 28px); icon: EditIcons.delete; destructive: true; enabled: root.enabled;
-                text: Tokens.rtl ? "حذف مقسم طريقة العرض" : "Delete slicer"; clicked => { Slicers.run(root.card.id, "remove", 0, false); }
+                text: root.card.timeline ? (Tokens.rtl ? "حذف المخطط الزمني" : "Delete timeline") : (Tokens.rtl ? "حذف مقسم طريقة العرض" : "Delete slicer"); clicked => { Slicers.run(root.card.id, "remove", 0, false); }
             }
         }
         BenchText { text: root.card.note; }
@@ -204,6 +304,11 @@ component SlicerBox inherits Rectangle {
                 width: 198px; label: target.text; on: target.on; checkable: true; to-start: true; available: root.enabled;
                 clicked => { Slicers.run(root.card.id, "target", i, true); }
             }
+        }
+        if root.card.timeline: Segments {
+            width: 198px; name: Tokens.rtl ? "الفترات" : "Periods"; current: root.card.level; available: root.enabled;
+            options: Tokens.rtl ? ["سنوات", "أرباع", "أشهر", "أيام"] : ["Years", "Quarters", "Months", "Days"];
+            pick(i) => { Slicers.run(root.card.id, "level", i, false); }
         }
         Rectangle {
             height: min(root.lines, 203px); clip: true;
@@ -231,7 +336,7 @@ export component SlicerPane inherits VerticalLayout {
         height: 28px;
         Text {
             x: Tokens.rtl ? 32px : 0px; width: parent.width - 32px; height: 100%; font-size: 12.5px; font-weight: 600; color: Bench.ink;
-            text: Tokens.rtl ? "مقسمات طرق العرض" : "Slicers"; vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
+            text: Tokens.rtl ? "المقسمات والمخططات الزمنية" : "Slicers and timelines"; vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
         }
         close-button := IconButton {
             x: Tokens.rtl ? 0px : parent.width - 28px; icon: AppIcons.close; text: Tokens.rtl ? "إغلاق اللوحة" : "Close pane";
@@ -245,20 +350,28 @@ export component SlicerPane inherits VerticalLayout {
     BenchText {
         width: 216px;
         text: Slicers.cards.length == 0
-            ? (Tokens.rtl ? "حدّد خلية في جدول محوري، واختر حقلًا، ثم أضف مقسمًا." : "Select a cell in a PivotTable, choose a field and add a slicer.")
-            : (Tokens.rtl ? "اختر عنصرًا لتصفية كل الجداول المتصلة. اضغط Ctrl لاختيار أكثر من عنصر." : "Choose an item to filter every connected table. Hold Ctrl to choose several.");
+            ? (Tokens.rtl ? "حدّد خلية في جدول محوري، واختر حقلًا، ثم أضف مقسمًا. يمكن إضافة مخطط زمني لحقل فيه تواريخ." : "Select a cell in a PivotTable, choose a field and add a slicer. A field with dates can have a timeline.")
+            : (Tokens.rtl ? "اختر عنصرًا أو فترة لتصفية كل الجداول المتصلة. اضغط Ctrl أو Shift لاختيار أكثر من ذلك." : "Choose an item or a period to filter every connected table. Hold Ctrl or Shift to choose more.");
     }
     for card in Slicers.cards: SlicerBox { card: card; enabled: root.enabled; }
     if Slicers.fields.length > 0: VerticalLayout {
         spacing: 7px;
         BenchList {
-            width: 216px; height: 146px; name: Tokens.rtl ? "حقل للمقسم الجديد" : "Field for a new slicer"; rows: Slicers.fields; current: root.chosen;
+            width: 216px; height: 146px; name: Tokens.rtl ? "الحقل" : "Field"; rows: Slicers.fields; current: root.chosen;
             available: root.enabled; pick(i) => { root.chosen = i; }
             opened => { Slicers.run(0, "add", root.chosen, false); }
         }
-        Chip {
-            width: 216px; height: 26px; primary: true; label: Tokens.rtl ? "إضافة مقسم" : "Add slicer"; available: root.enabled && root.chosen < Slicers.fields.length;
-            clicked => { Slicers.run(0, "add", root.chosen, false); }
+        HorizontalLayout {
+            spacing: 6px;
+            Chip {
+                width: 105px; height: 26px; primary: true; label: Tokens.rtl ? "إضافة مقسم" : "Add slicer"; available: root.enabled && root.chosen < Slicers.fields.length;
+                clicked => { Slicers.run(0, "add", root.chosen, false); }
+            }
+            Chip {
+                width: 105px; height: 26px; label: Tokens.rtl ? "مخطط زمني" : "Add timeline"; available: root.enabled && root.chosen < Slicers.fields.length;
+                description: Tokens.rtl ? "إضافة مخطط زمني لحقل فيه تواريخ" : "Add a timeline for a field with dates";
+                clicked => { Slicers.run(0, "timeline", root.chosen, false); }
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The slicers of pivot tables. Those of tables stay as they are in the file.
+//! The slicers and the timelines of pivot tables. Slicers of tables stay as they are in the
+//! file.
 use super::*;
 use crate::keep::{child, elements};
 
@@ -20,7 +21,8 @@ pub(super) fn read(
     };
     let mut caches = Vec::new();
     for rel in book.values() {
-        let Some(path) = part(rel, "/slicerCache", "xl") else {
+        let path = part(rel, "/slicerCache", "xl");
+        let Some(path) = path.or_else(|| part(rel, "/timelineCache", "xl")) else {
             continue;
         };
         if let Ok(Some(xml)) = zip.read_utf8(&path) {
@@ -33,6 +35,7 @@ pub(super) fn read(
     // Until all of them are found.
     wb.unread_slicers = true;
     let mut count = 0;
+    let mut known = Vec::new();
     let mut all = Vec::new();
     for (path, xml) in &caches {
         if let Ok(doc) = parse_xml_safe(path, xml, limits) {
@@ -46,15 +49,18 @@ pub(super) fn read(
         let dir = path.rsplit_once('/').map_or("", |p| p.0);
         let mut lists: Vec<_> = rels
             .values()
-            .filter_map(|rel| part(rel, "/slicer", dir))
+            .filter_map(|rel| part(rel, "/slicer", dir).or_else(|| part(rel, "/timeline", dir)))
             .collect();
         if lists.is_empty() {
             continue;
         }
         lists.sort();
         let drawing = rels.values().find_map(|rel| part(rel, "/drawing", dir));
-        let drawing = drawing.and_then(|path| zip.read_utf8(&path).ok().flatten());
-        let places = drawing.map(|xml| anchors(&xml)).unwrap_or_default();
+        let drawing = drawing.and_then(|path| {
+            let xml = zip.read_utf8(&path).ok().flatten()?;
+            Some(anchors(&path, &xml, limits))
+        });
+        let places = drawing.unwrap_or_default();
         for list in lists {
             let Ok(Some(xml)) = zip.read_utf8(&list) else {
                 continue;
@@ -65,46 +71,79 @@ pub(super) fn read(
             for node in elements(doc.root_element()) {
                 count += 1;
                 let name = node.attribute("name").unwrap_or_default();
-                let place = places.get(name).copied().unwrap_or_default();
+                let kind = node.tag_name().name();
+                let place = places.get(&(kind == "timeline", name.to_owned()));
+                let place = place.copied().unwrap_or_default();
                 let cache = node.attribute("cache");
-                let own = all
-                    .iter()
-                    .find(|(_, doc)| doc.root_element().attribute("name") == cache);
-                if let Some((path, doc)) = own {
-                    wb.read_slicer(sheet, node, place, (path, doc.root_element()), numbers);
+                let own = all.iter().find(|(_, doc)| {
+                    let root = doc.root_element();
+                    root.attribute("name") == cache && root.tag_name().name().starts_with(kind)
+                });
+                let Some((path, doc)) = own else {
+                    continue;
+                };
+                let cache = doc.root_element();
+                let id = wb.read_slicer(sheet, node, place, (path, cache), numbers);
+                if let Some(id) = id.filter(|_| kind == "slicer") {
+                    known.push((id, cache));
                 }
             }
         }
     }
     wb.unread_slicers = count != wb.read_slicers.len();
+    // Many slicers can have the same numbers.
+    let mut definitions: HashMap<String, Option<String>> = HashMap::new();
+    for (id, cache) in known {
+        let Some(path) = wb.numbers_of(id) else {
+            continue;
+        };
+        let xml = definitions
+            .entry(path.clone())
+            .or_insert_with(|| zip.read_utf8(&path).ok().flatten());
+        let Some(xml) = xml else {
+            continue;
+        };
+        if let Ok(doc) = parse_xml_safe(&path, xml, limits) {
+            wb.read_marks(id, cache, doc.root_element());
+        }
+    }
     let targets = wb.sheets.iter().flat_map(|sheet| sheet.summaries.values());
     debug!(
         slicers = wb.read_slicers.len(),
+        timelines = wb
+            .read_slicers
+            .iter()
+            .filter(|(is_timeline, _)| *is_timeline)
+            .count(),
         slicer_targets = targets.filter(|pivot| !pivot.slicers.is_empty()).count(),
         "read slicers of pivot tables"
     );
 }
 
-/// The cells under the slicers of a drawing, by their names.
-fn anchors(xml: &str) -> HashMap<String, (u32, u32)> {
+/// The cells under the slicers and the timelines of a drawing, by their kinds and names.
+fn anchors(path: &str, xml: &str, limits: &SecurityLimits) -> HashMap<(bool, String), (u32, u32)> {
     let mut places = HashMap::new();
-    let Ok(doc) = Document::parse(xml) else {
+    let Ok(doc) = parse_xml_safe(path, xml, limits) else {
         return places;
     };
     for anchor in elements(doc.root_element()) {
         let mut inner = anchor.descendants();
         let slicer = inner.find(|node| {
             let name = node.tag_name();
-            name.name() == "slicer" && name.namespace().is_some_and(|ns| ns.contains("/drawing/"))
+            matches!(name.name(), "slicer" | "timeslicer")
+                && name.namespace().is_some_and(|ns| ns.contains("/drawing/"))
         });
-        let name = slicer.and_then(|node| node.attribute("name"));
+        let name = slicer.and_then(|node| {
+            let is_timeline = node.tag_name().name() == "timeslicer";
+            Some((is_timeline, node.attribute("name")?.to_owned()))
+        });
         let from = child(anchor, "from");
         let number = |tag: &str| {
             let text = child(from?, tag)?.text()?;
             text.trim().parse::<u32>().ok()
         };
         if let (Some(name), Some(row), Some(col)) = (name, number("row"), number("col")) {
-            places.insert(name.to_owned(), (row, col));
+            places.insert(name, (row, col));
         }
     }
     places

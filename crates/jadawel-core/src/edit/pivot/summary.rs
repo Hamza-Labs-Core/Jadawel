@@ -489,6 +489,17 @@ impl EditSession {
                 _ => return Err(bad()),
             }
         }
+        // The days of a timeline can have other dates now. Those that nobody finds any more
+        // stay, so that nothing else is shown for them.
+        if let Some(old) = old_report {
+            for (c, items) in &mut filters {
+                let is_kept = command == "refresh" || old.filters.get(*c) == Some(&*items);
+                let days = is_kept.then(|| self.wb.days_of(old, *c)).flatten();
+                if let Some(days) = days.filter(|days| !days.is_empty()) {
+                    *items = days;
+                }
+            }
+        }
         if measures.is_empty() || measures.len() * (rows.len() + 1) * (cols.len() + 1) > 128 {
             return Err(bad());
         }
@@ -539,6 +550,13 @@ impl EditSession {
             .collect()
         });
         let from = origins(&old_measures, &measures);
+        // Somebody who says which kind of item it is means that one, also if it is gone and
+        // another kind of value looks the same.
+        let is_exact = |measure: &PivotMeasure| {
+            let show = measure.show.as_ref();
+            show.is_some_and(|show| matches!(show.item, Some(BaseItem::Exact(..))))
+        };
+        let are_exact: Vec<bool> = measures.iter().map(is_exact).collect();
         for (measure, was) in measures.iter_mut().zip(&from) {
             let Some(old) = was.map(|at| &old_measures[at]) else {
                 continue;
@@ -562,11 +580,9 @@ impl EditSession {
         let chooses_again = command != "refresh"
             && old_report.is_some_and(|old| {
                 old.rows == rows
+                    && old.calculated == calculated
                     && old.columns == cols
-                    && old.filters.len() == filters.len()
-                    && filters
-                        .iter()
-                        .all(|(c, own)| old.filters.get(c) == Some(own))
+                    && old.filters.iter().eq(&filters)
                     && old_measures.len() == measures.len()
                     && old_measures
                         .iter()
@@ -575,10 +591,23 @@ impl EditSession {
             });
         // A name can be that of two kinds of values. It means the item that it was, or else one
         // that the report shows now, or else one that the source has. Files get that one.
-        for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
+        for (measure, is_exact) in measures.iter_mut().zip(are_exact) {
+            let Some(show) = &mut measure.show else {
+                continue;
+            };
             let Some((c, item)) = show.certain_item() else {
                 continue;
             };
+            if is_exact {
+                if let BaseItem::Exact(..) = item {
+                    let own = item.value().ok_or_else(bad)?;
+                    let known = key(&own);
+                    let mut all = (a.start_row + 1..=a.end_row).map(|r| value(s, r, c));
+                    let found = all.find(|v| key(v) == known).cloned();
+                    show.item = Some(BaseItem::Typed(found.unwrap_or(own)));
+                }
+                continue;
+            }
             let Some(name) = item.name().map(|name| name.into_owned()) else {
                 continue;
             };

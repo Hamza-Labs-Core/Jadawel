@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 /// The longest script.
 pub const MAX_SCRIPT: usize = 24 * 1024;
 
+/// How many tables can be written inside each other, such as `Table.Skip(Table.Skip(…))`.
+const MAX_NESTING: usize = 32;
+
 /// A script that was read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryScript {
@@ -18,6 +21,8 @@ pub struct QueryScript {
     pub path: String,
     /// The sheet or the table in a workbook file.
     pub selector: String,
+    /// Whether the path is a folder, whose files come one below the other.
+    pub folder: bool,
     pub steps: Vec<Transform>,
 }
 
@@ -27,6 +32,7 @@ enum Known {
     Source {
         path: String,
         selector: String,
+        folder: bool,
     },
     /// The table after this many functions.
     Step(usize),
@@ -44,21 +50,38 @@ impl QueryScript {
             steps: Vec::new(),
             count: 0,
             nested: None,
+            depth: 0,
         };
         script.whole()?;
-        let (path, selector) = script.base.ok_or_else(bad)?;
+        let (path, selector, folder) = script.base.ok_or_else(bad)?;
         super::transform::check(&script.steps)?;
         tracing::debug!(query_steps = script.steps.len(), "read a query script");
         Ok(Self {
             path,
             selector,
+            folder,
             steps: script.steps,
         })
     }
 
+    /// Whether a script has remarks, which are gone when its steps are written again.
+    pub fn has_remarks(text: &str) -> bool {
+        let mut is_text = false;
+        let mut before = ' ';
+        for c in text.chars() {
+            if c == '"' {
+                is_text = !is_text;
+            } else if !is_text && before == '/' && matches!(c, '/' | '*') {
+                return true;
+            }
+            before = if is_text { ' ' } else { c };
+        }
+        false
+    }
+
     /// The script of these steps, one line for each.
     pub fn write(&self) -> String {
-        write(&self.path, &self.selector, false, &self.steps)
+        write(&self.path, &self.selector, self.folder, &self.steps)
     }
 
     pub fn of(query: &Query) -> String {
@@ -70,12 +93,14 @@ struct Parser<'a> {
     reader: Reader<'a>,
     known: BTreeMap<String, Known>,
     /// Where the rows come from first.
-    base: Option<(String, String)>,
+    base: Option<(String, String, bool)>,
     steps: Vec<Transform>,
     /// How many functions the rows went through.
     count: usize,
     /// The name of the column that a join made, until its columns are taken out.
     nested: Option<String>,
+    /// How many tables are being read now, each inside the one before it.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -113,16 +138,31 @@ impl Parser<'_> {
     fn rows(&mut self, own: Known) -> Result<()> {
         match own {
             Known::Step(at) if at == self.count && self.base.is_some() => Ok(()),
-            Known::Source { path, selector } if self.base.is_none() => {
-                self.base = Some((path, selector));
+            Known::Source {
+                path,
+                selector,
+                folder,
+            } if self.base.is_none() => {
+                self.base = Some((path, selector, folder));
                 Ok(())
             }
             _ => Err(bad()),
         }
     }
 
-    /// A table: a source, a name, or a function of another table.
+    /// A table: a source, a name, or a function of another table. Asks how deep it is before it
+    /// reads on, so that no script can use up the stack.
     fn table(&mut self) -> Result<Known> {
+        if self.depth >= MAX_NESTING {
+            return Err(bad());
+        }
+        self.depth += 1;
+        let own = self.one_table();
+        self.depth -= 1;
+        own
+    }
+
+    fn one_table(&mut self) -> Result<Known> {
         self.reader.space()?;
         if self.reader.rest().starts_with("#\"") {
             let name = self.reader.step_name()?;
@@ -152,6 +192,7 @@ impl Parser<'_> {
             None => Known::Source {
                 path: format!("query:{name}"),
                 selector: String::new(),
+                folder: false,
             },
         }
     }
@@ -168,6 +209,7 @@ impl Parser<'_> {
                 true => Ok(Known::Source {
                     path: format!("table:{table}"),
                     selector: String::new(),
+                    folder: false,
                 }),
                 false => Err(bad()),
             };
@@ -195,7 +237,11 @@ impl Parser<'_> {
                 return Err(bad());
             }
         }
-        Ok(Known::Source { path, selector })
+        Ok(Known::Source {
+            path,
+            selector,
+            folder: name == "Folder.Files",
+        })
     }
 
     /// Settings of a source that change nothing here, such as `[Delimiter=","]` or `null`.
@@ -318,7 +364,7 @@ impl Parser<'_> {
 
     fn other_table(&mut self) -> Result<String> {
         match self.table()? {
-            Known::Source { path, selector } if selector.is_empty() => {
+            Known::Source { path, selector, .. } if selector.is_empty() => {
                 let is_here = path.starts_with("table:") || path.starts_with("query:");
                 is_here.then_some(path).ok_or_else(bad)
             }
@@ -500,6 +546,19 @@ impl Parser<'_> {
                     let new = first;
                     self.steps.push(Transform::RenameColumn { column, new });
                 }
+            }
+            "Table.Unpivot" | "Table.UnpivotOtherColumns" => {
+                let columns = self.names()?;
+                self.reader.needs(",")?;
+                let new = self.reader.text()?;
+                self.reader.needs(",")?;
+                let value = self.reader.text()?;
+                self.steps.push(Transform::Unpivot {
+                    columns,
+                    others: name == "Table.UnpivotOtherColumns",
+                    name: new,
+                    value,
+                });
             }
             "Table.NestedJoin" => self.join()?,
             "Table.ExpandTableColumn" => {
@@ -818,6 +877,20 @@ fn calls(step: &Transform, before: &str) -> Vec<(&'static str, String)> {
         ),
         T::FirstRows { count } => one("FirstRows", "FirstN", count.to_string()),
         T::SkipRows { count } => one("SkippedRows", "Skip", count.to_string()),
+        T::Unpivot {
+            columns,
+            others,
+            name,
+            value,
+        } => {
+            let call = if *others {
+                "UnpivotOtherColumns"
+            } else {
+                "Unpivot"
+            };
+            let rest = format!("{}, {}, {}", list(columns), quoted(name), quoted(value));
+            one("UnpivotedColumns", call, rest)
+        }
         T::Append { sources } => {
             let others: Vec<String> = sources.iter().map(|own| other(own)).collect();
             vec![(
@@ -861,19 +934,22 @@ fn calls(step: &Transform, before: &str) -> Vec<(&'static str, String)> {
 pub(crate) const SCRIPTS: &str = "https://github.com/Hamza-Labs-Core/Jadawel/queries";
 
 impl crate::Sheet {
-    /// The script of the query on this sheet, as somebody wrote it or as its steps are.
-    /// `None` without steps.
+    /// The script of the query on this sheet, as somebody wrote it or as its steps are. A query
+    /// that only has a source has one if somebody wrote it.
     pub fn script(&self) -> Option<String> {
-        let query = self.query().filter(|query| !query.steps.is_empty())?;
+        let query = self.query()?;
         // Somebody can have changed the steps in another way since.
         let own = self.query_script.as_deref().filter(|text| {
             QueryScript::parse(text).is_ok_and(|own| {
-                own.path == query.path && own.selector == query.selector && own.steps == query.steps
+                own.path == query.path
+                    && own.selector == query.selector
+                    && own.folder == query.folder
+                    && own.steps == query.steps
             })
         });
         match own {
             Some(text) => Some(text.to_owned()),
-            None => Some(QueryScript::of(&query)),
+            None => (!query.steps.is_empty()).then(|| QueryScript::of(&query)),
         }
     }
 }

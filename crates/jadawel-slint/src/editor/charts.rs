@@ -207,6 +207,8 @@ pub(super) struct State {
     row: usize,
     /// The form for a new series, while it is open: its name and its values.
     new: Option<(String, String)>,
+    /// The type that a chart gets when somebody says yes to losing series.
+    asked: Option<(usize, ChartKind)>,
     /// What that form began with.
     began: (String, String),
 }
@@ -1102,6 +1104,8 @@ impl Editor {
 
     fn run_chart_form(&mut self, w: &Window, kind: &str, index: i32, value: &str) -> Result<()> {
         use ChartChange as C;
+        // Anything else that somebody does is a no.
+        let asked = self.charts.asked.take();
         match kind {
             "open" => {
                 if self.charts.selected.is_none() {
@@ -1117,7 +1121,10 @@ impl Editor {
                 return Ok(());
             }
             // What was typed is in the chart now.
-            "apply" | "show" => return Ok(()),
+            "apply" | "show" => {
+                self.charts.asked = asked;
+                return Ok(());
+            }
             _ => {}
         }
         let sheet = self.sheet;
@@ -1197,9 +1204,23 @@ impl Editor {
             "bins" if at < BINS.len() => C::Binning(BINS[at]),
             "subtotal" => C::Subtotal(at),
             "kind" => match kinds_for(info.kind).get(at) {
-                Some(kind) if *kind != info.kind => C::Kind(*kind),
+                Some(kind) if *kind != info.kind => {
+                    let lost = self.session.series_lost(sheet, chart, *kind);
+                    if lost > 0 {
+                        // Nothing brings these back in a file, so somebody has to say yes.
+                        tracing::debug!(lost, "asked before a chart loses series");
+                        self.charts.asked = Some((chart, *kind));
+                        return Ok(());
+                    }
+                    C::Kind(*kind)
+                }
                 _ => return Ok(()),
             },
+            "kind-yes" => match asked.filter(|(own, _)| *own == chart) {
+                Some((_, kind)) => C::Kind(kind),
+                None => return Ok(()),
+            },
+            "kind-no" => return Ok(()),
             "legend" => match LEGENDS.get(at) {
                 Some(place) if *place != look.legend => C::Legend(*place),
                 _ => return Ok(()),
@@ -1474,6 +1495,20 @@ impl Editor {
         form.set_kinds(model(kind_names.collect()));
         let map_colors = info.map_colors.iter().flatten().map(|c| shown(*c));
         form.set_map_colors(model(map_colors.collect()));
+        let asked = self.charts.asked;
+        let asked = asked.filter(|(chart, _)| self.charts.shown == Some(*chart));
+        let lost = asked.map(|(chart, kind)| self.session.series_lost(self.sheet, chart, kind));
+        form.set_question(match (asked, lost.filter(|lost| *lost > 0), ar) {
+            (Some((_, kind)), Some(lost), true) => slint::format!(
+                "نوع «{}» يعرض سلسلة واحدة. سيُحذف من المخطط باقي السلاسل، وعددها {lost}، ولا يمكن استرجاعها بعد حفظ المصنف وفتحه من جديد.",
+                kind_name(kind, true)
+            ),
+            (Some((_, kind)), Some(lost), false) => slint::format!(
+                "{} shows only one series. The other {lost} will be removed, and cannot come back after you save and open the workbook again.",
+                kind_name(kind, false)
+            ),
+            _ => "".into(),
+        });
         let kind = kinds.iter().position(|kind| *kind == info.kind);
         form.set_kind(kind.map_or(-1, |at| at as i32));
         form.set_kind_name(kind_name(info.kind, ar).into());

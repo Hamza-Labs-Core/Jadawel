@@ -1964,8 +1964,8 @@ export component JadawelEditor inherits Window {
         { id: 293, ar: "ورقة التنبؤ", en: "Forecast Sheet", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
-        { id: 324, ar: "قيم الجدول المحوري وحقوله المحسوبة", en: "PivotTable values and calculated fields", keys: "" },
-        { id: 325, ar: "مقسمات طرق العرض", en: "Slicers", keys: "" },
+        { id: 324, ar: "إعداد الجدول المحوري", en: "PivotTable setup", keys: "" },
+        { id: 325, ar: "المقسمات والمخططات الزمنية", en: "Slicers and timelines", keys: "" },
         { id: 320, ar: "بدء تسجيل إجراءات الورقة", en: "Record sheet actions", keys: "" },
         { id: 321, ar: "حفظ التسجيل", en: "Save recording", keys: "" },
         { id: 322, ar: "مراجعة تسجيل وتشغيله", en: "Inspect and run recording", keys: "" },
@@ -4584,7 +4584,7 @@ export component JadawelEditor inherits Window {
                 if root.dialog == "pivot": Rectangle {
                     x: 20px; y: 86px; width: 440px; height: 70px;
                     field-strip := Flickable {
-                        width: 440px; height: 32px; viewport-width: max(440px,root.pivot-fields.length * 110px);
+                        width: 440px; height: 32px; content-width: max(440px,root.pivot-fields.length * 110px);
                         for heading[i] in root.pivot-fields: Rectangle {
                             x: i * 110px; width: 108px; height: 30px;
                             accessible-role: text; accessible-label: heading;
@@ -4593,7 +4593,7 @@ export component JadawelEditor inherits Window {
                             TouchArea {
                                 pointer-event(ev) => {
                                     if ev.kind == PointerEventKind.up && self.mouse-y >= 36px && self.mouse-y < 68px {
-                                        let slot = floor((field-strip.viewport-x + parent.x + self.mouse-x) / 110px);
+                                        let slot = floor((field-strip.content-x + parent.x + self.mouse-x) / 110px);
                                         if slot >= 0 && slot < 4 { root.parameter = root.assign-pivot(root.parameter,i+1,root.ui-rtl ? 3 - slot : slot); }
                                     }
                                 }

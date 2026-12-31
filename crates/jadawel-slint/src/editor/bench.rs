@@ -2,7 +2,9 @@
 //! What the windows and cards of the analysis tools have in common.
 use super::*;
 use jadawel_core::edit::{
-    CALCULATED_USED_MESSAGE, SLICER_MESSAGE, VIEW_NAME_MESSAGE, VIEW_SIZE_MESSAGE,
+    CALCULATED_USED_MESSAGE, FILTER_KEPT_MESSAGE, SHEET_VIEW_KEPT_MESSAGE,
+    SHEET_VIEW_TABLE_MESSAGE, SLICER_MESSAGE, TIMELINE_MESSAGE, VIEW_NAME_MESSAGE,
+    VIEW_SIZE_MESSAGE,
 };
 use jadawel_core::{CALCULATED_FORMULA_MESSAGE, CALCULATED_NAME_MESSAGE};
 
@@ -41,6 +43,22 @@ pub(super) fn say(error: &JadawelError, ar: bool, other: (&'static str, &'static
             (
                 SLICER_MESSAGE,
                 "يحتاج المقسم إلى جدول محوري يمكن تغييره وأحد حقوله.",
+            ),
+            (
+                TIMELINE_MESSAGE,
+                "يحتاج المخطط الزمني إلى حقل لا يحتوي إلا على تواريخ.",
+            ),
+            (
+                SHEET_VIEW_KEPT_MESSAGE,
+                "في طريقة العرض هذه إعدادات يحتفظ بها جداول ولا يستطيع إظهارها.",
+            ),
+            (
+                SHEET_VIEW_TABLE_MESSAGE,
+                "تصفية طريقة العرض هذه على خلايا أصبحت جزءًا من جدول.",
+            ),
+            (
+                FILTER_KEPT_MESSAGE,
+                "تستخدم هذه التصفية قواعد يحتفظ بها جداول ولا يستطيع تطبيقها. امسحها ثم أنشئ تصفية أخرى.",
             ),
             (
                 VIEW_NAME_MESSAGE,

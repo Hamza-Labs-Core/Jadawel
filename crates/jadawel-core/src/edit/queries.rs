@@ -138,6 +138,11 @@ impl Import {
         (0..self.q.columns).map(name).collect()
     }
 
+    /// Whether its rows come from the files of a folder.
+    pub fn is_folder(&self) -> bool {
+        self.q.folder
+    }
+
     /// The sheet or the table in a workbook file.
     pub fn selector(&self) -> &str {
         &self.q.selector

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Conversations that somebody changed here. All others stay as they are in the file.
 use super::{appended, Parts, BOOK};
-use crate::comment_thread::{CommentPost, Posts};
+use crate::comment_thread::{CommentMention, CommentPerson, CommentPost, Posts};
 use crate::keep::xml::{child, elements, escape, Edits};
 use crate::keep::MAIN;
 use crate::model::{format_cell_ref, parse_cell_ref, Sheet, Workbook};
@@ -25,6 +25,7 @@ pub(super) fn are_needed(wb: &Workbook) -> bool {
 
 pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
     let sheets = parts.sheets()?;
+    let everybody = wb.comment_people();
     let mut people = BTreeMap::new();
     let mut count = 0_usize;
     for (sheet, (_, path)) in wb.sheets.iter().zip(&sheets) {
@@ -34,7 +35,20 @@ pub(super) fn write(wb: &Workbook, parts: &mut Parts<'_>) -> Option<()> {
         let changes = changes(sheet);
         count += changes.len();
         for post in changes.values().flat_map(|posts| posts.iter()) {
-            people.insert(post.person.to_ascii_lowercase(), post.clone());
+            let person = CommentPerson {
+                id: post.person.clone(),
+                name: post.author.clone(),
+                account: String::new(),
+            };
+            people.insert(post.person.to_ascii_lowercase(), person);
+            for mention in &post.mentions {
+                let mut known = everybody.iter();
+                let own = known.find(|own| own.id.eq_ignore_ascii_case(&mention.person));
+                if let Some(own) = own {
+                    let id = own.id.to_ascii_lowercase();
+                    people.entry(id).or_insert_with(|| own.clone());
+                }
+            }
         }
         conversations(parts, path, &changes)?;
         notes(parts, path, &changes)?;
@@ -57,8 +71,7 @@ fn changes(sheet: &Sheet) -> Changes {
             // Somebody typed over the note, and the replies stay.
             Some(text) if !text.is_empty() => {
                 if let Some(first) = posts.first_mut().filter(|p| p.text != **text) {
-                    first.text = text.to_string();
-                    first.rest.clear();
+                    first.set_text(text);
                 }
             }
             _ => posts.clear(),
@@ -66,6 +79,24 @@ fn changes(sheet: &Sheet) -> Changes {
         (at, posts.into())
     });
     now.collect()
+}
+
+/// The mentions of an entry, with the names that the element around them has.
+fn mentioned(all: &[CommentMention]) -> String {
+    if all.is_empty() {
+        return String::new();
+    }
+    let all = all.iter().map(|own| {
+        format!(
+            r#"<mention mentionpersonId="{}" mentionId="{}" startIndex="{}" length="{}"/>"#,
+            escape(&own.person),
+            escape(&own.id),
+            own.start,
+            own.length
+        )
+    });
+    let all: String = all.collect();
+    format!("<mentions>{all}</mentions>")
 }
 
 fn entry(at: &str, post: &CommentPost, parent: Option<&str>) -> String {
@@ -81,7 +112,7 @@ fn entry(at: &str, post: &CommentPost, parent: Option<&str>) -> String {
         attribute("parentId", parent.unwrap_or_default()),
         attribute("done", if post.done { "1" } else { "" }),
         crate::table_xml::escape_xml_text(&post.text),
-        post.rest
+        mentioned(&post.mentions)
     )
 }
 
@@ -209,7 +240,7 @@ fn notes(parts: &mut Parts<'_>, sheet: &str, changes: &Changes) -> Option<()> {
     Some(())
 }
 
-fn persons(parts: &mut Parts<'_>, people: &BTreeMap<String, CommentPost>) -> Option<()> {
+fn persons(parts: &mut Parts<'_>, people: &BTreeMap<String, CommentPerson>) -> Option<()> {
     let links = parts.links(BOOK);
     let known = links
         .iter()
@@ -227,11 +258,15 @@ fn persons(parts: &mut Parts<'_>, people: &BTreeMap<String, CommentPost>) -> Opt
     let new: String = people
         .iter()
         .filter(|(id, _)| !there.contains(id))
-        .map(|(_, post)| {
-            let name = escape(&post.author);
+        .map(|(_, person)| {
+            let name = escape(&person.name);
+            let account = match person.account.is_empty() {
+                true => name.clone(),
+                false => escape(&person.account),
+            };
             format!(
-                r#"<person xmlns="{NS}" displayName="{name}" id="{}" userId="{name}" providerId="None"/>"#,
-                escape(&post.person)
+                r#"<person xmlns="{NS}" displayName="{name}" id="{}" userId="{account}" providerId="None"/>"#,
+                escape(&person.id)
             )
         })
         .collect();

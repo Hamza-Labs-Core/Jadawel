@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What a finished package still needs: named views, conversations, slicers and the scripts
 //! of queries. A new file and one that keeps an opened one get them in the same way.
+mod looks;
 mod scripts;
 mod slicers;
 mod threads;
@@ -13,6 +14,7 @@ use crate::write::write_drawing_part;
 /// Put in what the model has and the package does not.
 pub(super) fn attach(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
     let is_needed = views::are_needed(wb)
+        || looks::are_needed(wb)
         || threads::are_needed(wb)
         || slicers::are_needed(wb)
         || scripts::are_needed(wb);
@@ -28,6 +30,9 @@ fn build(wb: &Workbook, saved: &[u8]) -> Option<Vec<u8>> {
     let mut parts = Parts::open(saved, &wb.limits)?;
     if views::are_needed(wb) {
         views::write(wb, &mut parts)?;
+    }
+    if looks::are_needed(wb) {
+        looks::write(wb, &mut parts)?;
     }
     if threads::are_needed(wb) {
         threads::write(wb, &mut parts)?;

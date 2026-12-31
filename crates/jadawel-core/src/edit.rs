@@ -21,8 +21,8 @@ mod paint;
 mod paste;
 mod pivot;
 pub use pivot::{
-    pivot_functions, pivot_show_ways, PivotBase, PivotMeasureSetup, PivotSetup, PivotWay,
-    CALCULATED_USED_MESSAGE,
+    pivot_functions, pivot_show_ways, PivotBase, PivotItem, PivotItemKind, PivotMeasureSetup,
+    PivotSetup, PivotWay, CALCULATED_USED_MESSAGE,
 };
 mod protection;
 pub mod queries;
@@ -34,7 +34,7 @@ mod sheets;
 pub use protection::SheetPermission;
 mod size;
 mod slicers;
-pub use slicers::SLICER_MESSAGE;
+pub use slicers::{SLICER_MESSAGE, TIMELINE_MESSAGE};
 mod sort_filter;
 mod tables;
 mod threads;
@@ -112,7 +112,10 @@ pub use sort_filter::{
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
 pub use tables::{TableSetup, SHEET_END_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
-pub use views::{AppliedView, VIEW_NAME_MESSAGE, VIEW_SIZE_MESSAGE};
+pub use views::{
+    AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
+    VIEW_SIZE_MESSAGE,
+};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -1359,8 +1362,7 @@ impl EditSession {
         } else if let Some(posts) = sheet.threads.get_mut(&(row, col)) {
             let mut new = posts.to_vec();
             if let Some(first) = new.first_mut().filter(|post| post.text != text) {
-                first.text = text.to_owned();
-                first.rest.clear();
+                first.set_text(text);
                 *posts = new.into();
             }
         }
@@ -3136,8 +3138,8 @@ impl EditSession {
                 let pivots = wb.sheets.iter_mut().flat_map(|s| s.summaries.values_mut());
                 for pivot in pivots.filter(|pivot| pivot.slicers.contains(&slicer.id)) {
                     pivot.slicers.retain(|id| *id != slicer.id);
-                    if pivot.filters.get(&slicer.field).is_some_and(Vec::is_empty) {
-                        pivot.filters.remove(&slicer.field);
+                    if pivot.filters.get(slicer.field).is_some_and(Vec::is_empty) {
+                        pivot.filters.remove(slicer.field);
                     }
                 }
             }
@@ -5141,6 +5143,7 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.name.len())
             .saturating_add(s.rows.len().saturating_mul(32))
             .saturating_add(s.filter_parts.size())
+            .saturating_add(s.named_views.len().saturating_mul(512))
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.merged_cells.len().saturating_mul(24))

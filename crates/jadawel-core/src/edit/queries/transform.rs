@@ -160,6 +160,16 @@ pub enum Transform {
     Append {
         sources: Vec<String>,
     },
+    /// Make a row of each value in some columns: `name` gets the heading of its column, and
+    /// `value` the value. These are the columns, or the ones that stay as they are if `others`
+    /// says so. Cells without a value make no row.
+    Unpivot {
+        columns: Vec<String>,
+        #[serde(default)]
+        others: bool,
+        name: String,
+        value: String,
+    },
 }
 
 impl Transform {
@@ -276,6 +286,13 @@ impl Budget {
         self.0 = self.0.checked_sub(work).ok_or_else(bad)?;
         Ok(())
     }
+}
+
+/// Whether a sheet has room for this many columns. Asked before rows of this width are made.
+fn fits(width: usize) -> Result<()> {
+    (width > 0 && width <= MAX_EXCEL_COLS as usize)
+        .then_some(())
+        .ok_or_else(bad)
 }
 
 /// Finds the other tables of joins.
@@ -498,7 +515,7 @@ impl Data {
                     row[i] = own.unwrap_or_else(Value::Error);
                 }
             }
-            GroupRows { keys, values } => self.group(keys, values)?,
+            GroupRows { keys, values } => self.group(keys, values, budget)?,
             RemoveSameRows {} => {
                 let mut seen = BTreeSet::new();
                 self.rows
@@ -519,7 +536,7 @@ impl Data {
             } => {
                 let other = sources(source)?;
                 budget.take((other.rows.len() + 1) * other.headers.len())?;
-                self.merge(&other, *kind, (left, right), (columns, names))?;
+                self.merge(&other, *kind, (left, right), (columns, names), budget)?;
             }
             Append { sources: names } => {
                 if names.is_empty() {
@@ -528,9 +545,15 @@ impl Data {
                 for name in names {
                     let other = sources(name)?;
                     budget.take((other.rows.len() + 1) * other.headers.len())?;
-                    self.append(other)?;
+                    self.append(other, budget)?;
                 }
             }
+            Unpivot {
+                columns,
+                others,
+                name,
+                value,
+            } => self.unpivot(columns, *others, [name, value], budget)?,
         }
         self.check()
     }
@@ -549,11 +572,15 @@ impl Data {
     }
 
     /// Groups come in the order of their first rows.
-    fn group(&mut self, keys: &[String], values: &[GroupValue]) -> Result<()> {
+    fn group(&mut self, keys: &[String], values: &[GroupValue], budget: &mut Budget) -> Result<()> {
         let keys = self.indices(keys)?;
         if values.len() > 64 {
             return Err(bad());
         }
+        let width = keys.len() + values.len();
+        fits(width)?;
+        // Every row can be a group of its own, with a total for each value.
+        budget.take(self.rows.len().saturating_mul(width))?;
         let columns: Result<Vec<Option<usize>>> = values
             .iter()
             .map(|own| match (own.column.is_empty(), &own.op) {
@@ -620,6 +647,7 @@ impl Data {
         kind: JoinKind,
         (left, right): (&[String], &[String]),
         (columns, names): (&[String], &[String]),
+        budget: &mut Budget,
     ) -> Result<()> {
         let (left, right) = (self.indices(left)?, other.indices(right)?);
         if left.len() != right.len() || columns.len() != names.len() {
@@ -629,6 +657,8 @@ impl Data {
             true => Vec::new(),
             false => other.indices(columns)?,
         };
+        let width = self.headers.len() + taken.len();
+        fits(width)?;
         let own_key = |row: &[Value], keys: &[usize]| -> Vec<_> {
             keys.iter().map(|&i| key(&row[i])).collect()
         };
@@ -636,17 +666,18 @@ impl Data {
         for (at, row) in other.rows.iter().enumerate() {
             places.entry(own_key(row, &right)).or_default().push(at);
         }
-        let width = self.headers.len() + taken.len();
-        let most = MAX_EDIT_WORKBOOK_CELLS / width.max(1);
+        let most = MAX_EDIT_WORKBOOK_CELLS / width;
         let mut is_found = vec![false; other.rows.len()];
         let mut rows = Vec::new();
-        let mut add = |row: Vec<Value>| -> Result<()> {
-            if rows.len() >= most {
+        // Asked before a row is made: the same keys on both sides can make very many.
+        let mut makes = |count: &mut usize| -> Result<()> {
+            *count += 1;
+            if *count > most {
                 return Err(bad());
             }
-            rows.push(row);
-            Ok(())
+            budget.take(width)
         };
+        let mut count = 0;
         let of = |at: usize| taken.iter().map(move |&i| other.rows[at][i].clone());
         let before = self.headers.len();
         for row in std::mem::take(&mut self.rows) {
@@ -658,11 +689,12 @@ impl Data {
             match found {
                 Some(all) if shows_found => {
                     // Without their columns, more matches make no more rows.
-                    let count = if taken.is_empty() { 1 } else { all.len() };
-                    for at in &all[..count] {
+                    let matches = if taken.is_empty() { 1 } else { all.len() };
+                    for at in &all[..matches] {
+                        makes(&mut count)?;
                         let mut new = row.clone();
                         new.extend(of(*at));
-                        add(new)?;
+                        rows.push(new);
                     }
                 }
                 None if matches!(
@@ -670,9 +702,10 @@ impl Data {
                     JoinKind::LeftOuter | JoinKind::FullOuter | JoinKind::LeftAnti
                 ) =>
                 {
+                    makes(&mut count)?;
                     let mut new = row;
                     new.resize(width, Value::Empty);
-                    add(new)?;
+                    rows.push(new);
                 }
                 _ => {}
             }
@@ -682,9 +715,10 @@ impl Data {
             JoinKind::RightOuter | JoinKind::FullOuter | JoinKind::RightAnti
         ) {
             for at in (0..other.rows.len()).filter(|at| !is_found[*at]) {
+                makes(&mut count)?;
                 let mut new = vec![Value::Empty; before];
                 new.extend(of(at));
-                add(new)?;
+                rows.push(new);
             }
         }
         self.rows = rows;
@@ -692,21 +726,28 @@ impl Data {
         Ok(())
     }
 
-    fn append(&mut self, other: Self) -> Result<()> {
+    fn append(&mut self, other: Self, budget: &mut Budget) -> Result<()> {
+        let mut known: HashMap<String, usize> = HashMap::new();
+        for (at, name) in self.headers.iter().enumerate() {
+            known.insert(name.trim().to_lowercase(), at);
+        }
         let mut places = Vec::with_capacity(other.headers.len());
         for name in other.headers {
-            places.push(match self.index(&name) {
-                Ok(at) => at,
-                Err(_) => {
-                    self.headers.push(name);
-                    self.headers.len() - 1
-                }
-            });
+            let at = *known
+                .entry(name.trim().to_lowercase())
+                .or_insert(self.headers.len());
+            if at == self.headers.len() {
+                self.headers.push(name);
+            }
+            places.push(at);
         }
         let width = self.headers.len();
-        if self.rows.len() + other.rows.len() > MAX_EDIT_WORKBOOK_CELLS / width.max(1) {
+        fits(width)?;
+        let count = self.rows.len() + other.rows.len();
+        if count > MAX_EDIT_WORKBOOK_CELLS / width {
             return Err(bad());
         }
+        budget.take(count * width)?;
         for row in &mut self.rows {
             row.resize(width, Value::Empty);
         }
@@ -717,6 +758,55 @@ impl Data {
             }
             self.rows.push(new);
         }
+        Ok(())
+    }
+
+    fn unpivot(
+        &mut self,
+        columns: &[String],
+        others: bool,
+        [name, value]: [&String; 2],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        // No columns at all are also a choice when the others are taken.
+        let named = match others && columns.is_empty() {
+            true => Vec::new(),
+            false => self.indices(columns)?,
+        };
+        let known: BTreeSet<usize> = named.iter().copied().collect();
+        let rest = (0..self.headers.len()).filter(|at| !known.contains(at));
+        let rest: Vec<usize> = rest.collect();
+        let (kept, taken) = if others { (named, rest) } else { (rest, named) };
+        if taken.is_empty() {
+            return Err(bad());
+        }
+        let width = kept.len() + 2;
+        fits(width)?;
+        let titles: Vec<Value> = taken
+            .iter()
+            .map(|&i| text(&self.headers[i]))
+            .collect::<Result<_>>()?;
+        let mut headers: Vec<String> = kept.iter().map(|&i| self.headers[i].clone()).collect();
+        headers.extend([name.clone(), value.clone()]);
+        let most = MAX_EDIT_WORKBOOK_CELLS / width;
+        let mut rows = Vec::new();
+        for row in std::mem::take(&mut self.rows) {
+            for (&i, title) in taken.iter().zip(&titles) {
+                if row[i].is_empty() {
+                    continue;
+                }
+                if rows.len() >= most {
+                    return Err(bad());
+                }
+                budget.take(width)?;
+                let mut new: Vec<Value> = Vec::with_capacity(width);
+                new.extend(kept.iter().map(|&i| row[i].clone()));
+                new.extend([title.clone(), row[i].clone()]);
+                rows.push(new);
+            }
+        }
+        self.rows = rows;
+        self.headers = headers;
         Ok(())
     }
 

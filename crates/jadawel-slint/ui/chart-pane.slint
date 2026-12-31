@@ -4,6 +4,7 @@ import { Tokens, IconButton, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Label, DialogButton, Caption, Field } from "widgets.slint";
 import { CellFormat } from "cell-format.slint";
 import { Check } from "table-dialog.slint";
+import { BenchAsk } from "workbench.slint";
 
 export struct ChartRow { text: string, cells: string, color: color }
 
@@ -37,6 +38,8 @@ export global ChartForm {
     /// The pane is there instead of the format pane.
     in property <bool> open;
     in property <string> message;
+    /// What a new type would take away for good, until somebody answers.
+    in property <string> question;
     /// Counts up when the fields should show what the chart has.
     in-out property <int> turns;
     in property <bool> has-data;
@@ -333,6 +336,11 @@ export component ChartPane inherits VerticalLayout {
             title: Tokens.rtl ? "النوع" : "Type"; options: ChartForm.kinds; current: ChartForm.kind; other: ChartForm.kind-name;
             available: root.can-data; keys: root.keys;
             pick(i) => { ChartForm.run("kind", i, ""); }
+        }
+        if ChartForm.question != "": BenchAsk {
+            width: 216px; height: 156px; text: ChartForm.question; yes: Tokens.rtl ? "تغيير النوع" : "Change type";
+            accepted => { root.turn("kind-yes", 0); }
+            refused => { root.turn("kind-no", 0); }
         }
         if ChartForm.map-data: Text {
             width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.ink-body;

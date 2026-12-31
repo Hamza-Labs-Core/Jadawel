@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Replies to a comment, and whether its conversation is resolved.
 use super::*;
-use crate::comment_thread::{CommentPost, CommentThread, MAX_POSTS};
+use crate::comment_thread::{keep_mentions, CommentMention, CommentPost, CommentThread, MAX_POSTS};
 use crate::custom_view::new_guid;
 
 fn bad(text: &str) -> JadawelError {
@@ -17,6 +17,27 @@ impl EditSession {
         Ok(self.wb.comment_thread(index, row, col))
     }
 
+    /// Whether a text can have these mentions: each one is there, no two are at one place, and
+    /// the workbook knows the people.
+    fn check_mentions(&self, text: &str, mentions: &[CommentMention]) -> Result<()> {
+        if mentions.is_empty() {
+            return Ok(());
+        }
+        let people = self.wb.comment_people();
+        let is_known = |own: &CommentMention| {
+            let mut people = people.iter();
+            people.any(|person| person.id.eq_ignore_ascii_case(&own.person))
+        };
+        let mut places: Vec<(usize, usize)> =
+            mentions.iter().map(|own| (own.start, own.length)).collect();
+        places.sort_unstable();
+        let are_apart = places.windows(2).all(|two| two[0].0 + two[0].1 <= two[1].0);
+        let fit = mentions.iter().all(|own| own.fits(text) && is_known(own));
+        (fit && are_apart)
+            .then_some(())
+            .ok_or_else(|| bad("A mention needs a person of this workbook."))
+    }
+
     /// Say something about a cell. The first entry is a new comment, and each other one is a
     /// reply. A simple note becomes the first entry of a conversation.
     pub fn add_comment_post(
@@ -27,12 +48,25 @@ impl EditSession {
         author: &str,
         text: &str,
     ) -> Result<()> {
+        self.add_comment_post_with(index, (row, col), author, text, &[])
+    }
+
+    /// The same with people who are mentioned in the text.
+    pub fn add_comment_post_with(
+        &mut self,
+        index: usize,
+        (row, col): (u32, u32),
+        author: &str,
+        text: &str,
+        mentions: &[CommentMention],
+    ) -> Result<()> {
         let mut thread = self.thread_to_change(index, row, col)?;
         let author = author.trim();
         if text.trim().is_empty() || author.is_empty() || author.encode_utf16().count() > 100 {
             return Err(bad("A reply needs a text and a name."));
         }
         check_text_length(text)?;
+        self.check_mentions(text, mentions)?;
         if thread.posts.len() >= MAX_POSTS {
             return Err(JadawelError::SecurityLimit(
                 "This conversation has too many replies.".into(),
@@ -43,12 +77,14 @@ impl EditSession {
             author: author.to_owned(),
             time: time.map(|time| time.to_string()).unwrap_or_default(),
             text: text.to_owned(),
+            mentions: mentions.to_vec(),
             ..CommentPost::default()
         });
         self.store_thread(index, (row, col), thread, "reply")
     }
 
-    /// Change the text of one entry. The others stay as they are.
+    /// Change the text of one entry. The others stay as they are, and so do the mentions that
+    /// are still in the text.
     pub fn edit_comment_post(
         &mut self,
         index: usize,
@@ -56,6 +92,21 @@ impl EditSession {
         col: u32,
         post: usize,
         text: &str,
+    ) -> Result<()> {
+        let posts = self.wb.comment_thread(index, row, col).posts;
+        let mentions = posts.get(post);
+        let mentions = mentions.map(|own| keep_mentions(&own.text, &own.mentions, text));
+        self.edit_comment_post_with(index, (row, col), post, text, &mentions.unwrap_or_default())
+    }
+
+    /// The same with exactly these mentions.
+    pub fn edit_comment_post_with(
+        &mut self,
+        index: usize,
+        (row, col): (u32, u32),
+        post: usize,
+        text: &str,
+        mentions: &[CommentMention],
     ) -> Result<()> {
         let mut thread = self.thread_to_change(index, row, col)?;
         if text.trim().is_empty() {
@@ -68,12 +119,15 @@ impl EditSession {
         let Some(own) = thread.posts.get_mut(post) else {
             return Err(bad("This reply is not there."));
         };
-        if own.text == text {
+        if own.text == text && own.mentions == mentions {
             return Ok(());
         }
+        // Those of the file can be of people that it does not name.
+        let is_new = |new: &&CommentMention| !own.mentions.iter().any(|old| old.id == new.id);
+        let new: Vec<CommentMention> = mentions.iter().filter(is_new).cloned().collect();
+        self.check_mentions(text, &new)?;
         own.text = text.to_owned();
-        // A mention counts the letters of the old text.
-        own.rest.clear();
+        own.mentions = mentions.to_vec();
         self.store_thread(index, (row, col), thread, "edit")
     }
 
@@ -139,6 +193,17 @@ impl EditSession {
                 let known = self.wb.person_of(&one.author);
                 let new = || new_guid(&["person", &one.author], |_| false);
                 one.person = known.unwrap_or_else(new);
+            }
+            let post = one.id.clone();
+            let ids = one.mentions.iter().map(|own| own.id.clone());
+            let mut ids: std::collections::HashSet<String> =
+                ids.filter(|id| !id.is_empty()).collect();
+            for (at, mention) in one.mentions.iter_mut().enumerate() {
+                if mention.id.is_empty() || is_copy {
+                    let is_used = |id: &str| ids.contains(id);
+                    mention.id = new_guid(&["mention", &post, &at.to_string()], is_used);
+                    ids.insert(mention.id.clone());
+                }
             }
         }
         if self.wb.sheets[index].get_cell(at.0, at.1).is_none()

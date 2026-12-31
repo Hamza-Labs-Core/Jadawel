@@ -7,6 +7,7 @@ use crate::keep::{child, elements};
 use crate::model::{MergedRange, PivotSummary, Workbook};
 use crate::pivot_calc::CALCULATED;
 use crate::pivot_show::{key, Key};
+use crate::timeline::{Dates, TimelineLevel};
 use crate::{CalculatedField, CellValue};
 use roxmltree::Node;
 
@@ -27,6 +28,22 @@ pub(crate) struct Slicer {
     /// The part of the opened file with its choice.
     pub cache: Option<String>,
     pub changed: bool,
+    /// A timeline has periods instead of items.
+    pub dates: Option<Dates>,
+    /// What the opened file says about its items.
+    pub marks: Option<Marks>,
+}
+
+/// The items of a slicer as the opened file has them. They say more than the filter of a pivot
+/// table, and are good as long as nobody chooses others.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Marks {
+    /// The filter that the pivot tables had with them.
+    pub filter: Vec<String>,
+    /// Whether an item is chosen, and whether it has no data with the other filters.
+    pub items: HashMap<Key, (bool, bool)>,
+    /// The other attributes of the list, such as how it is sorted, as names and values.
+    pub list: Vec<(String, String)>,
 }
 
 /// One card with the items of a field.
@@ -42,6 +59,8 @@ pub struct SlicerCard {
     pub targets: usize,
     /// Whether some items are left out.
     pub is_filtered: bool,
+    /// How long the periods of a timeline are. The items of a slicer are no periods.
+    pub level: Option<TimelineLevel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +121,17 @@ impl Workbook {
         })
     }
 
+    /// The dates of the source on the days that a timeline of this pivot table chose. `None`
+    /// without a timeline for the field, or when it has all days.
+    pub(crate) fn days_of(&self, pivot: &PivotSummary, field: u32) -> Option<Vec<String>> {
+        let mut own = pivot.slicers.iter().filter_map(|id| self.slicer(*id));
+        let range = own.find_map(|(_, own)| own.dates?.range.filter(|_| own.field == field))?;
+        let source = self.sheets.iter().find(|s| s.name == pivot.source)?;
+        let date_1904 = self.date_1904;
+        let names = crate::timeline::names_between(source, pivot.range, field, range, date_1904);
+        Some(names)
+    }
+
     /// Whether a save cannot keep all slicers when their parts have to go.
     pub(crate) fn loses_slicers(&self) -> bool {
         let mut all = self.sheets.iter().flat_map(|sheet| &sheet.slicers);
@@ -131,8 +161,14 @@ impl Workbook {
             let cell = source.get_cell(r, c);
             cell.map_or(&CellValue::Empty, |cell| &cell.value)
         };
-        let chosen = first.filters.get(&slicer.field);
+        let chosen = first.filters.get(slicer.field);
         let chosen = chosen.map_or(&[][..], Vec::as_slice);
+        // Those of a timeline are the periods of its items.
+        let name_of = |v: &CellValue| match &slicer.dates {
+            Some(dates) => crate::timeline::day_of(v, self.date_1904)
+                .map(|day| dates.level.name(dates.level.first(day))),
+            None => Some(v.to_plain_string()),
+        };
         let mut keys: BTreeSet<Key> = BTreeSet::new();
         let mut with_data: BTreeSet<String> = BTreeSet::new();
         for r in area.start_row + 1..=area.end_row {
@@ -146,9 +182,34 @@ impl Workbook {
                 })
             };
             if pivots.iter().any(is_shown) {
-                with_data.insert(own.to_plain_string());
+                with_data.extend(name_of(own));
             }
             keys.insert(key(own));
+        }
+        let caption = slicer.caption.clone();
+        let field = cell(area.start_row, slicer.field).to_plain_string();
+        if let Some(dates) = &slicer.dates {
+            let rows = area.start_row + 1..=area.end_row;
+            let values = rows.map(|r| cell(r, slicer.field));
+            let periods = crate::timeline::periods(values, dates.level, self.date_1904);
+            let items = periods.into_iter().map(|day| {
+                let name = dates.level.name(day);
+                SlicerItem {
+                    selected: dates.has(day),
+                    has_data: with_data.contains(&name),
+                    name,
+                }
+            });
+            return Some(SlicerCard {
+                id: slicer.id,
+                caption,
+                field,
+                sheet,
+                items: items.collect(),
+                targets: pivots.len(),
+                is_filtered: dates.range.is_some(),
+                level: Some(dates.level),
+            });
         }
         let order = crate::pivot_show::places(first.order_of(slicer.field));
         let mut keys: Vec<Key> = keys.into_iter().collect();
@@ -173,17 +234,18 @@ impl Workbook {
         });
         Some(SlicerCard {
             id: slicer.id,
-            caption: slicer.caption.clone(),
-            field: cell(area.start_row, slicer.field).to_plain_string(),
+            caption,
+            field,
             sheet,
             items: items.collect(),
             targets: pivots.len(),
             is_filtered: !chosen.is_empty(),
+            level: None,
         })
     }
 
     /// Connect the slicers of a file with what they filter. `found` has the sheet of each one,
-    /// its element, its cell and the part with its choice.
+    /// its element, its cell and the part with its choice. Returns the number that it gets.
     pub(crate) fn read_slicer(
         &mut self,
         sheet: usize,
@@ -191,9 +253,19 @@ impl Workbook {
         anchor: (u32, u32),
         (path, cache): (&str, Node<'_, '_>),
         numbers: &HashMap<String, usize>,
-    ) -> Option<()> {
+    ) -> Option<u32> {
         let name = slicer.attribute("name")?.to_owned();
-        let is_taken = |own: &Slicer| own.name.eq_ignore_ascii_case(&name);
+        let is_timeline = slicer.tag_name().name() == "timeline";
+        let dates = is_timeline.then(|| Dates {
+            level: (slicer.attribute("level"))
+                .and_then(TimelineLevel::of)
+                .unwrap_or(TimelineLevel::Months),
+            range: days_in(cache),
+        });
+        // One of each kind can have the same name.
+        let is_taken = |own: &Slicer| {
+            own.dates.is_some() == is_timeline && own.name.eq_ignore_ascii_case(&name)
+        };
         let mut all = self.sheets.iter().flat_map(|sheet| &sheet.slicers);
         if all.clone().count() >= MAX_SLICERS || all.any(is_taken) {
             return None;
@@ -231,14 +303,25 @@ impl Workbook {
                 return None;
             }
         }
+        let range = dates.and_then(|dates| dates.range);
+        let days = range.map(|range| {
+            crate::timeline::names_between(source, first.range, field, range, self.date_1904)
+        });
         let id = self.free_slicer();
         let caption = slicer.attribute("caption").unwrap_or(&name).to_owned();
         for (at, cell) in targets {
             if let Some(pivot) = self.sheets[at].summaries.get_mut(&cell) {
                 pivot.slicers.push(id);
+                if let Some(origin) = pivot.origin.as_mut().filter(|_| is_timeline) {
+                    origin.timelines.push(field);
+                }
+                // Its filter has the first and the last day, and not each item.
+                if let Some(days) = days.as_ref().filter(|days| !days.is_empty()) {
+                    pivot.filters.insert(field, days.clone());
+                }
             }
         }
-        self.read_slicers.push(name.clone());
+        self.read_slicers.push((is_timeline, name.clone()));
         self.sheets[sheet].slicers.push(Slicer {
             id,
             name,
@@ -247,8 +330,56 @@ impl Workbook {
             anchor,
             cache: Some(path.to_owned()),
             changed: false,
+            dates,
+            marks: None,
         });
-        Some(())
+        Some(id)
+    }
+
+    /// The part of the opened file with the definition of the numbers that a slicer filters.
+    pub(crate) fn numbers_of(&self, id: u32) -> Option<String> {
+        let (at, cell) = *self.sliced_by(id).first()?;
+        let pivot = self.sheets[at].summaries.get(&cell)?;
+        Some(pivot.origin.as_ref()?.cache.clone())
+    }
+
+    /// Keep what the opened file says about the items of a slicer. `cache` is the part with its
+    /// choice, and `numbers` the definition of the numbers of its pivot tables.
+    pub(crate) fn read_marks(&mut self, id: u32, cache: Node<'_, '_>, numbers: Node<'_, '_>) {
+        if let Some(marks) = self.marks_in(id, cache, numbers) {
+            let mut all = self.sheets.iter_mut().flat_map(|sheet| &mut sheet.slicers);
+            if let Some(own) = all.find(|own| own.id == id) {
+                own.marks = Some(marks);
+            }
+        }
+    }
+
+    fn marks_in(&self, id: u32, cache: Node<'_, '_>, numbers: Node<'_, '_>) -> Option<Marks> {
+        let (_, slicer) = self.slicer(id)?;
+        let (at, cell) = *self.sliced_by(id).first()?;
+        let pivot = self.sheets[at].summaries.get(&cell)?;
+        let list = child(child(cache, "data")?, "tabular")?;
+        let field = (slicer.field - pivot.range.start_col) as usize;
+        let field = elements(child(numbers, "cacheFields")?).nth(field)?;
+        let shared = elements(child(field, "sharedItems")?);
+        let shared: Vec<Key> = shared
+            .map(|item| key(&crate::pivot_show::item_value(item, self.date_1904)))
+            .collect();
+        let mut items = HashMap::new();
+        for item in elements(child(list, "items")?) {
+            let place = item.attribute("x")?.parse::<usize>().ok()?;
+            let is_on = |name: &str| crate::keep::is_on(item.attribute(name));
+            items.insert(shared.get(place)?.clone(), (is_on("s"), is_on("nd")));
+        }
+        let others = list.attributes();
+        let others = others.filter(|own| own.namespace().is_none() && own.name() != "pivotCacheId");
+        Some(Marks {
+            filter: pivot.filters.get(slicer.field).cloned().unwrap_or_default(),
+            items,
+            list: others
+                .map(|own| (own.name().to_owned(), own.value().to_owned()))
+                .collect(),
+        })
     }
 
     /// A number that no slicer has.
@@ -261,6 +392,15 @@ impl Workbook {
         });
         own.max().unwrap_or(0).saturating_add(1)
     }
+}
+
+/// The first and the last day that the part with the choice of a timeline has.
+fn days_in(cache: Node<'_, '_>) -> Option<(chrono::NaiveDate, chrono::NaiveDate)> {
+    let state = child(cache, "state")?;
+    let chosen = child(state, "selection")?;
+    let day = |name: &str| crate::timeline::read_iso(chosen.attribute(name)?);
+    let (first, last) = (day("startDate")?, day("endDate")?);
+    (first <= last).then_some((first, last))
 }
 
 /// The values of one field, and the place of each.
@@ -364,7 +504,7 @@ fn shared(wb: &Workbook, pivots: &[&PivotSummary]) -> BTreeMap<u32, Shared> {
         // Items are only listed if something about them is not the usual.
         let has_items = !compared.is_empty()
             || pivots.iter().any(|own| {
-                own.filters.contains_key(&c) || !own.order_of(c).is_empty() || own.is_sliced(c, wb)
+                own.filters.has(c) || !own.order_of(c).is_empty() || own.is_sliced(c, wb)
             });
         if !has_items {
             continue;

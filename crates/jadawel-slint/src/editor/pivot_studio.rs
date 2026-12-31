@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The window for the values of a pivot table and its calculated fields, and the slicers.
+//! The window for the layout of a pivot table, its values and its calculated fields, and the
+//! slicers and timelines.
 //! The window works on a draft, so that all of it is one step for undo.
 use super::bench::{or_blank, say, strings};
 use super::*;
 use crate::{PivotStudio, SlicerChip, SlicerView, Slicers};
 use jadawel_core::edit::{
-    pivot_functions, pivot_show_ways, PivotBase, PivotMeasureSetup, PivotSetup,
+    pivot_functions, pivot_show_ways, PivotBase, PivotItem, PivotItemKind, PivotMeasureSetup,
+    PivotSetup,
 };
-use jadawel_core::CalculatedField;
+use jadawel_core::{CalculatedField, TimelineLevel};
 
 const NO_PIVOT: (&str, &str) = (
     "Select a cell in a PivotTable that Jadawel can change.",
@@ -29,6 +31,77 @@ struct Draft {
     /// The value that the lists are about.
     value: usize,
     formula: Option<usize>,
+    /// The column of the data that is chosen for the layout, and the chosen place in the rows,
+    /// the columns and the filters.
+    field: usize,
+    places: [usize; 3],
+}
+
+/// The names of items. Two that look the same say what they are.
+fn item_names(items: &[PivotItem], ar: bool) -> Vec<SharedString> {
+    let mut uses = std::collections::HashMap::new();
+    for item in items {
+        *uses.entry(item.name.as_str()).or_insert(0) += 1;
+    }
+    let name = |item: &PivotItem| {
+        let own = or_blank(&item.name, ar);
+        let kind = match (item.kind, ar) {
+            _ if uses.get(item.name.as_str()).is_none_or(|uses| *uses < 2) => return own,
+            (Some(PivotItemKind::Number), true) => "رقم",
+            (Some(PivotItemKind::Number), false) => "number",
+            (Some(PivotItemKind::Text), true) => "نص",
+            (Some(PivotItemKind::Text), false) => "text",
+            (Some(PivotItemKind::Logical), true) => "قيمة منطقية",
+            (Some(PivotItemKind::Logical), false) => "logical",
+            (Some(PivotItemKind::Error), true) => "خطأ",
+            (Some(PivotItemKind::Error), false) => "error",
+            _ => return own,
+        };
+        format!("\u{2068}{own}\u{2069} ({kind})").into()
+    };
+    items.iter().map(name).collect()
+}
+
+fn chips(chips: impl Iterator<Item = SlicerChip>) -> ModelRc<SlicerChip> {
+    ModelRc::from(Rc::new(VecModel::from(chips.collect::<Vec<_>>())))
+}
+
+/// A period such as `2026-Q1`, `2026-03` or `2026-03-05` for people.
+fn period_name(name: &str, ar: bool) -> String {
+    const MONTHS: [(&str, &str); 12] = [
+        ("Jan", "يناير"),
+        ("Feb", "فبراير"),
+        ("Mar", "مارس"),
+        ("Apr", "أبريل"),
+        ("May", "مايو"),
+        ("Jun", "يونيو"),
+        ("Jul", "يوليو"),
+        ("Aug", "أغسطس"),
+        ("Sep", "سبتمبر"),
+        ("Oct", "أكتوبر"),
+        ("Nov", "نوفمبر"),
+        ("Dec", "ديسمبر"),
+    ];
+    let mut parts = name.splitn(3, '-');
+    let year = parts.next().unwrap_or_default();
+    let (Some(part), day) = (parts.next(), parts.next()) else {
+        return year.to_owned();
+    };
+    if let Some(quarter) = part.strip_prefix('Q') {
+        return match ar {
+            true => format!("الربع {quarter} · {year}"),
+            false => format!("Q{quarter} {year}"),
+        };
+    }
+    let month = part.parse::<usize>().ok().and_then(|at| at.checked_sub(1));
+    let Some((english, arabic)) = month.and_then(|at| MONTHS.get(at)) else {
+        return name.to_owned();
+    };
+    let month = if ar { arabic } else { english };
+    match day {
+        Some(day) => format!("{} {month} {year}", day.trim_start_matches('0')),
+        None => format!("{month} {year}"),
+    }
 }
 
 impl Draft {
@@ -45,7 +118,159 @@ impl Draft {
         })
     }
 
-    fn items(&self, session: &EditSession) -> Vec<String> {
+    /// The fields of the rows, the columns and the filters.
+    fn area(&self, area: usize) -> Vec<usize> {
+        match area {
+            0 => self.setup.rows.clone(),
+            1 => self.setup.columns.clone(),
+            _ => self.setup.filters.iter().map(|(field, _)| *field).collect(),
+        }
+    }
+
+    /// The items of the chosen filter by their names, and those that it keeps.
+    fn filter_items(&self, session: &EditSession) -> Vec<(String, bool)> {
+        let Some((field, kept)) = self.setup.filters.get(self.places[2]) else {
+            return Vec::new();
+        };
+        let items = session.pivot_field_items(&self.setup, *field).into_iter();
+        let mut names: Vec<String> = items.map(|item| item.name).collect();
+        // A filter knows names only.
+        names.dedup();
+        let mut known = std::collections::HashSet::new();
+        names.retain(|name| known.insert(name.clone()));
+        names.extend(kept.iter().filter(|name| !known.contains(*name)).cloned());
+        let is_on = |name: &String| kept.is_empty() || kept.contains(name);
+        let items = names.into_iter();
+        items
+            .map(|name| {
+                let on = is_on(&name);
+                (name, on)
+            })
+            .collect()
+    }
+
+    /// Put a field into a part of the layout, move it there or take it out.
+    fn arrange(&mut self, session: &EditSession, area: usize, what: &str) -> bool {
+        let at = self.places[area];
+        let count = self.area(area).len();
+        let to = match what {
+            "add" => {
+                let field = self.field;
+                if field >= self.setup.fields.len() || self.area(area).contains(&field) {
+                    return false;
+                }
+                match area {
+                    2 => self.setup.filters.push((field, Vec::new())),
+                    _ => {
+                        // A field makes either rows or columns.
+                        self.setup.rows.retain(|own| *own != field);
+                        self.setup.columns.retain(|own| *own != field);
+                        match area {
+                            0 => self.setup.rows.push(field),
+                            _ => self.setup.columns.push(field),
+                        }
+                    }
+                }
+                count
+            }
+            "remove" if at < count => {
+                match area {
+                    0 => {
+                        self.setup.rows.remove(at);
+                    }
+                    1 => {
+                        self.setup.columns.remove(at);
+                    }
+                    _ => {
+                        self.setup.filters.remove(at);
+                    }
+                }
+                at
+            }
+            "up" | "down" if at < count => {
+                let to = match what {
+                    "up" => at.checked_sub(1),
+                    _ => Some(at + 1).filter(|to| *to < count),
+                };
+                let Some(to) = to else {
+                    return false;
+                };
+                match area {
+                    0 => self.setup.rows.swap(at, to),
+                    1 => self.setup.columns.swap(at, to),
+                    _ => self.setup.filters.swap(at, to),
+                }
+                to
+            }
+            "all" => {
+                let Some((_, kept)) = self.setup.filters.get_mut(at) else {
+                    return false;
+                };
+                kept.clear();
+                at
+            }
+            what => {
+                let item = what.parse::<usize>().ok();
+                let mut items = self.filter_items(session);
+                let Some((_, on)) = item.and_then(|item| items.get_mut(item)) else {
+                    return false;
+                };
+                *on = !*on;
+                // A report has to show something.
+                if items.iter().all(|(_, on)| !on) {
+                    return false;
+                }
+                let all = items.iter().all(|(_, on)| *on);
+                let kept = items.into_iter().filter(|(_, on)| *on && !all);
+                let kept = kept.map(|(name, _)| name).collect();
+                match self.setup.filters.get_mut(at) {
+                    Some((_, own)) => *own = kept,
+                    None => return false,
+                }
+                at
+            }
+        };
+        self.places[area] = to;
+        for area in 0..3 {
+            let last = self.area(area).len().saturating_sub(1);
+            self.places[area] = self.places[area].min(last);
+        }
+        true
+    }
+
+    fn show_layout(&self, form: &PivotStudio, session: &EditSession, ar: bool) {
+        let names = |area: usize| {
+            let own = self.area(area).into_iter();
+            strings(own.map(|field| self.field_name(field, ar)))
+        };
+        let place = |area: usize| match self.area(area).is_empty() {
+            true => -1,
+            false => self.places[area] as i32,
+        };
+        form.set_layout_field(self.field as i32);
+        form.set_rows(names(0));
+        form.set_row(place(0));
+        form.set_columns(names(1));
+        form.set_column(place(1));
+        let filters = self.setup.filters.iter().map(|(field, kept)| {
+            let name = self.field_name(*field, ar);
+            match (kept.len(), ar) {
+                (0, _) => name,
+                (count, true) => format!("\u{2068}{name}\u{2069} · العناصر: {count}"),
+                (count, false) => format!("\u{2068}{name}\u{2069} · items: {count}"),
+            }
+        });
+        form.set_filters(strings(filters));
+        form.set_filter(place(2));
+        let items = self.filter_items(session).into_iter();
+        form.set_filter_items(chips(items.map(|(name, on)| SlicerChip {
+            text: or_blank(&name, ar),
+            on,
+            faint: false,
+        })));
+    }
+
+    fn items(&self, session: &EditSession) -> Vec<PivotItem> {
         let measure = self.setup.measures.get(self.value);
         let base = measure.and_then(|measure| measure.base_field);
         base.map_or_else(Vec::new, |base| {
@@ -72,6 +297,7 @@ impl Draft {
     }
 
     fn show(&self, form: &PivotStudio, session: &EditSession, ar: bool) {
+        self.show_layout(form, session, ar);
         let (functions, ways) = (pivot_functions(), pivot_show_ways());
         let title = |english: &'static str, arabic: &'static str| if ar { arabic } else { english };
         let values = self.setup.measures.iter().map(|measure| {
@@ -119,8 +345,13 @@ impl Draft {
                 None => None,
                 Some(PivotBase::Previous) => Some(0),
                 Some(PivotBase::Next) => Some(1),
-                Some(PivotBase::Item(name)) => {
-                    let at = items.iter().position(|item| item == name);
+                Some(PivotBase::Item(own)) => {
+                    let same = items.iter().position(|item| item == own);
+                    let named = || items.iter().position(|item| item.name == own.name);
+                    let at = match own.kind {
+                        Some(_) => same,
+                        None => named(),
+                    };
                     at.map(|at| at + 2)
                 }
             };
@@ -128,7 +359,7 @@ impl Draft {
                 title("(previous)", "(السابق)").into(),
                 title("(next)", "(التالي)").into(),
             ];
-            let items = items.iter().map(|name| or_blank(name, ar));
+            let items = item_names(&items, ar);
             form.set_base_items(strings(fixed.into_iter().chain(items)));
             form.set_base_item(place(item));
         }
@@ -142,7 +373,28 @@ impl Draft {
         let (functions, ways) = (pivot_functions(), pivot_show_ways());
         let width = self.setup.fields.len();
         let count = self.setup.measures.len();
+        for (area, name) in ["row", "column", "filter"].into_iter().enumerate() {
+            let what = kind.strip_prefix(name).and_then(|what| {
+                (what.is_empty() || what.starts_with('-')).then(|| what.trim_start_matches('-'))
+            });
+            match what {
+                None => {}
+                Some("") => {
+                    let is_there = at < self.area(area).len();
+                    if is_there {
+                        self.places[area] = at;
+                    }
+                    return is_there;
+                }
+                Some("item") => return self.arrange(session, area, &at.to_string()),
+                Some(what) => return self.arrange(session, area, what),
+            }
+        }
         match kind {
+            "layout-field" => {
+                self.field = at.min(width.saturating_sub(1));
+                return at < width;
+            }
             "value" => {
                 self.value = at.min(count.saturating_sub(1));
                 return at < count;
@@ -273,7 +525,7 @@ impl Draft {
                     0 => PivotBase::Previous,
                     1 => PivotBase::Next,
                     _ => match items.get(at - 2) {
-                        Some(name) => PivotBase::Item(name.clone()),
+                        Some(item) => PivotBase::Item(item.clone()),
                         None => return false,
                     },
                 });
@@ -308,6 +560,8 @@ fn bind_values(win: &Window, editor: &Rc<RefCell<Editor>>) {
             setup,
             value: 0,
             formula: None,
+            field: 0,
+            places: [0; 3],
         };
         let form = w.global::<PivotStudio>();
         form.set_status("".into());
@@ -384,9 +638,23 @@ impl Editor {
         self.shown_slicers = now;
         let book = self.session.workbook();
         let cards = book.slicer_cards().into_iter().map(|card| {
+            let is_timeline = card.level.is_some();
+            let mut picked = card.items.iter().filter(|item| item.selected);
+            let first = picked.next().map(|item| period_name(&item.name, ar));
+            let last = picked.next_back().map(|item| period_name(&item.name, ar));
             let chosen = card.items.iter().filter(|item| item.selected).count();
             let all = card.items.len();
+            let periods = match (first.filter(|_| card.is_filtered), last, ar) {
+                (Some(first), Some(last), _) => {
+                    format!("\u{2068}{first}\u{2069} – \u{2068}{last}\u{2069}")
+                }
+                (Some(first), None, _) => first,
+                (None, _, true) => "كل الفترات".to_owned(),
+                (None, _, false) => "All periods".to_owned(),
+            };
             let mut note = match ar {
+                true if is_timeline => format!("{periods} · الجداول: {}", card.targets),
+                false if is_timeline => format!("{periods} · tables: {}", card.targets),
                 true => format!("{chosen} من {all} · الجداول: {}", card.targets),
                 false => format!("{chosen} of {all} · tables: {}", card.targets),
             };
@@ -398,7 +666,10 @@ impl Editor {
                 note.push_str(&format!(" · \u{2068}{}\u{2069}", sheet.name));
             }
             let items = card.items.iter().map(|item| SlicerChip {
-                text: or_blank(&item.name, ar),
+                text: match is_timeline {
+                    true => period_name(&item.name, ar).into(),
+                    false => or_blank(&item.name, ar),
+                },
                 on: item.selected,
                 faint: !item.has_data,
             });
@@ -413,8 +684,13 @@ impl Editor {
                 caption: card.caption.as_str().into(),
                 note: note.into(),
                 filtered: card.is_filtered,
-                items: ModelRc::from(Rc::new(VecModel::from(items.collect::<Vec<_>>()))),
-                targets: ModelRc::from(Rc::new(VecModel::from(targets.collect::<Vec<_>>()))),
+                items: chips(items),
+                targets: chips(targets),
+                timeline: is_timeline,
+                level: card
+                    .level
+                    .and_then(|own| TimelineLevel::ALL.iter().position(|level| *level == own))
+                    .map_or(0, |at| at as i32),
             }
         });
         let cards: Vec<SlicerView> = cards.collect();
@@ -428,10 +704,31 @@ impl Editor {
                 let (row, col) = self.active();
                 self.session.add_slicer(self.sheet, row, col, at)?;
             }
+            "timeline" => {
+                let (row, col) = self.active();
+                self.session.add_timeline(self.sheet, row, col, at)?;
+            }
+            "level" => {
+                let level = TimelineLevel::ALL.get(at).ok_or_else(bad)?;
+                self.session.set_timeline_level(id, *level)?;
+            }
             "item" => {
                 let cards = self.session.workbook().slicer_cards();
                 let card = cards.iter().find(|card| card.id == id).ok_or_else(bad)?;
                 let item = card.items.get(at).ok_or_else(bad)?;
+                if card.level.is_some() {
+                    // One period, or all from the ones that are chosen to this one.
+                    let places = card.items.iter().enumerate();
+                    let mut chosen = places.filter(|(_, item)| item.selected).map(|(at, _)| at);
+                    let first = chosen.next().filter(|_| keeps_others && card.is_filtered);
+                    let last = chosen.next_back().or(first);
+                    let (from, to) = match (first, last) {
+                        (Some(first), _) if at >= first => (first, at),
+                        (Some(_), Some(last)) => (at, last),
+                        _ => (at, at),
+                    };
+                    return self.session.choose_timeline(id, from, to);
+                }
                 self.session
                     .toggle_slicer_item(id, &item.name, keeps_others)?;
             }

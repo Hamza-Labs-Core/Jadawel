@@ -1865,7 +1865,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         w.push_str(r#" axis="axisRow""#)?;
                     } else if pivot.columns.contains(&c) {
                         w.push_str(r#" axis="axisCol""#)?;
-                    } else if pivot.filters.contains_key(&c) && !pivot.is_sliced(c, wb) {
+                    } else if pivot.filters.has(c) && !pivot.is_sliced(c, wb) {
                         pages.push(c - a.start_col);
                         w.push_str(r#" axis="axisPage" multipleItemSelectionAllowed="1""#)?;
                     }
@@ -1883,7 +1883,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             w.push_str(r#" sortType="ascending""#)?;
                         }
                         w.push_str(&format!(r#"><items count="{}">"#, list.len()))?;
-                        let selected = pivot.filters.get(&c).into_iter().flatten();
+                        let selected = pivot.filters.get(c).into_iter().flatten();
                         let selected: HashSet<&str> = selected.map(String::as_str).collect();
                         for (i, key) in &list {
                             // A filter has names, which can be those of two kinds of values.
@@ -1927,6 +1927,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     }
                 }
                 if !pages.is_empty() {
+                    pages.sort_by_key(|fld| {
+                        let field = a.start_col + *fld;
+                        pivot.filters.iter().position(|(own, _)| *own == field)
+                    });
                     w.charge_nodes(pages.len() + 1)?;
                     w.push_str(&format!(r#"<pageFields count="{}">"#, pages.len()))?;
                     for fld in pages {

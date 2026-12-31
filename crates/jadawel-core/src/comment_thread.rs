@@ -1,14 +1,95 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A comment with its replies. Never log what somebody wrote, or who.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use roxmltree::Node;
 
-use crate::keep::{elements, is_on, raw, Comments};
+use crate::keep::{child, elements, is_on, Comments};
 use crate::model::{Sheet, Workbook};
 
 /// The most entries of one conversation.
 pub const MAX_POSTS: usize = 1_000;
+
+/// Somebody who writes in a workbook or is mentioned there. Two people can have one name.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CommentPerson {
+    /// The identity that conversations have.
+    pub id: String,
+    pub name: String,
+    /// What the account of this person is called, which tells people with one name apart.
+    pub account: String,
+}
+
+impl std::fmt::Debug for CommentPerson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CommentPerson({} bytes)", self.name.len())
+    }
+}
+
+/// A part of a text such as `@Lee` that stands for a person.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CommentMention {
+    /// The identity of the person.
+    pub person: String,
+    /// Its own identity in the file. A new one has none.
+    pub(crate) id: String,
+    /// Where it starts and how long it is with its sign, in UTF-16 units as files count them.
+    pub start: usize,
+    pub length: usize,
+}
+
+impl std::fmt::Debug for CommentMention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CommentMention({}, {})", self.start, self.length)
+    }
+}
+
+impl CommentMention {
+    /// The mention of a person whose sign and name start here.
+    pub fn new(person: &CommentPerson, start: usize) -> Self {
+        Self {
+            person: person.id.clone(),
+            id: String::new(),
+            start,
+            length: 1 + person.name.encode_utf16().count(),
+        }
+    }
+
+    /// Whether the text has the sign of a mention there.
+    pub(crate) fn fits(&self, text: &str) -> bool {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let end = self.start.checked_add(self.length);
+        self.length > 1
+            && end.is_some_and(|end| end <= units.len())
+            && units.get(self.start) == Some(&u16::from(b'@'))
+    }
+}
+
+/// The mentions that a text still has after somebody changed it. Those behind the change move
+/// along, and those that the change touches are gone.
+pub fn keep_mentions(old: &str, mentions: &[CommentMention], new: &str) -> Vec<CommentMention> {
+    if mentions.is_empty() || old == new {
+        return mentions.to_vec();
+    }
+    let old: Vec<u16> = old.encode_utf16().collect();
+    let new: Vec<u16> = new.encode_utf16().collect();
+    let front = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let most = old.len().min(new.len()) - front;
+    let ends = old.iter().rev().zip(new.iter().rev()).take(most);
+    let back = ends.take_while(|(a, b)| a == b).count();
+    let kept = mentions.iter().filter_map(|own| {
+        let end = own.start.checked_add(own.length)?;
+        let mut own = own.clone();
+        if end <= front {
+            return Some(own);
+        }
+        let is_behind = end <= old.len() && own.start >= old.len() - back;
+        own.start = (own.start + new.len()).checked_sub(old.len())?;
+        is_behind.then_some(own)
+    });
+    kept.collect()
+}
 
 /// One entry of a conversation. The first one is the comment itself.
 #[derive(Clone, Default, PartialEq)]
@@ -22,8 +103,8 @@ pub struct CommentPost {
     pub text: String,
     /// Only the first entry says whether the conversation is resolved.
     pub(crate) done: bool,
-    /// Who is mentioned, and what newer programs add.
-    pub(crate) rest: String,
+    /// Who is mentioned in the text.
+    pub mentions: Vec<CommentMention>,
 }
 
 impl std::fmt::Debug for CommentPost {
@@ -50,10 +131,17 @@ impl CommentPost {
 
     pub(crate) fn read(node: Node<'_, '_>, author: &str, text: &str) -> Self {
         let value = |name| node.attribute(name).unwrap_or_default().to_owned();
-        // Other elements can have names that are explained elsewhere in the file.
-        let rest = elements(node)
-            .map(raw)
-            .filter(|xml| xml.starts_with("<mentions"));
+        // Files can have any prefix in front of the names of these elements.
+        let mentions = child(node, "mentions").into_iter().flat_map(elements);
+        let mentions = mentions.filter_map(|own| {
+            let number = |name| own.attribute(name)?.parse::<usize>().ok();
+            Some(CommentMention {
+                person: own.attribute("mentionpersonId")?.to_owned(),
+                id: own.attribute("mentionId").unwrap_or_default().to_owned(),
+                start: number("startIndex")?,
+                length: number("length")?,
+            })
+        });
         Self {
             id: value("id"),
             person: value("personId"),
@@ -61,8 +149,14 @@ impl CommentPost {
             time: value("dT"),
             text: text.to_owned(),
             done: is_on(node.attribute("done")),
-            rest: rest.collect(),
+            mentions: mentions.collect(),
         }
+    }
+
+    /// Give the entry another text. Mentions that are still in it stay.
+    pub(crate) fn set_text(&mut self, text: &str) {
+        self.mentions = keep_mentions(&self.text, &self.mentions, text);
+        self.text = text.to_owned();
     }
 }
 
@@ -104,10 +198,7 @@ impl Workbook {
         };
         if let Some(mut posts) = original {
             if let (Some(text), Some(post)) = (own, posts.first_mut()) {
-                if post.text != **text {
-                    post.text = text.to_string();
-                    post.rest.clear();
-                }
+                post.set_text(text);
             }
             let is_conversation = posts.first().is_some_and(|post| !post.id.is_empty());
             return CommentThread {
@@ -127,14 +218,35 @@ impl Workbook {
         }
     }
 
-    /// The identity of somebody who has written in this workbook already.
-    pub(crate) fn person_of(&self, author: &str) -> Option<String> {
+    /// Everybody who has an identity in this workbook, sorted by name. Two people with one name
+    /// are two.
+    pub fn comment_people(&self) -> Vec<CommentPerson> {
+        let mut all: Vec<CommentPerson> = self.people.to_vec();
+        let mut known: BTreeSet<String> = all.iter().map(|own| own.id.to_lowercase()).collect();
         let kept = self.sheets.iter().filter_map(|sheet| sheet.kept.as_ref());
         let old = kept.flat_map(|kept| kept.comments.threads.values().flatten());
         let new = self.sheets.iter().flat_map(|sheet| sheet.threads.values());
-        old.chain(new.flat_map(|posts| posts.iter()))
-            .find(|post| post.author == author && !post.person.is_empty())
-            .map(|post| post.person.clone())
+        for post in old.chain(new.flat_map(|posts| posts.iter())) {
+            let is_named = !post.person.is_empty() && !post.author.is_empty();
+            if is_named && known.insert(post.person.to_lowercase()) {
+                all.push(CommentPerson {
+                    id: post.person.clone(),
+                    name: post.author.clone(),
+                    account: String::new(),
+                });
+            }
+        }
+        all.sort_by(|a, b| (&a.name, &a.account, &a.id).cmp(&(&b.name, &b.account, &b.id)));
+        all
+    }
+
+    /// The identity of somebody with this name. `None` if nobody has it, or if several people
+    /// do: then nobody can say which one of them it is.
+    pub(crate) fn person_of(&self, author: &str) -> Option<String> {
+        let people = self.comment_people();
+        let mut own = people.iter().filter(|person| person.name == author);
+        let first = own.next()?;
+        own.next().is_none().then(|| first.id.clone())
     }
 
     pub(crate) fn has_post(&self, id: &str) -> bool {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Tokens, IconButton, EditIcons } from "@maktab-kit/kit.slint";
 import { DialogButton, Field } from "widgets.slint";
-import { Bench, BenchText, BenchField, BenchArea, BenchWindow, Chip, Pill } from "workbench.slint";
+import { Bench, BenchText, BenchField, BenchArea, BenchList, BenchWindow, Chip, Pill } from "workbench.slint";
 
 component Details inherits Rectangle {
     in property <bool> note;
@@ -102,33 +102,44 @@ export global CellThread {
     in property <int> editing: -1;
     in-out property <string> draft;
     in-out property <string> author;
+    /// Who can be mentioned. People with one name have more than the name here.
+    in property <[string]> people;
+    in-out property <int> person;
     in property <string> status;
     in property <bool> failed;
     /// Read the active cell. `false` when nobody replied there and nothing can be resolved.
     callback load() -> bool;
     /// "send", "edit", "stop", "delete" for an entry, "resolve" and "remove" for all of them.
+    /// "typed" follows the text, and "mention" puts a person behind it.
     callback run(string, int) -> bool;
 }
 
 export component ThreadDialog inherits FocusScope {
     in property <bool> locked;
     callback done();
+    private property <bool> picking;
     init => { draft.start(); }
+    function mention(i: int) { root.picking = false; CellThread.run("mention", i); draft.finish(); }
     function send() { if !root.locked && CellThread.draft != "" && CellThread.run("send", 0) { posts.content-y = min(0px, posts.height - posts.content-height); draft.start(); } }
     capture-key-pressed(ev) => {
         if ev.text == Key.Return && (ev.modifiers.control || ev.modifiers.meta) {
             if !ev.repeat { root.send(); }
             return accept;
         }
+        if ev.text == Key.Escape && root.picking { root.picking = false; draft.finish(); return accept; }
         if ev.text == Key.Tab || ev.text == Key.Backtab {
-            if (ev.modifiers.shift || ev.text == Key.Backtab) && draft.has-focus { close.start(); return accept; }
-            if !ev.modifiers.shift && ev.text == Key.Tab && draft.has-focus { author.start(); return accept; }
-            if !ev.modifiers.shift && ev.text == Key.Tab && close.has-focus { draft.start(); return accept; }
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && draft.has-focus { frame.focus-end(); return accept; }
+            // A tab is not a part of a comment.
+            if !ev.modifiers.shift && ev.text == Key.Tab && draft.has-focus {
+                if CellThread.editing >= 0 { mention-button.start(); } else { author.start(); }
+                return accept;
+            }
+            if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { draft.start(); return accept; }
         }
         return reject;
     }
-    BenchWindow {
-        wide: 540px; high: 536px; status: CellThread.status; failed: CellThread.failed;
+    frame := BenchWindow {
+        wide: 540px; high: 516px; status: CellThread.status; failed: CellThread.failed; dismiss: Tokens.rtl ? "إغلاق" : "Close";
         title: Tokens.rtl ? "محادثة الخلية" : "Cell conversation";
         done => { root.done(); }
         Pill {
@@ -141,7 +152,7 @@ export component ThreadDialog inherits FocusScope {
             clicked => { CellThread.run("resolve", 0); }
         }
         posts := Flickable {
-            x: 14px; y: 40px; width: 512px; height: 252px; content-width: self.width; content-height: max(self.height, cards.preferred-height);
+            x: 14px; y: 40px; width: 512px; height: 228px; visible: !root.picking; content-width: self.width; content-height: max(self.height, cards.preferred-height);
             cards := VerticalLayout {
                 x: 0px; y: 0px; width: 512px; spacing: 7px;
                 for post[i] in CellThread.posts: Rectangle {
@@ -175,24 +186,38 @@ export component ThreadDialog inherits FocusScope {
                 }
             }
         }
+        if root.picking: BenchList {
+            x: 14px; y: 40px; width: 512px; height: 228px; name: Tokens.rtl ? "الإشارة إلى شخص" : "Mention a person"; rows: CellThread.people; current: CellThread.person;
+            empty: Tokens.rtl ? "لا يوجد في المصنف أشخاص بعد. يظهر هنا كل من كتب ردًا." : "The workbook has no people yet. Everybody who wrote a reply is here.";
+            init => { self.focus(); }
+            pick(i) => { CellThread.person = i; }
+            opened => { root.mention(CellThread.person); }
+        }
         draft := BenchArea {
-            x: 14px; y: 302px; width: 512px; height: 90px; available: !root.locked; text <=> CellThread.draft;
+            x: 14px; y: 276px; width: 512px; height: 98px; available: !root.locked; text <=> CellThread.draft;
             name: CellThread.editing >= 0 ? (Tokens.rtl ? "النص الجديد" : "New text") : (Tokens.rtl ? "رد" : "Reply");
+            edited => { CellThread.run("typed", 0); }
         }
         author := BenchField {
-            x: Bench.at(540px, 14px, 180px); y: 398px; width: 180px; words: true; available: !root.locked && CellThread.editing < 0;
+            x: Bench.at(540px, 14px, 160px); y: 382px; width: 160px; words: true; available: !root.locked && CellThread.editing < 0;
             name: Tokens.rtl ? "اسمك" : "Your name"; text <=> CellThread.author; accepted => { root.send(); }
         }
+        mention-button := Chip {
+            x: Bench.at(540px, 182px, 110px); y: 400px; width: 110px; height: 26px; available: !root.locked; checkable: !root.picking; on: root.picking;
+            label: root.picking ? (Tokens.rtl ? "إضافة الاسم" : "Add the name") : (Tokens.rtl ? "@ إشارة" : "@ Mention");
+            description: root.picking ? (Tokens.rtl ? "إضافة الشخص المختار إلى النص" : "Add the chosen person to the text") : (Tokens.rtl ? "الإشارة إلى شخص في النص" : "Mention a person in the text");
+            clicked => {
+                if root.picking && CellThread.person < CellThread.people.length { root.mention(CellThread.person); }
+                else { root.picking = !root.picking; }
+            }
+        }
         if CellThread.editing >= 0: Chip {
-            x: Bench.at(540px, 210px, 100px); y: 416px; width: 100px; height: 26px; label: Tokens.rtl ? "ترك التعديل" : "Stop editing";
-            clicked => { CellThread.run("stop", 0); }
+            x: Bench.at(540px, 300px, 108px); y: 400px; width: 108px; height: 26px; label: Tokens.rtl ? "ترك التعديل" : "Stop editing";
+            clicked => { CellThread.run("stop", 0); draft.start(); }
         }
         Chip {
-            x: Bench.at(540px, 318px, 110px); y: 416px; width: 110px; height: 26px; primary: true; available: !root.locked && CellThread.draft != "";
+            x: Bench.at(540px, 416px, 110px); y: 400px; width: 110px; height: 26px; primary: true; available: !root.locked && CellThread.draft != "";
             label: CellThread.editing >= 0 ? (Tokens.rtl ? "حفظ" : "Save") : (Tokens.rtl ? "إرسال الرد" : "Send reply"); clicked => { root.send(); }
-        }
-        close := Chip {
-            x: Bench.at(540px, 436px, 90px); y: 416px; width: 90px; height: 26px; label: Tokens.rtl ? "إغلاق" : "Close"; clicked => { root.done(); }
         }
     }
 }

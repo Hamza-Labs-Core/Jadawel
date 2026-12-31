@@ -113,7 +113,7 @@ impl EditSession {
         self.change_filter(index, filter, parts.filter)
     }
 
-    fn change_filter(
+    pub(super) fn change_filter(
         &mut self,
         index: usize,
         filter: AutoFilter,
@@ -391,7 +391,7 @@ impl EditSession {
     }
 
     /// With `whole`, nothing changes when a filter cannot be applied to all rows.
-    fn change_rows(
+    pub(super) fn change_rows(
         &mut self,
         index: usize,
         first: u32,
@@ -642,6 +642,7 @@ fn restore_rows(sheet: &mut Sheet) {
 /// Map sheet coordinates and only rewrite the affected XML attribute values.
 /// roxmltree ranges always refer to UTF-8 boundaries in the parsed document.
 pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, delete: bool) {
+    sheet.shift_named_views(at, count, rows, delete);
     let end = at.saturating_add(count);
     let shifted = |value: u32| -> Option<u32> {
         if value < at {

@@ -162,7 +162,7 @@ pub(crate) fn is_place(name: &str) -> bool {
     name.starts_with("z_") && name.contains("_.wvu.")
 }
 
-fn is_guid(text: &str) -> bool {
+pub(crate) fn is_guid(text: &str) -> bool {
     let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
     inner.is_some_and(|inner| {
         let parts: Vec<_> = inner.split('-').collect();
@@ -297,7 +297,7 @@ fn areas(text: &str) -> Vec<String> {
     found
 }
 
-fn spans(text: &str, rows: bool) -> Vec<RangeInclusive<u32>> {
+pub(crate) fn spans(text: &str, rows: bool) -> Vec<RangeInclusive<u32>> {
     let place = |text: &str| match rows {
         true => text.parse::<u32>().ok()?.checked_sub(1),
         false => col_name_to_index(text),
@@ -326,7 +326,7 @@ fn joined(mut list: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     out
 }
 
-fn hidden_rows(sheet: &Sheet) -> Vec<(u32, u32)> {
+pub(crate) fn hidden_rows(sheet: &Sheet) -> Vec<(u32, u32)> {
     let own = sheet
         .rows
         .iter()
@@ -335,7 +335,7 @@ fn hidden_rows(sheet: &Sheet) -> Vec<(u32, u32)> {
     joined(own.chain(sheet.hidden_row_ranges.iter().copied()).collect())
 }
 
-fn hidden_cols(sheet: &Sheet) -> Vec<(u32, u32)> {
+pub(crate) fn hidden_cols(sheet: &Sheet) -> Vec<(u32, u32)> {
     let hidden = sheet.columns.iter().filter(|(_, spec)| spec.hidden);
     joined(hidden.map(|(&col, _)| (col, col)).collect())
 }
@@ -365,6 +365,16 @@ impl Sheet {
         self.hidden_names.retain(|name| !name.starts_with(&prefix));
         self.name_attributes
             .retain(|name, _| !name.to_lowercase().starts_with(&prefix));
+    }
+
+    /// Whether a view filters this sheet by a color.
+    pub(crate) fn view_has_colors(&self, view: &CustomView) -> bool {
+        let state = self.views.states.get(&view.guid);
+        let filter = state.and_then(|state| state.filter.as_ref());
+        filter.is_some_and(|(filter, _)| {
+            let mut rules = filter.columns.values();
+            rules.any(|rule| matches!(rule, crate::filter::FilterRule::Color(_)))
+        })
     }
 
     pub(crate) fn forget_view(&mut self, view: &CustomView) {
@@ -572,6 +582,19 @@ impl Sheet {
                 .unwrap_or_default()
         };
         let (rows, cols) = (find(&*self, "Rows", true), find(&*self, "Cols", false));
+        self.show_lines();
+        self.hide_lines(rows, cols);
+        let own = state.filter.as_ref().and_then(|(filter, xml)| {
+            let range = self.filter_place(view, filter.range)?;
+            let mut filter = filter.clone();
+            filter.range = range;
+            Some((filter, with_range(xml, range)))
+        });
+        (self.auto_filter, self.filter_parts.filter) = own.unzip();
+    }
+
+    /// Show all rows and columns.
+    pub(crate) fn show_lines(&mut self) {
         self.filter_hidden_rows.clear();
         self.hidden_row_ranges.clear();
         for spec in self.rows.values_mut().filter(|spec| spec.hidden) {
@@ -580,6 +603,18 @@ impl Sheet {
             spec.height_px = spec.height_px.filter(|&h| h > 0.);
         }
         self.rows.retain(|_, spec| *spec != Default::default());
+        for spec in self.columns.values_mut().filter(|spec| spec.hidden) {
+            spec.hidden = false;
+            spec.width_px = spec.width_px.filter(|&w| w > 0.);
+        }
+        self.columns.retain(|_, spec| *spec != Default::default());
+    }
+
+    pub(crate) fn hide_lines(
+        &mut self,
+        rows: Vec<RangeInclusive<u32>>,
+        cols: Vec<RangeInclusive<u32>>,
+    ) {
         for span in rows {
             if span.end() - span.start() < 1_000 {
                 for row in span {
@@ -590,21 +625,9 @@ impl Sheet {
             }
         }
         self.hidden_row_ranges = joined(std::mem::take(&mut self.hidden_row_ranges));
-        for spec in self.columns.values_mut().filter(|spec| spec.hidden) {
-            spec.hidden = false;
-            spec.width_px = spec.width_px.filter(|&w| w > 0.);
-        }
-        self.columns.retain(|_, spec| *spec != Default::default());
         for col in cols.into_iter().flatten() {
             self.columns.entry(col).or_default().hidden = true;
         }
-        let own = state.filter.as_ref().and_then(|(filter, xml)| {
-            let range = self.filter_place(view, filter.range)?;
-            let mut filter = filter.clone();
-            filter.range = range;
-            Some((filter, with_range(xml, range)))
-        });
-        (self.auto_filter, self.filter_parts.filter) = own.unzip();
     }
 
     /// Where the filter of a view is now. A filter that came without a hidden name is where

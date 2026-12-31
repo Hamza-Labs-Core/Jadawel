@@ -1,81 +1,103 @@
 // SPDX-License-Identifier: MPL-2.0
-// Named views of the whole workbook.
+// Named views of the whole workbook, and those of the open sheet alone.
 import { Tokens, IconButton, EditIcons } from "@maktab-kit/kit.slint";
-import { Bench, BenchText, BenchField, BenchList, BenchWindow, Chip } from "workbench.slint";
+import { Bench, BenchText, BenchField, BenchList, BenchWindow, Chip, Segments } from "workbench.slint";
 import { Check } from "table-dialog.slint";
 
 export global CustomViews {
+    /// 0 for the views of the workbook, and 1 for those of the open sheet.
+    in property <int> scope;
     in property <[string]> names;
     in property <int> current;
     in-out property <string> name;
     in-out property <bool> print-settings;
     in-out property <bool> hidden-lines;
+    /// How a view of the sheet sorts its rows: as they are now, or by the active column.
+    in property <[string]> sorts;
+    in-out property <int> sort;
+    /// What the chosen view of the sheet has.
+    in property <string> about;
     in property <string> status;
     in property <bool> failed;
     callback load();
-    /// "choose", "show", "save", "update" and "remove". `false` when it did not work.
+    /// "scope", "choose", "show", "save", "update" and "remove". `false` when it did not work.
     callback run(string, int) -> bool;
 }
 
 export component CustomViewsDialog inherits FocusScope {
     in property <bool> locked;
     callback done();
+    private property <bool> is-sheet: CustomViews.scope == 1;
     init => { if CustomViews.names.length == 0 { name.start(); } else { names.focus(); } }
     function show-view() { if CustomViews.current >= 0 && CustomViews.run("show", 0) { root.done(); } }
     capture-key-pressed(ev) => {
         if ev.text == Key.Tab || ev.text == Key.Backtab {
-            if (ev.modifiers.shift || ev.text == Key.Backtab) && names.has-focus { close.start(); return accept; }
-            if !ev.modifiers.shift && ev.text == Key.Tab && close.has-focus { names.focus(); return accept; }
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && scope.has-focus { frame.focus-end(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { scope.focus(); return accept; }
         }
         return reject;
     }
-    BenchWindow {
-        wide: 520px; high: 392px; status: CustomViews.status; failed: CustomViews.failed;
+    frame := BenchWindow {
+        wide: 520px; high: 436px; status: CustomViews.status; failed: CustomViews.failed; dismiss: Tokens.rtl ? "إغلاق" : "Close";
         title: Tokens.rtl ? "طرق العرض المخصصة" : "Custom views";
         done => { root.done(); }
+        scope := Segments {
+            x: Bench.at(520px, 14px, 300px); y: 10px; width: 300px; name: Tokens.rtl ? "طرق عرض" : "Views of"; current: CustomViews.scope;
+            options: Tokens.rtl ? ["المصنف كله", "هذه الورقة"] : ["Whole workbook", "This sheet"];
+            pick(i) => { CustomViews.run("scope", i); }
+        }
         names := BenchList {
-            x: Bench.at(520px, 14px, 222px); y: 10px; width: 222px; height: 262px;
+            x: Bench.at(520px, 14px, 222px); y: 46px; width: 222px; height: 260px;
             name: Tokens.rtl ? "طرق العرض" : "Views"; rows: CustomViews.names; current: CustomViews.current;
             empty: Tokens.rtl ? "لا توجد طرق عرض محفوظة." : "There are no saved views.";
             pick(i) => { CustomViews.run("choose", i); }
             opened => { root.show-view(); }
         }
         Chip {
-            x: Bench.at(520px, 14px, 90px); y: 280px; width: 90px; height: 26px; primary: true; label: Tokens.rtl ? "عرض" : "Show";
+            x: Bench.at(520px, 14px, 90px); y: 316px; width: 90px; height: 26px; primary: true; label: Tokens.rtl ? "عرض" : "Show";
             available: CustomViews.current >= 0; clicked => { root.show-view(); }
         }
         IconButton {
-            x: Bench.at(520px, 112px, 28px); y: 279px; icon: EditIcons.delete; destructive: true; enabled: !root.locked && CustomViews.current >= 0;
+            x: Bench.at(520px, 112px, 28px); y: 315px; icon: EditIcons.delete; destructive: true; enabled: !root.locked && CustomViews.current >= 0;
             text: Tokens.rtl ? "حذف طريقة العرض" : "Delete view"; clicked => { CustomViews.run("remove", 0); }
         }
         name := BenchField {
-            x: Bench.at(520px, 252px, 254px); y: 10px; width: 254px; words: true; name: Tokens.rtl ? "الاسم" : "Name"; available: !root.locked;
+            x: Bench.at(520px, 252px, 254px); y: 46px; width: 254px; words: true; name: Tokens.rtl ? "الاسم" : "Name"; available: !root.locked;
             text <=> CustomViews.name; accepted => { CustomViews.run("save", 0); }
         }
-        Check {
-            x: Bench.at(520px, 252px, 254px); y: 64px; width: 254px; available: !root.locked;
+        if !root.is-sheet: Check {
+            x: Bench.at(520px, 252px, 254px); y: 100px; width: 254px; available: !root.locked;
             text: Tokens.rtl ? "إعدادات الطباعة" : "Print settings"; checked: CustomViews.print-settings;
             toggled => { CustomViews.print-settings = !CustomViews.print-settings; }
         }
-        Check {
-            x: Bench.at(520px, 252px, 254px); y: 94px; width: 254px; available: !root.locked;
+        if !root.is-sheet: Check {
+            x: Bench.at(520px, 252px, 254px); y: 130px; width: 254px; available: !root.locked;
             text: Tokens.rtl ? "الصفوف والأعمدة المخفية والتصفية" : "Hidden rows, columns and filters"; checked: CustomViews.hidden-lines;
             toggled => { CustomViews.hidden-lines = !CustomViews.hidden-lines; }
         }
-        BenchText {
-            x: Bench.at(520px, 252px, 254px); y: 130px; width: 254px;
+        if !root.is-sheet: BenchText {
+            x: Bench.at(520px, 252px, 254px); y: 166px; width: 254px;
             text: Tokens.rtl ? "تحفظ طريقة العرض الورقة المفتوحة والتكبير والأجزاء المجمدة وما تختاره هنا، لكل أوراق المصنف." : "A view keeps the open sheet, the zoom, the frozen panes and what you choose here, for every sheet of the workbook.";
         }
+        if root.is-sheet: BenchList {
+            x: Bench.at(520px, 252px, 254px); y: 98px; width: 254px; height: 94px; available: !root.locked;
+            name: Tokens.rtl ? "ترتيب الصفوف في طريقة العرض" : "Order of the rows in the view"; rows: CustomViews.sorts; current: CustomViews.sort;
+            pick(i) => { CustomViews.sort = i; }
+        }
+        if root.is-sheet: BenchText {
+            x: Bench.at(520px, 252px, 254px); y: 200px; width: 254px;
+            text: Tokens.rtl ? "تحفظ طريقة العرض ترتيب هذه الورقة وتصفيتها وصفوفها وأعمدتها المخفية. لا تتأثر الأوراق الأخرى." : "A view keeps the order, the filter and the hidden rows and columns of this sheet. Other sheets do not change.";
+        }
+        if root.is-sheet && CustomViews.about != "": BenchText {
+            x: Bench.at(520px, 252px, 254px); y: 262px; width: 254px; text: CustomViews.about; color: Bench.ink-soft;
+        }
         Chip {
-            x: Bench.at(520px, 252px, 122px); y: 210px; width: 122px; height: 26px; label: Tokens.rtl ? "حفظ كطريقة جديدة" : "Save as new view";
+            x: Bench.at(520px, 252px, 122px); y: 316px; width: 122px; height: 26px; label: Tokens.rtl ? "حفظ كطريقة جديدة" : "Save as new view";
             available: !root.locked && CustomViews.name != ""; clicked => { CustomViews.run("save", 0); }
         }
         Chip {
-            x: Bench.at(520px, 384px, 122px); y: 210px; width: 122px; height: 26px; label: Tokens.rtl ? "تحديث المختارة" : "Update selected";
+            x: Bench.at(520px, 384px, 122px); y: 316px; width: 122px; height: 26px; label: Tokens.rtl ? "تحديث المختارة" : "Update selected";
             available: !root.locked && CustomViews.current >= 0; clicked => { CustomViews.run("update", 0); }
-        }
-        close := Chip {
-            x: Bench.at(520px, 416px, 90px); y: 280px; width: 90px; height: 26px; label: Tokens.rtl ? "إغلاق" : "Close"; clicked => { root.done(); }
         }
     }
 }

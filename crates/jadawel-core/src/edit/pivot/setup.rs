@@ -3,8 +3,8 @@
 use super::{EditSession, MergedRange, Result};
 use crate::model::PivotSummary;
 use crate::pivot_calc::{renumbered, CalculatedField};
-use crate::pivot_show::{packed, packed_item, BaseItem, ShowAs};
-use crate::JadawelError;
+use crate::pivot_show::{exact, key, packed, packed_item, BaseItem, ShowAs};
+use crate::{CellValue, JadawelError};
 use std::collections::BTreeSet;
 
 /// Said when another pivot table with the same data shows a field that would go.
@@ -87,13 +87,66 @@ pub fn pivot_show_ways() -> Vec<PivotWay> {
     std::iter::once(normal).chain(rest).collect()
 }
 
+/// What an item of a field is. The number `45300` and the text `45300` are two items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PivotItemKind {
+    Number,
+    Text,
+    Logical,
+    Error,
+    Blank,
+}
+
+impl PivotItemKind {
+    const ALL: [Self; 5] = [
+        Self::Number,
+        Self::Text,
+        Self::Logical,
+        Self::Error,
+        Self::Blank,
+    ];
+
+    /// The kind that a key has.
+    fn of(kind: u8) -> Self {
+        let known = Self::ALL.get(usize::from(kind));
+        known.copied().unwrap_or(Self::Text)
+    }
+}
+
+/// An item of a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PivotItem {
+    /// As the cells of the source show it.
+    pub name: String,
+    /// `None` if nobody knows it, such as for a name that somebody typed.
+    pub kind: Option<PivotItemKind>,
+}
+
+impl PivotItem {
+    fn of(v: &CellValue) -> Self {
+        let (kind, _, name) = key(v);
+        Self {
+            name,
+            kind: Some(PivotItemKind::of(kind)),
+        }
+    }
+}
+
+impl From<&str> for PivotItem {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: None,
+        }
+    }
+}
+
 /// The item that values are compared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PivotBase {
     Previous,
     Next,
-    /// As the cells of the source show it.
-    Item(String),
+    Item(PivotItem),
 }
 
 /// One kind of values in a report.
@@ -156,7 +209,13 @@ impl PivotSetup {
                 None => {}
                 Some(PivotBase::Previous) => out.push_str(":(previous)"),
                 Some(PivotBase::Next) => out.push_str(":(next)"),
-                Some(PivotBase::Item(name)) => out.push_str(&format!(":{}", packed(name))),
+                Some(PivotBase::Item(item)) => {
+                    out.push(':');
+                    out.push_str(&match item.kind {
+                        Some(kind) => exact(kind as u8, &item.name),
+                        None => packed(&item.name),
+                    });
+                }
             }
             out
         });
@@ -197,8 +256,12 @@ impl PivotSetup {
                     .map(|item| match item {
                         BaseItem::Previous => PivotBase::Previous,
                         BaseItem::Next => PivotBase::Next,
-                        BaseItem::Named(name) => PivotBase::Item(name.clone()),
-                        BaseItem::Typed(v) => PivotBase::Item(v.to_plain_string()),
+                        BaseItem::Typed(v) => PivotBase::Item(PivotItem::of(v)),
+                        BaseItem::Exact(kind, name) => PivotBase::Item(PivotItem {
+                            name: name.clone(),
+                            kind: Some(PivotItemKind::of(*kind)),
+                        }),
+                        BaseItem::Named(name) => PivotBase::Item(name.as_str().into()),
                     }),
                 name: measure.name.clone(),
             }
@@ -240,8 +303,9 @@ impl EditSession {
         Some(PivotSetup::of(pivot, source, self.headings(source, range)))
     }
 
-    /// The items of a field as the cells of the source show them, in the order of a report.
-    pub fn pivot_field_items(&self, setup: &PivotSetup, field: usize) -> Vec<String> {
+    /// The items of a field, in the order of a report. Two kinds of values that look the same
+    /// are two items.
+    pub fn pivot_field_items(&self, setup: &PivotSetup, field: usize) -> Vec<PivotItem> {
         let Some(sheet) = self.workbook().sheets.get(setup.source) else {
             return Vec::new();
         };
@@ -253,16 +317,15 @@ impl EditSession {
         let rows = setup.range.start_row + 1..=setup.range.end_row;
         let keys: BTreeSet<_> = rows
             .map(|r| match sheet.get_cell(r, column) {
-                Some(cell) => crate::pivot_show::key(&cell.value),
-                None => crate::pivot_show::key(&crate::CellValue::Empty),
+                Some(cell) => key(&cell.value),
+                None => key(&CellValue::Empty),
             })
             .collect();
-        let mut known = BTreeSet::new();
-        let names = keys.into_iter().map(|(_, _, name)| name);
-        names
-            .filter(|name| known.insert(name.clone()))
-            .take(MAX_ITEMS)
-            .collect()
+        let item = |(kind, _, name)| PivotItem {
+            name,
+            kind: Some(PivotItemKind::of(kind)),
+        };
+        keys.into_iter().take(MAX_ITEMS).map(item).collect()
     }
 
     /// Give the pivot table at a cell another setup. Returns its sheet.

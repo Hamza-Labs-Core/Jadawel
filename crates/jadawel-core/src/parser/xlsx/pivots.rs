@@ -36,6 +36,7 @@ pub(super) fn read(
         name: root.attribute("name").unwrap_or_default().to_owned(),
         cache,
         protected,
+        timelines: Vec::new(),
         dirty: false,
     };
     Ok(summary(root, doc.root_element(), output, origin, date_1904))
@@ -94,7 +95,7 @@ fn summary(
     // The one for the rows is the last column.
     let grand_totals = (shows("colGrandTotals"), shows("rowGrandTotals"));
     let frame = frame(root, (&rows, &columns), measures.len(), grand_totals);
-    let mut filters = BTreeMap::new();
+    let mut filters = crate::model::Filters::default();
     for page in child(root, "pageFields").into_iter().flat_map(elements) {
         filters.insert(field(page.attribute("fld")?)?, Vec::new());
     }

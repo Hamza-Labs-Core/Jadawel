@@ -565,6 +565,8 @@ To answer a note, press <kbd>Shift+F2</kbd> and choose **Reply**. The note becom
 3. Use the buttons beside a message to change its text or to delete a reply. The other messages stay.
 4. When the question is settled, choose **Mark as resolved**. **Reopen** takes it back.
 
+To mention somebody, choose **Mention** under the text, select the person and choose **Add the name**. The list has everybody who wrote in this workbook. Two people with the same name both appear, and each mention stays with the right one. Jadawel does not send a message to the person.
+
 **Delete conversation** removes the first message and every reply.
 
-Use <kbd>Tab</kbd> to move between controls and <kbd>Esc</kbd> to cancel. Press <kbd>Ctrl+Z</kbd> to undo or <kbd>Ctrl+Y</kbd> to redo. Save as XLSX to retain threaded replies or ODS for plain notes.
+Use <kbd>Tab</kbd> to move between controls and <kbd>Esc</kbd> to cancel. Press <kbd>Ctrl+Z</kbd> to undo or <kbd>Ctrl+Y</kbd> to redo. Save as XLSX to retain threaded replies and mentions or ODS for plain notes.

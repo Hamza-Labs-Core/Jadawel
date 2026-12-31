@@ -389,6 +389,9 @@ pub fn parse_xlsx_from_zip(
         ..PreservedParts::default()
     };
     let people = comments::people(zip, &wb_rels, limits, &mut preserved.extras);
+    let mut known: Vec<_> = people.values().cloned().collect();
+    known.sort_by_cached_key(|person| person.id.clone());
+    wb.people = known.into();
     let mut read_sheets = HashSet::new();
 
     // The charts of all sheets come before the first picture. Pictures may use up what is left
@@ -482,6 +485,7 @@ pub fn parse_xlsx_from_zip(
                 &mut kept.comments,
             );
         }
+        read_named_views(zip, &sheet_path, &sheet_rels, &mut sheet, limits);
         if sheet.truncated {
             wb.truncation_warnings.push(format!(
                 "worksheet '{}' reached a safety cap and was truncated",
@@ -1561,6 +1565,37 @@ pub(crate) fn parse_styles(
     wb.unkept.styles(root, lost_content, wb.named_styles.len());
 
     Ok(())
+}
+
+/// The named views of one sheet alone.
+fn read_named_views(
+    zip: &mut SafeZip,
+    path: &str,
+    rels: &HashMap<String, RelEntry>,
+    sheet: &mut Sheet,
+    limits: &SecurityLimits,
+) {
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let own = rels
+        .values()
+        .filter(|rel| !rel.external && rel.rel_type.ends_with("/namedSheetView"));
+    for rel in own {
+        let part = resolve_ooxml_target(dir, &rel.target).ok();
+        let xml = part.and_then(|part| zip.read_utf8(&part).ok()?);
+        let doc = xml
+            .as_deref()
+            .and_then(|xml| parse_xml_safe("namedSheetViews", xml, limits).ok());
+        let Some(doc) = doc else {
+            sheet.unkept.insert(crate::losses::LossKind::CustomViews);
+            sheet.lost_views = true;
+            continue;
+        };
+        let kept = sheet.read_named_views(doc.root_element());
+        debug!(
+            sheet_views = sheet.named_views().len(),
+            kept, "read the named views of a sheet"
+        );
+    }
 }
 
 /// A format that only says some things, such as the look of a rule.

@@ -33,6 +33,20 @@ export global Bench {
     }
 }
 
+/// Where the focus is in a window that does not show all of itself.
+export global BenchView {
+    in-out property <int> turn;
+    in-out property <Point> at;
+    in-out property <length> wide;
+    in-out property <length> high;
+    public function reveal(at: Point, wide: length, high: length) {
+        root.at = at;
+        root.wide = wide;
+        root.high = high;
+        root.turn += 1;
+    }
+}
+
 /// A caption over a list or a field.
 export component BenchLabel inherits Text {
     color: Bench.ink-soft; font-size: 11px; font-weight: 600; height: 16px;
@@ -68,10 +82,14 @@ export component Chip inherits Rectangle {
     /// Without data for the other choices.
     in property <bool> faint;
     in property <bool> to-start;
+    /// Always in sight, such as one under the page of a window.
+    in property <bool> pinned;
     out property <bool> has-focus: keys.has-focus;
     /// Whether Ctrl or Cmd was held.
     callback clicked(bool);
     public function start() { keys.focus(); }
+    private property <bool> focused: keys.has-focus && !root.pinned;
+    changed focused => { if (root.focused) { BenchView.reveal(root.absolute-position, root.width, root.height); } }
     height: 24px; border-radius: 6px; opacity: root.available ? 1 : 0.45;
     background: root.primary ? (area.has-hover ? Bench.accent.darker(0.08) : Bench.accent)
         : root.on ? Bench.selected : area.has-hover ? Bench.hover : Bench.control;
@@ -116,6 +134,8 @@ export component BenchField inherits Rectangle {
     callback edited(string);
     callback accepted();
     public function start() { input.focus(); input.select-all(); }
+    private property <bool> focused: input.has-focus;
+    changed focused => { if (root.focused) { BenchView.reveal(root.absolute-position, root.width, root.height); } }
     height: 44px;
     BenchLabel { x: 0px; y: 0px; width: 100%; text: root.name; }
     Rectangle {
@@ -159,6 +179,8 @@ export component BenchList inherits FocusScope {
         }
     }
     changed shown => { root.show(root.shown); }
+    private property <bool> focused: root.has-focus;
+    changed focused => { if (root.focused) { BenchView.reveal(root.absolute-position, root.width, root.height); } }
     key-pressed(ev) => {
         if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
         if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
@@ -197,40 +219,56 @@ export component BenchList inherits FocusScope {
     }
 }
 
-/// Two to four choices beside each other.
-export component Segments inherits Rectangle {
+/// Two to four choices beside each other. The arrow keys go from one to the next.
+export component Segments inherits FocusScope {
     in property <string> name;
     in property <[string]> options;
     in property <int> current;
     in property <bool> available: true;
     callback pick(int);
-    height: 26px; border-radius: 6px; background: Bench.control; border-width: 1px; border-color: Bench.line;
+    height: 26px; focus-on-click: false; enabled: root.available;
     accessible-role: groupbox; accessible-label: root.name;
     private property <length> each: root.options.length == 0 ? 0px : (root.width - 4px) / root.options.length;
-    for text[i] in root.options: Rectangle {
-        x: Bench.at(root.width - 4px, i * root.each, root.each) + 2px; y: 2px; width: root.each; height: 22px; border-radius: 5px;
-        background: i == root.current ? Bench.panel : part.has-hover ? Bench.hover : transparent;
-        border-width: keys.has-focus ? 2px : i == root.current ? 1px : 0px; border-color: keys.has-focus ? Tokens.focus : Bench.line;
-        accessible-role: button; accessible-label: root.name + ": " + text; accessible-checkable: true; accessible-checked: i == root.current;
-        accessible-enabled: root.available;
-        accessible-action-default => { if (root.available) { root.pick(i); } }
-        Text {
-            width: 100%; height: 100%; text: text; font-size: 11.5px; font-weight: i == root.current ? 600 : 500; overflow: elide;
-            color: i == root.current ? Bench.ink : Bench.ink-soft; vertical-alignment: center; horizontal-alignment: center;
+    private property <bool> focused: root.has-focus;
+    changed focused => { if (root.focused) { BenchView.reveal(root.absolute-position, root.width, root.height); } }
+    function go(at: int) {
+        if (at >= 0 && at < root.options.length && at != root.current) { root.pick(at); }
+    }
+    key-pressed(ev) => {
+        if (ev.text == Key.UpArrow || (ev.text == Key.LeftArrow && !Tokens.rtl) || (ev.text == Key.RightArrow && Tokens.rtl)) {
+            root.go(root.current - 1);
+            return accept;
         }
-        keys := FocusScope {
-            enabled: root.available; focus-on-click: false;
-            key-pressed(ev) => {
-                if (ev.text == Key.Return || ev.text == " ") { root.pick(i); return accept; }
-                reject
+        if (ev.text == Key.DownArrow || (ev.text == Key.RightArrow && !Tokens.rtl) || (ev.text == Key.LeftArrow && Tokens.rtl)) {
+            root.go(root.current + 1);
+            return accept;
+        }
+        if (ev.text == Key.Home) { root.go(0); return accept; }
+        if (ev.text == Key.End) { root.go(root.options.length - 1); return accept; }
+        reject
+    }
+    Rectangle {
+        width: 100%; height: 100%; border-radius: 6px; background: Bench.control; opacity: root.available ? 1 : 0.5;
+        border-width: root.has-focus ? 2px : 1px; border-color: root.has-focus ? Tokens.focus : Bench.line;
+        for text[i] in root.options: Rectangle {
+            x: Bench.at(root.width - 4px, i * root.each, root.each) + 2px; y: 2px; width: root.each; height: 22px; border-radius: 5px;
+            background: i == root.current ? Bench.panel : part.has-hover ? Bench.hover : transparent;
+            border-width: i == root.current ? 1px : 0px; border-color: Bench.line;
+            accessible-role: button; accessible-label: root.name + ": " + text; accessible-checkable: true; accessible-checked: i == root.current;
+            accessible-enabled: root.available;
+            accessible-action-default => { if (root.available) { root.pick(i); } }
+            Text {
+                x: 3px; width: parent.width - 6px; height: 100%; text: text; font-size: 11.5px; font-weight: i == root.current ? 600 : 500; overflow: elide;
+                color: i == root.current ? Bench.ink : Bench.ink-soft; vertical-alignment: center; horizontal-alignment: center;
             }
+            part := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.focus(); root.pick(i); } }
         }
-        part := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.pick(i); } }
     }
 }
 
-/// A window over the sheet. What it holds has the place under its title, and can be moved
-/// when the window of the program is smaller.
+/// A window over the sheet. Its title and its buttons always stay in sight. What it holds is
+/// between them, and moves when the window of the program is smaller, so that the control with
+/// the focus can be seen.
 export component BenchWindow inherits Rectangle {
     in property <string> title;
     in property <length> wide: 640px;
@@ -238,8 +276,20 @@ export component BenchWindow inherits Rectangle {
     /// What went wrong, or what was done.
     in property <string> status;
     in property <bool> failed;
+    /// What the button says that does it. Without one there is only the other button.
+    in property <string> confirm;
+    in property <bool> can-confirm: true;
+    in property <string> dismiss: Tokens.rtl ? "إلغاء" : "Cancel";
+    /// Whether the focus is on the last button.
+    out property <bool> at-end: root.confirm != "" && root.can-confirm ? confirm-button.has-focus : dismiss-button.has-focus;
     callback done();
+    callback confirmed();
+    public function focus-end() {
+        if (root.confirm != "" && root.can-confirm) { confirm-button.start(); } else { dismiss-button.start(); }
+    }
     background: Tokens.scrim;
+    private property <int> turn: BenchView.turn;
+    changed turn => { page.reveal(); }
     TouchArea { scroll-event(ev) => { accept } }
     Rectangle {
         width: min(root.wide, root.width - 16px); height: min(root.high, root.height - 16px);
@@ -256,19 +306,81 @@ export component BenchWindow inherits Rectangle {
             text: Tokens.rtl ? "إغلاق" : "Close"; clicked => { root.done(); }
         }
         Rectangle { x: 0px; y: 40px; width: 100%; height: 1px; background: Bench.line-panel; }
-        Flickable {
-            x: 0px; y: 41px; width: 100%; height: parent.height - 41px - 32px;
-            content-width: max(self.width, root.wide); content-height: max(self.height, root.high - 73px);
+        page := Flickable {
+            x: 0px; y: 41px; width: 100%; height: parent.height - 41px - 41px;
+            content-width: max(self.width, root.wide); content-height: max(self.height, root.high - 82px);
+            function reveal() {
+                let left = BenchView.at.x - page.absolute-position.x;
+                let top = BenchView.at.y - page.absolute-position.y;
+                if (page.content-height > page.height) {
+                    if (top < 0px) { page.content-y = min(0px, page.content-y - top + 8px); }
+                    else if (top + BenchView.high > page.height && top < page.content-height) {
+                        page.content-y = max(page.height - page.content-height, page.content-y - (top + BenchView.high - page.height) - 8px);
+                    }
+                }
+                if (page.content-width > page.width) {
+                    if (left < 0px) { page.content-x = min(0px, page.content-x - left + 8px); }
+                    else if (left + BenchView.wide > page.width && left < page.content-width) {
+                        page.content-x = max(page.width - page.content-width, page.content-x - (left + BenchView.wide - page.width) - 8px);
+                    }
+                }
+            }
             Rectangle {
-                x: 0px; y: 0px; width: root.wide; height: root.high - 73px;
+                x: 0px; y: 0px; width: root.wide; height: root.high - 82px;
                 @children
             }
         }
+        Rectangle {
+            x: 0px; y: parent.height - 41px; width: 100%; height: 41px; background: Bench.panel;
+            Rectangle { x: 0px; y: 0px; width: 100%; height: 1px; background: Bench.line-panel; }
+            private property <length> buttons: root.confirm == "" ? 114px : 212px;
+            Text {
+                x: Bench.at(parent.width, 14px, self.width); y: 1px; width: parent.width - 14px - parent.buttons; height: 40px; text: root.status; font-size: 11.5px;
+                color: root.failed ? Tokens.err-ink : Bench.ink-soft; overflow: elide; wrap: word-wrap; vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-label: self.text; accessible-live-region: root.failed ? assertive : polite;
+            }
+            dismiss-button := Chip {
+                x: Bench.at(parent.width, parent.width - (root.confirm == "" ? 104px : 202px), 90px); y: 8px; width: 90px; height: 26px;
+                pinned: true; label: root.dismiss; clicked => { root.done(); }
+            }
+            confirm-button := Chip {
+                x: Bench.at(parent.width, parent.width - 104px, 90px); y: 8px; width: 90px; height: 26px; primary: true;
+                pinned: true; visible: root.confirm != ""; label: root.confirm; available: root.confirm != "" && root.can-confirm;
+                clicked => { root.confirmed(); }
+            }
+        }
+    }
+}
+
+/// A question about something that cannot be taken back in this window.
+export component BenchAsk inherits Rectangle {
+    in property <string> text;
+    in property <string> yes;
+    in property <string> no: Tokens.rtl ? "إلغاء" : "Cancel";
+    callback accepted();
+    callback refused();
+    init => { no-button.start(); }
+    border-radius: 8px; background: Bench.busy; border-width: 1px; border-color: Bench.busy-ink;
+    accessible-role: groupbox; accessible-label: root.text;
+    capture := FocusScope {
+        focus-on-click: false; focus-on-tab-navigation: false;
+        capture-key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.refused(); return accept; }
+            reject
+        }
         Text {
-            x: 14px; y: parent.height - 32px; width: parent.width - 28px; height: 28px; text: root.status; font-size: 11.5px;
-            color: root.failed ? Tokens.err-ink : Bench.ink-soft; overflow: elide; vertical-alignment: center;
-            horizontal-alignment: Tokens.rtl ? right : left;
-            accessible-label: self.text; accessible-live-region: root.failed ? assertive : polite;
+            x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 46px; text: root.text; font-size: 11.5px; color: Bench.busy-ink;
+            wrap: word-wrap; overflow: elide; vertical-alignment: top; horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-label: self.text; accessible-live-region: assertive;
+        }
+        no-button := Chip {
+            x: Bench.at(root.width, root.width - 10px - 2 * self.width - 8px, self.width); y: root.height - 34px; width: min(130px, (root.width - 28px) / 2); height: 26px;
+            label: root.no; clicked => { root.refused(); }
+        }
+        Chip {
+            x: Bench.at(root.width, root.width - 10px - self.width, self.width); y: root.height - 34px; width: min(130px, (root.width - 28px) / 2); height: 26px;
+            primary: true; label: root.yes; clicked => { root.accepted(); }
         }
     }
 }
@@ -282,6 +394,10 @@ export component BenchArea inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     callback edited();
     public function start() { input.focus(); }
+    /// Go on behind the last word.
+    public function finish() { input.focus(); input.set-selection-offsets(1000000, 1000000); }
+    private property <bool> focused: input.has-focus;
+    changed focused => { if (root.focused) { BenchView.reveal(root.absolute-position, root.width, root.height); } }
     BenchLabel { x: 0px; y: 0px; width: 100%; text: root.name; }
     Rectangle {
         x: 0px; y: 18px; width: 100%; height: parent.height - 18px; border-radius: 8px; clip: true; opacity: root.available ? 1 : 0.6;
