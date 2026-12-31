@@ -108,7 +108,7 @@ fn report(rtl: bool) -> JadawelEditor {
         e.create_pivot(0, range, command, rtl).unwrap();
     }
     let w = window(e, rtl);
-    w.invoke_select_sheet(1);
+    assert!(w.invoke_action(A::SelectSheet, 1));
     assert_eq!(cell(&w, 2, 1), "90");
     w
 }
@@ -191,7 +191,7 @@ fn pivot_values_are_shown_in_another_way_and_calculated() {
 fn a_cell_without_a_pivot_table_says_why_the_window_stays_closed() {
     for rtl in [false, true] {
         let w = report(rtl);
-        w.invoke_select_sheet(0);
+        assert!(w.invoke_action(A::SelectSheet, 0));
         w.invoke_run_command(VALUES);
         assert_eq!(w.get_dialog(), "");
         let word = if rtl {
@@ -228,12 +228,12 @@ fn slicers_filter_the_tables_that_they_are_connected_to() {
         let _ = element(&w, &label);
         assert_eq!(cell(&w, 2, 0), "East");
         assert_eq!(cell(&w, 3, 1), "90");
-        w.invoke_select_sheet(2);
+        assert!(w.invoke_action(A::SelectSheet, 2));
         assert_eq!(cell(&w, 3, 1), "30");
         // One step for both tables.
         assert!(w.invoke_action(A::Undo, 0));
         assert_eq!(cell(&w, 3, 1), "2");
-        w.invoke_select_sheet(1);
+        assert!(w.invoke_action(A::SelectSheet, 1));
         assert_eq!(cell(&w, 3, 1), "10");
         assert!(!card().filtered);
         assert!(pane.invoke_run(id, "remove".into(), 0, false));
@@ -524,7 +524,7 @@ fn items_that_look_the_same_say_what_they_are() {
         e.create_pivot(0, range, "rows=1 values=2:sum", rtl)
             .unwrap();
         let w = window(e, rtl);
-        w.invoke_select_sheet(1);
+        assert!(w.invoke_action(A::SelectSheet, 1));
         assert_eq!(beside(&w, "West"), "10");
         let form = w.global::<PivotStudio>();
         open(&w, VALUES, "pivot-values");
@@ -571,7 +571,7 @@ fn a_timeline_filters_by_months_and_quarters() {
         e.create_pivot(0, range, "rows=2 values=3:sum", rtl)
             .unwrap();
         let w = window(e, rtl);
-        w.invoke_select_sheet(1);
+        assert!(w.invoke_action(A::SelectSheet, 1));
         assert_eq!(cell(&w, 2, 1), "90");
         let pane = w.global::<Slicers>();
         w.invoke_run_command(SLICERS);

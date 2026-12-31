@@ -224,7 +224,7 @@ fn check(file: &Package, views: usize) {
     for open in all("customWorkbookView", "activeSheetId") {
         assert!(sheets.contains(&open), "{open} in {sheets:?}");
     }
-    for (path, _) in &file.parts {
+    for path in file.parts.keys() {
         if !path.starts_with("xl/worksheets/sheet") {
             continue;
         }
@@ -776,6 +776,104 @@ fn views_of_excel_follow_another_filter_of_the_sheet() {
             assert_eq!(shown(&e, 0)[..3], ["1", "2", "3"], "{name}");
             let filter = e.workbook().sheets[0].auto_filter.as_ref();
             assert_eq!(filter.map(|filter| filter.range), Some(GRID), "{name}");
+        }
+    }
+}
+
+/// Jadawel gives the filter that it makes for the views the same identity as that of a real one.
+/// So the file cannot do without either of them, whatever the identity says.
+#[test]
+fn a_view_that_was_shown_stays_right_when_its_filter_is_cleared_or_changed() {
+    let mut e = sheet_views();
+    e.apply_sheet_view(0, 0).unwrap();
+    let shown_file = saved(&e, false);
+    let real = sheet_filters(&shown_file);
+    assert_eq!(real.len(), 1);
+    assert!(real[0].contains("<filterColumn"), "{}", real[0]);
+    let old = said(real[0], "autoFilter", "uid");
+    for is_cleared in [true, false] {
+        let mut e = open(&shown_file.bytes());
+        assert!(e.workbook().sheets[0].has_filter());
+        e.clear_filter(0).unwrap();
+        if !is_cleared {
+            let values: BTreeSet<String> = ["7".to_owned()].into();
+            e.filter_values(0, GRID, 0, values).unwrap();
+        }
+        // The second time from the file with the made filter to a real one, or back.
+        for turn in 0..2 {
+            let file = saved(&e, false);
+            let sheets = sheet_filters(&file);
+            assert_eq!(sheets.len(), 1, "{is_cleared} {turn}");
+            assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B10");
+            let id = said(sheets[0], "autoFilter", "uid");
+            assert_eq!(id, old, "{is_cleared} {turn}");
+            let expected = ["namedSheetView".to_owned(), id, "A1:B10".to_owned()];
+            assert_eq!(view_filters(&file), vec![expected; 2]);
+            let is_real = is_cleared == (turn == 1);
+            assert_eq!(sheets[0].contains("<filterColumn"), is_real);
+            e = open(&file.bytes());
+            assert_eq!(e.workbook().sheets[0].has_filter(), is_real);
+            assert_eq!(sheet_names(&e, 0), ["Small", "الكل"]);
+            if is_real {
+                e.clear_filter(0).unwrap();
+            } else {
+                let values: BTreeSet<String> = ["5".to_owned()].into();
+                e.filter_values(0, GRID, 0, values).unwrap();
+            }
+        }
+    }
+}
+
+/// What the narrow filter could not say is for Excel again as soon as the filter of the sheet
+/// has all of its columns, also if that filter is only there for the views.
+#[test]
+fn views_of_excel_come_back_with_the_columns_of_the_filter() {
+    let narrow = MergedRange {
+        start_col: 1,
+        ..GRID
+    };
+    for (fresh, is_real) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut e = open(&filtered_by_excel().bytes());
+        e.clear_filter(0).unwrap();
+        let values: BTreeSet<String> = ["20".to_owned()].into();
+        e.filter_values(0, narrow, 1, values).unwrap();
+        let file = saved(&e, fresh);
+        let own = view_filters(&file);
+        let around: Vec<&str> = own.iter().map(|own| own[0].as_str()).collect();
+        assert_eq!(around, ["namedSheetView", "lines", "lines"]);
+
+        let mut e = open(&file.bytes());
+        e.clear_filter(0).unwrap();
+        if is_real {
+            let values: BTreeSet<String> = ["2".to_owned()].into();
+            e.filter_values(0, GRID, 0, values).unwrap();
+        }
+        for _ in 0..2 {
+            let file = saved(&e, fresh);
+            let sheets = sheet_filters(&file);
+            assert_eq!(sheets.len(), 1);
+            assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B10");
+            let id = said(sheets[0], "autoFilter", "uid");
+            let expected = ["namedSheetView".to_owned(), id, "A1:B10".to_owned()];
+            assert_eq!(view_filters(&file), vec![expected; 3]);
+            let doc = roxmltree::Document::parse(views_of(&file)).unwrap();
+            let mut nodes = doc.descendants();
+            let strokes = nodes.find(|node| node.attribute("name") == Some("Strokes"));
+            let strokes = strokes.unwrap();
+            // Nothing is left of the place where only Jadawel looks.
+            let inner = strokes.children().filter(|node| node.is_element());
+            let inner: Vec<_> = inner.map(|node| node.tag_name().name()).collect();
+            assert_eq!(inner, ["nsvFilter"]);
+            let mut nodes = strokes.descendants();
+            let rules = nodes.find(|node| node.tag_name().name() == "sortRules");
+            assert_eq!(rules.unwrap().attribute("sortMethod"), Some("stroke"));
+            let rule = rules.unwrap().first_element_child().unwrap();
+            assert_eq!(rule.attribute("colId"), Some("0"));
+            e = open(&file.bytes());
+            assert_eq!(e.workbook().sheets[0].has_filter(), is_real);
+            let views = e.workbook().sheets[0].named_views();
+            let known = views.iter().map(|view| view.is_understood());
+            assert_eq!(known.collect::<Vec<_>>(), [true, true, false]);
         }
     }
 }
