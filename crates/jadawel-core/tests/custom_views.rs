@@ -623,6 +623,163 @@ fn the_filter_for_a_view_goes_when_it_is_in_the_way() {
     assert!(sheet_filters(&saved(&e, false)).is_empty());
 }
 
+const OLD_FILTER: &str = "{ABCDEFAB-4444-4444-8444-ABCDEFABCDEF}";
+
+/// A file of Excel whose first sheet has a filter over A1:B10. The view `Order` sorts by column
+/// B, `Small` filters by column A, and `Strokes` sorts in a way that Jadawel does not know.
+fn filtered_by_excel() -> Package {
+    let revision = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+    let markup = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    let filters = r#"<x:filters><x:filter val="2"/><x:filter val="3"/></x:filters>"#;
+    let sort = |column: &str, at: u32| {
+        format!(
+            r#"<sortRule colId="{at}"><sortCondition descending="1" ref="{column}2:{column}10"/></sortRule>"#
+        )
+    };
+    let bodies = [
+        ("Order", format!("<sortRules>{}</sortRules>", sort("B", 1))),
+        (
+            "Small",
+            format!(
+                r#"<columnFilter colId="0"><filter colId="0">{filters}</filter></columnFilter>"#
+            ),
+        ),
+        (
+            "Strokes",
+            format!(
+                r#"<sortRules sortMethod="stroke">{}</sortRules>"#,
+                sort("A", 0)
+            ),
+        ),
+    ];
+    let mut views = String::new();
+    for (at, (name, body)) in bodies.iter().enumerate() {
+        views += &format!(
+            r#"<namedSheetView name="{name}" id="{{ABCDEFAB-111{at}-4111-8111-ABCDEFABCDEF}}"><nsvFilter filterId="{OLD_FILTER}" ref="A1:B10" tableId="0">{body}</nsvFilter></namedSheetView>"#
+        );
+    }
+    let views = format!(
+        r#"<namedSheetViews xmlns="http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews" xmlns:x="{MAIN}">{views}</namedSheetViews>"#
+    );
+    let names = format!(r#"xmlns:mc="{markup}" mc:Ignorable="xr" xmlns:xr="{revision}""#);
+    let filter = format!(
+        r#"<autoFilter ref="A1:B10" xr:uid="{OLD_FILTER}"><filterColumn colId="0"><filters><filter val="2"/></filters></filterColumn></autoFilter>"#
+    );
+    Package::new()
+        .replace(SALES, "<worksheet ", &format!("<worksheet {names} "))
+        .after(SALES, "</sheetData>", &filter)
+        .part(
+            "xl/namedSheetViews/namedSheetView1.xml",
+            "application/vnd.ms-excel.namedsheetviews+xml",
+            views,
+        )
+        .link(
+            SALES,
+            "rId20",
+            "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView",
+            "../namedSheetViews/namedSheetView1.xml",
+        )
+}
+
+/// For each view what is around its filter, and the identity and the cells of that filter.
+fn view_filters(file: &Package) -> Vec<[String; 3]> {
+    let doc = roxmltree::Document::parse(views_of(file)).unwrap();
+    let nodes = doc.descendants();
+    let nodes = nodes.filter(|node| node.tag_name().name() == "nsvFilter");
+    let own = nodes.map(|node| {
+        let around = node.parent_element().unwrap().tag_name().name();
+        let say = |name: &str| node.attribute(name).unwrap().to_owned();
+        [around.to_owned(), say("filterId"), say("ref")]
+    });
+    own.collect()
+}
+
+/// The views named the filter that is gone. Now they name an empty one, which nobody sees here.
+#[test]
+fn views_of_excel_stay_right_when_the_filter_of_the_sheet_is_cleared() {
+    for fresh in [false, true] {
+        let mut e = open(&filtered_by_excel().bytes());
+        assert!(e.workbook().sheets[0].has_filter());
+        e.clear_filter(0).unwrap();
+        for _ in 0..2 {
+            let file = saved(&e, fresh);
+            let sheets = sheet_filters(&file);
+            assert_eq!(sheets.len(), 1);
+            assert!(!sheets[0].contains("<filterColumn"), "{}", sheets[0]);
+            assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B10");
+            let id = said(sheets[0], "autoFilter", "uid");
+            let expected = ["namedSheetView".to_owned(), id, "A1:B10".to_owned()];
+            assert_eq!(view_filters(&file), vec![expected; 3]);
+            e = open(&file.bytes());
+            assert!(!e.workbook().sheets[0].has_filter());
+            assert_eq!(sheet_names(&e, 0), ["Order", "Small", "Strokes"]);
+            let views = e.workbook().sheets[0].named_views();
+            let known = views.iter().map(|view| view.is_understood());
+            assert_eq!(known.collect::<Vec<_>>(), [true, true, false]);
+            assert_eq!(views[0].sorted_by(), [(1, true)]);
+            assert!(losses_on_save(e.workbook()).is_empty());
+        }
+        e.apply_sheet_view(0, 1).unwrap();
+        assert_eq!(shown(&e, 0), ["1", "2", "3"]);
+    }
+}
+
+/// Views that the new filter can say follow it. The others are not for Excel any more.
+#[test]
+fn views_of_excel_follow_another_filter_of_the_sheet() {
+    let shorter = MergedRange { end_row: 5, ..GRID };
+    let narrow = MergedRange {
+        start_col: 1,
+        ..GRID
+    };
+    let (inside, apart) = ("namedSheetView", "lines");
+    for (range, name, around) in [
+        (GRID, "A1:B10", [inside; 3]),
+        (shorter, "A1:B6", [inside; 3]),
+        (narrow, "B1:B10", [inside, apart, apart]),
+    ] {
+        for fresh in [false, true] {
+            let mut e = open(&filtered_by_excel().bytes());
+            e.clear_filter(0).unwrap();
+            let values: BTreeSet<String> = ["20".to_owned()].into();
+            e.filter_values(0, range, 1, values).unwrap();
+            let file = saved(&e, fresh);
+            let sheets = sheet_filters(&file);
+            assert_eq!(sheets.len(), 1, "{name}");
+            assert_eq!(said(sheets[0], "autoFilter", "ref"), name);
+            let id = said(sheets[0], "autoFilter", "uid");
+            let own = view_filters(&file);
+            let found: Vec<&str> = own.iter().map(|own| own[0].as_str()).collect();
+            assert_eq!(found, around, "{name}");
+            for [around, filter, place] in &own {
+                if around == inside {
+                    assert_eq!((filter, place.as_str()), (&id, name));
+                }
+            }
+            // Excel counts from the first column of the filter.
+            let first = range.start_col;
+            let order = said(views_of(&file), "sortRule", "colId");
+            assert_eq!(order, (1 - first).to_string(), "{name}");
+
+            let mut e = open(&file.bytes());
+            assert!(e.workbook().sheets[0].has_filter());
+            let views = e.workbook().sheets[0].named_views();
+            let known = views.iter().map(|view| view.is_understood());
+            assert_eq!(known.collect::<Vec<_>>(), [true, true, false]);
+            assert_eq!(views[0].sorted_by(), [(1, true)], "{name}");
+            // What Jadawel does not know is still there after another save.
+            e.set_cell_input(0, 12, 0, "7").unwrap();
+            let again = saved(&e, false);
+            assert!(views_of(&again).contains(r#"sortMethod="stroke""#));
+            assert_eq!(view_filters(&again), own, "{name}");
+            e.apply_sheet_view(0, 1).unwrap();
+            assert_eq!(shown(&e, 0)[..3], ["1", "2", "3"], "{name}");
+            let filter = e.workbook().sheets[0].auto_filter.as_ref();
+            assert_eq!(filter.map(|filter| filter.range), Some(GRID), "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_sheet_view_keeps_the_colors_that_its_filter_looks_for() {
     let mut e = open(&Package::new().bytes());

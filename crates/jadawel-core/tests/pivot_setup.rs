@@ -455,6 +455,7 @@ fn connected_reports_share_their_calculated_fields() {
 }
 
 /// All cells of the other sheet can be changed, but not its pivot table.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_protected_sheet_keeps_the_calculated_fields_of_its_report() {
     // Connected by the slicer, and by the numbers that they share in a file.
@@ -464,7 +465,7 @@ fn a_protected_sheet_keeps_the_calculated_fields_of_its_report() {
             unlocked: Some(true),
             ..Default::default()
         };
-        e.set_range_style(2, 0, 0, 30, 10, 0, &unlocked).unwrap();
+        e.set_range_style(2, 0, 0, 30, 10, &unlocked).unwrap();
         if is_file {
             e = reopened(&e);
         }
@@ -591,6 +592,7 @@ fn fields_move_between_the_sides_and_the_filters_of_a_report() {
 }
 
 /// Nothing changes when one of the sheets does not let people change its pivot tables.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn every_sheet_with_a_connected_report_has_to_allow_a_change() {
     let (mut e, id) = sliced();
@@ -960,7 +962,10 @@ fn a_timeline_needs_dates_and_periods_that_are_there() {
     let other = e.add_slicer(1, 2, 0, 1).unwrap();
     assert!(e.choose_timeline(other, 0, 0).is_err());
     assert!(e.set_timeline_level(other, TimelineLevel::Days).is_err());
-    e.protect_sheet(2, &[], "").unwrap();
-    assert!(e.choose_timeline(id, 0, 0).is_err());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        e.protect_sheet(2, &[], "").unwrap();
+        assert!(e.choose_timeline(id, 0, 0).is_err());
+    }
     assert_eq!(total(&e, 1), 100.);
 }

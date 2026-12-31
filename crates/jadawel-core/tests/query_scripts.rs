@@ -579,28 +579,17 @@ fn joins_without_columns_do_not_go_through_every_pair_of_rows() {
         (JoinKind::FullOuter, 50_002),
     ];
     for (kind, count) in kinds {
-        let steps = vec![
-            Transform::Merge {
-                source: right.clone(),
-                kind,
-                left: strings(["key"]),
-                right: strings(["key"]),
-                columns: Vec::new(),
-                names: Vec::new(),
-            },
-            Transform::GroupRows {
-                keys: Vec::new(),
-                values: vec![GroupValue {
-                    new: "rows".into(),
-                    op: Aggregate::Count,
-                    column: String::new(),
-                }],
-            },
-        ];
+        let step = Transform::Merge {
+            source: right.clone(),
+            kind,
+            left: strings(["key"]),
+            right: strings(["key"]),
+            columns: Vec::new(),
+            names: Vec::new(),
+        };
         let data = Import::from_workbook(e.workbook(), &left).unwrap();
-        let data = data.transform_in(e.workbook(), steps).unwrap();
-        let sheet = e.import_data(data, false).unwrap();
-        assert_eq!(rows(&e, sheet), ["rows".to_owned(), count.to_string()]);
+        let data = data.transform_in(e.workbook(), vec![step]).unwrap();
+        assert_eq!(data.row_count(), count, "{kind:?}");
     }
     let spent = start.elapsed();
     assert!(spent < Duration::from_secs(20), "{spent:?}");
