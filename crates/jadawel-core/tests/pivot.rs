@@ -1418,3 +1418,84 @@ fn new_items_keep_their_places_after_many_refreshes() {
         is(&e, ["West", "Nizwa", "Aden"], ["10", "70", "100", ""]);
     }
 }
+
+/// Items that leave the source and come back have the places that they had, also when the file
+/// was saved while they were gone.
+#[test]
+fn items_that_come_back_have_their_places() {
+    let set = |e: &mut EditSession, row, item: &str| {
+        e.set_cell_input(0, row, 1, item).unwrap();
+    };
+    let refresh = |e: &mut EditSession| {
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    };
+    let running = "edit rows=2 values=3:sum:runTotal:2";
+    // The new item leaves for another new one, or for the one that was there before.
+    for next in ["Aden", "East"] {
+        for saves in 0..3 {
+            let mut e = by_hand("rows=2");
+            e.create_pivot(1, HOME, running, false).unwrap();
+            for item in ["Zulu", next] {
+                set(&mut e, 1, item);
+                refresh(&mut e);
+            }
+            for _ in 0..saves {
+                e = reopened(&e);
+                refresh(&mut e);
+            }
+            set(&mut e, 1, "Aden");
+            set(&mut e, 3, "Zulu");
+            refresh(&mut e);
+            let names = (2..5).map(|r| value(&e, r, 0).to_plain_string());
+            let names: Vec<_> = names.collect();
+            assert_eq!(names, ["West", "Zulu", "Aden"], "{next}, {saves} saves");
+            let totals = ["10", "70", "100", ""];
+            assert_eq!(column(&e), totals, "{next}, {saves} saves");
+            assert_eq!(column(&reopened(&e)), totals, "{next}, {saves} saves");
+        }
+    }
+
+    // The file still says what kind of value the item is.
+    for (item, saved) in [
+        ("45300", r#"<n v="45300"/>"#),
+        ("TRUE", r#"<b v="1"/>"#),
+        ("#N/A", r##"<e v="#N/A"/>"##),
+        ("", "<m/>"),
+        ("Zulu", r#"<s v="Zulu"/>"#),
+    ] {
+        let mut e = by_hand("rows=2");
+        e.create_pivot(1, HOME, running, false).unwrap();
+        for item in [item, "45310"] {
+            set(&mut e, 1, item);
+            refresh(&mut e);
+        }
+        let file = file_of(&e);
+        let text = file.text(CACHE);
+        assert!(text.contains(r#"<sharedItems count="4">"#), "{text}");
+        assert_eq!(text.matches(saved).count(), 1, "{item}: {text}");
+        let list = r#"<items count="4"><item x="1" h="0"/><item x="0" h="0"/><item x="3" h="0"/><item x="2" h="0"/></items>"#;
+        let text = file.text(TABLE);
+        assert!(text.contains(list), "{item}: {text}");
+        let mut again = opened(&file);
+        for e in [&mut e, &mut again] {
+            set(e, 3, item);
+            refresh(e);
+            assert_eq!(column(e), ["10", "70", "100", ""], "{item}");
+        }
+    }
+
+    // Also if others are compared with it, which only gives its name.
+    let mut e = by_hand("rows=2");
+    for item in ["45300", "45310"] {
+        set(&mut e, 1, item);
+        refresh(&mut e);
+    }
+    let edit = "edit rows=2 values=3:sum:difference:2:45300";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    let file = file_of(&e);
+    let text = file.text(CACHE);
+    assert_eq!(text.matches(r#"<n v="45300"/>"#).count(), 1, "{text}");
+    assert!(!text.contains(r#"<s v="45300"/>"#), "{text}");
+    let text = file.text(TABLE);
+    assert!(text.contains(r#"baseItem="2""#), "{text}");
+}
