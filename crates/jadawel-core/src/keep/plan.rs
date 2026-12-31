@@ -872,6 +872,10 @@ impl<'a> Plan<'a> {
             own.lost.insert(K::DataValidation);
         }
         own.hyperlinks = hyperlinks(Some(root), sheet, &links, &mut own, changed);
+        // Views that nobody wrote again stay in their part.
+        if sheet.lost_views && sheet.named_views_changed {
+            own.lost.insert(K::CustomViews);
+        }
 
         let same_shell = same_shell(old, sheet);
         if sheet.moved {

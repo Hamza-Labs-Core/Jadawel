@@ -145,10 +145,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     let rebuilt = rebuild(wb, kind, Budget::for_limits(&wb.limits))?;
     let saved = crate::keep::save(wb, kind, rebuilt)?;
+    let saved = crate::keep::attach(wb, saved)?;
     let out = if crate::keep::is_opened(wb, &saved) {
         saved
     } else {
-        let saved = crate::keep::attach(wb, saved)?;
         crate::keep::add_results(wb, saved)
     };
     tracing::info!(
@@ -1965,7 +1965,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         }
     }
     for (idx, sheet) in wb.sheets.iter().enumerate() {
-        let notes = crate::keep::ready(wb).is_none() && !sheet.comments.is_empty();
+        // An empty text only hides a note of the opened file.
+        let own_notes = || {
+            let all = sheet.comments.iter();
+            all.filter(|(_, text)| !text.is_empty())
+        };
+        let notes = crate::keep::ready(wb).is_none() && own_notes().next().is_some();
         let margin_images = !sheet.page_parts.pictures.is_empty();
         let links = crate::keep::ready(wb).is_none()
             && sheet.cells.busy().any(|(_, c)| c.hyperlink.is_some());
@@ -2621,7 +2626,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 }
             }
             cw.push_str("</authors><commentList>")?;
-            for (&(row, col), text) in &sheet.comments {
+            for (&(row, col), text) in own_notes() {
                 cw.charge_nodes(4)?;
                 let cell = cell_ref_a1(row, col);
                 let author = sheet
@@ -2645,7 +2650,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             let mut vw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
             vw.charge_nodes(4)?;
             vw.push_str(r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>"#)?;
-            for (i, (row, col)) in sheet.comments.keys().enumerate() {
+            for (i, (row, col)) in own_notes().map(|(at, _)| at).enumerate() {
                 vw.charge_nodes(8)?;
                 vw.push_str(&format!(r##"<v:shape id="_x0000_s{}" type="#_x0000_t202" style="position:absolute;width:108pt;height:59pt;visibility:hidden" fillcolor="#ffffe1"><v:textbox><div/></v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Row>{row}</x:Row><x:Column>{col}</x:Column></x:ClientData></v:shape>"##,1025+i))?;
             }

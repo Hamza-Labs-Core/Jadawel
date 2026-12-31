@@ -43,6 +43,9 @@ fn build(wb: &Workbook, saved: &[u8]) -> Option<Vec<u8>> {
     if scripts::are_needed(wb) {
         scripts::write(wb, &mut parts)?;
     }
+    if parts.are_the_same() {
+        return Some(saved.to_vec());
+    }
     parts.finish()
 }
 
@@ -200,6 +203,14 @@ impl<'a> Parts<'a> {
                 Some((node.attribute("sheetId")?.to_owned(), part))
             })
             .collect()
+    }
+
+    /// Whether every part is still what the package has.
+    fn are_the_same(&mut self) -> bool {
+        let archive = &mut self.archive;
+        let mut changes = self.changes.iter();
+        self.gone.is_empty()
+            && changes.all(|(name, xml)| archive.text(name).is_some_and(|old| old == *xml))
     }
 
     fn finish(mut self) -> Option<Vec<u8>> {

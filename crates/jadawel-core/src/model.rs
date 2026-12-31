@@ -2068,6 +2068,9 @@ impl Workbook {
     /// Forget the opened file, so that a save writes only what Jadawel understands.
     #[doc(hidden)]
     pub fn forget_source(&mut self) {
+        if self.source.is_some() {
+            crate::keep::adopt_comments(self);
+        }
         self.source = None;
         self.ods_package = None;
         self.steps.clear();

@@ -639,7 +639,58 @@ pub(crate) fn is_opened(wb: &Workbook, bytes: &[u8]) -> bool {
 pub(crate) fn remember(wb: &mut Workbook, bytes: Arc<[u8]>) {
     if source(wb, bytes).is_none() {
         // A strict or damaged file. It is written new, and what that loses is named.
+        adopt_comments(wb);
         wb.source = None;
+    }
+}
+
+/// Take the comments of the opened file over into the model, for a workbook that is written
+/// without that file from now on. Call it as long as the workbook still has its source.
+pub(crate) fn adopt_comments(wb: &mut Workbook) {
+    for index in 0..wb.sheets.len() {
+        let sheet = &wb.sheets[index];
+        let Some(kept) = sheet.kept.as_ref() else {
+            continue;
+        };
+        if kept.comments.text.is_empty() {
+            continue;
+        }
+        let threads = kept.comments.threads.iter();
+        let found: Vec<_> = threads
+            .filter_map(|(&from, posts)| Some((Comments::current(wb, sheet, from)?, posts.clone())))
+            .collect();
+        let sheet = &mut wb.sheets[index];
+        for (at, mut posts) in found {
+            // Somebody changed, replaced or deleted all of it.
+            if sheet.threads.contains_key(&at) {
+                continue;
+            }
+            let Some(first) = posts.first_mut() else {
+                continue;
+            };
+            match sheet.comments.get(&at) {
+                Some(text) if text.is_empty() => continue,
+                Some(text) => first.set_text(text),
+                None => {
+                    sheet.comments.insert(at, first.text.as_str().into());
+                }
+            }
+            if !first.author.is_empty() {
+                let known = sheet.note_authors.entry(at);
+                known.or_insert_with(|| first.author.as_str().into());
+            }
+            // A copy of a sheet cannot have the identities of the original.
+            if !first.id.is_empty() && sheet.copied.is_none() {
+                sheet.threads.insert(at, posts.into());
+            }
+        }
+        // Nothing of the file has to be hidden any more.
+        sheet.comments.retain(|_, text| !text.is_empty());
+        sheet.threads.retain(|_, posts| !posts.is_empty());
+        sheet.has_comments = !sheet.comments.is_empty();
+        if let Some(kept) = sheet.kept.as_mut() {
+            Arc::make_mut(kept).comments = Comments::default();
+        }
     }
 }
 

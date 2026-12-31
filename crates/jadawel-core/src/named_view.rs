@@ -129,7 +129,7 @@ impl NamedSheetView {
             Body::Look(look) => look.place(),
             Body::Kept(xml) => {
                 let doc = Document::parse(xml).ok()?;
-                let node = sheet_filter(doc.root_element())?;
+                let (node, _) = sheet_filter(doc.root_element())?;
                 parse_range_ref(node.attribute("ref")?)
             }
         }
@@ -208,20 +208,52 @@ fn extension(attributes: &str, inner: &str) -> String {
     )
 }
 
-/// What a view says about the filter of the sheet itself, and not about that of a table.
-fn sheet_filter<'a, 'i>(view: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
-    elements(view).find(|node| {
-        node.tag_name().name() == "nsvFilter"
-            && matches!(node.attribute("tableId"), None | Some("0"))
-    })
+/// The element with what only Jadawel says about a view.
+fn own_lines<'a, 'i>(view: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    let list = child(view, "extLst")?;
+    let own = elements(list).find(|ext| ext.attribute("uri") == Some(EXTENSION))?;
+    elements(own).next()
 }
 
-/// A view that Jadawel does not understand, for another filter of its sheet. `None` if it says
-/// nothing about such a filter.
+/// What a view says about the filter of the sheet itself, and not about that of a table. The
+/// second element is the one around it if only Jadawel reads it.
+fn sheet_filter<'a, 'i>(view: Node<'a, 'i>) -> Option<(Node<'a, 'i>, Option<Node<'a, 'i>>)> {
+    let is_one = |node: &Node<'a, 'i>| {
+        node.tag_name().name() == "nsvFilter"
+            && matches!(node.attribute("tableId"), None | Some("0"))
+    };
+    if let Some(node) = elements(view).find(is_one) {
+        return Some((node, None));
+    }
+    let lines = own_lines(view)?;
+    Some((elements(lines).find(is_one)?, Some(lines)))
+}
+
+/// Let Excel read the filter again that only Jadawel read before.
+fn back_in_view(xml: &str) -> Option<String> {
+    let doc = Document::parse(xml).ok()?;
+    let (node, lines) = sheet_filter(doc.root_element())?;
+    let (lines, filter) = (lines?, alone(node));
+    let own = lines.parent_element()?;
+    let list = own.parent_element()?;
+    let mut edits = Edits::new(xml);
+    let says_more = lines.attributes().next().is_some() || elements(lines).count() > 1;
+    if !says_more && elements(list).count() == 1 {
+        edits.replace(list.range(), filter);
+        return Some(edits.finish());
+    }
+    let at = list.range().start;
+    edits.replace(at..at, filter);
+    edits.remove(if says_more { node } else { own });
+    Some(edits.finish())
+}
+
+/// A view that Jadawel does not understand, for another filter of its sheet. `None` if it can
+/// stay as it is.
 fn about_filter(xml: &str, id: &str, range: MergedRange) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
-    let node = sheet_filter(root)?;
+    let (node, lines) = sheet_filter(root)?;
     let own = parse_range_ref(node.attribute("ref")?)?;
     let mut edits = Edits::new(xml);
     let fits = own.start_row == range.start_row
@@ -237,14 +269,23 @@ fn about_filter(xml: &str, id: &str, range: MergedRange) -> Option<String> {
                 edits.attribute(part, "colId", Some(&at.to_string()));
             }
         }
-        return Some(edits.finish());
+        let new = edits.finish();
+        return match lines {
+            Some(_) => back_in_view(&new),
+            None => Some(new),
+        };
+    }
+    if lines.is_some() {
+        return None;
     }
     // Excel would filter and sort by the wrong columns.
-    let apart = extension("", &alone(node));
+    let filter = alone(node);
     edits.remove(node);
-    match child(root, "extLst") {
-        Some(all) => edits.append(all, &apart),
-        None => edits.append(root, &format!(r#"<extLst xmlns="{NS}">{apart}</extLst>"#)),
+    let apart = extension("", &filter);
+    match (own_lines(root), child(root, "extLst")) {
+        (Some(lines), _) => edits.append(lines, &filter),
+        (None, Some(all)) => edits.append(all, &apart),
+        (None, None) => edits.append(root, &format!(r#"<extLst xmlns="{NS}">{apart}</extLst>"#)),
     }
     Some(edits.finish())
 }
@@ -836,12 +877,19 @@ impl Sheet {
         let Some(old) = self.kept.as_deref().and_then(|kept| kept.sheet()) else {
             return true;
         };
+        // One that somebody made or cleared is another one than that for the views alone, also
+        // with the same cells and the same identity.
+        let is_real =
+            |sheet: &Self| sheet.auto_filter.is_some() || sheet.filter_parts.filter.is_some();
+        if is_real(old) != is_real(self) {
+            return true;
+        }
         let range = |sheet: &Self| sheet.auto_filter.as_ref().map(|own| own.range);
         let (before, now) = (range(old).or(old.made_filter), range(self));
         if before.is_none() && now.is_none() {
             return false;
         }
-        before != now.or(self.filter_to_make()) || old.filter_id().0 != self.filter_id().0
+        before != now.or(self.filter_to_make()) || old.filter_id() != self.filter_id()
     }
 
     /// The identity of the filter of the sheet, and whether the filter says it already.
