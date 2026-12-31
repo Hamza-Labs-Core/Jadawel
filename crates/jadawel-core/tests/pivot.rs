@@ -1897,7 +1897,7 @@ fn open_names(file: &package::Package) -> usize {
 }
 
 /// A refresh keeps the item that others are compared with, also in a report that no file has
-/// yet. Somebody who edits the report can choose the name again.
+/// yet. Somebody who edits the report and changes nothing chooses the name again.
 #[test]
 fn a_refresh_does_not_choose_another_item() {
     let named = "rows=2 values=3:sum:difference:2:45300";
@@ -2005,4 +2005,136 @@ fn a_name_without_an_item_leaves_other_extensions() {
         e = opened(&file);
         assert_eq!(e.pivot_layout(1, 1, 0).unwrap().2, spec);
     }
+}
+
+/// An edit of something else has the names of all items too, but chooses no other ones.
+#[test]
+fn an_edit_of_something_else_does_not_choose_another_item() {
+    let named = "rows=2 values=3:sum:difference:2:45300";
+    let edit = |e: &mut EditSession, spec: &str| {
+        e.create_pivot(1, HOME, &format!("edit {spec}"), false)
+            .unwrap();
+    };
+    // All lines but the total are compared with an item that is gone.
+    let check = |e: &EditSession, step: &str| {
+        let column = column(e);
+        let (total, items) = column.split_last().unwrap();
+        assert_eq!(total, "", "{step}");
+        assert!(items.iter().all(|v| v == "#N/A"), "{step}: {column:?}");
+    };
+    let found = ["", "40", ""];
+    for has_file in [false, true] {
+        let start = || {
+            let mut e = two_with_one_name();
+            e.create_pivot(0, RANGE, named, false).unwrap();
+            if has_file {
+                e = reopened(&e);
+            }
+            // The number leaves, and the text stays.
+            e.set_cell_input(0, 3, 1, "West").unwrap();
+            e.create_pivot(1, HOME, "refresh", false).unwrap();
+            check(&e, "refresh");
+            e
+        };
+        for other in [
+            "rows=2 values=3:sum:difference:2:45300,4",
+            "rows=2 values=3:max:difference:2:45300",
+            "rows=2 values=3:sum:percentDiff:2:45300",
+            "rows=2,1 values=3:sum:difference:2:45300",
+            "rows=2 values=3:sum:difference:2:45300 filter=1:45292|45293|45323",
+        ] {
+            let mut e = start();
+            edit(&mut e, other);
+            check(&e, other);
+            assert!(e.undo());
+            check(&e, "undo");
+            assert!(e.redo());
+            check(&e, other);
+            // The way back is a change too. Only the same once more is not.
+            edit(&mut e, named);
+            check(&e, "back again");
+            edit(&mut e, named);
+            assert_eq!(column(&e), found, "after {other}");
+        }
+        // One more value, and then a file.
+        let mut e = start();
+        edit(&mut e, "rows=2 values=3:sum:difference:2:45300,4");
+        let mut e = reopened(&e);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        check(&e, "refresh after a save");
+        // Another item, and then this name.
+        let mut e = start();
+        edit(&mut e, "rows=2 values=3:sum:difference:2:West");
+        edit(&mut e, named);
+        assert_eq!(column(&e), found);
+    }
+}
+
+/// An item that has only a name is no other item with that name, which another program can
+/// choose and leave the extension as it is.
+#[test]
+fn an_item_that_another_program_chooses_is_that_item() {
+    let file = || file_of(&report("rows=2 values=3:sum:difference:2:45300", false));
+    let text = r#"<s v="45300"/>"#;
+    let number = r#"<n v="45300"/>"#;
+    // The number and the text are both in the list, and the number is the first one.
+    let both = || {
+        let end = "</sharedItems>";
+        file()
+            .replace(
+                CACHE,
+                r#"<sharedItems count="3">"#,
+                r#"<sharedItems count="4">"#,
+            )
+            .replace(CACHE, end, &format!("{number}{end}"))
+            .replace(
+                TABLE,
+                r#"<items count="3"><item x="2" h="0"/>"#,
+                r#"<items count="4"><item x="3" h="0"/><item x="2" h="0"/>"#,
+            )
+    };
+    let found = ["", "30", "-20", ""];
+    let unknown = ["#N/A", "#N/A", "#N/A", ""];
+    for (step, file, item, expected) in [
+        ("a number for the name", file(), "45300", found),
+        ("a text for the name", file(), "'45300", found),
+        (
+            "another kind",
+            file().replace(CACHE, text, number),
+            "'45300",
+            unknown,
+        ),
+        ("another item in the same place", both(), "'45300", unknown),
+        (
+            "another place",
+            both().replace(TABLE, r#"baseItem="0""#, r#"baseItem="1""#),
+            "45300",
+            unknown,
+        ),
+    ] {
+        assert_eq!(open_names(&file), 1, "{step}");
+        let mut e = opened(&file);
+        e.set_cell_input(0, 1, 1, item).unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(column(&e), expected, "{step}");
+    }
+
+    // The same name in another field.
+    let shared = format!(
+        r#"<cacheField name="Date"><sharedItems count="1">{text}</sharedItems></cacheField>"#
+    );
+    let file = file()
+        .replace(CACHE, r#"<cacheField name="Date"/>"#, &shared)
+        .replace(
+            TABLE,
+            r#"<pivotFields count="4"><pivotField/>"#,
+            r#"<pivotFields count="4"><pivotField><items count="1"><item x="0"/></items></pivotField>"#,
+        )
+        .replace(TABLE, r#"baseField="1""#, r#"baseField="0""#);
+    assert_eq!(open_names(&file), 1);
+    let mut e = opened(&file);
+    e.set_cell_input(0, 1, 0, "45300").unwrap();
+    let edit = "edit rows=1 values=3:sum:difference:1:45300";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    assert_eq!(column(&e), unknown);
 }
