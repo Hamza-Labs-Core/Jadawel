@@ -423,6 +423,16 @@ impl PivotShow {
             }
     }
 
+    /// Whether both compare with an item of one field that has one name, in any way.
+    pub fn has_item_of(&self, other: &Self) -> bool {
+        match (&self.item, &other.item) {
+            (Some(own), Some(item)) => {
+                self.field == other.field && own.name().is_some() && own.name() == item.name()
+            }
+            _ => false,
+        }
+    }
+
     /// The rest of a command after the kind of the values, such as `:difference:2:East`.
     /// `number` counts the fields from one.
     pub fn command(&self, number: impl Fn(u32) -> u32) -> String {

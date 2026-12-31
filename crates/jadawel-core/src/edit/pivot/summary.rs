@@ -474,20 +474,37 @@ impl EditSession {
                 continue;
             };
             measure.source = old.source;
-            // A command only has the name of an item. It is still the one that it was.
+            // A command only has the name of an item. It is still the one that it was, also if
+            // it is compared in another way now.
             if let (Some(show), Some(old)) = (&mut measure.show, &old.show) {
-                if show.is_like(old) {
+                if show.has_item_of(old) {
                     show.item = old.item.clone();
                 }
+            }
+        }
+        let is_shown = |r: u32| {
+            filters.iter().all(|(c, items)| {
+                items.is_empty() || items.contains(&value(s, r, *c).to_plain_string())
+            })
+        };
+        // A name can be that of two kinds of values. It means one that the report shows now,
+        // or else one that the source has. Files get that one, and not one that left.
+        for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
+            let Some((c, BaseItem::Named(name))) = show.certain_item() else {
+                continue;
+            };
+            let all = (a.start_row + 1..=a.end_row).map(|r| (r, value(s, r, c)));
+            let named = all.filter(|(_, v)| v.to_plain_string() == *name);
+            let found = named.min_by_key(|(r, v)| (!is_shown(*r), key(v)));
+            if let Some((_, v)) = found {
+                show.item = Some(BaseItem::Typed(v.clone()));
             }
         }
         let mut groups = Groups::new();
         let mut vertical = BTreeSet::new();
         let mut horizontal = BTreeSet::new();
         for r in a.start_row + 1..=a.end_row {
-            if filters.iter().any(|(c, items)| {
-                !items.is_empty() && !items.contains(&value(s, r, *c).to_plain_string())
-            }) {
+            if !is_shown(r) {
                 continue;
             }
             let y = axis(s, r, &rows);
