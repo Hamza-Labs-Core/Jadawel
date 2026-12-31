@@ -696,6 +696,52 @@ fn people_are_mentioned_in_a_reply() {
     }
 }
 
+/// A simple note has no place for who is meant. A conversation and a new reply have.
+#[test]
+fn a_simple_note_mentions_nobody() {
+    for rtl in [false, true] {
+        let mut e = EditSession::new_blank(rtl);
+        e.add_comment_post(0, 0, 0, "Lee", "Why?").unwrap();
+        e.set_comment(0, 1, 0, Some("A note")).unwrap();
+        let w = window(e, rtl);
+        let form = w.global::<CellThread>();
+        let label = match rtl {
+            true => "الإشارة إلى شخص في النص",
+            false => "Mention a person in the text",
+        };
+        let can_mention = || element(&w, label).accessible_enabled();
+        open(&w, NOTE, "comment-thread");
+        assert_eq!(can_mention(), Some(true));
+        assert!(form.invoke_run("edit".into(), 0));
+        assert_eq!(can_mention(), Some(true));
+        assert!(form.invoke_run("mention".into(), 0));
+        assert_eq!(form.get_draft(), "Why? @Lee ");
+        close(&w);
+
+        assert!(w.invoke_navigate(1, 0, true));
+        open(&w, NOTE, "cell-note");
+        element(&w, if rtl { "رد" } else { "Reply" }).invoke_accessible_default_action();
+        assert_eq!(w.get_dialog(), "comment-thread");
+        assert_eq!(can_mention(), Some(true));
+        settle();
+        assert!(form.invoke_run("edit".into(), 0));
+        assert_eq!(can_mention(), Some(false));
+        assert!(!form.invoke_run("mention".into(), 0));
+        assert_eq!(form.get_draft(), "A note");
+        // The keyboard goes from the text to what there is instead.
+        key(&w, Key::Tab);
+        key(&w, Key::Return);
+        assert_eq!((form.get_draft().as_str(), form.get_editing()), ("", -1));
+        assert_eq!(can_mention(), Some(true));
+        assert!(form.invoke_run("mention".into(), 0));
+        assert!(form.invoke_run("send".into(), 0), "{}", form.get_status());
+        // The first reply makes a conversation of it.
+        assert!(form.invoke_run("edit".into(), 0));
+        assert_eq!(can_mention(), Some(true));
+        close(&w);
+    }
+}
+
 #[test]
 fn a_view_of_one_sheet_has_its_own_order() {
     for rtl in [false, true] {

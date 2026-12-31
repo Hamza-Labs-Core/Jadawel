@@ -467,6 +467,162 @@ fn the_file_says_which_filter_a_sheet_view_is_about() {
     }
 }
 
+/// The filters of the sheets themselves, and not those of tables.
+fn sheet_filters(file: &Package) -> Vec<&str> {
+    let paths = file.parts.keys();
+    let sheets = paths.filter(|path| path.starts_with("xl/worksheets/sheet"));
+    let texts = sheets.map(|path| file.text(path));
+    texts.filter(|text| text.contains("<autoFilter")).collect()
+}
+
+/// The attribute of the first element with this name.
+fn said(xml: &str, tag: &str, name: &str) -> String {
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let mut nodes = doc.descendants();
+    let node = nodes.find(|node| node.tag_name().name() == tag);
+    let node = node.unwrap_or_else(|| panic!("no {tag}: {xml}"));
+    let mut own = node.attributes().filter(|own| own.name() == name);
+    own.next().unwrap().value().to_owned()
+}
+
+/// The filter has only column B, and column A sorts the rows.
+#[test]
+fn a_sheet_view_sorts_by_a_column_beside_its_filter() {
+    let narrow = MergedRange {
+        start_col: 1,
+        ..GRID
+    };
+    for (form, is_filtered) in [
+        ("same", true),
+        ("same", false),
+        ("new", true),
+        ("new", false),
+        ("ods", true),
+        ("ods", false),
+    ] {
+        let mut e = open(&Package::new().bytes());
+        let values: BTreeSet<String> = ["20", "30", "40"].map(str::to_owned).into();
+        e.filter_values(0, narrow, 1, values).unwrap();
+        e.save_sheet_view(0, "Beside", order(0, true)).unwrap();
+        if !is_filtered {
+            e.clear_filter(0).unwrap();
+        }
+        let mut e = match form {
+            "ods" => as_ods(&e),
+            _ => {
+                let file = saved(&e, form == "new");
+                let views = views_of(&file);
+                let range = if is_filtered { "B1:B10" } else { "A1:B10" };
+                let sheets = sheet_filters(&file);
+                assert_eq!(sheets.len(), 1, "{form}");
+                assert_eq!(said(sheets[0], "autoFilter", "ref"), range, "{form}");
+                assert_eq!(said(views, "nsvFilter", "ref"), "A1:B10", "{views}");
+                assert_eq!(said(views, "columnFilter", "colId"), "1", "{views}");
+                assert_eq!(said(views, "sortRule", "colId"), "0", "{views}");
+                // Excel would count from column B, so it does not get what has column A.
+                let doc = roxmltree::Document::parse(views).unwrap();
+                let mut nodes = doc.descendants();
+                let own = nodes.find(|n| n.tag_name().name() == "nsvFilter").unwrap();
+                let around = own.parent_element().unwrap().tag_name().name();
+                assert_eq!(around == "namedSheetView", !is_filtered, "{views}");
+                open(&file.bytes())
+            }
+        };
+        // An open document has filters of its own.
+        if form != "ods" {
+            let sheet = &e.workbook().sheets[0];
+            assert_eq!(sheet.has_filter(), is_filtered, "{form}");
+        }
+        let view = &e.workbook().sheets[0].named_views()[0];
+        assert!(view.is_understood() && view.has_filter(), "{form}");
+        assert_eq!(view.sorted_by(), [(0, true)], "{form}");
+        e.apply_sheet_view(0, 0).unwrap();
+        assert_eq!(shown(&e, 0), ["1", "4", "3", "2"], "{form}");
+        assert_eq!(shown(&e, 1), ["10", "40", "30", "20"], "{form}");
+        assert_eq!(e.sheet_sort(0), order(0, true));
+        let filter = e.workbook().sheets[0].auto_filter.as_ref();
+        assert_eq!(filter.map(|filter| filter.range), Some(narrow), "{form}");
+    }
+}
+
+/// Excel leaves out what a view says about a filter that the sheet does not have. So the file
+/// has one for a view that only sorts, and nobody sees it here.
+#[test]
+fn a_view_that_only_sorts_has_a_filter_in_the_file() {
+    let mut first = open(&Package::new().bytes());
+    first.save_sheet_view(0, "Order", order(1, true)).unwrap();
+    for form in ["same", "new", "ods"] {
+        let mut e = open(&saved(&first, form == "new").bytes());
+        if form == "ods" {
+            e = as_ods(&first);
+        }
+        // Again, with a change of the sheet that is not about the view.
+        for text in ["", "7"] {
+            let sheet = &e.workbook().sheets[0];
+            assert!(!sheet.has_filter(), "{form}");
+            let view = &sheet.named_views()[0];
+            assert!(view.is_understood() && !view.has_filter(), "{form}");
+            assert_eq!(view.sorted_by(), [(1, true)], "{form}");
+            if !text.is_empty() {
+                e.set_cell_input(0, 12, 0, text).unwrap();
+            }
+            let file = saved(&e, false);
+            let (views, sheets) = (views_of(&file), sheet_filters(&file));
+            assert_eq!(sheets.len(), 1, "{form}");
+            let id = said(views, "nsvFilter", "filterId");
+            assert!(id.len() == 38 && id.starts_with('{'), "{id}");
+            assert_eq!(said(sheets[0], "autoFilter", "uid"), id);
+            assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B10");
+            assert_eq!(said(views, "nsvFilter", "ref"), "A1:B10");
+            assert_eq!(said(views, "nsvFilter", "tableId"), "0");
+            assert_eq!(said(views, "sortRule", "colId"), "1");
+            assert_eq!(said(views, "sortCondition", "ref"), "B2:B10");
+            e = open(&file.bytes());
+            assert!(losses_on_save(e.workbook()).is_empty(), "{form}");
+        }
+        e.apply_sheet_view(0, 0).unwrap();
+        assert_eq!(e.sheet_sort(0), order(1, true));
+        assert_eq!(shown(&e, 1)[..3], ["10", "100", "90"]);
+    }
+}
+
+/// A filter, a table or no view at all: then the file needs no filter for the view any more.
+#[test]
+fn the_filter_for_a_view_goes_when_it_is_in_the_way() {
+    let mut first = open(&Package::new().bytes());
+    first.save_sheet_view(0, "Order", order(1, true)).unwrap();
+    let file = saved(&first, false);
+
+    let mut e = open(&file.bytes());
+    let values: BTreeSet<String> = ["2".to_owned()].into();
+    let own = MergedRange { end_row: 5, ..GRID };
+    e.filter_values(0, own, 0, values).unwrap();
+    let new = saved(&e, false);
+    let sheets = sheet_filters(&new);
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B6");
+    let id = said(sheets[0], "autoFilter", "uid");
+    assert_eq!(said(views_of(&new), "nsvFilter", "filterId"), id);
+    let e = open(&new.bytes());
+    assert!(e.workbook().sheets[0].has_filter());
+    assert_eq!(shown(&e, 0)[..2], ["1", "2"]);
+
+    let mut e = open(&file.bytes());
+    let options = TableCreateOptions {
+        name: Some("Numbers".into()),
+        header_row: true,
+        ..Default::default()
+    };
+    e.create_table(0, 0, 0, 9, 1, options).unwrap();
+    let new = saved(&e, false);
+    assert!(sheet_filters(&new).is_empty());
+    assert_eq!(sheet_names(&open(&new.bytes()), 0), ["Order"]);
+
+    let mut e = open(&file.bytes());
+    e.delete_sheet_view(0, 0).unwrap();
+    assert!(sheet_filters(&saved(&e, false)).is_empty());
+}
+
 #[test]
 fn a_sheet_view_keeps_the_colors_that_its_filter_looks_for() {
     let mut e = open(&Package::new().bytes());

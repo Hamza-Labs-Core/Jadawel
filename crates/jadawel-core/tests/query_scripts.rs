@@ -8,6 +8,7 @@ use jadawel_core::edit::queries::{
 use jadawel_core::table::TableCreateOptions;
 use jadawel_core::{write_xlsx, CellValue, EditSession, SecurityLimits};
 use package::Package;
+use std::time::{Duration, Instant};
 
 fn fill(e: &mut EditSession, sheet: usize, rows: &[&[&str]]) {
     for (r, row) in rows.iter().enumerate() {
@@ -559,6 +560,50 @@ fn groups_and_joins_count_their_work() {
     let rounds = |count: usize| vec![round.clone(); count].concat();
     assert!(can_do(&e, &same, rounds(3)));
     assert!(!can_do(&e, &same, rounds(10)));
+}
+
+/// The same key in every row of both tables. Going through all pairs would take minutes, and a
+/// join that shows no columns of the other table has no use for them.
+#[test]
+fn joins_without_columns_do_not_go_through_every_pair_of_rows() {
+    let mut e = EditSession::new_blank(false);
+    let same = "same\n".repeat(50_000);
+    let left = csv(&mut e, "C:/left.csv", &format!("key\n{same}mine\n"));
+    let right = csv(&mut e, "C:/right.csv", &format!("key\n{same}yours\n"));
+    let start = Instant::now();
+    let kinds = [
+        (JoinKind::LeftAnti, 1),
+        (JoinKind::RightAnti, 1),
+        (JoinKind::Inner, 50_000),
+        (JoinKind::LeftOuter, 50_001),
+        (JoinKind::FullOuter, 50_002),
+    ];
+    for (kind, count) in kinds {
+        let steps = vec![
+            Transform::Merge {
+                source: right.clone(),
+                kind,
+                left: strings(["key"]),
+                right: strings(["key"]),
+                columns: Vec::new(),
+                names: Vec::new(),
+            },
+            Transform::GroupRows {
+                keys: Vec::new(),
+                values: vec![GroupValue {
+                    new: "rows".into(),
+                    op: Aggregate::Count,
+                    column: String::new(),
+                }],
+            },
+        ];
+        let data = Import::from_workbook(e.workbook(), &left).unwrap();
+        let data = data.transform_in(e.workbook(), steps).unwrap();
+        let sheet = e.import_data(data, false).unwrap();
+        assert_eq!(rows(&e, sheet), ["rows".to_owned(), count.to_string()]);
+    }
+    let spent = start.elapsed();
+    assert!(spent < Duration::from_secs(20), "{spent:?}");
 }
 
 #[test]

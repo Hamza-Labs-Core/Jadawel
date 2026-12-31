@@ -454,6 +454,42 @@ fn connected_reports_share_their_calculated_fields() {
     assert_eq!(numbers(&again, 2, 2).last(), Some(&Some(68.)));
 }
 
+/// All cells of the other sheet can be changed, but not its pivot table.
+#[test]
+fn a_protected_sheet_keeps_the_calculated_fields_of_its_report() {
+    // Connected by the slicer, and by the numbers that they share in a file.
+    for is_file in [false, true] {
+        let (mut e, _) = sliced();
+        let unlocked = StylePatch {
+            unlocked: Some(true),
+            ..Default::default()
+        };
+        e.set_range_style(2, 0, 0, 30, 10, 0, &unlocked).unwrap();
+        if is_file {
+            e = reopened(&e);
+        }
+        e.protect_sheet(2, &[], "").unwrap();
+        let state = |e: &EditSession| (e.revision(), numbers(e, 1, 1), numbers(e, 2, 1));
+        let before = state(&e);
+        let mut new = setup(&e, 1);
+        new.calculated.push(margin());
+        new.measures.push(sum(4));
+        assert!(apply(&mut e, 1, &new).is_err(), "{is_file}");
+        assert_eq!(state(&e), before);
+        assert!(setup(&e, 1).calculated.is_empty());
+        // The other report has nothing to do with this.
+        let mut own = setup(&e, 1);
+        own.measures[0].function = "max".into();
+        apply(&mut e, 1, &own).unwrap();
+        assert_eq!(numbers(&e, 2, 1), before.2);
+
+        e.unprotect_sheet(2, "").unwrap();
+        assert!(setup(&e, 2).calculated.is_empty());
+        apply(&mut e, 1, &new).unwrap();
+        assert_eq!(setup(&e, 2).calculated, [margin()]);
+    }
+}
+
 /// The regions are the text 45300, West and the number 45300.
 fn look_alikes() -> EditSession {
     let mut e = sales();
@@ -793,6 +829,107 @@ fn timelines_are_kept_in_a_file_and_can_be_used_again() {
     assert!(e.workbook().slicer_cards().is_empty());
     // The report keeps its filter.
     assert_eq!(total(&e, 1), 60.);
+}
+
+/// The first and the last date are no days next to each other, so that only the items can say
+/// which ones they are.
+#[test]
+fn single_dates_beside_a_timeline_stay_chosen_in_a_file() {
+    let (mut e, id) = timed();
+    e.choose_timeline(id, 0, 0).unwrap();
+    let chosen = vec!["45292".to_owned(), "45323".to_owned()];
+    let mut new = setup(&e, 1);
+    new.filters.retain(|(field, _)| *field != 0);
+    new.filters.push((0, chosen.clone()));
+    apply(&mut e, 1, &new).unwrap();
+    let refresh = |e: &mut EditSession| {
+        for sheet in [1, 2] {
+            let cell = MergedRange::clamped(2, 0, 2, 0);
+            e.create_pivot(sheet, cell, "refresh", false).unwrap();
+        }
+        (total(e, 1), total(e, 2))
+    };
+    // The second time only the title of the card is new.
+    for title in ["Dates", "التواريخ"] {
+        assert_eq!(refresh(&mut e), (90., 30.), "{title}");
+        let own = card(&e);
+        assert!(own.is_filtered, "{title}");
+        e.set_timeline_level(own.id, TimelineLevel::Days).unwrap();
+        let days = ["2024-01-01", "2024-01-02", "2024-02-01"];
+        assert_eq!(periods(&e), all_of(&days, &[true, false, true]));
+        let file = file_of(&e);
+        for table in [TABLE, "xl/pivotTables/pivotTable2.xml"] {
+            let text = file.text(table);
+            assert_eq!(text.matches(r#" h="1""#).count(), 1, "{title}: {text}");
+            assert!(!text.contains("dateBetween"), "{title}: {text}");
+        }
+        e = open(&file.bytes());
+        for sheet in [1, 2] {
+            let own = setup(&e, sheet).filters;
+            assert_eq!(own, [(0, chosen.clone())], "{title}");
+        }
+        let id = card(&e).id;
+        e.set_slicer_caption(id, title).unwrap();
+        e = reopened(&e);
+        assert_eq!(card(&e).caption, title);
+    }
+    assert_eq!(refresh(&mut e), (90., 30.));
+    let id = card(&e).id;
+    e.clear_slicer(id).unwrap();
+    assert!(!file_of(&e).text(TABLE).contains(r#" h="1""#));
+    let mut e = reopened(&e);
+    assert!(!card(&e).is_filtered);
+    assert_eq!(refresh(&mut e), (100., 32.));
+}
+
+/// Files have the names of these relationships with and without capitals, and in the plural.
+#[test]
+fn timelines_are_found_by_every_name_of_their_links() {
+    let (mut e, id) = timed();
+    e.choose_timeline(id, 1, 1).unwrap();
+    let written = file_of(&e);
+    let link = |year: u32, name: &str| {
+        format!(r#""http://schemas.microsoft.com/office/{year}/relationships/{name}""#)
+    };
+    let links = |file: &Package, name: &str| {
+        let all = file.parts.keys().filter(|path| path.ends_with(".rels"));
+        all.map(|path| file.text(path).matches(name).count())
+            .sum::<usize>()
+    };
+    for (year, cards, choice) in [
+        (2011, "timeline", "timelineCache"),
+        (2010, "Timeline", "TimelineCache"),
+        (2011, "timelines", "timelineCaches"),
+    ] {
+        let mut file = written.clone();
+        let (cards, choice) = (link(year, cards), link(year, choice));
+        for (path, data) in &mut file.parts {
+            if path.ends_with(".rels") {
+                let text = std::str::from_utf8(data).unwrap();
+                let text = text.replace(&link(2011, "timeline"), &cards);
+                *data = text
+                    .replace(&link(2011, "timelineCache"), &choice)
+                    .into_bytes();
+            }
+        }
+        assert_eq!((links(&file, &cards), links(&file, &choice)), (1, 1));
+        let mut e = open(&file.bytes());
+        let own = card(&e);
+        assert!(own.is_filtered && own.targets == 2, "{cards}");
+        e.choose_timeline(own.id, 0, 0).unwrap();
+        assert!(losses_on_save(e.workbook()).is_empty(), "{cards}");
+        // The parts that were there have the new days. There are no second ones.
+        let file = file_of(&e);
+        part_of(&file, "xl/timelines/timeline");
+        let days = file.text(&part_of(&file, "xl/timelineCaches/timelineCache"));
+        assert!(
+            days.contains(r#"startDate="2024-01-01T00:00:00""#),
+            "{days}"
+        );
+        assert_eq!((links(&file, &cards), links(&file, &choice)), (1, 1));
+        let e = open(&file.bytes());
+        assert_eq!((total(&e, 1), card(&e).targets), (40., 2));
+    }
 }
 
 #[test]
