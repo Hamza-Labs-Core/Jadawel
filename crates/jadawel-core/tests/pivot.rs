@@ -1713,16 +1713,27 @@ fn a_sum_and_the_number_that_it_shows_are_one_item() {
     }
 }
 
-/// A file says which item others are compared with, also if another one has the same name.
-#[test]
-fn values_are_compared_with_the_item_of_the_file() {
+/// Two regions are the text 45300 and the number 45300.
+fn two_with_one_name() -> EditSession {
     let mut e = sales();
     e.set_cell_input(0, 1, 1, "'45300").unwrap();
     e.set_cell_input(0, 3, 1, "45300").unwrap();
+    e
+}
+
+/// A file whose values are compared with the text. The number is the first item of the field
+/// and the text the second one.
+fn compared_with_a_text() -> package::Package {
+    let mut e = two_with_one_name();
     let spec = "rows=2 values=3:sum:difference:2:45300";
     e.create_pivot(0, RANGE, spec, false).unwrap();
-    // The number is the first item and the text the second one.
-    let file = file_of(&e).replace(TABLE, r#"baseItem="0""#, r#"baseItem="1""#);
+    file_of(&e).replace(TABLE, r#"baseItem="0""#, r#"baseItem="1""#)
+}
+
+/// A file says which item others are compared with, also if another one has the same name.
+#[test]
+fn values_are_compared_with_the_item_of_the_file() {
+    let file = compared_with_a_text();
     let refresh = |e: &mut EditSession| {
         e.create_pivot(1, HOME, "refresh", false).unwrap();
     };
@@ -1783,4 +1794,99 @@ fn values_are_compared_with_the_item_of_the_file() {
     assert!(file_of(&e).text(TABLE).contains(r#"baseItem="2""#));
     assert!(e.undo());
     check(&e, "undo of another item");
+}
+
+/// The item stays the same one if only the way to compare with it is another.
+#[test]
+fn another_way_to_compare_keeps_the_item_of_the_file() {
+    let check = |e: &EditSession, expected: [&str; 4], step: &str| {
+        let mut again = opened(&file_of(e));
+        again.create_pivot(1, HOME, "refresh", false).unwrap();
+        for e in [e, &again] {
+            assert_eq!(column(e), expected, "{step}");
+            let text = file_of(e).text(TABLE).to_owned();
+            assert!(text.contains(r#"baseItem="1""#), "{step}: {text}");
+        }
+    };
+    let start = ["30", "", "-20", ""];
+    for (mode, expected) in [
+        ("percentDiff", ["1", "", "-0.67", ""]),
+        ("percent", ["2", "1", "0.33", ""]),
+    ] {
+        let mut e = opened(&compared_with_a_text());
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        check(&e, start, "refresh");
+        let edit = format!("edit rows=2 values=3:sum:{mode}:2:45300");
+        e.create_pivot(1, HOME, &edit, false).unwrap();
+        for _ in 0..2 {
+            check(&e, expected, mode);
+            assert!(e.undo());
+            check(&e, start, "undo");
+            assert!(e.redo());
+        }
+        let edit = "edit rows=2 values=3:sum:difference:2:45300";
+        e.create_pivot(1, HOME, edit, false).unwrap();
+        check(&e, start, "back again");
+    }
+}
+
+/// A name that somebody chooses means an item that is there, and not one that only the file
+/// still has.
+#[test]
+fn a_chosen_name_is_an_item_that_is_there() {
+    let west = "edit rows=2 values=3:sum:difference:2:West";
+    let named = "edit rows=2 values=3:sum:difference:2:45300";
+    let expected = ["", "40", ""];
+    for has_files_between in [false, true] {
+        let next = |e: EditSession| match has_files_between {
+            true => reopened(&e),
+            false => e,
+        };
+        let mut e = opened(&compared_with_a_text());
+        e.create_pivot(1, HOME, west, false).unwrap();
+        let mut e = next(e);
+        // The number leaves, and the text stays.
+        e.set_cell_input(0, 3, 1, "West").unwrap();
+        let mut e = next(e);
+        e.create_pivot(1, HOME, named, false).unwrap();
+        for _ in 0..2 {
+            assert_eq!(column(&e), expected, "{has_files_between}");
+            // The list of the file still has the number in front of the text.
+            let file = file_of(&e);
+            let table = file.text(TABLE);
+            assert!(table.contains(r#"baseItem="1""#), "{table}");
+            let mut again = opened(&file);
+            for _ in 0..2 {
+                again.create_pivot(1, HOME, "refresh", false).unwrap();
+                assert_eq!(column(&again), expected, "{has_files_between}");
+                again = reopened(&again);
+            }
+            assert!(e.undo());
+            assert!(e.redo());
+        }
+    }
+
+    // The same in new files, which have all items of the source.
+    let first = MergedRange::clamped(0, 0, 0, 0);
+    let mut left = two_with_one_name();
+    let spec = west.strip_prefix("edit ").unwrap();
+    left.create_pivot(0, RANGE, spec, false).unwrap();
+    left.set_cell_input(0, 3, 1, "West").unwrap();
+    left.create_pivot(1, first, named, false).unwrap();
+    // Here the number is in the source, but the filter does not show it.
+    let mut hidden = two_with_one_name();
+    let spec = "rows=2 values=3:sum:difference:2:45300 filter=1:45292|45293";
+    hidden.create_pivot(0, RANGE, spec, false).unwrap();
+    for (e, expected, item) in [
+        (left, expected, r#"baseItem="0""#),
+        (hidden, ["", "-20", ""], r#"baseItem="1""#),
+    ] {
+        assert_eq!(column(&e), expected, "{item}");
+        let file = file_of(&e);
+        let table = file.text(TABLE);
+        assert!(table.contains(item), "{item}: {table}");
+        let mut again = opened(&file);
+        again.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(column(&again), expected, "{item} after a save");
+    }
 }
