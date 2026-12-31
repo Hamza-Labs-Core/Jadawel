@@ -766,6 +766,7 @@ fn results_that_are_too_large_are_errors() {
 }
 
 const TABLE: &str = "xl/pivotTables/pivotTable1.xml";
+const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
 const HOME: MergedRange = MergedRange {
     start_row: 1,
     start_col: 0,
@@ -833,13 +834,24 @@ fn items_keep_the_order_that_they_have_in_a_file() {
         .unwrap();
     assert_eq!(names(&e), ["West", "East", "Aden"]);
     assert_eq!(column(&e), ["10", "60", "30", "100"]);
-    // The file gets it when the others are compared with it, and has the same order then.
+    // The file gets it too, so it has the same place there.
+    let list =
+        r#"<items count="3"><item x="1" h="0"/><item x="0" h="0"/><item x="2" h="0"/></items>"#;
+    for step in ["edit rows=2 values=3", "refresh"] {
+        e.create_pivot(1, HOME, step, false).unwrap();
+        let file = file_of(&e);
+        assert!(file.text(TABLE).contains(list), "{}", file.text(TABLE));
+        assert!(file.text(CACHE).contains(r#"<s v="Aden"/>"#));
+        let mut again = opened(&file);
+        again.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(names(&again), ["West", "East", "Aden"]);
+        assert_eq!(column(&again), ["10", "60", "30", "100"]);
+    }
+    // Others can be compared with it.
     let edit = "edit rows=2 values=3:sum:difference:2:Aden";
     e.create_pivot(1, HOME, edit, false).unwrap();
     assert_eq!(column(&e), ["-20", "30", "", ""]);
     let text = file_of(&e).text(TABLE).to_owned();
-    let list =
-        r#"<items count="3"><item x="1" h="0"/><item x="0" h="0"/><item x="2" h="0"/></items>"#;
     assert!(text.contains(list), "{text}");
     assert!(text.contains(r#"baseItem="2""#), "{text}");
     let mut again = reopened(&e);
@@ -1011,4 +1023,243 @@ fn grand_totals_that_are_off_stay_off() {
     e.create_pivot(1, HOME, edit, false).unwrap();
     assert_eq!(place(&e), "A2:C3");
     assert_eq!(rule_areas(&e, [71]), [Some("B3:C3".to_owned())]);
+}
+
+/// A caption and a total in the list of items are still there after it gets a new item.
+#[test]
+fn a_new_item_leaves_the_others_as_they_are() {
+    let file = file_of(&by_hand("rows=2"));
+    let east = r#"<item x="0" h="0"/>"#;
+    let named = r#"<item n="Orient" sd="0" x="0" h="0"/><item t="default"/>"#;
+    let mut e = opened(&file.replace(TABLE, east, named));
+    e.set_cell_input(0, 1, 1, "Aden").unwrap();
+    e.create_pivot(1, HOME, "edit rows=2 values=3", false)
+        .unwrap();
+    let text = file_of(&e).text(TABLE).to_owned();
+    let list = r#"<items count="4"><item x="1" h="0"/><item n="Orient" sd="0" x="0" h="0"/><item x="2" h="0"/><item t="default"/></items>"#;
+    assert!(text.contains(list), "{text}");
+}
+
+/// The dates in the list of a field are numbers in the cells, counted from 1900 or 1904.
+#[test]
+fn dates_keep_the_order_that_they_have_in_a_file() {
+    for (is_1904, days) in [
+        (false, ["2024-01-01", "2024-01-02", "2024-02-01"]),
+        (true, ["2028-01-02", "2028-01-03", "2028-02-02"]),
+    ] {
+        let mut file = file_of(&report("rows=1 values=3:sum:difference:1:45292", false));
+        for (day, date) in ["45292", "45293", "45323"].into_iter().zip(days) {
+            let number = format!(r#"<n v="{day}"/>"#);
+            let date = format!(r#"<d v="{date}T00:00:00"/>"#);
+            file = file.replace(CACHE, &number, &date);
+        }
+        let usual = r#"<item x="0" h="0"/><item x="1" h="0"/><item x="2" h="0"/>"#;
+        let turned = r#"<item x="2" h="0"/><item x="0" h="0"/><item x="1" h="0"/>"#;
+        let mut file =
+            file.replace(TABLE, usual, turned)
+                .replace(TABLE, r#" sortType="ascending""#, "");
+        if is_1904 {
+            let book = "xl/workbook.xml";
+            file = file.before(book, "<sheets>", r#"<workbookPr date1904="1"/>"#);
+        }
+        let days = |e: &EditSession| -> Vec<String> {
+            let day = |r| value(e, r, 0).to_plain_string();
+            (2..5).map(day).collect()
+        };
+        let mut e = opened(&file);
+        assert_eq!(e.workbook().date_1904, is_1904);
+        // The first item in the list is the last day now.
+        let layout = e.pivot_layout(1, 1, 0).unwrap().2;
+        assert_eq!(layout, "rows=1 values=3:sum:difference:1:45323");
+        e.create_pivot(1, HOME, "edit rows=1 values=3", false)
+            .unwrap();
+        assert_eq!(days(&e), ["45323", "45292", "45293"], "1904: {is_1904}");
+        // One more day is one more item, and those that are there are not added again.
+        e.set_cell_input(0, 1, 0, "45300").unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(days(&e), ["45323", "45293", "45300"], "1904: {is_1904}");
+        let file = file_of(&e);
+        let text = file.text(CACHE);
+        assert!(text.contains(r#"<sharedItems count="4">"#), "{text}");
+        assert!(text.contains(r#"<n v="45300"/></sharedItems>"#), "{text}");
+        assert!(file.text(TABLE).contains(r#"<items count="4">"#));
+        let mut again = opened(&file);
+        again.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(days(&again), ["45323", "45293", "45300"]);
+    }
+}
+
+/// The field, the name and the mark of an extension of each data field in the file.
+fn data_fields(e: &EditSession) -> Vec<[String; 3]> {
+    let file = file_of(e);
+    let doc = roxmltree::Document::parse(file.text(TABLE)).unwrap();
+    let fields = doc.descendants().filter(|n| n.has_tag_name("dataField"));
+    let fields = fields.filter(|n| n.attribute("fld").is_some());
+    let own = |n: roxmltree::Node<'_, '_>, name: &str| {
+        let value = n.attribute(name);
+        value.unwrap_or_default().to_owned()
+    };
+    let mark = |n: roxmltree::Node<'_, '_>| {
+        let marked = n.descendants().find(|n| n.has_attribute("mark"));
+        marked.map_or_else(String::new, |n| own(n, "mark"))
+    };
+    fields
+        .map(|n| [own(n, "fld"), own(n, "name"), mark(n)])
+        .collect()
+}
+
+fn rule(number: u32, area: &str) -> String {
+    format!(
+        r#"<conditionalFormatting pivot="1" sqref="{area}"><cfRule type="cellIs" priority="{number}" operator="greaterThan"><formula>{number}</formula></cfRule></conditionalFormatting>"#
+    )
+}
+
+fn areas_of<const N: usize>(areas: [&str; N]) -> [Option<String>; N] {
+    areas.map(|area| Some(area.to_owned()).filter(|area| !area.is_empty()))
+}
+
+/// The colours and the settings of a value go with it when others leave or change places.
+#[test]
+fn values_are_known_by_what_they_are() {
+    const NUMBERS: [u32; 4] = [71, 72, 73, 74];
+    let sheet = "xl/worksheets/sheet2.xml";
+    let start = ["B3:B4 D3:D4 F3:F4", "I3:I4", "C3:C4 E3:E4 G3:G4", "B3:G4"];
+    let rules = NUMBERS.iter().zip(start);
+    let rules: String = rules.map(|(number, area)| rule(*number, area)).collect();
+    let mut file = file_of(&report("rows=2 columns=1 values=3,4", false));
+    // Both have a name and an extension that somebody gave them.
+    for (name, own) in [("Sum Sales", "Income"), ("Sum Cost", "Spent")] {
+        let text = file.text(TABLE);
+        let at = text.find(&format!(r#"name="{name}""#)).unwrap();
+        let from = text[..at].rfind("<dataField ").unwrap();
+        let end = at + text[at..].find("/>").unwrap();
+        let old = text[from..end + 2].to_owned();
+        let head = text[from..end].replace(name, own);
+        let new = format!(
+            r#"{head}><extLst><ext uri="{{00000000-1111-2222-3333-444444444444}}"><o:more xmlns:o="urn:other" mark="{own}"/></ext></extLst></dataField>"#
+        );
+        file = file.replace(TABLE, &old, &new);
+    }
+    let file = file.after(sheet, "</sheetData>", &rules);
+    let both = [["2", "Income", "Income"], ["3", "Spent", "Spent"]];
+    let [income, spent] = both;
+    for (edit, areas, fields) in [
+        // The first one leaves, and the second one has all columns.
+        (
+            "edit rows=2 columns=1 values=4",
+            ["", "E3:E4", "B3:D4", "B3:D4"],
+            vec![spent],
+        ),
+        (
+            "edit rows=2 columns=1 values=4,3",
+            ["C3:C4 E3:E4 G3:G4", "H3:H4", "B3:B4 D3:D4 F3:F4", "B3:G4"],
+            vec![spent, income],
+        ),
+        // A new one in front of both.
+        (
+            "edit rows=2 columns=1 values=3:max,3,4",
+            ["C3:C4 F3:F4 I3:I4", "M3:M4", "D3:D4 G3:G4 J3:J4", "B3:J4"],
+            vec![["2", "Max Sales", ""], income, spent],
+        ),
+    ] {
+        let mut e = opened(&file);
+        assert_eq!(rule_areas(&e, NUMBERS), areas_of(start));
+        assert_eq!(data_fields(&e), both);
+        e.create_pivot(1, HOME, edit, false).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rule_areas(&e, NUMBERS), areas_of(areas), "{edit}");
+            assert_eq!(data_fields(&e), fields, "{edit}");
+            let again = reopened(&e);
+            assert_eq!(rule_areas(&again, NUMBERS), areas_of(areas), "{edit}");
+            assert_eq!(data_fields(&again), fields, "{edit}");
+            assert!(e.undo());
+            assert_eq!(rule_areas(&e, NUMBERS), areas_of(start), "{edit}");
+            assert_eq!(data_fields(&e), both, "{edit}");
+            assert!(e.redo());
+        }
+    }
+    // There and back again, with a file between.
+    let mut e = opened(&file);
+    e.create_pivot(1, HOME, "edit rows=2 columns=1 values=4,3", false)
+        .unwrap();
+    let mut e = reopened(&e);
+    e.create_pivot(1, HOME, "edit rows=2 columns=1 values=3,4", false)
+        .unwrap();
+    assert_eq!(rule_areas(&e, NUMBERS), areas_of(start));
+    assert_eq!(data_fields(&e), both);
+}
+
+/// Several values of one field are told apart by how they are summarized and shown.
+#[test]
+fn values_of_one_field_are_not_mixed_up() {
+    let rules = [(71, "B3:B4"), (72, "C3:C4"), (73, "D3:D4")];
+    let rules: String = rules.map(|(number, area)| rule(number, area)).concat();
+    let spec = "rows=2 values=3,3:sum:percentOfTotal,3:max";
+    let file =
+        file_of(&report(spec, false)).after("xl/worksheets/sheet2.xml", "</sheetData>", &rules);
+    let areas = |e: &EditSession| rule_areas(e, [71, 72, 73]);
+    for (values, expected) in [
+        ("3:max,3:sum:percentOfTotal", ["", "C3:C4", "B3:B4"]),
+        ("3:sum:percentOfTotal,3:max,3", ["D3:D4", "B3:B4", "C3:C4"]),
+        // The first one is shown in another way, and the others are still themselves.
+        (
+            "3:sum:percentOfTotal,3:sum:runTotal:2,3:max",
+            ["C3:C4", "B3:B4", "D3:D4"],
+        ),
+    ] {
+        let mut e = opened(&file);
+        let start = areas(&e);
+        let edit = format!("edit rows=2 values={values}");
+        e.create_pivot(1, HOME, &edit, false).unwrap();
+        assert_eq!(areas(&e), areas_of(expected), "{values}");
+        assert_eq!(areas(&reopened(&e)), areas_of(expected), "{values}");
+        assert!(e.undo());
+        assert_eq!(areas(&e), start, "{values}");
+        assert!(e.redo());
+        assert_eq!(areas(&e), areas_of(expected), "{values}");
+    }
+    // Excel opens no file where two data fields have the same name.
+    let mut e = reopened(&report(
+        "rows=1 values=3:sum:difference:1:45292,3:sum:difference:1:45293",
+        false,
+    ));
+    let edit = "edit rows=1 values=3:sum:difference:1:45323,3:sum:difference:1:45292,3:sum:difference:1:45293";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    let fields = data_fields(&e);
+    let names: std::collections::BTreeSet<_> = fields.iter().map(|field| &field[1]).collect();
+    assert_eq!((fields.len(), names.len()), (3, 3), "{fields:?}");
+    let layout = reopened(&e).pivot_layout(1, 1, 0).unwrap().2;
+    assert_eq!(Some(layout.as_str()), edit.strip_prefix("edit "));
+}
+
+/// Another program can have an element with the same name in an extension of its own.
+#[test]
+fn extensions_of_other_programs_say_nothing_about_a_value() {
+    let other = r#"<ext uri="{00000000-1111-2222-3333-444444444444}"><v:dataField xmlns:v="urn:vendor" pivotShowAs="rankAscending" mark="kept"/></ext>"#;
+    let file = file_of(&report("rows=2 values=3", false));
+    let text = file.text(TABLE);
+    let start = text.find("<dataField ").unwrap();
+    let end = start + text[start..].find("/>").unwrap();
+    let old = text[start..end + 2].to_owned();
+    let new = format!("{}><extLst>{other}</extLst></dataField>", &text[start..end]);
+    let mut e = opened(&file.replace(TABLE, &old, &new));
+    let layout = |e: &EditSession| e.pivot_layout(1, 1, 0).unwrap().2;
+    assert_eq!(layout(&e), "rows=2 values=3:sum");
+    for (way, count) in [
+        (":rankDescending:2", 1),
+        (":percentOfParentRow", 1),
+        (":runTotal:2", 0),
+        (":rankAscending:2", 1),
+        ("", 0),
+    ] {
+        let spec = format!("rows=2 values=3:sum{way}");
+        e.create_pivot(1, HOME, &format!("edit {spec}"), false)
+            .unwrap();
+        let text = file_of(&e).text(TABLE).to_owned();
+        assert_eq!(text.matches(other).count(), 1, "{way}: {text}");
+        let own = text.matches("<x14:dataField ").count();
+        assert_eq!(own, count, "{way}: {text}");
+        e = reopened(&e);
+        assert_eq!(layout(&e), spec);
+    }
 }
