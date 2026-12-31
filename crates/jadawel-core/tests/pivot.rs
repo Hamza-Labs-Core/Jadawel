@@ -1499,3 +1499,174 @@ fn items_that_come_back_have_their_places() {
     let text = file.text(TABLE);
     assert!(text.contains(r#"baseItem="2""#), "{text}");
 }
+
+/// The table with one way to say that an item is shown.
+fn shown_items(file: &package::Package) -> String {
+    file.text(TABLE).replace(r#" h="0""#, "")
+}
+
+/// A text and a number, a logical value or an error are two items, also if they look the same.
+#[test]
+fn a_text_is_not_the_value_that_looks_like_it() {
+    let refresh = |e: &mut EditSession| {
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    };
+    let running = "edit rows=2 values=3:sum:runTotal:2";
+    let totals = ["30", "40", "100", ""];
+    for (item, text, typed) in [
+        ("45300", r#"<s v="45300"/>"#, r#"<n v="45300"/>"#),
+        ("TRUE", r#"<s v="TRUE"/>"#, r#"<b v="1"/>"#),
+        ("#N/A", r##"<s v="#N/A"/>"##, r##"<e v="#N/A"/>"##),
+    ] {
+        for has_file_between in [false, true] {
+            let mut e = by_hand("rows=2");
+            e.create_pivot(1, HOME, running, false).unwrap();
+            // The text is the first new item, and the other value is the last one.
+            let quoted = format!("'{item}");
+            for (row, new) in [(1, quoted.as_str()), (2, "Aden"), (3, item)] {
+                e.set_cell_input(0, row, 1, new).unwrap();
+                refresh(&mut e);
+                if has_file_between {
+                    e = reopened(&e);
+                }
+            }
+            for _ in 0..2 {
+                assert_eq!(column(&e), totals, "{item}, {has_file_between}");
+                let file = file_of(&e);
+                let cache = file.text(CACHE);
+                assert_eq!(cache.matches(text).count(), 1, "{cache}");
+                assert_eq!(cache.matches(typed).count(), 1, "{cache}");
+                let list = r#"<items count="5"><item x="1"/><item x="0"/><item x="2"/><item x="3"/><item x="4"/></items>"#;
+                let table = shown_items(&file);
+                assert!(table.contains(list), "{item}: {table}");
+                e = opened(&file);
+                refresh(&mut e);
+            }
+            if item != "45300" {
+                continue;
+            }
+            // A name can be that of both. The number is the first of them when sorted, and the
+            // file says the same.
+            let edit = "edit rows=2 values=3:sum:difference:2:45300";
+            e.create_pivot(1, HOME, edit, false).unwrap();
+            for _ in 0..2 {
+                assert_eq!(column(&e), ["-30", "-50", "", ""]);
+                let file = file_of(&e);
+                let table = file.text(TABLE);
+                assert!(table.contains(r#"baseItem="4""#), "{table}");
+                e = opened(&file);
+                refresh(&mut e);
+            }
+        }
+    }
+}
+
+/// The same in a file that this program makes.
+#[test]
+fn a_new_file_keeps_a_text_and_a_number_that_look_the_same() {
+    let made = |spec: &str| -> EditSession {
+        let mut e = sales();
+        e.set_cell_input(0, 1, 1, "'45300").unwrap();
+        e.set_cell_input(0, 3, 1, "45300").unwrap();
+        e.create_pivot(0, RANGE, spec, false).unwrap();
+        e
+    };
+    let e = made("rows=2 values=3:sum:difference:2:45300");
+    let differences = ["", "-30", "-50", ""];
+    assert_eq!(column(&e), differences);
+    let file = file_of(&e);
+    let cache = file.text(CACHE);
+    let shared =
+        r#"<sharedItems count="3"><s v="45300"/><s v="West"/><n v="45300"/></sharedItems>"#;
+    assert!(cache.contains(shared), "{cache}");
+    // Each record has the item of its own kind.
+    let records = file.text("xl/pivotCache/pivotCacheRecords1.xml");
+    let ids = records.split(r#"<x v=""#).skip(1);
+    let ids: Vec<_> = ids.map(|rest| rest.split('"').next().unwrap()).collect();
+    assert_eq!(ids, ["0", "1", "2"], "{records}");
+    let table = file.text(TABLE);
+    let list = r#"<item x="2" h="0"/><item x="0" h="0"/><item x="1" h="0"/>"#;
+    assert!(table.contains(list), "{table}");
+    assert!(table.contains(r#"baseItem="0""#), "{table}");
+    let mut again = opened(&file);
+    again.create_pivot(1, HOME, "refresh", false).unwrap();
+    assert_eq!(column(&again), differences);
+    assert!(file_of(&again).text(CACHE).contains(shared));
+
+    // A filter has names only, so it shows both.
+    let file = file_of(&made("rows=1 values=3 filter=2:45300"));
+    let table = file.text(TABLE);
+    let list = r#"<item x="2" h="0"/><item x="0" h="0"/><item x="1" h="1"/>"#;
+    assert!(table.contains(list), "{table}");
+
+    // There is only one zero.
+    let mut e = sales();
+    e.set_cell_input(0, 1, 1, "0").unwrap();
+    e.set_cell_input(0, 3, 1, "-0").unwrap();
+    e.create_pivot(0, RANGE, "rows=2 values=3", false).unwrap();
+    assert_eq!(column(&e), ["90", "10", "100"]);
+}
+
+/// An error that left is still an error after many files, and comes back to its place.
+#[test]
+fn errors_in_the_list_of_a_field_stay_errors() {
+    let mut e = by_hand("rows=2");
+    let edit = "edit rows=2 values=3:sum:runTotal:2";
+    e.create_pivot(1, HOME, edit, false).unwrap();
+    let check = |e: &EditSession| {
+        let file = file_of(e);
+        let text = file.text(CACHE);
+        assert_eq!(text.matches(r##"<e v="#N/A"/>"##).count(), 1, "{text}");
+        assert!(!text.contains(r##"<s v="#N/A"/>"##), "{text}");
+        opened(&file)
+    };
+    for item in ["#N/A", "Aden"] {
+        e.set_cell_input(0, 1, 1, item).unwrap();
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    }
+    for _ in 0..2 {
+        e = check(&e);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+        assert_eq!(column(&e), ["10", "70", "100", ""]);
+    }
+    e.set_cell_input(0, 3, 1, "#N/A").unwrap();
+    e.create_pivot(1, HOME, "refresh", false).unwrap();
+    for _ in 0..2 {
+        let names = (2..5).map(|r| value(&e, r, 0).to_plain_string());
+        let names: Vec<_> = names.collect();
+        assert_eq!(names, ["West", "#N/A", "Aden"]);
+        assert_eq!(column(&e), ["10", "70", "100", ""]);
+        e = check(&e);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    }
+}
+
+/// A date with a time in the list of a field has more digits than the number in the cell.
+#[test]
+fn a_time_keeps_its_place_when_its_last_digits_differ() {
+    let time = "45293.3368865741";
+    let mut e = sales();
+    e.set_cell_input(0, 2, 0, time).unwrap();
+    let spec = "rows=1 values=3:sum:difference:1:45292";
+    e.create_pivot(0, RANGE, spec, false).unwrap();
+    let usual = r#"<item x="0" h="0"/><item x="1" h="0"/><item x="2" h="0"/>"#;
+    let turned = r#"<item x="1" h="0"/><item x="0" h="0"/><item x="2" h="0"/>"#;
+    let number = format!(r#"<n v="{time}"/>"#);
+    let file = file_of(&e)
+        .replace(CACHE, &number, r#"<d v="2024-01-02T08:05:07"/>"#)
+        .replace(TABLE, usual, turned)
+        .replace(TABLE, r#" sortType="ascending""#, "");
+    let mut e = opened(&file);
+    e.create_pivot(1, HOME, "edit rows=1 values=3", false)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(column(&e), ["10", "30", "60", "100"]);
+        let file = file_of(&e);
+        let cache = file.text(CACHE);
+        assert!(!cache.contains(&number), "{cache}");
+        let list = r#"<item x="1"/><item x="0"/><item x="2"/>"#;
+        assert!(shown_items(&file).contains(list));
+        e = opened(&file);
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    }
+}
