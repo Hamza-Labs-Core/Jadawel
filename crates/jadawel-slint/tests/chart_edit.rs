@@ -882,3 +882,68 @@ fn modern_chart_commands_announce_and_edit_in_either_language() {
         assert_eq!(form.get_kind(), 7);
     }
 }
+
+/// A chart with several series does not lose all but one of them before somebody says yes.
+#[test]
+fn a_chart_asks_before_a_new_type_takes_series_away() {
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        w.invoke_run_command(CHANGE);
+        let form = w.global::<ChartForm>();
+        let run = |key: &str, i| form.invoke_run(key.into(), i, "".into());
+        let before = stored(&w);
+        assert_eq!(before[0].series.len(), 2);
+        let word = if rtl { "شلال" } else { "Waterfall" };
+        let kinds = form.get_kinds();
+        let waterfall = kinds.iter().position(|kind| kind.contains(word));
+        let waterfall = waterfall.unwrap() as i32;
+        let answer = |label: &str| {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            let question = form.get_question();
+            assert!(
+                question.contains(word) && question.contains('1'),
+                "{question}"
+            );
+            let card = ElementHandle::find_by_accessible_label(&w, &question)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+                .unwrap();
+            let (at, size) = (card.absolute_position(), card.size());
+            ElementHandle::find_by_accessible_label(&w, label)
+                .filter(|e| e.accessible_role() != Some(AccessibleRole::Text))
+                .find(|e| {
+                    let place = e.absolute_position();
+                    (at.x..at.x + size.width).contains(&place.x)
+                        && (at.y..at.y + size.height).contains(&place.y)
+                })
+                .unwrap()
+                .invoke_accessible_default_action();
+        };
+        let [no, yes] = match rtl {
+            true => ["إلغاء", "تغيير النوع"],
+            false => ["Cancel", "Change type"],
+        };
+
+        assert!(run("kind", waterfall));
+        assert_eq!(form.get_kind(), 0);
+        answer(no);
+        assert_eq!(form.get_question(), "");
+        assert!(stored(&w) == before);
+
+        // To do something else is a no too.
+        assert!(run("kind", waterfall));
+        assert!(run("kind", 1));
+        assert_eq!((form.get_question().as_str(), form.get_kind()), ("", 1));
+        assert!(run("kind-yes", 0));
+        assert_eq!(form.get_kind(), 1);
+        act(&w, A::Undo);
+
+        assert!(run("kind", waterfall));
+        answer(yes);
+        assert_eq!(form.get_question(), "");
+        let after = stored(&w);
+        assert_eq!(after[0].kind, ChartKind::Waterfall);
+        assert_eq!(after[0].series.len(), 1);
+        act(&w, A::Undo);
+        assert!(stored(&w) == before);
+    }
+}

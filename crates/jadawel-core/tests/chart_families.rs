@@ -279,3 +279,29 @@ fn the_color_of_a_region_is_between_those_of_the_map() {
         assert_eq!(map_color(colors, part), grey(own), "{part}");
     }
 }
+
+/// People are asked before a chart loses series that no file brings back.
+#[test]
+fn a_chart_says_how_many_series_another_kind_drops() {
+    let e = book(Column, 2);
+    for kind in NEWER {
+        // Boxes stand beside each other, one for each series.
+        let expected = usize::from(kind != BoxWhisker);
+        assert_eq!(e.series_lost(0, 0, kind), expected, "{kind:?}");
+        assert_eq!(book(Column, 1).series_lost(0, 0, kind), 0, "{kind:?}");
+    }
+    for kind in [Bar, Line, Area, ColumnStacked] {
+        assert_eq!(e.series_lost(0, 0, kind), 0, "{kind:?}");
+    }
+    // What is said is what happens.
+    let mut again = open(&saved(&e, Column).bytes());
+    change(&mut again, ChartChange::Kind(Funnel));
+    let mut again = open(&saved(&again, Funnel).bytes());
+    change(&mut again, ChartChange::Kind(Column));
+    assert_eq!(info(&again).series.len(), info(&e).series.len() - 1);
+    assert_eq!(again.series_lost(0, 0, Treemap), 0);
+    assert_eq!(
+        (e.series_lost(0, 9, Funnel), e.series_lost(9, 0, Funnel)),
+        (0, 0)
+    );
+}

@@ -4,7 +4,10 @@
 mod package;
 
 use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind};
-use jadawel_core::{parse_bytes, write_xlsx, EditSession, SecurityLimits};
+use jadawel_core::{
+    keep_mentions, parse_bytes, write_xlsx, CommentMention, CommentPerson, EditSession,
+    SecurityLimits,
+};
 use package::{Package, ARABIC, MAIN};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -340,4 +343,184 @@ fn an_open_document_says_that_it_loses_replies() {
     let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
     let book = parse_bytes(&file.bytes(), Some("a.xlsx"), &Default::default()).unwrap();
     assert!(ods_omissions(&book).contains(&LossKind::Comments));
+}
+
+const OTHER_LEE: &str = "{55555555-5555-5555-5555-555555555555}";
+const MENTION: &str = "{66666666-6666-6666-6666-666666666666}";
+
+/// The person, the identity and the place of each mention in the file.
+fn mentions(file: &Package) -> Vec<[String; 4]> {
+    let mut parts = file.parts.iter();
+    let part = parts.find(|(path, _)| path.starts_with("xl/threadedComments/"));
+    let doc = roxmltree::Document::parse(file.text(part.unwrap().0)).unwrap();
+    let nodes = doc
+        .descendants()
+        .filter(|n| n.has_tag_name((NS, "mention")));
+    nodes
+        .map(|n| {
+            ["mentionpersonId", "mentionId", "startIndex", "length"]
+                .map(|key| n.attribute(key).unwrap_or("").to_owned())
+        })
+        .collect()
+}
+
+fn people(file: &Package) -> &str {
+    let mut parts = file.parts.iter();
+    let part = parts.find(|(path, _)| path.starts_with("xl/persons/"));
+    file.text(part.unwrap().0)
+}
+
+/// Programs choose the prefix of these elements freely.
+#[test]
+fn mentions_stay_whatever_prefix_the_file_gives_them() {
+    for prefix in ["", "x18tc:"] {
+        let list = format!(
+            r#"<{prefix}mentions xmlns:x18tc="{NS}"><{prefix}mention mentionpersonId="{LEE}" mentionId="{MENTION}" startIndex="0" length="4"/></{prefix}mentions>"#
+        );
+        let file = discussion().replace(
+            THREAD,
+            "<text>رد</text>",
+            &format!("<text>@Lee رد</text>{list}"),
+        );
+        let kept = [[LEE, MENTION, "0", "4"].map(str::to_owned)];
+        for fresh in [false, true] {
+            let mut e = open(&file.bytes());
+            e.add_comment_post(1, 0, 1, "Lee", "Thanks").unwrap();
+            e.resolve_comment(1, 0, 1, true).unwrap();
+            let file = saved(&e, fresh);
+            check(&file);
+            assert_eq!(mentions(&file), kept, "{prefix}");
+            // It moves with its text, and goes when its name does.
+            let mut e = open(&file.bytes());
+            e.edit_comment_post(1, 0, 1, 1, "أهلا @Lee رد").unwrap();
+            let file = saved(&e, fresh);
+            assert_eq!(mentions(&file), [[LEE, MENTION, "5", "4"]]);
+            let mut e = open(&file.bytes());
+            e.edit_comment_post(1, 0, 1, 1, "أهلا").unwrap();
+            assert!(mentions(&saved(&e, fresh)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn people_with_one_name_stay_apart() {
+    let another = format!(
+        r#"<person displayName="Lee" id="{OTHER_LEE}" userId="lee.second" providerId="local"/>"#
+    );
+    let file = discussion()
+        .before(PEOPLE, "</personList>", &another)
+        .replace(
+            THREAD,
+            &format!(r#"personId="{NOOR}""#),
+            &format!(r#"personId="{OTHER_LEE}""#),
+        );
+    for fresh in [false, true] {
+        let mut e = open(&file.bytes());
+        let all = e.workbook().comment_people();
+        let own = all.iter().map(|own| [&*own.id, &*own.name, &*own.account]);
+        assert_eq!(
+            own.collect::<Vec<_>>(),
+            [
+                [LEE, "Lee", "lee"],
+                [OTHER_LEE, "Lee", "lee.second"],
+                [NOOR, "نور", "noor"]
+            ]
+        );
+        // Nobody can say which of them writes this, so it is neither.
+        e.add_comment_post_with(
+            1,
+            (0, 1),
+            "Lee",
+            "@Lee and @Lee",
+            &[
+                CommentMention::new(&all[1], 0),
+                CommentMention::new(&all[0], 9),
+            ],
+        )
+        .unwrap();
+        let file = saved(&e, fresh);
+        check(&file);
+        let found = mentions(&file);
+        let who: Vec<_> = found.iter().map(|own| [&*own[0], &*own[2]]).collect();
+        assert_eq!(who, [[OTHER_LEE, "0"], [LEE, "9"]]);
+        assert_ne!(found[0][1], found[1][1]);
+        let list = people(&file);
+        assert_eq!(list.matches(r#"displayName="Lee""#).count(), 3, "{list}");
+        assert!(list.contains(LEE) && list.contains(OTHER_LEE), "{list}");
+        let doc = file.parts.iter();
+        let mut doc = doc.filter(|(path, _)| path.starts_with("xl/threadedComments/"));
+        let text = String::from_utf8_lossy(doc.next().unwrap().1).into_owned();
+        // Those who wrote before are who they were.
+        for id in [LEE, OTHER_LEE] {
+            assert_eq!(text.matches(&format!(r#" personId="{id}""#)).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_reply_can_mention_people_of_the_workbook() {
+    for fresh in [false, true] {
+        let mut e = open(&discussion().bytes());
+        let all = e.workbook().comment_people();
+        let noor = all.iter().find(|own| own.id == NOOR).unwrap();
+        let text = "مرحبا @نور 👋";
+        let own = CommentMention::new(noor, 6);
+        assert_eq!((own.start, own.length), (6, 4));
+        e.add_comment_post_with(1, (0, 1), "Lee", text, std::slice::from_ref(&own))
+            .unwrap();
+        let file = saved(&e, fresh);
+        check(&file);
+        assert!(people(&file).contains(NOOR));
+        let mut e = open(&file.bytes());
+        let post = &e.workbook().comment_thread(1, 0, 1).posts[2];
+        assert_eq!(post.text, text);
+        let read = &post.mentions[0];
+        assert_eq!((&*read.person, read.start, read.length), (NOOR, 6, 4));
+
+        let revision = e.revision();
+        let stranger = CommentPerson {
+            id: OTHER_LEE.into(),
+            ..noor.clone()
+        };
+        for wrong in [
+            vec![CommentMention::new(&stranger, 6)],
+            // Not where the sign is, behind the end, and two at one place.
+            vec![CommentMention::new(noor, 5)],
+            vec![CommentMention::new(noor, 60)],
+            vec![own.clone(), own.clone()],
+        ] {
+            let done = e.add_comment_post_with(1, (0, 1), "Lee", text, &wrong);
+            assert!(done.is_err(), "{wrong:?}");
+            let done = e.edit_comment_post_with(1, (0, 1), 0, text, &wrong);
+            assert!(done.is_err(), "{wrong:?}");
+        }
+        assert_eq!(e.revision(), revision);
+    }
+}
+
+#[test]
+fn mentions_follow_a_change_of_the_text() {
+    let person = CommentPerson {
+        id: LEE.into(),
+        name: "Lee".into(),
+        account: String::new(),
+    };
+    let old = "👋 @Lee and @Lee";
+    // The hand has two units.
+    let all = [
+        CommentMention::new(&person, 3),
+        CommentMention::new(&person, 12),
+    ];
+    for (new, expected) in [
+        (old, vec![3, 12]),
+        ("Hi 👋 @Lee and @Lee", vec![6, 15]),
+        ("👋 @Lee or @Lee", vec![3, 11]),
+        ("👋 @Le and @Lee", vec![11]),
+        ("👋 @Lee", vec![3]),
+        ("", vec![]),
+    ] {
+        let kept = keep_mentions(old, &all, new);
+        let starts: Vec<usize> = kept.iter().map(|own| own.start).collect();
+        assert_eq!(starts, expected, "{new}");
+    }
 }

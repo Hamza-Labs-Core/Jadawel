@@ -2,7 +2,9 @@
 //! Queries that join tables, and the scripts of their steps.
 mod package;
 
-use jadawel_core::edit::queries::{Import, JoinKind, QueryScript, Transform, MAX_SCRIPT};
+use jadawel_core::edit::queries::{
+    Aggregate, GroupValue, Import, JoinKind, QueryScript, Transform, MAX_SCRIPT,
+};
 use jadawel_core::table::TableCreateOptions;
 use jadawel_core::{write_xlsx, CellValue, EditSession, SecurityLimits};
 use package::Package;
@@ -127,6 +129,7 @@ fn every_kind_of_join_keeps_its_rows() {
         let script = QueryScript {
             path: "table:Orders".into(),
             selector: String::new(),
+            folder: false,
             steps: vec![step],
         };
         // The script says the same as the step.
@@ -424,4 +427,251 @@ fn numbers_and_texts_that_look_the_same_do_not_match() {
         ),
     );
     assert_eq!(found[1..], ["Badr|2025|5|Amman"]);
+}
+
+#[test]
+fn columns_become_rows() {
+    let sales = |step: &str| orders(&format!("Done = {step}"));
+    let expected = [
+        "Customer|Kind|Amount",
+        "Ada|Year|2025",
+        "Ada|Sales|30",
+        "Badr|Year|2025",
+        // An empty cell makes no row.
+        "Ada|Year|2026",
+        "Ada|Sales|20",
+        "Cyrus|Year|2026",
+        "Cyrus|Sales|7",
+    ];
+    for (step, others) in [
+        (
+            "Table.Unpivot(Source, {\"Year\", \"Sales\"}, \"Kind\", \"Amount\")",
+            false,
+        ),
+        (
+            "Table.UnpivotOtherColumns(Source, {\"Customer\"}, \"Kind\", \"Amount\")",
+            true,
+        ),
+    ] {
+        let mut e = shop();
+        e.set_cell_input(0, 2, 2, "").unwrap();
+        let script = sales(step);
+        assert_eq!(load(&mut e, &script), expected, "{step}");
+        let read = QueryScript::parse(&script).unwrap();
+        let [Transform::Unpivot { others: own, .. }] = &read.steps[..] else {
+            panic!("{:?}", read.steps);
+        };
+        assert_eq!(*own, others);
+        assert_eq!(QueryScript::parse(&read.write()).unwrap(), read);
+        let bytes = write_xlsx(e.workbook()).unwrap();
+        let again = EditSession::open(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+        let sheet = &again.workbook().sheets[2];
+        assert_eq!(sheet.script(), Some(script));
+        assert_eq!(sheet.query().unwrap().steps, read.steps);
+    }
+    let e = shop();
+    for step in [
+        "Table.Unpivot(Source, {}, \"Kind\", \"Amount\")",
+        "Table.Unpivot(Source, {\"Nobody\"}, \"Kind\", \"Amount\")",
+        "Table.Unpivot(Source, {\"Sales\"}, \"customer\", \"Amount\")",
+        "Table.Unpivot(Source, {\"Sales\"}, \"Same\", \"Same\")",
+        "Table.Unpivot(Source, {\"Sales\"}, \"Kind\")",
+        "Table.UnpivotOtherColumns(Source, {\"Customer\", \"Year\", \"Sales\"}, \"Kind\", \"Amount\")",
+    ] {
+        assert!(build(&e, &sales(step)).is_err(), "{step}");
+    }
+}
+
+/// Reading stops long before the stack ends, wherever the tables are inside each other.
+#[test]
+fn tables_inside_each_other_have_a_limit() {
+    let mut e = shop();
+    let nested = |start: &str, end: &str, count: usize| {
+        let (start, end) = (start.repeat(count), end.repeat(count));
+        orders(&format!("Done = {start}Source{end}"))
+    };
+    let some = nested("Table.Distinct(", ")", 20);
+    assert_eq!(load(&mut e, &some).len(), 5);
+    for (start, end) in [
+        ("Table.Distinct(", ")"),
+        ("Table.Skip(", ")"),
+        ("Table.Combine({", ", Source})"),
+        ("Table.NestedJoin(Source, {\"a\"}, ", ", {\"a\"}, \"n\")"),
+    ] {
+        for count in [40, MAX_SCRIPT / (start.len() + end.len()) - 10] {
+            let text = nested(start, end, count);
+            assert!(text.len() <= MAX_SCRIPT);
+            assert!(QueryScript::parse(&text).is_err(), "{start} {count}");
+        }
+    }
+    // Also without an end.
+    let open = "Table.Distinct(".repeat(MAX_SCRIPT / 15);
+    assert!(QueryScript::parse(&open).is_err());
+}
+
+/// Load the text of a file, and say how a step names it.
+fn csv(e: &mut EditSession, path: &str, text: &str) -> String {
+    let mut data = Import::new(path.into(), String::new(), false);
+    data.append("a.csv", text.as_bytes()).unwrap();
+    let sheet = e.import_data(data, false).unwrap();
+    format!("query:{}", e.workbook().sheets[sheet].name)
+}
+
+fn can_do(e: &EditSession, source: &str, steps: Vec<Transform>) -> bool {
+    let data = Import::from_workbook(e.workbook(), source).unwrap();
+    data.transform_in(e.workbook(), steps).is_ok()
+}
+
+/// Each table alone fits a sheet. All the work together does not end.
+#[test]
+fn groups_and_joins_count_their_work() {
+    let mut e = EditSession::new_blank(false);
+    let rows: String = (0..25_000).map(|n| format!("{n},1\n")).collect();
+    let many = csv(&mut e, "C:/many.csv", &format!("key,v0\n{rows}"));
+    let values = (0..16).map(|n| GroupValue {
+        new: format!("v{n}"),
+        op: Aggregate::Sum,
+        column: "v0".into(),
+    });
+    let group = Transform::GroupRows {
+        keys: strings(["key"]),
+        values: values.collect(),
+    };
+    assert!(can_do(&e, &many, vec![group.clone(); 3]));
+    assert!(!can_do(&e, &many, vec![group; 11]));
+
+    let rows: String = (0..400).map(|n| format!("same,{n}\n")).collect();
+    let same = csv(&mut e, "C:/same.csv", &format!("key,value\n{rows}"));
+    let round = [
+        Transform::Merge {
+            source: same.clone(),
+            kind: JoinKind::Inner,
+            left: strings(["key"]),
+            right: strings(["key"]),
+            columns: strings(["value"]),
+            names: strings(["other"]),
+        },
+        Transform::FirstRows { count: 400 },
+        Transform::RemoveColumns {
+            columns: strings(["other"]),
+        },
+    ];
+    let rounds = |count: usize| vec![round.clone(); count].concat();
+    assert!(can_do(&e, &same, rounds(3)));
+    assert!(!can_do(&e, &same, rounds(10)));
+}
+
+#[test]
+fn a_table_that_is_too_wide_for_a_sheet_stops() {
+    let mut e = EditSession::new_blank(false);
+    let mut wide = |name: &str, count: usize| {
+        let names: Vec<String> = (0..count).map(|n| format!("{name}{n}")).collect();
+        let path = format!("C:/{name}.csv");
+        let source = csv(&mut e, &path, &format!("{}\n1\n", names.join(",")));
+        (source, names)
+    };
+    let (first, _) = wide("a", 16_380);
+    let (second, names) = wide("b", 9_000);
+    let append = Transform::Append {
+        sources: vec![second.clone()],
+    };
+    assert!(!can_do(&e, &first, vec![append]));
+    let merge = |columns: &[String]| Transform::Merge {
+        source: second.clone(),
+        kind: JoinKind::LeftOuter,
+        left: strings(["a0"]),
+        right: strings(["b0"]),
+        columns: columns.to_vec(),
+        names: columns.to_vec(),
+    };
+    assert!(can_do(&e, &first, vec![merge(&names[..4])]));
+    assert!(!can_do(&e, &first, vec![merge(&names[..5])]));
+}
+
+#[test]
+fn a_folder_stays_a_folder() {
+    let mut e = EditSession::new_blank(false);
+    let text = "let
+    // Every shop sends one file.
+    Source = Folder.Files(\"C:/shops\"),
+    Done = Table.SelectRows(Source, each [Sales] > 1)
+in
+    Done";
+    let script = QueryScript::parse(text).unwrap();
+    assert!(script.folder);
+    assert_eq!(script.path, "C:/shops");
+    assert_eq!(QueryScript::parse(&script.write()).unwrap(), script);
+    assert!(script.write().contains("Folder.Files(\"C:/shops\")"));
+    let mut data = Import::new(script.path.clone(), String::new(), script.folder);
+    data.append("a.csv", b"Shop,Sales\nEast,1\nWest,2\n")
+        .unwrap();
+    data.append("b.csv", b"Shop,Sales\nNorth,3\n").unwrap();
+    let data = data.transform(script.steps).unwrap();
+    assert!(data.is_folder());
+    let sheet = e.import_data(data.with_script(text.into()), false).unwrap();
+    let bytes = write_xlsx(e.workbook()).unwrap();
+    let again = EditSession::open(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    for e in [&e, &again] {
+        let own = &e.workbook().sheets[sheet];
+        assert_eq!(own.script().as_deref(), Some(text));
+        let query = own.query().unwrap();
+        assert!(query.folder && query.rows == 2);
+        // Also when a tool writes it again.
+        let written = QueryScript::parse(&QueryScript::of(&query)).unwrap();
+        assert!(written.folder);
+    }
+}
+
+#[test]
+fn a_query_without_steps_keeps_the_text_that_somebody_wrote() {
+    let mut e = EditSession::new_blank(false);
+    let text = "let
+    /* From the shop */
+    Source = Csv.Document(File.Contents(\"C:/shop.csv\"))
+in
+    Source";
+    let script = QueryScript::parse(text).unwrap();
+    assert!(script.steps.is_empty() && !script.folder);
+    let import = || {
+        let mut data = Import::new(script.path.clone(), String::new(), false);
+        data.append("shop.csv", b"Shop,Sales\nEast,1\n").unwrap();
+        data
+    };
+    let sheet = e
+        .import_data(import().with_script(text.into()), false)
+        .unwrap();
+    let plain = e.import_data(import(), false).unwrap();
+    let bytes = write_xlsx(e.workbook()).unwrap();
+    let again = EditSession::open(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    for e in [&e, &again] {
+        let sheets = &e.workbook().sheets;
+        assert_eq!(sheets[sheet].script().as_deref(), Some(text));
+        // Nobody wrote one for this one.
+        assert_eq!(sheets[plain].script(), None);
+    }
+}
+
+#[test]
+fn remarks_are_found_and_texts_are_not_taken_for_them() {
+    for text in [
+        "a // b",
+        "/* a */ b",
+        "x = \"a\" // b",
+        "1 //",
+        "\"\"\"\" /*",
+    ] {
+        assert!(QueryScript::has_remarks(text), "{text}");
+    }
+    for text in [
+        "",
+        "a / b / c",
+        "\"http://a.example/*\"",
+        "a * b",
+        "\"a\"\"//\"",
+    ] {
+        assert!(!QueryScript::has_remarks(text), "{text}");
+    }
+    assert!(!QueryScript::has_remarks(&orders(
+        "Done = Table.Distinct(Source)"
+    )));
 }

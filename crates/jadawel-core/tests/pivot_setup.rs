@@ -4,14 +4,14 @@
 mod package;
 
 use jadawel_core::edit::{
-    pivot_functions, pivot_show_ways, PivotBase, PivotMeasureSetup, PivotSetup,
-    CALCULATED_USED_MESSAGE, SLICER_MESSAGE,
+    pivot_functions, pivot_show_ways, PivotBase, PivotItem, PivotItemKind, PivotMeasureSetup,
+    PivotSetup, CALCULATED_USED_MESSAGE, SLICER_MESSAGE, TIMELINE_MESSAGE,
 };
 use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind};
 use jadawel_core::model::MergedRange;
 use jadawel_core::{
-    write_ods, write_xlsx, CalculatedField, CellValue, EditSession, SecurityLimits,
-    CALCULATED_FORMULA_MESSAGE, CALCULATED_NAME_MESSAGE,
+    write_ods, write_xlsx, CalculatedField, CellValue, EditSession, SecurityLimits, SlicerCard,
+    StylePatch, TimelineLevel, CALCULATED_FORMULA_MESSAGE, CALCULATED_NAME_MESSAGE,
 };
 use package::Package;
 
@@ -92,6 +92,17 @@ fn sum(field: usize) -> PivotMeasureSetup {
     }
 }
 
+fn item(name: &str, kind: PivotItemKind) -> PivotItem {
+    PivotItem {
+        name: name.into(),
+        kind: Some(kind),
+    }
+}
+
+fn text_item(name: &str) -> PivotBase {
+    PivotBase::Item(item(name, PivotItemKind::Text))
+}
+
 fn margin() -> CalculatedField {
     CalculatedField {
         name: "Margin".into(),
@@ -127,7 +138,7 @@ fn every_summary_and_every_way_can_be_chosen_and_read_again() {
         new.measures = vec![sum(2)];
         new.measures[0].show_as = way.name.into();
         new.measures[0].base_field = way.needs_field.then_some(1);
-        new.measures[0].base_item = way.needs_item.then(|| PivotBase::Item("West".into()));
+        new.measures[0].base_item = way.needs_item.then(|| text_item("West"));
         apply(&mut e, 1, &new).unwrap_or_else(|error| panic!("{}: {error}", way.name));
         let again = reopened(&e);
         for e in [&again, &e] {
@@ -143,7 +154,8 @@ fn every_summary_and_every_way_can_be_chosen_and_read_again() {
 fn a_neighbour_or_an_item_is_what_values_are_compared_with() {
     let mut e = report("rows=2 values=3:sum");
     let mut new = setup(&e, 1);
-    assert_eq!(e.pivot_field_items(&new, 1), ["East", "West"]);
+    let both = ["East", "West"].map(|name| item(name, PivotItemKind::Text));
+    assert_eq!(e.pivot_field_items(&new, 1), both);
     let ways = pivot_show_ways();
     let way = ways.iter().find(|way| way.english == "Difference From");
     new.measures[0].show_as = way.unwrap().name.into();
@@ -151,7 +163,7 @@ fn a_neighbour_or_an_item_is_what_values_are_compared_with() {
     for (item, expected) in [
         (PivotBase::Previous, [None, Some(-80.), None]),
         (PivotBase::Next, [Some(80.), None, None]),
-        (PivotBase::Item("West".into()), [Some(80.), None, None]),
+        (text_item("West"), [Some(80.), None, None]),
     ] {
         new.measures[0].base_item = Some(item.clone());
         apply(&mut e, 1, &new).unwrap();
@@ -175,8 +187,11 @@ fn an_edit_of_the_layout_keeps_the_item_of_the_file() {
     let file = file_of(&e).replace(TABLE, r#"baseItem="0""#, r#"baseItem="1""#);
     let mut e = open(&file.bytes());
     let mut new = setup(&e, 1);
-    let named = Some(PivotBase::Item("45300".into()));
-    assert_eq!(new.measures[0].base_item, named);
+    let named = new.measures[0].base_item.clone();
+    let Some(PivotBase::Item(own)) = &named else {
+        panic!("{named:?}");
+    };
+    assert_eq!(own.name, "45300");
     new.measures.push(sum(3));
     for rtl in [false, true] {
         e.set_pivot_setup(1, (2, 0), &new, rtl).unwrap();
@@ -298,7 +313,8 @@ fn two_reports() -> EditSession {
 }
 
 fn total(e: &EditSession, sheet: usize) -> f64 {
-    numbers(e, sheet, 1).into_iter().flatten().last().unwrap()
+    let all = numbers(e, sheet, 1);
+    all.into_iter().flatten().next_back().unwrap()
 }
 
 /// A slicer for the region that filters both.
@@ -436,4 +452,378 @@ fn connected_reports_share_their_calculated_fields() {
     assert_eq!(setup(&again, 1).calculated, [margin()]);
     assert_eq!(setup(&again, 2).calculated, [margin()]);
     assert_eq!(numbers(&again, 2, 2).last(), Some(&Some(68.)));
+}
+
+/// The regions are the text 45300, West and the number 45300.
+fn look_alikes() -> EditSession {
+    let mut e = sales();
+    e.set_cell_input(0, 1, 1, "'45300").unwrap();
+    e.set_cell_input(0, 3, 1, "45300").unwrap();
+    e.create_pivot(0, RANGE, "rows=2 values=3:sum", false)
+        .unwrap();
+    e
+}
+
+/// The sum of the sales compared with an item of the regions.
+fn compared(with: PivotBase) -> PivotMeasureSetup {
+    PivotMeasureSetup {
+        show_as: "difference".into(),
+        base_field: Some(1),
+        base_item: Some(with),
+        ..sum(2)
+    }
+}
+
+#[test]
+fn a_number_and_a_text_that_look_the_same_are_two_items() {
+    let mut e = look_alikes();
+    let (number, text) = (
+        item("45300", PivotItemKind::Number),
+        item("45300", PivotItemKind::Text),
+    );
+    let items = e.pivot_field_items(&setup(&e, 1), 1);
+    let west = item("West", PivotItemKind::Text);
+    assert_eq!(items, [number.clone(), text.clone(), west]);
+    assert_eq!(
+        numbers(&e, 1, 1),
+        [Some(60.), Some(30.), Some(10.), Some(100.)]
+    );
+    // The number sold 60, and the text 30.
+    for (own, at, difference) in [(&text, 0, 30.), (&number, 1, -30.), (&text, 0, 30.)] {
+        let mut new = setup(&e, 1);
+        new.measures = vec![compared(PivotBase::Item(own.clone()))];
+        apply(&mut e, 1, &new).unwrap();
+        let again = reopened(&e);
+        for e in [&e, &again] {
+            assert_eq!(numbers(e, 1, 1)[at], Some(difference), "{own:?}");
+            let read = setup(e, 1).measures[0].base_item.clone();
+            assert_eq!(read, Some(PivotBase::Item(own.clone())));
+        }
+        e = again;
+    }
+}
+
+/// The number is gone from the data. Somebody who edits a formula does not ask to compare with
+/// the text instead.
+#[test]
+fn an_edit_of_a_formula_keeps_an_item_that_is_gone() {
+    let mut e = look_alikes();
+    let mut new = setup(&e, 1);
+    let number = PivotBase::Item(item("45300", PivotItemKind::Number));
+    new.measures.push(compared(number.clone()));
+    new.calculated.push(margin());
+    apply(&mut e, 1, &new).unwrap();
+    e.set_cell_input(0, 3, 1, "East").unwrap();
+    let mut new = setup(&e, 1);
+    // Only its name, as a command has it.
+    new.measures[1].base_item = Some(PivotBase::Item("45300".into()));
+    new.calculated[0].formula = "Sales*2".into();
+    apply(&mut e, 1, &new).unwrap();
+    let own = setup(&e, 1);
+    assert_eq!(own.calculated[0].formula, "Sales*2");
+    assert_eq!(own.measures[1].base_item, Some(number));
+}
+
+#[test]
+fn fields_move_between_the_sides_and_the_filters_of_a_report() {
+    let mut e = with_margin();
+    let mut new = setup(&e, 1);
+    new.rows = vec![0, 1];
+    new.filters = vec![(1, vec!["East".into()])];
+    assert!(apply(&mut e, 1, &new).is_ok());
+    let own = setup(&e, 1);
+    assert_eq!((own.rows, own.filters), (new.rows.clone(), new.filters));
+    assert_eq!(own.calculated, [margin()]);
+    let mut new = setup(&e, 1);
+    new.rows = vec![1, 0];
+    new.filters.clear();
+    apply(&mut e, 1, &new).unwrap();
+    new.rows = vec![1];
+    new.columns = vec![0];
+    new.measures.truncate(1);
+    apply(&mut e, 1, &new).unwrap();
+    let again = reopened(&e);
+    for e in [&e, &again] {
+        let own = setup(e, 1);
+        assert_eq!((&own.rows[..], &own.columns[..]), (&[1][..], &[0][..]));
+        assert!(own.filters.is_empty());
+    }
+    for _ in 0..3 {
+        assert!(e.undo());
+    }
+    assert_eq!(setup(&e, 1).rows, [1]);
+}
+
+/// Nothing changes when one of the sheets does not let people change its pivot tables.
+#[test]
+fn every_sheet_with_a_connected_report_has_to_allow_a_change() {
+    let (mut e, id) = sliced();
+    e.toggle_slicer_item(id, "East", false).unwrap();
+    let both: Vec<_> = e
+        .slicer_targets(id)
+        .iter()
+        .map(|target| (target.sheet, target.cell))
+        .collect();
+    let state = |e: &EditSession| {
+        let cards = e.workbook().slicer_cards();
+        (e.revision(), cards, total(e, 1), total(e, 2))
+    };
+    // The second report would leave the slicer.
+    e.protect_sheet(2, &[], "").unwrap();
+    let before = state(&e);
+    assert_eq!((before.2, before.3), (90., 30.));
+    assert!(e.connect_slicer(id, &both[..1]).is_err());
+    assert!(e.delete_slicer(id).is_err());
+    assert!(e.clear_slicer(id).is_err());
+    assert_eq!(state(&e), before);
+    e.unprotect_sheet(2, "").unwrap();
+    e.connect_slicer(id, &both[..1]).unwrap();
+    // It would come back.
+    e.protect_sheet(2, &[], "").unwrap();
+    let before = state(&e);
+    assert!(e.connect_slicer(id, &both).is_err());
+    assert_eq!(state(&e), before);
+    e.unprotect_sheet(2, "").unwrap();
+    // The card is on the first sheet, also if it only filters the other one.
+    e.connect_slicer(id, &both[1..]).unwrap();
+    e.protect_sheet(1, &[], "").unwrap();
+    let before = state(&e);
+    assert!(e.connect_slicer(id, &both[1..]).is_err());
+    assert!(e.delete_slicer(id).is_err());
+    assert_eq!(state(&e), before);
+    e.unprotect_sheet(1, "").unwrap();
+    e.delete_slicer(id).unwrap();
+    assert!(e.workbook().slicer_cards().is_empty());
+}
+
+fn part_of(file: &Package, start: &str) -> String {
+    let mut all = file.parts.keys().filter(|path| path.starts_with(start));
+    let found = all.next().unwrap_or_else(|| panic!("no {start}"));
+    assert_eq!(all.next(), None);
+    found.clone()
+}
+
+/// Another program can choose items in the slicer that the filter of the first report does not
+/// say, and mark those without records.
+#[test]
+fn a_new_title_keeps_the_marks_of_the_items_in_the_file() {
+    let (mut e, id) = sliced();
+    e.toggle_slicer_item(id, "East", false).unwrap();
+    let file = file_of(&e);
+    let path = part_of(&file, "xl/slicerCaches/");
+    let file = file
+        .replace(
+            &path,
+            "tabular pivotCacheId=",
+            r#"tabular sortOrder="descending" showMissing="0" pivotCacheId="#,
+        )
+        .replace(&path, r#"i x="1"/>"#, r#"i x="1" s="1" nd="1"/>"#);
+    let mut e = open(&file.bytes());
+    let id = e.workbook().slicer_cards()[0].id;
+    e.set_slicer_caption(id, "المنطقة").unwrap();
+    let saved = file_of(&e);
+    let cache = saved.text(&path);
+    for kept in [r#"sortOrder="descending""#, r#"showMissing="0""#] {
+        assert!(cache.contains(kept), "{kept}: {cache}");
+    }
+    assert_eq!(cache.matches(r#" s="1""#).count(), 2, "{cache}");
+    assert_eq!(cache.matches(r#" nd="1""#).count(), 1, "{cache}");
+    let cards = part_of(&saved, "xl/slicers/");
+    assert!(saved.text(&cards).contains("المنطقة"));
+    // Somebody who chooses decides.
+    let mut e = open(&saved.bytes());
+    let id = e.workbook().slicer_cards()[0].id;
+    e.toggle_slicer_item(id, "West", false).unwrap();
+    let saved = file_of(&e);
+    let cache = saved.text(&path);
+    assert_eq!(cache.matches(r#" s="1""#).count(), 1, "{cache}");
+    assert!(cache.contains(r#"sortOrder="descending""#), "{cache}");
+}
+
+/// The drawing is only read for the places of the cards. One that is too deep to be read does
+/// not harm anything else.
+#[test]
+fn a_drawing_beyond_the_limits_does_not_take_the_slicers_along() {
+    let (e, _) = sliced();
+    let file = file_of(&e);
+    let path = part_of(&file, "xl/drawings/drawing");
+    let deep = SecurityLimits::default().max_xml_depth + 10;
+    let deep = format!("{}{}", "<a>".repeat(deep), "</a>".repeat(deep));
+    for text in [
+        format!("<x>{deep}</x>"),
+        r#"<!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;&a;</x>"#.to_owned(),
+    ] {
+        let mut file = file.clone();
+        file.parts.insert(path.clone(), text.into_bytes());
+        let mut e = open(&file.bytes());
+        let cards = e.workbook().slicer_cards();
+        assert_eq!((cards.len(), cards[0].targets), (1, 2));
+        e.toggle_slicer_item(cards[0].id, "West", false).unwrap();
+        assert_eq!((total(&e, 1), total(&e, 2)), (10., 2.));
+    }
+}
+
+/// Both reports with a timeline: 1 and 2 January, and 1 February 2024.
+fn timed() -> (EditSession, u32) {
+    let mut e = sales();
+    let dates = StylePatch {
+        num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+        ..Default::default()
+    };
+    e.set_range_style(0, 1, 0, 3, 0, &dates).unwrap();
+    e.create_pivot(0, RANGE, "rows=2 values=3:sum", false)
+        .unwrap();
+    e.create_pivot(0, RANGE, "rows=1 values=4:sum", false)
+        .unwrap();
+    let id = e.add_timeline(1, 2, 0, 0).unwrap();
+    let targets = e.slicer_targets(id);
+    let both: Vec<_> = targets.iter().map(|one| (one.sheet, one.cell)).collect();
+    assert_eq!(both.len(), 2);
+    e.connect_slicer(id, &both).unwrap();
+    (e, id)
+}
+
+fn card(e: &EditSession) -> SlicerCard {
+    let mut cards = e.workbook().slicer_cards();
+    assert_eq!(cards.len(), 1);
+    cards.remove(0)
+}
+
+fn periods(e: &EditSession) -> Vec<(String, bool)> {
+    let items = card(e).items.into_iter();
+    items.map(|item| (item.name, item.selected)).collect()
+}
+
+fn all_of(names: &[&str], chosen: &[bool]) -> Vec<(String, bool)> {
+    let names = names.iter().map(|name| name.to_string());
+    names.zip(chosen.iter().copied()).collect()
+}
+
+#[test]
+fn a_timeline_filters_every_connected_report_by_its_days() {
+    let (mut e, id) = timed();
+    let own = card(&e);
+    assert_eq!((own.level, own.targets), (Some(TimelineLevel::Months), 2));
+    assert!(!own.is_filtered);
+    let months = ["2024-01", "2024-02"];
+    assert_eq!(periods(&e), all_of(&months, &[true, true]));
+    e.choose_timeline(id, 1, 1).unwrap();
+    assert_eq!((total(&e, 1), total(&e, 2)), (60., 20.));
+    assert_eq!(periods(&e), all_of(&months, &[false, true]));
+    // One step for both.
+    assert!(e.undo());
+    assert_eq!((total(&e, 1), total(&e, 2)), (100., 32.));
+    assert!(!card(&e).is_filtered);
+    assert!(e.redo());
+    assert_eq!((total(&e, 1), total(&e, 2)), (60., 20.));
+
+    // Another length of the periods shows the same days.
+    let days = ["2024-01-01", "2024-01-02", "2024-02-01"];
+    for (level, names, chosen) in [
+        (TimelineLevel::Years, &["2024"][..], &[true][..]),
+        (TimelineLevel::Quarters, &["2024-Q1"], &[true]),
+        (TimelineLevel::Days, &days, &[false, false, true]),
+    ] {
+        e.set_timeline_level(id, level).unwrap();
+        assert_eq!(card(&e).level, Some(level));
+        assert_eq!(periods(&e), all_of(names, chosen), "{level:?}");
+        assert_eq!(total(&e, 1), 60.);
+    }
+    // From either end.
+    e.choose_timeline(id, 1, 0).unwrap();
+    assert_eq!((total(&e, 1), total(&e, 2)), (40., 12.));
+    assert_eq!(periods(&e), all_of(&days, &[true, true, false]));
+    e.clear_slicer(id).unwrap();
+    assert_eq!((total(&e, 1), total(&e, 2)), (100., 32.));
+    assert!(!card(&e).is_filtered);
+}
+
+#[test]
+fn a_timeline_finds_new_dates_of_its_days() {
+    let (mut e, id) = timed();
+    e.choose_timeline(id, 0, 0).unwrap();
+    assert_eq!(total(&e, 1), 40.);
+    // From February to the end of January.
+    e.set_cell_input(0, 3, 0, "45322").unwrap();
+    e.create_pivot(1, MergedRange::clamped(2, 0, 2, 0), "refresh", false)
+        .unwrap();
+    assert_eq!(total(&e, 1), 100.);
+}
+
+#[test]
+fn timelines_are_kept_in_a_file_and_can_be_used_again() {
+    let (mut e, id) = timed();
+    e.choose_timeline(id, 1, 1).unwrap();
+    assert!(losses_on_save(e.workbook()).is_empty());
+    let mut file = file_of(&e);
+    for (at, sales, days) in [
+        (0, 60., ("2024-02-01", "2024-02-29")),
+        (1, 40., ("2024-01-01", "2024-01-31")),
+    ] {
+        for (path, text) in &file.parts {
+            if path.ends_with(".xml") || path.ends_with(".rels") {
+                let text = std::str::from_utf8(text).unwrap();
+                roxmltree::Document::parse(text).unwrap_or_else(|why| panic!("{path}: {why}"));
+            }
+        }
+        part_of(&file, "xl/timelines/timeline");
+        let cache = file.text(&part_of(&file, "xl/timelineCaches/timelineCache"));
+        let chosen = format!(
+            r#"selection startDate="{}T00:00:00" endDate="{}T00:00:00""#,
+            days.0, days.1
+        );
+        assert!(cache.contains(&chosen), "{cache}");
+        assert_eq!(cache.matches("<pivotTable ").count(), 2, "{cache}");
+        assert!(file.text(TABLE).contains("dateBetween"));
+        e = open(&file.bytes());
+        let own = card(&e);
+        assert_eq!((own.level, own.targets), (Some(TimelineLevel::Months), 2));
+        assert!(own.is_filtered && own.items[1 - at].selected && !own.items[at].selected);
+        assert_eq!(total(&e, 1), sales);
+        e.choose_timeline(own.id, at, at).unwrap();
+        file = file_of(&e);
+    }
+    let mut e = open(&file.bytes());
+    let id = card(&e).id;
+    e.delete_slicer(id).unwrap();
+    let file = file_of(&e);
+    let is_timeline = |path: &&String| path.to_lowercase().contains("timeline");
+    assert_eq!(file.parts.keys().find(is_timeline), None);
+    let e = open(&file.bytes());
+    assert!(e.workbook().slicer_cards().is_empty());
+    // The report keeps its filter.
+    assert_eq!(total(&e, 1), 60.);
+}
+
+#[test]
+fn an_open_document_says_that_it_loses_timelines() {
+    let (mut e, id) = timed();
+    e.choose_timeline(id, 0, 0).unwrap();
+    assert!(ods_omissions(e.workbook()).contains(&LossKind::Slicers));
+    let ods = write_ods(e.workbook()).unwrap();
+    let ods = EditSession::open(&ods, Some("a.ods"), &SecurityLimits::default()).unwrap();
+    assert!(ods.workbook().slicer_cards().is_empty());
+    assert_eq!(total(&ods, 1), 40.);
+}
+
+#[test]
+fn a_timeline_needs_dates_and_periods_that_are_there() {
+    let (mut e, id) = timed();
+    let revision = e.revision();
+    // Names, and numbers that are no dates.
+    for field in [1, 2] {
+        let error = e.add_timeline(1, 2, 0, field).unwrap_err();
+        assert!(error.to_string().contains(TIMELINE_MESSAGE), "{error}");
+    }
+    // A field has one card that says what its filter is.
+    assert!(e.add_slicer(1, 2, 0, 0).is_err());
+    assert!(e.choose_timeline(id, 0, 2).is_err());
+    assert!(e.choose_slicer_items(id, &["45292".into()]).is_err());
+    assert_eq!(e.revision(), revision);
+    let other = e.add_slicer(1, 2, 0, 1).unwrap();
+    assert!(e.choose_timeline(other, 0, 0).is_err());
+    assert!(e.set_timeline_level(other, TimelineLevel::Days).is_err());
+    e.protect_sheet(2, &[], "").unwrap();
+    assert!(e.choose_timeline(id, 0, 0).is_err());
+    assert_eq!(total(&e, 1), 100.);
 }

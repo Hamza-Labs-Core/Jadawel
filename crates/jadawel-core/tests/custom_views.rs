@@ -4,11 +4,14 @@ mod package;
 
 use std::collections::BTreeSet;
 
-use jadawel_core::edit::VIEW_NAME_MESSAGE;
+use jadawel_core::edit::{
+    SortLevel, SortOn, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
+};
 use jadawel_core::losses::{losses_on_save, ods_omissions, LossKind};
-use jadawel_core::model::MergedRange;
-use jadawel_core::{write_ods, write_xlsx, EditSession, SecurityLimits};
-use package::{Package, ARABIC, SALES};
+use jadawel_core::model::{Color, MergedRange};
+use jadawel_core::table::TableCreateOptions;
+use jadawel_core::{write_ods, write_xlsx, EditSession, SecurityLimits, SheetSort, StylePatch};
+use package::{Package, ARABIC, MAIN, SALES};
 
 const BOOK: &str = "xl/workbook.xml";
 
@@ -275,14 +278,317 @@ fn views_of_a_file_stay_as_they_are_when_a_cell_changes() {
     assert!(!e.workbook().sheets[1].show_gridlines);
 }
 
-#[test]
-fn an_open_document_says_that_it_loses_views() {
-    let mut e = two_views();
-    assert!(ods_omissions(e.workbook()).contains(&LossKind::CustomViews));
+/// Save as an open document, and open it again.
+fn as_ods(e: &EditSession) -> EditSession {
     let ods = write_ods(e.workbook()).unwrap();
-    let ods = EditSession::open(&ods, Some("a.ods"), &SecurityLimits::default()).unwrap();
-    assert!(ods.workbook().custom_views().is_empty());
+    EditSession::open(&ods, Some("a.ods"), &SecurityLimits::default()).unwrap()
+}
+
+fn loses_views(e: &EditSession) -> bool {
+    ods_omissions(e.workbook()).contains(&LossKind::CustomViews)
+}
+
+#[test]
+fn an_open_document_keeps_the_views() {
+    let mut e = two_views();
+    // The second time the document is what was opened.
+    for _ in 0..2 {
+        assert!(!loses_views(&e));
+        e = as_ods(&e);
+        assert_eq!(names(&e), ["Input", "طباعة"]);
+        let own = e.apply_custom_view(0).unwrap();
+        assert_eq!((own.sheet, own.zoom), (1, Some(125)));
+        assert!(is_input(&e));
+        let own = e.apply_custom_view(1).unwrap();
+        assert_eq!((own.sheet, own.zoom), (0, Some(80)));
+        assert!(!is_input(&e));
+        assert!(e.workbook().sheets[1].page_settings().landscape);
+    }
+    // And back into a workbook.
+    let mut e = open(&saved(&e, true).bytes());
+    assert_eq!(names(&e), ["Input", "طباعة"]);
+    e.apply_custom_view(0).unwrap();
+    assert!(is_input(&e));
+}
+
+const RED: Color = Color {
+    r: 220,
+    g: 38,
+    b: 38,
+    a: 255,
+};
+
+/// Show only the rows of the first sheet that are red.
+fn only_red(e: &mut EditSession) {
+    let red = StylePatch {
+        fill_color: Some(Some(RED)),
+        ..Default::default()
+    };
+    e.set_range_style(0, 3, 0, 4, 0, &red).unwrap();
+    e.filter_color(0, GRID, 0, RED, false).unwrap();
+}
+
+/// The number of a color is only right in one workbook, so the document says what it loses.
+#[test]
+fn a_color_filter_of_a_workbook_view_is_named_as_lost() {
+    let mut e = open(&Package::new().bytes());
+    only_red(&mut e);
+    e.save_custom_view("Red", 0, 100, true, true).unwrap();
+    assert!(loses_views(&e));
     e.delete_custom_view(0).unwrap();
-    e.delete_custom_view(0).unwrap();
-    assert!(!ods_omissions(e.workbook()).contains(&LossKind::CustomViews));
+    assert!(!loses_views(&e));
+}
+
+/// The numbers from 1 to 10 in A1:B10. The first row is the titles.
+const GRID: MergedRange = MergedRange {
+    start_row: 0,
+    start_col: 0,
+    end_row: 9,
+    end_col: 1,
+};
+
+fn order(key: u32, descending: bool) -> Option<SheetSort> {
+    Some(SheetSort {
+        range: MergedRange {
+            start_row: 1,
+            ..GRID
+        },
+        case_sensitive: false,
+        levels: vec![SortLevel {
+            key,
+            descending,
+            on: SortOn::Values,
+        }],
+    })
+}
+
+/// The first sheet with the view `Small`, which has three rows, the largest first, and the view
+/// `الكل` with all of them.
+fn sheet_views() -> EditSession {
+    let mut e = open(&Package::new().bytes());
+    let values: BTreeSet<String> = ["2", "3", "4"].map(str::to_owned).into();
+    e.filter_values(0, GRID, 0, values).unwrap();
+    e.hide_cols(0, 5..=5).unwrap();
+    assert_eq!(e.save_sheet_view(0, "Small", order(1, true)).unwrap(), 0);
+    e.clear_filter(0).unwrap();
+    e.show_cols(0, 5..=5).unwrap();
+    assert_eq!(e.save_sheet_view(0, " الكل ", order(0, false)).unwrap(), 1);
+    e
+}
+
+fn sheet_names(e: &EditSession, sheet: usize) -> Vec<&str> {
+    let views = e.workbook().sheets[sheet].named_views().iter();
+    views.map(|view| view.name.as_str()).collect()
+}
+
+/// What a column of the first sheet shows.
+fn shown(e: &EditSession, column: u32) -> Vec<String> {
+    let sheet = &e.workbook().sheets[0];
+    let rows = (0..15).filter(|row| !sheet.is_row_hidden(*row));
+    let cells = rows.filter_map(|row| sheet.get_cell(row, column));
+    cells.map(|cell| cell.value.to_plain_string()).collect()
+}
+
+fn is_hidden(e: &EditSession, column: u32) -> bool {
+    let columns = &e.workbook().sheets[0].columns;
+    columns.get(&column).is_some_and(|spec| spec.hidden)
+}
+
+#[test]
+fn a_sheet_view_has_its_own_order_filter_and_hidden_columns() {
+    let all: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+    for form in ["", "same", "new", "ods"] {
+        let mut e = sheet_views();
+        assert!(losses_on_save(e.workbook()).is_empty() && !loses_views(&e));
+        e = match form {
+            "" => e,
+            "ods" => as_ods(&e),
+            _ => open(&saved(&e, form == "new").bytes()),
+        };
+        assert_eq!(sheet_names(&e, 0), ["Small", "الكل"], "{form}");
+        assert!(sheet_names(&e, 1).is_empty() && names(&e).is_empty());
+        let views = e.workbook().sheets[0].named_views();
+        assert!(views.iter().all(|view| view.is_understood()));
+        assert!(views[0].has_filter() && views[0].has_hidden_lines());
+        assert!(!views[1].has_filter() && !views[1].has_hidden_lines());
+        assert_eq!(views[0].sorted_by(), [(1, true)]);
+        assert_eq!(views[1].sorted_by(), [(0, false)]);
+
+        e.hide_rows(1, 2..=2).unwrap();
+        e.apply_sheet_view(0, 0).unwrap();
+        assert_eq!(shown(&e, 0), ["1", "4", "3", "2"], "{form}");
+        assert_eq!(shown(&e, 1), ["10", "40", "30", "20"], "{form}");
+        assert!(is_hidden(&e, 5));
+        assert_eq!(e.sheet_sort(0), order(1, true));
+        // The other sheet stays as it is.
+        assert!(e.workbook().sheets[1].is_row_hidden(2));
+        // One step.
+        assert!(e.undo());
+        assert_eq!(shown(&e, 0), all, "{form}");
+        assert!(!is_hidden(&e, 5));
+        assert!(e.redo());
+        e.apply_sheet_view(0, 1).unwrap();
+        assert_eq!(shown(&e, 0), all, "{form}");
+        assert!(!is_hidden(&e, 5) && !e.workbook().sheets[0].has_filter());
+    }
+}
+
+fn views_of(file: &Package) -> &str {
+    let mut parts = file.parts.keys();
+    let part = parts.find(|path| path.starts_with("xl/namedSheetViews/namedSheetView"));
+    file.text(part.unwrap())
+}
+
+/// Excel finds the filter of the sheet by its identity.
+#[test]
+fn the_file_says_which_filter_a_sheet_view_is_about() {
+    for fresh in [false, true] {
+        let mut e = sheet_views();
+        e.apply_sheet_view(0, 0).unwrap();
+        let file = saved(&e, fresh);
+        let doc = roxmltree::Document::parse(views_of(&file)).unwrap();
+        let find = |doc: &roxmltree::Document<'_>, tag: &str, name: &str| {
+            let mut nodes = doc.descendants().filter(|n| n.tag_name().name() == tag);
+            let node = nodes.next().unwrap();
+            let mut names = node.attributes();
+            let own = names.find(|own| own.name() == name);
+            own.unwrap().value().to_owned()
+        };
+        let sheets = file.parts.keys();
+        let mut sheets = sheets.filter(|path| {
+            path.starts_with("xl/worksheets/sheet") && file.text(path).contains("<autoFilter")
+        });
+        let sheet = roxmltree::Document::parse(file.text(sheets.next().unwrap())).unwrap();
+        assert_eq!(
+            find(&doc, "nsvFilter", "filterId"),
+            find(&sheet, "autoFilter", "uid")
+        );
+        assert_eq!(find(&doc, "nsvFilter", "ref"), "A1:B10");
+    }
+}
+
+#[test]
+fn a_sheet_view_keeps_the_colors_that_its_filter_looks_for() {
+    let mut e = open(&Package::new().bytes());
+    only_red(&mut e);
+    e.save_sheet_view(0, "Red", None).unwrap();
+    e.clear_filter(0).unwrap();
+    assert!(!loses_views(&e));
+    for mut e in [open(&saved(&e, true).bytes()), as_ods(&e)] {
+        assert_eq!(shown(&e, 0).len(), 10);
+        e.apply_sheet_view(0, 0).unwrap();
+        assert_eq!(shown(&e, 0), ["1", "4", "5"]);
+    }
+}
+
+#[test]
+fn a_sheet_view_follows_its_cells() {
+    let mut e = open(&saved(&sheet_views(), false).bytes());
+    e.insert_rows(0, 0, 2).unwrap();
+    e.insert_cols(0, 0, 1).unwrap();
+    // The largest number.
+    e.delete_rows(0, 11, 1).unwrap();
+    assert!(losses_on_save(e.workbook()).is_empty());
+    let mut e = open(&saved(&e, false).bytes());
+    let views = e.workbook().sheets[0].named_views();
+    assert_eq!(views[0].sorted_by(), [(2, true)]);
+    e.apply_sheet_view(0, 0).unwrap();
+    assert_eq!(shown(&e, 1), ["1", "4", "3", "2"]);
+    assert!(is_hidden(&e, 6) && !is_hidden(&e, 5));
+}
+
+#[test]
+fn sheet_views_are_replaced_and_deleted_by_name() {
+    let mut e = sheet_views();
+    let revision = e.revision();
+    for name in ["", "  ", "a\nb", &"x".repeat(101)] {
+        let error = e.save_sheet_view(0, name, None).unwrap_err();
+        assert!(error.to_string().contains(VIEW_NAME_MESSAGE), "{name:?}");
+    }
+    // A column that is not in the rows.
+    assert!(e.save_sheet_view(0, "Bad", order(7, false)).is_err());
+    assert!(e.apply_sheet_view(0, 2).is_err());
+    assert!(e.apply_sheet_view(1, 0).is_err());
+    assert!(e.delete_sheet_view(0, 2).is_err());
+    assert_eq!(e.revision(), revision);
+    assert_eq!(e.save_sheet_view(0, "SMALL", order(0, true)).unwrap(), 0);
+    assert_eq!(sheet_names(&e, 0), ["SMALL", "الكل"]);
+    // The same name on another sheet, and for the workbook, is another view.
+    assert_eq!(e.save_sheet_view(1, "Small", None).unwrap(), 0);
+    e.save_custom_view("Small", 0, 100, true, true).unwrap();
+    e.delete_sheet_view(0, 0).unwrap();
+    assert_eq!(sheet_names(&e, 0), ["الكل"]);
+    assert_eq!(
+        (sheet_names(&e, 1), names(&e)),
+        (vec!["Small"], vec!["Small"])
+    );
+    assert!(e.undo());
+    assert_eq!(sheet_names(&e, 0), ["SMALL", "الكل"]);
+    // The part goes with the last view.
+    let mut e = open(&saved(&e, false).bytes());
+    for (sheet, count) in [(0, 2), (1, 1)] {
+        for _ in 0..count {
+            e.delete_sheet_view(sheet, 0).unwrap();
+        }
+    }
+    let file = saved(&e, false);
+    let is_view = |path: &&String| path.contains("namedSheetView");
+    assert_eq!(file.parts.keys().find(is_view), None);
+}
+
+#[test]
+fn a_sheet_view_does_not_filter_a_table() {
+    let mut e = sheet_views();
+    let options = TableCreateOptions {
+        name: Some("Numbers".into()),
+        header_row: true,
+        ..Default::default()
+    };
+    e.create_table(0, 0, 0, 9, 1, options).unwrap();
+    let error = e.apply_sheet_view(0, 0).unwrap_err();
+    assert!(error.to_string().contains(SHEET_VIEW_TABLE_MESSAGE));
+    assert_eq!(shown(&e, 0).len(), 10);
+}
+
+/// Jadawel does not know what Excel says about the filter of a table. It leaves the view alone.
+#[test]
+fn a_view_from_excel_stays_until_its_cells_move() {
+    let part = "xl/namedSheetViews/namedSheetView1.xml";
+    let excel = r#"<namedSheetView name="From Excel" id="{ABCDEFAB-1111-4111-8111-ABCDEFABCDEF}"><nsvFilter filterId="{ABCDEFAB-2222-4222-8222-ABCDEFABCDEF}" ref="A3:B6" tableId="7"><columnFilter colId="1" id="{ABCDEFAB-3333-4333-8333-ABCDEFABCDEF}"><filter colId="1"><x:filters><x:filter val="30"/></x:filters></filter></columnFilter></nsvFilter></namedSheetView>"#;
+    let xml = format!(
+        r#"<namedSheetViews xmlns="http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews" xmlns:x="{MAIN}">{excel}</namedSheetViews>"#
+    );
+    let package = Package::new()
+        .part(part, "application/vnd.ms-excel.namedsheetviews+xml", &*xml)
+        .link(
+            SALES,
+            "rId20",
+            "http://schemas.microsoft.com/office/2019/04/relationships/namedSheetView",
+            "../namedSheetViews/namedSheetView1.xml",
+        );
+    let mut e = open(&package.bytes());
+    assert_eq!(sheet_names(&e, 0), ["From Excel"]);
+    assert!(!e.workbook().sheets[0].named_views()[0].is_understood());
+    let error = e.apply_sheet_view(0, 0).unwrap_err();
+    assert!(error.to_string().contains(SHEET_VIEW_KEPT_MESSAGE));
+    e.set_cell_input(0, 0, 0, "7").unwrap();
+    e.insert_rows(0, 20, 1).unwrap();
+    assert!(losses_on_save(e.workbook()).is_empty());
+    assert!(views_of(&saved(&e, false)).contains(r#"tableId="7""#));
+    // Another one beside it.
+    e.save_sheet_view(0, "Mine", None).unwrap();
+    for again in [open(&saved(&e, false).bytes()), as_ods(&e)] {
+        assert_eq!(sheet_names(&again, 0), ["From Excel", "Mine"]);
+        let file = saved(&again, true);
+        let text = views_of(&file);
+        assert!(
+            text.contains(r#"tableId="7""#) && text.contains(r#"<x:filter val="30"/>"#),
+            "{text}"
+        );
+    }
+    e.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(sheet_names(&e, 0), ["Mine"]);
+    let lost = losses_on_save(e.workbook());
+    assert!(lost.iter().any(|loss| loss.kind == LossKind::CustomViews));
+    assert!(loses_views(&e));
 }
