@@ -1890,3 +1890,119 @@ fn a_chosen_name_is_an_item_that_is_there() {
         assert_eq!(column(&again), expected, "{item} after a save");
     }
 }
+
+/// How many names of items that the source did not have are in the table.
+fn open_names(file: &package::Package) -> usize {
+    file.text(TABLE).matches("<jadawel:baseItem ").count()
+}
+
+/// A refresh keeps the item that others are compared with, also in a report that no file has
+/// yet. Somebody who edits the report can choose the name again.
+#[test]
+fn a_refresh_does_not_choose_another_item() {
+    let named = "rows=2 values=3:sum:difference:2:45300";
+    let unknown = ["#N/A", "#N/A", ""];
+    let found = ["", "40", ""];
+    let refresh = |e: &mut EditSession| {
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    };
+    for has_file_between in [false, true] {
+        let mut e = two_with_one_name();
+        e.create_pivot(0, RANGE, named, false).unwrap();
+        assert_eq!(column(&e), ["", "-30", "-50", ""]);
+        if has_file_between {
+            e = reopened(&e);
+        }
+        // The number leaves, and the text stays.
+        e.set_cell_input(0, 3, 1, "West").unwrap();
+        for _ in 0..2 {
+            refresh(&mut e);
+            assert_eq!(column(&e), unknown, "{has_file_between}");
+        }
+        let mut again = reopened(&e);
+        refresh(&mut again);
+        assert_eq!(column(&again), unknown, "{has_file_between}");
+        for mut e in [e, again] {
+            let edit = format!("edit {named}");
+            e.create_pivot(1, HOME, &edit, false).unwrap();
+            for _ in 0..2 {
+                assert_eq!(column(&e), found, "{has_file_between}");
+                let mut again = reopened(&e);
+                refresh(&mut again);
+                assert_eq!(column(&again), found, "{has_file_between}");
+                assert!(e.undo());
+                assert_eq!(column(&e), unknown, "{has_file_between}");
+                assert!(e.redo());
+            }
+        }
+    }
+}
+
+/// The name of an item that is not there yet can be that of any kind of value, also after a
+/// file.
+#[test]
+fn a_name_without_an_item_waits_for_any_kind_of_value() {
+    let named = "rows=2 values=3:sum:difference:2:45300";
+    let found = ["", "30", "-20", ""];
+    let refresh = |e: &mut EditSession| {
+        e.create_pivot(1, HOME, "refresh", false).unwrap();
+    };
+    for saves in 0..3 {
+        let mut e = report(named, false);
+        for _ in 0..saves {
+            let file = file_of(&e);
+            assert_eq!(open_names(&file), 1, "{}", file.text(TABLE));
+            assert!(file.text(CACHE).contains(r#"<s v="45300"/>"#));
+            e = opened(&file);
+            refresh(&mut e);
+        }
+        assert_eq!(column(&e), ["#N/A", "#N/A", ""], "{saves} saves");
+        e.set_cell_input(0, 1, 1, "45300").unwrap();
+        for _ in 0..2 {
+            refresh(&mut e);
+            assert_eq!(column(&e), found, "{saves} saves");
+            let file = file_of(&e);
+            assert_eq!(open_names(&file), 0, "{}", file.text(TABLE));
+            e = opened(&file);
+        }
+    }
+
+    // A file that has the text and does not say more means the text.
+    let mut e = sales();
+    e.set_cell_input(0, 1, 1, "'45300").unwrap();
+    e.create_pivot(0, RANGE, named, false).unwrap();
+    let file = file_of(&e);
+    assert!(file.text(CACHE).contains(r#"<s v="45300"/>"#));
+    assert_eq!(open_names(&file), 0);
+    let mut e = opened(&file);
+    refresh(&mut e);
+    assert_eq!(column(&e), found);
+    e.set_cell_input(0, 1, 1, "45300").unwrap();
+    refresh(&mut e);
+    assert_eq!(column(&e), ["#N/A", "#N/A", "#N/A", ""]);
+}
+
+/// The name of such an item comes and goes, and other extensions stay.
+#[test]
+fn a_name_without_an_item_leaves_other_extensions() {
+    let file = file_of(&report("rows=2 values=3:sum", false));
+    let mut e = opened(&marked(file, &[("Sum Sales", "Income")]));
+    for (way, names, newer) in [
+        ("difference:2:45300", 1, 0),
+        ("percent:2:45301", 1, 0),
+        ("percentOfParentRow", 0, 1),
+        ("difference:2:45300", 1, 0),
+        ("difference:2:West", 0, 0),
+    ] {
+        let spec = format!("rows=2 values=3:sum:{way}");
+        e.create_pivot(1, HOME, &format!("edit {spec}"), false)
+            .unwrap();
+        let file = file_of(&e);
+        let table = file.text(TABLE);
+        assert_eq!(open_names(&file), names, "{way}: {table}");
+        assert_eq!(table.matches("<x14:dataField ").count(), newer, "{way}");
+        assert_eq!(table.matches(r#"mark="Income""#).count(), 1, "{way}");
+        e = opened(&file);
+        assert_eq!(e.pivot_layout(1, 1, 0).unwrap().2, spec);
+    }
+}
