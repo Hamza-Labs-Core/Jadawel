@@ -414,8 +414,20 @@ fn people_with_one_name_stay_apart() {
             &format!(r#"personId="{NOOR}""#),
             &format!(r#"personId="{OTHER_LEE}""#),
         );
+    // What tells them apart in a list of people.
+    let accounts = |file: &Package| {
+        let e = open(&file.bytes());
+        let all = e.workbook().comment_people();
+        [LEE, OTHER_LEE].map(|id| {
+            let own = all.iter().find(|own| own.id == id).unwrap();
+            [own.name.clone(), own.account.clone()]
+        })
+    };
+    let expected = [["Lee", "lee"], ["Lee", "lee.second"]];
     for fresh in [false, true] {
         let mut e = open(&file.bytes());
+        // Also if nobody touched the conversation.
+        assert_eq!(accounts(&saved(&e, fresh)), expected, "{fresh}");
         let all = e.workbook().comment_people();
         let own = all.iter().map(|own| [&*own.id, &*own.name, &*own.account]);
         assert_eq!(
@@ -447,6 +459,7 @@ fn people_with_one_name_stay_apart() {
         let list = people(&file);
         assert_eq!(list.matches(r#"displayName="Lee""#).count(), 3, "{list}");
         assert!(list.contains(LEE) && list.contains(OTHER_LEE), "{list}");
+        assert_eq!(accounts(&file), expected, "{fresh}");
         let doc = file.parts.iter();
         let mut doc = doc.filter(|(path, _)| path.starts_with("xl/threadedComments/"));
         let text = String::from_utf8_lossy(doc.next().unwrap().1).into_owned();

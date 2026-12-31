@@ -616,7 +616,24 @@ fn the_filter_for_a_view_goes_when_it_is_in_the_way() {
     e.create_table(0, 0, 0, 9, 1, options).unwrap();
     let new = saved(&e, false);
     assert!(sheet_filters(&new).is_empty());
-    assert_eq!(sheet_names(&open(&new.bytes()), 0), ["Order"]);
+    let mut e = open(&new.bytes());
+    assert_eq!(sheet_names(&e, 0), ["Order"]);
+    // Without the table, the view needs its filter again. The views and the cells are the same.
+    let table = e.workbook().sheets[0].tables[0].id;
+    e.table_to_range(0, table).unwrap();
+    assert!(losses_on_save(e.workbook()).is_empty());
+    let new = saved(&e, false);
+    let sheets = sheet_filters(&new);
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(said(sheets[0], "autoFilter", "ref"), "A1:B10");
+    let id = said(sheets[0], "autoFilter", "uid");
+    let expected = ["namedSheetView".to_owned(), id, "A1:B10".to_owned()];
+    assert_eq!(view_filters(&new), [expected]);
+    // Nobody sees that filter here, and the view still sorts.
+    let mut e = open(&new.bytes());
+    assert!(!e.workbook().sheets[0].has_filter());
+    e.apply_sheet_view(0, 0).unwrap();
+    assert_eq!(e.sheet_sort(0), order(1, true));
 
     let mut e = open(&file.bytes());
     e.delete_sheet_view(0, 0).unwrap();
@@ -722,6 +739,22 @@ fn views_of_excel_stay_right_when_the_filter_of_the_sheet_is_cleared() {
         e.apply_sheet_view(0, 1).unwrap();
         assert_eq!(shown(&e, 0), ["1", "2", "3"]);
     }
+}
+
+/// Some files have views, but no filter that they are about. A change elsewhere does not touch
+/// them.
+#[test]
+fn views_without_a_filter_in_the_file_stay_as_they_are() {
+    let file = filtered_by_excel();
+    let text = file.text(SALES);
+    let (start, end) = (text.find("<autoFilter"), text.find("</autoFilter>"));
+    let filter = text[start.unwrap()..end.unwrap()].to_owned() + "</autoFilter>";
+    let file = file.replace(SALES, &filter, "");
+    let mut e = open(&file.bytes());
+    e.set_cell_input(0, 12, 0, "7").unwrap();
+    let new = saved(&e, false);
+    assert!(sheet_filters(&new).is_empty());
+    assert_eq!(views_of(&new), views_of(&file));
 }
 
 /// Views that the new filter can say follow it. The others are not for Excel any more.
