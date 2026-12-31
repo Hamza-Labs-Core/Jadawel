@@ -3,8 +3,8 @@ use jadawel_core::edit::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 use jadawel_core::model::{ChartKind, Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look, HUES, LAYOUTS};
 use jadawel_core::{
-    effective_cell_style, parse_bytes, wcag_contrast_ratio, write_xlsx, CellValue, EditSession,
-    SecurityLimits, StylePatch, Workbook,
+    effective_cell_style, parse_bytes, wcag_contrast_ratio, write_xlsx, CellError, CellValue,
+    EditSession, SecurityLimits, StylePatch, Workbook,
 };
 
 fn sheet(rows: &[&[&str]]) -> EditSession {
@@ -803,4 +803,103 @@ fn an_option_gives_no_fill_back_that_was_taken() {
     assert_eq!(fill(s.workbook(), 2, 1), None);
     assert_ne!(fill(s.workbook(), 2, 0), band);
     assert!(fill(s.workbook(), 4, 1).is_some());
+}
+
+/// Each part of a table that Excel can name, and those that are no single block.
+#[test]
+fn formulas_read_every_part_of_a_table() {
+    let mut s = sales();
+    let mut wanted = setup(None);
+    wanted.total_row = true;
+    s.format_as_table(0, SALES, &wanted).unwrap();
+    s.add_sheet("Other", false).unwrap();
+    let on_other = |s: &mut EditSession, typed: &str| {
+        s.set_cell_input(1, 0, 0, typed).unwrap();
+        let cell = s.workbook().sheets[1].get_cell(0, 0).unwrap();
+        cell.value.clone()
+    };
+    let spaced = "=COUNTA(Sales[ [#Headers], [#Data], [Units]:[Amount] ])";
+    for (typed, expected) in [
+        ("=SUM(Sales[[#Data],[#Totals],[Amount]])", 249.),
+        ("=SUM(Sales[[#Totals],[#Data],[Amount]])", 249.),
+        ("=SUM(Sales[[#Totals],[Amount]])", 124.5),
+        ("=COUNTA(Sales[[#Headers],[#Data],[Branch]:[Units]])", 8.),
+        (spaced, 8.),
+        ("=COUNTA(Sales[[#Headers],[#Data]])", 12.),
+        ("=COUNTA(Sales[[#All],[Units]:[Amount]])", 9.),
+        ("=SUM(Sales[[#Data],[Units]])", 12.),
+        // From the later column to the earlier one.
+        ("=SUM(Sales[[Amount]:[Units]])", 136.5),
+        // Two references with a colon between them.
+        ("=SUM(Sales[Units]:Sales[Amount])", 136.5),
+        ("=SUM(Sales[Units],Sales[Amount])", 136.5),
+    ] {
+        let value = on_other(&mut s, typed);
+        assert_eq!(value, CellValue::Number(expected), "{typed}");
+    }
+    // Columns that are apart, and parts that are, are no single block.
+    for typed in [
+        "=SUM(Sales[[Branch],[Amount]])",
+        "=SUM(Sales[[#Headers],[#Totals]])",
+        "=SUM(Sales[[#Headers],[#Totals],[Amount]])",
+        "=SUM(Sales[[#Data]:[Amount]])",
+        "=SUM(Sales[[Units],[#Data]])",
+        "=SUM(Sales[Nothing])",
+        // Nothing can come after the last part.
+        "=SUM(Sales[[Amount]x])",
+        "=SUM(Sales[[#Data],[Amount]x])",
+        "=SUM(Sales[[Units]:[Amount]x])",
+        "=SUM(Sales[[Units]:[Amount],])",
+    ] {
+        let value = on_other(&mut s, typed);
+        assert_eq!(value, CellValue::Error(CellError::Name), "{typed}");
+    }
+    // The row of the formula, in and beside the table.
+    for (typed, expected) in [
+        ("=SUM(Sales[@])", 48.5),
+        ("=Sales[@Amount]", 44.5),
+        ("=Sales[@[Amount]]", 44.5),
+        ("=SUM(Sales[@[Units]:[Amount]])", 48.5),
+        ("=SUM(Sales[[#This Row],[Units]:[Amount]])", 48.5),
+        ("=Sales[[#This Row],[Units]]", 4.),
+    ] {
+        s.set_cell_input(0, 2, 5, typed).unwrap();
+        assert_eq!(number(s.workbook(), 2, 5), expected, "{typed}");
+    }
+    let book = saved(&s, "table-parts");
+    assert_eq!(number(&book, 2, 5), 4.);
+}
+
+/// Brackets, number signs and apostrophes in a header have an apostrophe before them.
+#[test]
+fn headers_with_signs_are_written_with_apostrophes() {
+    let mut s = sheet(&[
+        &["Item", "Net [#1]", "Owner's", "Tax #", "a:b, c"],
+        &["Tea", "10", "1", "3", "5"],
+        &["Mint", "20", "2", "4", "6"],
+    ]);
+    let range = MergedRange::clamped(0, 0, 2, 4);
+    s.format_as_table(0, range, &setup(None)).unwrap();
+    for (row, (typed, expected)) in [
+        ("=SUM(Sales[Net '['#1']])", 30.),
+        ("=SUM(Sales[Owner''s])", 3.),
+        ("=SUM(Sales[Tax '#])", 7.),
+        ("=SUM(Sales[[Tax '#]])", 7.),
+        ("=SUM(Sales[[a:b, c]])", 11.),
+        ("=SUM(Sales[[Net '['#1']]:[Tax '#]])", 40.),
+        ("=SUM(Sales[[#All],[Owner''s]:[Tax '#]])", 10.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.set_cell_input(0, 5 + row as u32, 0, typed).unwrap();
+        assert_eq!(number(s.workbook(), 5 + row as u32, 0), expected, "{typed}");
+    }
+    s.set_cell_input(0, 1, 6, "=SUM(Sales[@[Net '['#1']]:[Owner''s]])")
+        .unwrap();
+    assert_eq!(number(s.workbook(), 1, 6), 11.);
+    let book = saved(&s, "table-signs");
+    for (row, expected) in [30., 3., 7., 7., 11., 40., 10.].into_iter().enumerate() {
+        assert_eq!(number(&book, 5 + row as u32, 0), expected);
+    }
 }

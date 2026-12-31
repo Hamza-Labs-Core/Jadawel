@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 use jadawel_core::{
     layout::{DisplayCommand, GridLayout, Viewport},
-    sparkline::{Kind, Style},
-    write_xlsx, EditSession, MetricTextMeasurer, SecurityLimits,
+    sparkline::{Blanks, Kind, Style},
+    write_fods, write_ods, write_xlsx, EditSession, MetricTextMeasurer, SecurityLimits,
 };
 
 fn draw(s: &EditSession) -> Vec<DisplayCommand> {
@@ -139,13 +139,171 @@ fn excel_group_uses_one_scale_and_replaces_only_its_extension() {
 }
 
 #[test]
-fn ods_warns_about_new_sparklines() {
+fn an_open_document_keeps_sparklines() {
     use jadawel_core::losses::{ods_omissions, LossKind};
-    let mut session = EditSession::new_blank(true);
+    let mut session = numbers(&["-1", "3", "2"]);
+    session.rename_sheet(0, "Q '1' & A").unwrap();
+    session.add_sheet("Two", false).unwrap();
+    let plain = Style::default();
+    session.set_sparklines(0, (0, 3), "A1:C1", plain).unwrap();
+    session.set_sparklines(0, (3, 3), "A1:C2", rich()).unwrap();
+    // On another sheet than its numbers.
+    let away = Style {
+        kind: Kind::WinLoss,
+        ..Style::default()
+    };
     session
-        .set_sparklines(0, (0, 3), "A1:C1", Style::default())
+        .set_sparklines(1, (0, 0), "'Q ''1'' & A'!A1:C1", away)
         .unwrap();
-    assert!(ods_omissions(session.workbook()).contains(&LossKind::Sparklines));
+    let lost = |s: &EditSession| ods_omissions(s.workbook()).contains(&LossKind::Sparklines);
+    assert!(!lost(&session));
+    for (name, bytes) in [
+        ("a.ods", write_ods(session.workbook()).unwrap()),
+        ("a.fods", write_fods(session.workbook()).unwrap()),
+    ] {
+        let read = EditSession::open(&bytes, Some(name), &SecurityLimits::default()).unwrap();
+        for (new, old) in read
+            .workbook()
+            .sheets
+            .iter()
+            .zip(&session.workbook().sheets)
+        {
+            assert_eq!(new.sparklines, old.sparklines, "{name}");
+        }
+        assert!(!lost(&read));
+        // And from there to an Excel file.
+        let excel = reload(&read);
+        assert_eq!(
+            excel.workbook().sheets[0].sparklines,
+            session.workbook().sheets[0].sparklines
+        );
+    }
     session.clear_sparkline(0, (0, 3)).unwrap();
-    assert!(!ods_omissions(session.workbook()).contains(&LossKind::Sparklines));
+    assert!(!lost(&session));
+}
+
+fn numbers(row: &[&str]) -> EditSession {
+    let mut s = EditSession::new_blank(false);
+    for (c, n) in row.iter().enumerate() {
+        s.set_cell_input(0, 0, c as u32, n).unwrap();
+    }
+    s
+}
+
+/// A style with another choice for everything.
+fn rich() -> Style {
+    use jadawel_core::model::Color;
+    Style {
+        kind: Kind::Column,
+        series: Color::rgb(1, 2, 3),
+        weight: 2.25,
+        rtl: true,
+        shared_min: true,
+        shared_max: false,
+        min: None,
+        max: Some(12.5),
+        blanks: Blanks::Span,
+        shows_hidden: true,
+        shows_axis: true,
+        axis: Color::rgb(4, 5, 6),
+        dates: Some("'Q ''1'' & A'!A9:C9".into()),
+        markers: [true, false, true, false, true, false],
+        colors: [10, 20, 30, 40, 50, 60].map(|n| Color::rgb(n, n, n)),
+    }
+}
+
+#[test]
+fn every_option_of_a_group_survives_an_excel_file() {
+    let mut s = numbers(&["-1", "3", "2"]);
+    s.rename_sheet(0, "Q '1' & A").unwrap();
+    s.set_sparklines(0, (0, 3), "A1:C1", rich()).unwrap();
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sparkline-options.xlsx"), &bytes).unwrap();
+    }
+    let read = reload(&s);
+    let groups = &read.workbook().sheets[0].sparklines;
+    assert_eq!(groups[0].style, rich());
+    // Its dates go along with their cells.
+    let mut s = read;
+    s.insert_rows(0, 5, 2).unwrap();
+    let style = &s.workbook().sheets[0].sparklines[0].style;
+    assert_eq!(style.dates.as_deref(), Some("'Q ''1'' & A'!A11:C11"));
+    assert!(s.undo());
+    // An end of the axis that is no number, or not in order, changes nothing.
+    for (min, max) in [(Some(5.), Some(5.)), (Some(f64::NAN), None)] {
+        let style = Style {
+            min,
+            max,
+            ..Style::default()
+        };
+        assert!(s.set_sparklines(0, (0, 3), "A1:C1", style).is_err());
+    }
+}
+
+/// Where a line starts and where it ends.
+type Segment = ((f32, f32), (f32, f32));
+
+fn lines(s: &EditSession) -> Vec<Segment> {
+    let segments = draw(s).into_iter().filter_map(|cmd| match cmd {
+        DisplayCommand::SparkSegment { from, to, .. } => Some((from, to)),
+        _ => None,
+    });
+    segments.collect()
+}
+
+#[test]
+fn blanks_hidden_cells_dates_and_ends_change_the_line() {
+    let with = |s: &mut EditSession, style: Style| {
+        s.set_sparklines(0, (0, 5), "A1:D1", style).unwrap();
+        lines(s)
+    };
+    // The third cell is empty.
+    let mut s = numbers(&["1", "2", "", "4"]);
+    let blanks = |blanks| Style {
+        blanks,
+        ..Style::default()
+    };
+    assert_eq!(with(&mut s, blanks(Blanks::Gap)).len(), 1);
+    assert_eq!(with(&mut s, blanks(Blanks::Zero)).len(), 3);
+    let spans = with(&mut s, blanks(Blanks::Span));
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].1, spans[1].0, "one line goes on");
+
+    let mut s = numbers(&["1", "2", "3", "4"]);
+    assert_eq!(with(&mut s, Style::default()).len(), 3);
+    s.hide_cols(0, 1..=1).unwrap();
+    assert_eq!(with(&mut s, Style::default()).len(), 2);
+    let all = Style {
+        shows_hidden: true,
+        ..Style::default()
+    };
+    assert_eq!(with(&mut s, all).len(), 3);
+
+    // The last day is far from the others.
+    let mut s = numbers(&["1", "2", "3", "4"]);
+    for (c, day) in ["1", "2", "3", "11"].iter().enumerate() {
+        s.set_cell_input(0, 5, c as u32, day).unwrap();
+    }
+    let even = with(&mut s, Style::default());
+    let wide = |line: &Segment| line.1 .0 - line.0 .0;
+    assert!((wide(&even[0]) - wide(&even[2])).abs() < 0.01);
+    let dated = Style {
+        dates: Some("Sheet1!A6:D6".into()),
+        ..Style::default()
+    };
+    let dated = with(&mut s, dated);
+    assert!((wide(&dated[0]) * 8. - wide(&dated[2])).abs() < 0.05);
+
+    // A higher end of the axis makes the same line flatter.
+    let high = Style {
+        min: Some(0.),
+        max: Some(100.),
+        ..Style::default()
+    };
+    let high = with(&mut s, high);
+    let rise = |lines: &[Segment]| (lines[2].1 .1 - lines[0].0 .1).abs();
+    assert!(rise(&high) * 10. < rise(&even));
 }

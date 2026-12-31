@@ -463,11 +463,31 @@ fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
 fn save_as_ods_describes_losses_in_both_languages() {
     test_platform::init_platform(false);
     let dir = tempfile::tempdir().unwrap();
-    let (ui, _) = open(dir.path(), "source.xlsx", &book());
-    for (arabic, formatting, validation) in [
-        (false, "conditional formatting", "data validation"),
-        (true, "التنسيق الشرطي", "التحقق من البيانات"),
+    // An open document has the usual limits, but not a kind that it does not know.
+    let odd = LIMIT.replace("whole", "colour");
+    let odd = Package::new()
+        .after(SALES, "</sheetData>", RULE)
+        .after(ARABIC, "</sheetData>", &odd)
+        .bytes();
+    for (arabic, bytes, formatting, validation, is_lost) in [
+        (
+            false,
+            book(),
+            "conditional formatting",
+            "data validation",
+            false,
+        ),
+        (true, book(), "التنسيق الشرطي", "التحقق من البيانات", false),
+        (
+            false,
+            odd.clone(),
+            "conditional formatting",
+            "data validation",
+            true,
+        ),
+        (true, odd, "التنسيق الشرطي", "التحقق من البيانات", true),
     ] {
+        let (ui, _) = open(dir.path(), "source.xlsx", &bytes);
         ui.set_ui_rtl(arabic);
         ui.invoke_save_to(
             dir.path()
@@ -480,9 +500,10 @@ fn save_as_ods_describes_losses_in_both_languages() {
         assert_eq!(ui.get_dialog(), "save");
         let warning = ui.get_omissions();
         assert!(
-            warning.contains("ODS") && warning.contains(formatting) && warning.contains(validation),
+            warning.contains("ODS") && warning.contains(formatting),
             "{warning}"
         );
+        assert_eq!(warning.contains(validation), is_lost, "{warning}");
         press(&ui, Key::Escape);
     }
 }
