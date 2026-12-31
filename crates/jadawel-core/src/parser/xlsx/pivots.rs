@@ -3,7 +3,9 @@ use super::*;
 use crate::{
     keep::{child, elements},
     model::{PivotOrigin, PivotSummary},
+    pivot_calc::CALCULATED,
     pivot_show::{item_value, measure_in, Frame, Side},
+    CalculatedField,
 };
 use std::collections::BTreeMap;
 
@@ -31,8 +33,10 @@ pub(super) fn read(
     let doc = parse_xml_safe(&cache, &xml, limits)?;
     let origin = PivotOrigin {
         table: path.into(),
+        name: root.attribute("name").unwrap_or_default().to_owned(),
         cache,
         protected,
+        timelines: Vec::new(),
         dirty: false,
     };
     Ok(summary(root, doc.root_element(), output, origin, date_1904))
@@ -48,11 +52,16 @@ fn summary(
     let worksheet = child(child(cache, "cacheSource")?, "worksheetSource")?;
     let source = worksheet.attribute("sheet")?.to_owned();
     let range = parse_range_ref(worksheet.attribute("ref")?)?;
+    let cached = elements(child(cache, "cacheFields")?).collect::<Vec<_>>();
+    let (calculated, places) = calculated(&cached);
     let field = |raw: &str| {
-        range
-            .start_col
-            .checked_add(raw.parse::<u32>().ok()?)
-            .filter(|&c| c <= range.end_col)
+        let number = raw.parse::<u32>().ok()?;
+        let column = range.start_col.checked_add(number)?;
+        if column <= range.end_col {
+            return Some(column);
+        }
+        let at = places.iter().position(|own| *own == number as usize)?;
+        Some(CALCULATED + at as u32)
     };
     let axis = |tag: &str| {
         child(root, tag)
@@ -66,7 +75,6 @@ fn summary(
     let rows = axis("rowFields")?;
     let columns = axis("colFields")?;
     let fields = elements(child(root, "pivotFields")?).collect::<Vec<_>>();
-    let cached = elements(child(cache, "cacheFields")?).collect::<Vec<_>>();
     let mut measures = vec![];
     for (at, n) in elements(child(root, "dataFields")?).enumerate() {
         let mut measure = measure_in(n, &fields, &cached, date_1904, field)?;
@@ -77,7 +85,8 @@ fn summary(
         return None;
     }
     let mut order = BTreeMap::new();
-    for (i, (own, cache)) in fields.iter().zip(&cached).enumerate() {
+    let width = (range.end_col - range.start_col + 1) as usize;
+    for (i, (own, cache)) in fields.iter().zip(&cached).enumerate().take(width) {
         if let Some(items) = order_in(*own, *cache, date_1904) {
             order.insert(field(&i.to_string())?, items);
         }
@@ -86,7 +95,7 @@ fn summary(
     // The one for the rows is the last column.
     let grand_totals = (shows("colGrandTotals"), shows("rowGrandTotals"));
     let frame = frame(root, (&rows, &columns), measures.len(), grand_totals);
-    let mut filters = BTreeMap::new();
+    let mut filters = crate::model::Filters::default();
     for page in child(root, "pageFields").into_iter().flat_map(elements) {
         filters.insert(field(page.attribute("fld")?)?, Vec::new());
     }
@@ -137,7 +146,27 @@ fn summary(
         order,
         grand_totals,
         frame,
+        calculated,
+        slicers: Vec::new(),
     })
+}
+
+/// The fields of a cache that a formula makes, and the place of each.
+pub(crate) fn calculated(cached: &[Node<'_, '_>]) -> (Vec<CalculatedField>, Vec<usize>) {
+    let mut fields = Vec::new();
+    let mut places = Vec::new();
+    for (at, node) in cached.iter().enumerate() {
+        let (Some(name), Some(formula)) = (node.attribute("name"), node.attribute("formula"))
+        else {
+            continue;
+        };
+        fields.push(CalculatedField {
+            name: crate::xml_text::from_file(name).into_owned(),
+            formula: crate::xml_text::from_file(formula).into_owned(),
+        });
+        places.push(at);
+    }
+    (fields, places)
 }
 
 /// The items of a field in the order that somebody gave them. `None` if they are sorted from

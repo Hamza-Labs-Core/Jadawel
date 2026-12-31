@@ -11,14 +11,14 @@ pub struct SortOptions {
     pub case_sensitive: bool,
     pub ignore_al: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SortLevel {
     /// Absolute zero-based column, or row for horizontal sorting.
     pub key: u32,
     pub descending: bool,
     pub on: SortOn,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SortOn {
     Values,
     List(Vec<String>),

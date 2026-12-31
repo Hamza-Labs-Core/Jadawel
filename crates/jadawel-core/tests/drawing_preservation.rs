@@ -1509,9 +1509,16 @@ fn imported_map_keeps_geography_byte_for_byte_and_is_never_a_second_picture() {
     assert_eq!(sheet.charts[0].kind, ChartKind::RegionMap);
     assert!(sheet.images.is_empty());
     assert!(sheet.shapes().is_empty());
-    assert!(session
-        .change_chart(0, 0, &ChartChange::Title(Some("Changed".into())))
-        .is_err());
+    // Another title leaves everything else of the map as it was.
+    let title = ChartChange::Title(Some("Changed".into()));
+    session.change_chart(0, 0, &title).unwrap();
+    let titled = save(&session, "map-titled");
+    let titled = text(&titled, path);
+    assert!(titled.contains("Changed"), "{titled}");
+    let layout = &map[map.find("<cx:layoutPr>").unwrap()..map.find("</cx:series>").unwrap()];
+    let data = &map[map.find("<cx:chartData>").unwrap()..map.find("<cx:chart>").unwrap()];
+    assert!(titled.contains(layout) && titled.contains(data), "{titled}");
+    assert!(session.undo());
     session.set_cell_input(0, 1, 1, "35").unwrap();
     let saved = save(&session, "map-edited");
     assert_eq!(text(&saved, path), map);

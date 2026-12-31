@@ -25,8 +25,10 @@ fn new_chart_bytes(chart: &ChartModel) -> usize {
     NEW_CHART_BYTES + names.flatten().map(|name| name.len() * 6).sum::<usize>()
 }
 
-const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+pub(crate) const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(crate) const REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
 pub(crate) const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 pub(crate) const X: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
@@ -276,11 +278,7 @@ pub(crate) fn append_frames(
         let (ns, tag, kind) = if frame.extended {
             (crate::chart_ex::CX, "cx:chart", crate::chart_ex::REL)
         } else {
-            (
-                C,
-                "c:chart",
-                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
-            )
+            (C, "c:chart", REL)
         };
         let declaration = if frame.extended {
             format!(r#" xmlns:cx="{ns}""#)
@@ -976,6 +974,11 @@ pub(crate) fn generate(
         }
         return original(raw, &chart, original_chart);
     }
+    fresh(book, sheet, chart)
+}
+
+/// The part of a chart that has none yet. Its values are in the model.
+pub(crate) fn fresh(book: &Workbook, sheet: &Sheet, mut chart: ChartModel) -> Result<String> {
     if chart.kind.modern() {
         return Ok(crate::chart_ex::generate(&chart));
     }

@@ -119,9 +119,9 @@ Jadawel deletes the copy when you save, or when you choose **Discard changes**. 
 
 ## Pivot tables, slicers and timelines
 
-Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. To change a result, edit the source data, save the workbook and refresh the pivot table in Excel.
+Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. If the pivot table reads cells of the same workbook, you can [change its layout and values](06-sort-filter-and-charts.md#values-and-calculated-fields), [filter it with slicers and timelines](06-sort-filter-and-charts.md#slicers) and refresh it here. For other sources, edit the source data, save the workbook and refresh the pivot table in Excel.
 
-When you save in Excel format, Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. An ODS copy keeps the displayed results and sheet direction but loses the interactive pivot table, slicers and timelines. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
+When you save in Excel format, Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. An ODS copy keeps the displayed results and sheet direction but loses the interactive pivot table, slicers and timelines. Jadawel says so before it saves. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
 
 ## What a saved file loses
 
@@ -135,7 +135,7 @@ Some things cannot stay. Jadawel names them before it saves, with their sheets:
 
 - **Macros,** if you save as `.xlsx` or `.xltx`. Keep the extension `.xlsm` or `.xltm` and the macros stay as they are. Jadawel never runs or changes them. If you renamed or deleted a sheet, Jadawel reminds you that macros may still look for it. Jadawel does not check cell addresses inside macros.
 - **The digital signature.** It is valid only for the original file. A signature on the macros themselves stays with them.
-- **What has no right place any more.** You inserted a row in the middle of a pivot table, sorted some of the rows that a rule is for, or deleted cells that a rule uses. If you move cells at all, the saved file also leaves out saved views, form controls and embedded objects on that sheet. Undo the change and they are kept.
+- **What has no right place any more.** You inserted a row in the middle of a pivot table, sorted some of the rows that a rule is for, or deleted cells that a rule uses. If you move cells at all, the saved file also leaves out form controls, embedded objects and views with settings that Jadawel cannot read on that sheet. Undo the change and they are kept.
 - **What uses a sheet that you deleted,** for example a rule or a pivot table that uses its cells.
 - **What Jadawel cannot read** in an `.ods` file or a Strict Open XML workbook. It builds a new workbook from these files.
 

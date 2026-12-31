@@ -892,8 +892,8 @@ impl ChartKind {
     pub fn accepts(self, count: usize) -> bool {
         use ChartKind::*;
         match self {
-            Unknown | Surface | RegionMap => false,
-            Waterfall | Histogram | Pareto | Funnel => count == 1,
+            Unknown | Surface => false,
+            Waterfall | Histogram | Pareto | Funnel | RegionMap => count == 1,
             StockHlc => count == 3,
             StockOhlc | StockVolumeHlc => count == 4,
             StockVolumeOhlc => count == 5,
@@ -942,7 +942,7 @@ impl ChartKind {
             Self::Treemap => "Treemap",
             Self::Sunburst => "Sunburst",
             Self::Funnel => "Funnel",
-            Self::RegionMap => "Map data",
+            Self::RegionMap => "Region map",
             Self::Unknown => "Chart",
         }
     }
@@ -1055,7 +1055,19 @@ pub(crate) struct DrawingParts {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     pub scenarios: Vec<crate::what_if::Scenario>,
+    /// How it looks in the named views of the workbook.
+    pub(crate) views: crate::custom_view::SheetViews,
+    pub(crate) named_views: Vec<crate::named_view::NamedSheetView>,
+    /// Somebody made, changed or deleted one of these, or they followed their cells.
+    pub(crate) named_views_changed: bool,
+    /// The cells of a filter in the opened file that only its named views need.
+    pub(crate) made_filter: Option<MergedRange>,
+    /// One could not be read, or could not follow its cells.
+    pub(crate) lost_views: bool,
     pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
+    pub(crate) slicers: Vec<crate::slicer::Slicer>,
+    /// The script of its query as somebody wrote it.
+    pub(crate) query_script: Option<Arc<str>>,
     pub(crate) controls: BTreeMap<(u32, u32), crate::controls::Control>,
     pub name: String,
     pub right_to_left: bool,
@@ -1094,6 +1106,9 @@ pub struct Sheet {
     /// Plain text notes imported from binary Excel sheets.
     pub(crate) note_authors: BTreeMap<(u32, u32), Arc<str>>,
     pub comments: BTreeMap<(u32, u32), Arc<str>>,
+    /// Conversations that somebody changed here. The first entry is in `comments` too. One
+    /// without entries is gone, or is only a note now.
+    pub(crate) threads: BTreeMap<(u32, u32), crate::comment_thread::Posts>,
     pub has_conditional_formats: bool,
     /// What the file had here that saving leaves out.
     pub(crate) unkept: crate::losses::Unkept,
@@ -1154,14 +1169,60 @@ pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 pub(crate) struct PivotOrigin {
     pub table: String,
     pub cache: String,
+    /// What slicers call it.
+    pub name: String,
     pub protected: MergedRange,
+    /// The fields that a timeline filtered in the file.
+    pub timelines: Vec<u32>,
     pub dirty: bool,
+}
+
+/// The fields above a report with the items that are left, in the order that they are shown in.
+/// An empty list has all items.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Filters(Vec<(u32, Vec<String>)>);
+
+impl Filters {
+    pub fn get(&self, field: u32) -> Option<&Vec<String>> {
+        let own = self.0.iter().find(|(own, _)| *own == field);
+        own.map(|(_, items)| items)
+    }
+
+    pub fn has(&self, field: u32) -> bool {
+        self.get(field).is_some()
+    }
+
+    /// A field that is there keeps its place.
+    pub fn insert(&mut self, field: u32, items: Vec<String>) {
+        match self.0.iter_mut().find(|(own, _)| *own == field) {
+            Some((_, old)) => *old = items,
+            None => self.0.push((field, items)),
+        }
+    }
+
+    pub fn remove(&mut self, field: u32) {
+        self.0.retain(|(own, _)| *own != field);
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (u32, Vec<String>)> {
+        self.0.iter()
+    }
+}
+
+impl FromIterator<(u32, Vec<String>)> for Filters {
+    fn from_iter<I: IntoIterator<Item = (u32, Vec<String>)>>(all: I) -> Self {
+        let mut own = Self::default();
+        for (field, items) in all {
+            own.insert(field, items);
+        }
+        own
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PivotSummary {
     pub origin: Option<PivotOrigin>,
-    pub filters: BTreeMap<u32, Vec<String>>,
+    pub filters: Filters,
     pub source: String,
     pub range: MergedRange,
     pub output: MergedRange,
@@ -1175,15 +1236,28 @@ pub(crate) struct PivotSummary {
     pub grand_totals: (bool, bool),
     /// `None` if the results in the file are not laid out as they are here.
     pub frame: Option<crate::pivot_show::Frame>,
+    /// The fields that a formula makes.
+    pub calculated: Vec<crate::CalculatedField>,
+    /// The numbers of the slicers that filter it.
+    pub slicers: Vec<u32>,
 }
 
 impl PivotSummary {
+    /// The place of a field in a file: first the columns of the source, then those that a
+    /// formula makes.
+    pub(crate) fn number_of(&self, field: u32) -> u32 {
+        match field.checked_sub(crate::pivot_calc::CALCULATED) {
+            Some(at) => self.range.end_col - self.range.start_col + 1 + at,
+            None => field - self.range.start_col,
+        }
+    }
+
     pub(crate) fn order_of(&self, field: u32) -> &[CellValue] {
         self.order.get(&field).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn command(&self) -> String {
-        let number = |c: &u32| (c - self.range.start_col + 1).to_string();
+        let number = |c: &u32| (self.number_of(*c) + 1).to_string();
         let fields = |cs: &[u32]| cs.iter().map(number).collect::<Vec<_>>().join(",");
         let mut words = vec![format!(
             "rows={}",
@@ -1205,7 +1279,7 @@ impl PivotSummary {
                     op => op,
                 };
                 let show = measure.show.as_ref();
-                let show = show.map(|show| show.command(|c| c - self.range.start_col + 1));
+                let show = show.map(|show| show.command(|c| self.number_of(c) + 1));
                 format!(
                     "{}:{op}{}",
                     number(&measure.field),
@@ -1214,20 +1288,21 @@ impl PivotSummary {
             })
             .collect::<Vec<_>>();
         words.push(format!("values={}", values.join(",")));
-        for (c, items) in &self.filters {
+        for (c, items) in self.filters.iter() {
             if items.is_empty() {
                 words.push(format!("filter={}:*", number(c)));
                 continue;
             }
             let items = items
                 .iter()
-                .map(|s| {
-                    s.replace('%', "%25")
-                        .replace(' ', "%20")
-                        .replace('|', "%7C")
-                })
+                .map(|s| crate::pivot_show::packed_item(s))
                 .collect::<Vec<_>>();
             words.push(format!("filter={}:{}", number(c), items.join("|")));
+        }
+        for own in &self.calculated {
+            let (name, formula) = (&own.name, &own.formula);
+            let packed = crate::pivot_show::packed;
+            words.push(format!("calc={}:{}", packed(name), packed(formula)));
         }
         words.join(" ")
     }
@@ -1239,8 +1314,10 @@ impl Sheet {
             return;
         }
         let mut authors = std::mem::take(&mut self.note_authors);
+        let mut threads = std::mem::take(&mut self.threads);
         for ((mut r, mut c), text) in std::mem::take(&mut self.comments) {
             let author = authors.remove(&(r, c));
+            let thread = threads.remove(&(r, c));
             let axis = if rows { &mut r } else { &mut c };
             if *axis >= at {
                 if delete {
@@ -1255,6 +1332,9 @@ impl Sheet {
             if r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS {
                 if let Some(author) = author {
                     self.note_authors.insert((r, c), author);
+                }
+                if let Some(thread) = thread {
+                    self.threads.insert((r, c), thread);
                 }
                 self.comments.insert((r, c), text);
             }
@@ -1293,7 +1373,14 @@ impl Sheet {
             tab_color: None,
             excel_view: Default::default(),
             scenarios: Vec::new(),
+            views: Default::default(),
+            named_views: Vec::new(),
+            named_views_changed: false,
+            made_filter: None,
+            lost_views: false,
             summaries: BTreeMap::new(),
+            slicers: Vec::new(),
+            query_script: None,
             controls: BTreeMap::new(),
             cells: CellStore::new(),
             merged_cells: Vec::new(),
@@ -1303,6 +1390,7 @@ impl Sheet {
             has_comments: false,
             note_authors: BTreeMap::new(),
             comments: BTreeMap::new(),
+            threads: BTreeMap::new(),
             has_conditional_formats: false,
             rules: None,
             entry_rules: None,
@@ -1756,6 +1844,18 @@ pub struct Workbook {
     pub theme_pair: usize,
     pub(crate) theme_changed: bool,
     pub(crate) names_changed: bool,
+    pub(crate) custom_views: Vec<crate::custom_view::CustomView>,
+    /// Somebody made, changed or deleted a named view.
+    pub(crate) views_changed: bool,
+    /// The names of the slicers that the opened file has and this program knows, and whether
+    /// each one is a timeline.
+    pub(crate) read_slicers: Vec<(bool, String)>,
+    /// Whether it has others too.
+    pub(crate) unread_slicers: bool,
+    /// The people that the opened file knows, for conversations about cells.
+    pub(crate) people: Arc<[crate::CommentPerson]>,
+    /// Whether the opened file has scripts of queries.
+    pub(crate) has_scripts: bool,
     pub(crate) theme_xml: Option<Arc<str>>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
@@ -1895,6 +1995,12 @@ impl Workbook {
             theme_pair: 0,
             theme_changed: false,
             names_changed: false,
+            custom_views: Vec::new(),
+            views_changed: false,
+            read_slicers: Vec::new(),
+            unread_slicers: false,
+            people: Arc::default(),
+            has_scripts: false,
             theme_xml: None,
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
@@ -1962,6 +2068,9 @@ impl Workbook {
     /// Forget the opened file, so that a save writes only what Jadawel understands.
     #[doc(hidden)]
     pub fn forget_source(&mut self) {
+        if self.source.is_some() {
+            crate::keep::adopt_comments(self);
+        }
         self.source = None;
         self.ods_package = None;
         self.steps.clear();

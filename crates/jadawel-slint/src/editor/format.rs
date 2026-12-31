@@ -485,6 +485,10 @@ impl Editor {
             self.commit_here(w)?;
             return self.color_chart(w, value);
         }
+        if let Some(at) = kind.strip_prefix("map-").and_then(|at| at.parse().ok()) {
+            self.commit_here(w)?;
+            return self.color_map(w, at, value);
+        }
         if let Some(part) = kind.strip_prefix("rule-") {
             let colour = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
             self.color_rule(part, colour);

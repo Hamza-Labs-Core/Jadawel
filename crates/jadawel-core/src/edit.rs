@@ -20,6 +20,10 @@ pub mod outline;
 mod paint;
 mod paste;
 mod pivot;
+pub use pivot::{
+    pivot_functions, pivot_show_ways, PivotBase, PivotItem, PivotItemKind, PivotMeasureSetup,
+    PivotSetup, PivotWay, CALCULATED_USED_MESSAGE,
+};
 mod protection;
 pub mod queries;
 mod replace;
@@ -29,9 +33,13 @@ mod sheet_ranges;
 mod sheets;
 pub use protection::SheetPermission;
 mod size;
+mod slicers;
+pub use slicers::{SLICER_MESSAGE, TIMELINE_MESSAGE};
 mod sort_filter;
 mod tables;
+mod threads;
 mod totals;
+mod views;
 mod what_if;
 pub use what_if::{Forecast, GoalSolution};
 
@@ -104,6 +112,10 @@ pub use sort_filter::{
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
 pub use tables::{TableSetup, SHEET_END_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
+pub use views::{
+    AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
+    VIEW_SIZE_MESSAGE,
+};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -1341,8 +1353,19 @@ impl EditSession {
                 "workbook cell budget exceeded".into(),
             ));
         }
+        let had_replies = self.wb.comment_thread(index, row, col).is_conversation;
         self.push_undo_checkpoint();
         let sheet = &mut self.wb.sheets[index];
+        if text.is_empty() && had_replies {
+            // The replies go with their comment. A new one does not bring them back.
+            sheet.threads.insert((row, col), Arc::default());
+        } else if let Some(posts) = sheet.threads.get_mut(&(row, col)) {
+            let mut new = posts.to_vec();
+            if let Some(first) = new.first_mut().filter(|post| post.text != text) {
+                first.set_text(text);
+                *posts = new.into();
+            }
+        }
         if text.is_empty() && sheet.kept.is_none() {
             sheet.comments.remove(&(row, col));
             sheet.note_authors.remove(&(row, col));
@@ -3105,6 +3128,21 @@ impl EditSession {
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |_| true)?;
         self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
             let removed = wb.sheets.remove(sheet_idx);
+            tracing::debug!(
+                custom_views = wb.custom_views.len(),
+                states = removed.views.states.len(),
+                "a deleted sheet leaves the named views"
+            );
+            // What its slicers chose stays as a filter of the pivot tables.
+            for slicer in &removed.slicers {
+                let pivots = wb.sheets.iter_mut().flat_map(|s| s.summaries.values_mut());
+                for pivot in pivots.filter(|pivot| pivot.slicers.contains(&slicer.id)) {
+                    pivot.slicers.retain(|id| *id != slicer.id);
+                    if pivot.filters.get(slicer.field).is_some_and(Vec::is_empty) {
+                        pivot.filters.remove(slicer.field);
+                    }
+                }
+            }
             let removed_name = removed.name;
             let removed_tables: Vec<(String, String)> = removed
                 .tables
@@ -3216,6 +3254,18 @@ impl EditSession {
             // A copy does not inherit the source sheet's VML relationships.
             dup.page_parts.pictures.clear();
             dup.excel_view.view.remove("tabSelected");
+            // The named views know the original only.
+            for view in &foreign.unwrap_or(wb).custom_views {
+                dup.forget_view(view);
+            }
+            dup.views = Default::default();
+            dup.slicers.clear();
+            for pivot in dup.summaries.values_mut() {
+                pivot.slicers.clear();
+            }
+            if foreign.is_some() {
+                dup.threads.clear();
+            }
             if let Some(other) = foreign {
                 sheets::detach(&mut dup, other, wb);
             }
@@ -5093,6 +5143,7 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.name.len())
             .saturating_add(s.rows.len().saturating_mul(32))
             .saturating_add(s.filter_parts.size())
+            .saturating_add(s.named_views.len().saturating_mul(512))
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.merged_cells.len().saturating_mul(24))

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The opened package and the one that is saved.
 pub(crate) mod connections;
+mod extras;
 mod notes;
 mod pivots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -49,7 +50,8 @@ impl Link {
     }
 
     pub fn is(&self, kind: &str) -> bool {
-        self.kind.rsplit('/').next() == Some(kind)
+        let own = self.kind.rsplit('/').next();
+        own.is_some_and(|own| own.eq_ignore_ascii_case(kind))
     }
 
     fn lower(&self) -> Option<String> {

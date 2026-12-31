@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// The steps of a query as a script, and tools that write a join, an append, a group or an
+// unpivot into it.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Bench, BenchText, BenchField, BenchList, BenchArea, BenchAsk, BenchWindow, Chip, Segments } from "workbench.slint";
+
+export global QueryStudio {
+    /// The first row makes a new query.
+    in property <[string]> queries;
+    in property <int> current;
+    in-out property <string> source;
+    in-out property <string> selector;
+    in-out property <string> script;
+    /// The tables, named ranges and queries that can be joined.
+    in property <[string]> tables;
+    in-out property <int> table;
+    in property <[string]> joins;
+    in-out property <int> join;
+    in-out property <string> left-keys;
+    in-out property <string> right-keys;
+    in-out property <string> columns;
+    /// Grouping: the columns that make a group, and one new column with a function of another.
+    in-out property <string> group-keys;
+    in property <[string]> functions;
+    in-out property <int> function;
+    in-out property <string> group-column;
+    in-out property <string> group-name;
+    /// Unpivot: 0 for these columns, and 1 for all that are not here.
+    in-out property <string> unpivot-columns;
+    in-out property <int> unpivot-others;
+    in-out property <string> unpivot-name;
+    in-out property <string> unpivot-value;
+    /// The command that would throw away the remarks of the script, until somebody answers.
+    in-out property <string> asking;
+    in property <string> status;
+    in property <bool> failed;
+    callback load();
+    /// "choose", "start", "merge", "append", "group", "unpivot", "check" and "apply". `false`
+    /// when it did not work. The remarks of a script stay unless the number is 1.
+    callback run(string, int) -> bool;
+}
+
+export component QueryStudioDialog inherits FocusScope {
+    in property <bool> locked;
+    callback done();
+    private property <int> tool;
+    private property <bool> asks: QueryStudio.asking != "";
+    private property <string> command: root.tool == 0 ? "merge" : root.tool == 1 ? "append" : root.tool == 2 ? "group" : "unpivot";
+    init => { queries.focus(); }
+    function submit() { if !root.locked && !root.asks && QueryStudio.script != "" && QueryStudio.run("apply", 0) { root.done(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Return && (ev.modifiers.control || ev.modifiers.meta) {
+            if !ev.repeat { root.submit(); }
+            return accept;
+        }
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && queries.has-focus { frame.focus-end(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { queries.focus(); return accept; }
+        }
+        return reject;
+    }
+    frame := BenchWindow {
+        wide: 800px; high: 516px; status: QueryStudio.status; failed: QueryStudio.failed;
+        title: Tokens.rtl ? "محرر الاستعلامات" : "Query editor";
+        confirm: QueryStudio.current > 0 ? (Tokens.rtl ? "تطبيق" : "Apply") : (Tokens.rtl ? "تحميل" : "Load");
+        can-confirm: !root.locked && !root.asks && QueryStudio.script != "";
+        done => { root.done(); }
+        confirmed => { root.submit(); }
+        queries := BenchList {
+            x: Bench.at(800px, 14px, 160px); y: 8px; width: 160px; height: 388px; available: !root.asks;
+            name: Tokens.rtl ? "الاستعلامات" : "Queries"; rows: QueryStudio.queries; current: QueryStudio.current;
+            pick(i) => { QueryStudio.run("choose", i); }
+        }
+        BenchField {
+            x: Bench.at(800px, 184px, 250px); y: 8px; width: 250px; available: !root.locked && !root.asks;
+            name: Tokens.rtl ? "المصدر: ملف أو مجلد أو table:الاسم" : "Source: a file, a folder or table:Name"; text <=> QueryStudio.source;
+            accepted => { QueryStudio.run("start", 0); }
+        }
+        BenchField {
+            x: Bench.at(800px, 442px, 90px); y: 8px; width: 90px; available: !root.locked && !root.asks;
+            name: Tokens.rtl ? "الورقة" : "Sheet"; words: true; text <=> QueryStudio.selector; accepted => { QueryStudio.run("start", 0); }
+        }
+        script := BenchArea {
+            x: Bench.at(800px, 184px, 348px); y: 56px; width: 348px; height: root.asks ? 196px : 306px; code: true; available: !root.locked && !root.asks;
+            name: Tokens.rtl ? "خطوات الاستعلام" : "Steps of the query"; text <=> QueryStudio.script;
+        }
+        if root.asks: BenchAsk {
+            x: Bench.at(800px, 184px, 348px); y: 260px; width: 348px; height: 102px;
+            text: Tokens.rtl ? "في الخطوات ملاحظات كتبها أحدهم. ستُعاد كتابة الخطوات وتُحذف هذه الملاحظات." : "Somebody wrote remarks in these steps. The steps will be written again, and the remarks will be gone.";
+            yes: Tokens.rtl ? "حذف الملاحظات" : "Remove remarks"; no: Tokens.rtl ? "إبقاؤها" : "Keep them";
+            accepted => {
+                let command = QueryStudio.asking;
+                QueryStudio.asking = "";
+                QueryStudio.run(command, 1);
+                script.start();
+            }
+            refused => { QueryStudio.asking = ""; script.start(); }
+        }
+        Chip {
+            x: Bench.at(800px, 184px, 170px); y: 370px; width: 170px; height: 26px; available: !root.locked && !root.asks && QueryStudio.source != "";
+            label: Tokens.rtl ? "البدء من هذا المصدر" : "Start with this source"; clicked => { QueryStudio.run("start", 0); }
+        }
+        Chip {
+            x: Bench.at(800px, 362px, 170px); y: 370px; width: 170px; height: 26px; available: !root.asks && QueryStudio.script != "";
+            label: Tokens.rtl ? "تجربة الخطوات" : "Try the steps"; clicked => { QueryStudio.run("check", 0); }
+        }
+        Rectangle {
+            x: Bench.at(800px, 544px, 242px); y: 8px; width: 242px; height: 388px; border-radius: 8px;
+            background: Bench.cell; border-width: 1px; border-color: Bench.line;
+            Segments {
+                x: 10px; y: 10px; width: 222px; name: Tokens.rtl ? "إضافة خطوة" : "Add a step"; current: root.tool; available: !root.locked && !root.asks;
+                options: Tokens.rtl ? ["دمج", "إلحاق", "تجميع", "تفكيك"] : ["Merge", "Append", "Group", "Unpivot"]; pick(i) => { root.tool = i; }
+            }
+            if root.tool < 2: BenchList {
+                x: 10px; y: 42px; width: 222px; height: 84px; available: !root.locked && !root.asks;
+                name: Tokens.rtl ? "الجدول الآخر" : "Other table"; rows: QueryStudio.tables; current: QueryStudio.table;
+                empty: Tokens.rtl ? "لا توجد جداول أخرى في المصنف." : "The workbook has no other tables."; pick(i) => { QueryStudio.table = i; }
+            }
+            if root.tool == 0: BenchList {
+                x: 10px; y: 128px; width: 222px; height: 84px; available: !root.locked && !root.asks;
+                name: Tokens.rtl ? "نوع الدمج" : "Kind of join"; rows: QueryStudio.joins; current: QueryStudio.join; pick(i) => { QueryStudio.join = i; }
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 213px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "أعمدة المطابقة هنا" : "Matching columns here"; text <=> QueryStudio.left-keys;
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 258px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "أعمدة المطابقة في الآخر" : "Matching columns there"; text <=> QueryStudio.right-keys;
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 303px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "أعمدة تُضاف (فارغ للكل)" : "Columns to add (empty: all)"; text <=> QueryStudio.columns;
+            }
+            if root.tool == 1: BenchText {
+                x: 10px; y: 134px; width: 222px;
+                text: Tokens.rtl ? "تُضاف صفوف الجدول الآخر تحت هذه الصفوف. الأعمدة ذات الاسم نفسه تصبح عمودًا واحدًا." : "Adds the rows of the other table under these. Columns with the same name become one.";
+            }
+            if root.tool == 2: BenchField {
+                x: 10px; y: 42px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "أعمدة المجموعات" : "Columns that make the groups"; text <=> QueryStudio.group-keys;
+            }
+            if root.tool == 2: BenchList {
+                x: 10px; y: 90px; width: 222px; height: 122px; available: !root.locked && !root.asks;
+                name: Tokens.rtl ? "الدالة" : "Function"; rows: QueryStudio.functions; current: QueryStudio.function; pick(i) => { QueryStudio.function = i; }
+            }
+            if root.tool == 2: BenchField {
+                x: 10px; y: 213px; width: 222px; words: true; available: !root.locked && !root.asks;
+                name: QueryStudio.function == 1 ? (Tokens.rtl ? "العمود (فارغ لكل الصفوف)" : "Column (empty: all rows)") : (Tokens.rtl ? "العمود" : "Column"); text <=> QueryStudio.group-column;
+            }
+            if root.tool == 2: BenchField {
+                x: 10px; y: 258px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "اسم العمود الجديد" : "Name of the new column"; text <=> QueryStudio.group-name;
+            }
+            if root.tool == 2: BenchText {
+                x: 10px; y: 308px; width: 222px;
+                text: Tokens.rtl ? "صف واحد لكل مجموعة. كرر الخطوة للمجموعات نفسها لإضافة عمود آخر." : "One row for each group. Repeat it with the same groups for another column.";
+            }
+            if root.tool == 3: Segments {
+                x: 10px; y: 48px; width: 222px; name: Tokens.rtl ? "الأعمدة التي تصبح صفوفًا" : "Columns that become rows"; current: QueryStudio.unpivot-others;
+                available: !root.locked && !root.asks; options: Tokens.rtl ? ["هذه الأعمدة", "ما عداها"] : ["These columns", "All others"];
+                pick(i) => { QueryStudio.unpivot-others = i; }
+            }
+            if root.tool == 3: BenchField {
+                x: 10px; y: 82px; width: 222px; words: true; available: !root.locked && !root.asks;
+                name: QueryStudio.unpivot-others == 1 ? (Tokens.rtl ? "الأعمدة التي تبقى" : "Columns that stay") : (Tokens.rtl ? "الأعمدة" : "Columns"); text <=> QueryStudio.unpivot-columns;
+            }
+            if root.tool == 3: BenchField {
+                x: 10px; y: 130px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "عمود العناوين" : "Column for the headings"; text <=> QueryStudio.unpivot-name;
+            }
+            if root.tool == 3: BenchField {
+                x: 10px; y: 178px; width: 222px; words: true; available: !root.locked && !root.asks; name: Tokens.rtl ? "عمود القيم" : "Column for the values"; text <=> QueryStudio.unpivot-value;
+            }
+            if root.tool == 3: BenchText {
+                x: 10px; y: 232px; width: 222px;
+                text: Tokens.rtl ? "إلغاء التمحور: يصبح لكل قيمة في هذه الأعمدة صف. الخلايا الفارغة لا تضيف صفوفًا." : "Each value in these columns gets a row of its own. Empty cells add no rows.";
+            }
+            Chip {
+                x: 10px; y: 354px; width: 222px; height: 26px;
+                available: !root.locked && !root.asks && QueryStudio.script != "" && (root.tool > 1 || QueryStudio.table < QueryStudio.tables.length);
+                label: root.tool == 0 ? (Tokens.rtl ? "إضافة خطوة الدمج" : "Add the merge step")
+                    : root.tool == 1 ? (Tokens.rtl ? "إضافة خطوة الإلحاق" : "Add the append step")
+                    : root.tool == 2 ? (Tokens.rtl ? "إضافة خطوة التجميع" : "Add the group step")
+                    : (Tokens.rtl ? "إضافة خطوة التفكيك" : "Add the unpivot step");
+                clicked => { QueryStudio.run(root.command, 0); }
+            }
+        }
+        BenchText {
+            x: Bench.at(800px, 14px, 772px); y: 404px; width: 772px;
+            text: Tokens.rtl ? "افصل بين الأعمدة بفاصلة. يعمل المحرر دون اتصال، ويقرأ الملف الذي تكتبه وجداول هذا المصنف فقط." : "Put commas between columns. The editor works offline and reads only the file you name and the tables of this workbook.";
+        }
+    }
+}

@@ -51,6 +51,15 @@ fn connection(id: u32, q: &Query) -> String {
 }
 
 pub(crate) fn attach(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
+    // Views, slicers and scripts can change while all sheets stay as they are in the file.
+    let saved = match super::super::is_opened(wb, &saved) {
+        true => saved,
+        false => queries(wb, saved)?,
+    };
+    super::extras::attach(wb, saved)
+}
+
+fn queries(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
     let queries: Vec<_> = wb
         .sheets
         .iter()

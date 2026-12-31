@@ -47,6 +47,9 @@ pub(crate) enum BaseItem {
     Named(String),
     /// As a file has it, so that the text `45300` is not the number.
     Typed(CellValue),
+    /// The kind that a key has, and the name. A command has this for somebody who chose the
+    /// number `45300` and not the text. No report keeps it: it becomes a value there.
+    Exact(u8, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -476,7 +479,7 @@ impl PivotShow {
             && match (&self.item, &other.item) {
                 (Some(own), Some(other)) => match (own.name(), other.name()) {
                     (None, None) => own == other,
-                    (own, other) => own == other,
+                    (name, other_name) => name == other_name && own.can_be(other),
                 },
                 (own, other) => own.is_none() && other.is_none(),
             }
@@ -486,7 +489,10 @@ impl PivotShow {
     pub fn has_item_of(&self, other: &Self) -> bool {
         match (&self.item, &other.item) {
             (Some(own), Some(item)) => {
-                self.field == other.field && own.name().is_some() && own.name() == item.name()
+                self.field == other.field
+                    && own.name().is_some()
+                    && own.name() == item.name()
+                    && own.can_be(item)
             }
             _ => false,
         }
@@ -505,6 +511,9 @@ impl PivotShow {
                 Some(BaseItem::Named(name)) => out.push_str(&format!(":{}", packed(name))),
                 Some(BaseItem::Typed(v)) => {
                     out.push_str(&format!(":{}", packed(&v.to_plain_string())));
+                }
+                Some(BaseItem::Exact(kind, name)) => {
+                    out.push_str(&format!(":{}", exact(*kind, name)));
                 }
             }
         }
@@ -546,7 +555,7 @@ impl PivotShow {
             None => NO_ITEM,
             Some(BaseItem::Previous) => PREVIOUS,
             Some(BaseItem::Next) => NEXT,
-            Some(BaseItem::Named(_) | BaseItem::Typed(_)) => {
+            Some(BaseItem::Named(_) | BaseItem::Typed(_) | BaseItem::Exact(..)) => {
                 place.map_or(NO_ITEM, |(at, _)| at as u32)
             }
         }
@@ -563,10 +572,8 @@ impl PivotShow {
     /// The field and the item that others are compared with, if it is a certain one.
     pub fn certain_item(&self) -> Option<(u32, &BaseItem)> {
         match (self.field, &self.item) {
-            (Some(field), Some(item @ (BaseItem::Named(_) | BaseItem::Typed(_)))) => {
-                Some((field, item))
-            }
-            _ => None,
+            (_, None | Some(BaseItem::Previous | BaseItem::Next)) => None,
+            (field, Some(item)) => Some((field?, item)),
         }
     }
 }
@@ -587,8 +594,25 @@ impl BaseItem {
         Some(match text {
             "(previous)" => Self::Previous,
             "(next)" => Self::Next,
+            // Names have no such sign.
+            _ if text.starts_with('(') => {
+                let (kind, name) = text[1..].split_once(')')?;
+                let kind = kind.parse::<u8>().ok().filter(|kind| *kind <= 4)?;
+                Self::Exact(kind, unpacked(name)?)
+            }
             _ => Self::Named(unpacked(text)?),
         })
+    }
+
+    /// Whether both can be one item. A name alone does not say that it is of a certain kind.
+    fn can_be(&self, other: &Self) -> bool {
+        let kind = |item: &Self| match item {
+            Self::Typed(v) => Some(key(v).0),
+            Self::Exact(kind, _) => Some(*kind),
+            _ => None,
+        };
+        let is_exact = |item: &Self| matches!(item, Self::Exact(..));
+        (!is_exact(self) && !is_exact(other)) || kind(self) == kind(other)
     }
 
     /// What a command calls it. `None` if it is not a certain one.
@@ -597,6 +621,7 @@ impl BaseItem {
             Self::Previous | Self::Next => None,
             Self::Named(name) => Some(name.into()),
             Self::Typed(v) => Some(v.to_plain_string().into()),
+            Self::Exact(_, name) => Some(name.into()),
         }
     }
 
@@ -606,6 +631,13 @@ impl BaseItem {
             Self::Previous | Self::Next => None,
             Self::Named(name) => Some(CellValue::text(name.as_str())),
             Self::Typed(v) => Some(v.clone()),
+            Self::Exact(kind, name) => Some(match kind {
+                0 => CellValue::Number(name.parse().ok()?),
+                2 => CellValue::Bool(name == "TRUE"),
+                3 => CellValue::Error(crate::CellError::from_code(name)?),
+                4 => CellValue::Empty,
+                _ => CellValue::text(name.as_str()),
+            }),
         }
     }
 
@@ -618,6 +650,10 @@ impl BaseItem {
             Self::Typed(v) => {
                 let typed = key(v);
                 items.filter(|own| **own == typed).min()
+            }
+            Self::Exact(kind, name) => {
+                let mut items = items.filter(|own| own.0 == *kind && own.2 == *name);
+                items.next()
             }
         }
     }
@@ -633,8 +669,23 @@ impl BaseItem {
     }
 }
 
+/// An item of a filter as a command has it.
+pub(crate) fn packed_item(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, '%' | '|') {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// A text without the signs that have a meaning in a command.
-fn packed(text: &str) -> String {
+pub(crate) fn packed(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_whitespace() || matches!(c, '%' | '|' | ',' | ':' | '(') {
@@ -648,7 +699,12 @@ fn packed(text: &str) -> String {
     out
 }
 
-fn unpacked(text: &str) -> Option<String> {
+/// The name of an item with its kind in front, for a command.
+pub(crate) fn exact(kind: u8, name: &str) -> String {
+    format!("({kind}){}", packed(name))
+}
+
+pub(crate) fn unpacked(text: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, after)) = rest.split_first() {

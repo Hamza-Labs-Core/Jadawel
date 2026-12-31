@@ -3,17 +3,23 @@ use super::{bad, put, show, ArrayBudgetProjection, EditSession, MergedRange, Res
 use crate::{
     edit::{ranges_intersect, UndoEntry, UndoState, MAX_EDIT_WORKBOOK_CELLS, MAX_HISTORY_BYTES},
     model::{parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS},
+    pivot_calc::{CalculatedField, Formulas, CALCULATED},
     pivot_show::{
-        is_same, items_of, key, origins, places, BaseItem, Frame, Key, PivotMeasure, PivotShow,
-        ShowAs, Side,
+        is_same, items_of, key, origins, places, unpacked, BaseItem, Frame, Key, PivotMeasure,
+        PivotShow, ShowAs, Side,
     },
     CellError, CellStyle, JadawelError,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+/// The longest command. A cell has room for it beside the marks of the report.
+const MAX_COMMAND: usize = 30_000;
+
 #[derive(Default)]
 pub(super) struct Stats {
+    /// What a formula made, instead of the values of a column.
+    made: Option<V>,
     count: u32,
     numbers: u32,
     sum: f64,
@@ -52,6 +58,9 @@ impl Stats {
     }
     /// `op` has the name that files have for it.
     pub(super) fn result(&self, op: &str) -> V {
+        if let Some(made) = &self.made {
+            return made.clone();
+        }
         // One value is no sample of others.
         let spread = |but: u32| {
             let left = self.numbers.saturating_sub(but);
@@ -115,10 +124,19 @@ struct Asked {
     show: Option<PivotShow>,
 }
 
-fn asked(text: &str, rtl: bool, field: impl Fn(&str) -> Result<u32>) -> Result<Asked> {
+/// `any` also knows the calculated fields, and `field` only those of the source.
+fn asked(
+    text: &str,
+    rtl: bool,
+    any: impl Fn(&str) -> Result<u32>,
+    field: impl Fn(&str) -> Result<u32>,
+) -> Result<Asked> {
     let mut parts = text.splitn(5, ':');
-    let own = field(parts.next().ok_or_else(bad)?)?;
-    let (op, english, arabic) = operation(parts.next().unwrap_or("sum")).ok_or_else(bad)?;
+    let own = any(parts.next().ok_or_else(bad)?)?;
+    let op = parts.next().unwrap_or("sum");
+    // A formula already works with sums.
+    let op = if own >= CALCULATED { "sum" } else { op };
+    let (op, english, arabic) = operation(op).ok_or_else(bad)?;
     let show = match parts.next() {
         None | Some("normal") => None,
         Some(name) => Some(PivotShow {
@@ -400,7 +418,7 @@ impl EditSession {
             || a.end_row >= MAX_EXCEL_ROWS
             || a.end_col >= MAX_EXCEL_COLS
             || a.start_col > a.end_col
-            || spec.len() > 2048
+            || spec.len() > MAX_COMMAND
         {
             return Err(bad());
         }
@@ -421,9 +439,20 @@ impl EditSession {
         let mut cols = vec![];
         let mut measures = vec![];
         let mut filters = vec![];
+        // The other words name them by their numbers.
+        let calculated = super::setup::calculated_in(spec).ok_or_else(bad)?;
+        let width = a.end_col - a.start_col + 1;
+        let any = |n: &str| {
+            let made = n.parse::<u32>().ok().and_then(|n| n.checked_sub(width + 1));
+            match made.filter(|at| (*at as usize) < calculated.len()) {
+                Some(at) => Ok(CALCULATED + at),
+                None => field(n),
+            }
+        };
         for arg in spec.split_whitespace() {
             let (k, v) = arg.split_once('=').ok_or_else(bad)?;
             match k {
+                "calc" => {}
                 "rows" if v == "-" => rows.clear(),
                 "rows" => rows = fields(v)?,
                 "columns" => cols = fields(v)?,
@@ -438,20 +467,27 @@ impl EditSession {
                         field(n)?,
                         items
                             .split('|')
-                            .map(|v| {
-                                v.replace("%20", " ")
-                                    .replace("%7C", "|")
-                                    .replace("%25", "%")
-                            })
+                            .map(|v| unpacked(v).unwrap_or_else(|| v.to_owned()))
                             .collect::<Vec<_>>(),
                     ));
                 }
                 "values" => {
                     for item in v.split(',') {
-                        measures.push(asked(item, rtl, field)?);
+                        measures.push(asked(item, rtl, any, field)?);
                     }
                 }
                 _ => return Err(bad()),
+            }
+        }
+        // The days of a timeline can have other dates now. Those that nobody finds any more
+        // stay, so that nothing else is shown for them.
+        if let Some(old) = old_report {
+            for (c, items) in &mut filters {
+                let is_kept = command == "refresh" || old.filters.get(*c) == Some(&*items);
+                let days = is_kept.then(|| self.wb.days_of(old, *c)).flatten();
+                if let Some(days) = days.filter(|days| !days.is_empty()) {
+                    *items = days;
+                }
             }
         }
         if measures.is_empty() || measures.len() * (rows.len() + 1) * (cols.len() + 1) > 128 {
@@ -468,10 +504,49 @@ impl EditSession {
         if rows.iter().chain(&cols).collect::<BTreeSet<_>>().len() != rows.len() + cols.len() {
             return Err(bad());
         }
+        let columns: Vec<String> = (a.start_col..=a.end_col).map(heading).collect();
+        let formulas = Formulas::of(&calculated, &columns)?;
+        let old_calculated = old_report.map_or(&[][..], |old| old.calculated.as_slice());
+        // A file can have a formula that this program does not know. Nobody can make one here.
+        let is_known = |(at, own): (usize, &CalculatedField)| {
+            formulas.is_good(at) || old_calculated.contains(own)
+        };
+        let made: Vec<usize> = measures
+            .iter()
+            .filter(|m| m.field >= CALCULATED)
+            .map(|m| (m.field - CALCULATED) as usize)
+            .collect();
+        if !calculated.iter().enumerate().all(is_known)
+            || !made.iter().all(|at| formulas.is_good(*at))
+        {
+            return Err(JadawelError::MalformedContent(
+                crate::pivot_calc::CALCULATED_FORMULA_MESSAGE.into(),
+            ));
+        }
+        let any_heading = |c: u32| match c.checked_sub(CALCULATED) {
+            Some(at) => calculated[at as usize].name.clone(),
+            None => heading(c),
+        };
         let first = rows.first().or(cols.first()).copied();
-        let mut measures = named(measures, first, rtl, heading)?;
-        let old_measures = old_report.map_or(&[][..], |old| old.measures.as_slice());
-        let from = origins(old_measures, &measures);
+        let mut measures = named(measures, first, rtl, any_heading)?;
+        // Another list of calculated fields has other numbers for them.
+        let old_measures: Vec<PivotMeasure> = old_report.map_or_else(Vec::new, |old| {
+            let own = old.measures.iter().cloned();
+            own.map(|mut measure| {
+                measure.field =
+                    crate::pivot_calc::renumbered(measure.field, &old.calculated, &calculated);
+                measure
+            })
+            .collect()
+        });
+        let from = origins(&old_measures, &measures);
+        // Somebody who says which kind of item it is means that one, also if it is gone and
+        // another kind of value looks the same.
+        let is_exact = |measure: &PivotMeasure| {
+            let show = measure.show.as_ref();
+            show.is_some_and(|show| matches!(show.item, Some(BaseItem::Exact(..))))
+        };
+        let are_exact: Vec<bool> = measures.iter().map(is_exact).collect();
         for (measure, was) in measures.iter_mut().zip(&from) {
             let Some(old) = was.map(|at| &old_measures[at]) else {
                 continue;
@@ -495,24 +570,34 @@ impl EditSession {
         let chooses_again = command != "refresh"
             && old_report.is_some_and(|old| {
                 old.rows == rows
+                    && old.calculated == calculated
                     && old.columns == cols
-                    && old.filters.len() == filters.len()
-                    && filters
-                        .iter()
-                        .all(|(c, own)| old.filters.get(c) == Some(own))
-                    && old.measures.len() == measures.len()
-                    && old
-                        .measures
+                    && old.filters.iter().eq(&filters)
+                    && old_measures.len() == measures.len()
+                    && old_measures
                         .iter()
                         .zip(&measures)
                         .all(|(old, own)| is_same(old, own))
             });
         // A name can be that of two kinds of values. It means the item that it was, or else one
         // that the report shows now, or else one that the source has. Files get that one.
-        for show in measures.iter_mut().filter_map(|m| m.show.as_mut()) {
+        for (measure, is_exact) in measures.iter_mut().zip(are_exact) {
+            let Some(show) = &mut measure.show else {
+                continue;
+            };
             let Some((c, item)) = show.certain_item() else {
                 continue;
             };
+            if is_exact {
+                if let BaseItem::Exact(..) = item {
+                    let own = item.value().ok_or_else(bad)?;
+                    let known = key(&own);
+                    let mut all = (a.start_row + 1..=a.end_row).map(|r| value(s, r, c));
+                    let found = all.find(|v| key(v) == known).cloned();
+                    show.item = Some(BaseItem::Typed(found.unwrap_or(own)));
+                }
+                continue;
+            }
             let Some(name) = item.name().map(|name| name.into_owned()) else {
                 continue;
             };
@@ -534,6 +619,13 @@ impl EditSession {
                 show.item = Some(BaseItem::Typed(v.clone()));
             }
         }
+        // The sums that the formulas need are behind the measures.
+        let needed = formulas.columns(&made);
+        let summed: Vec<Option<u32>> = measures
+            .iter()
+            .map(|m| (m.field < CALCULATED).then_some(m.field))
+            .chain(needed.iter().map(|at| Some(a.start_col + *at as u32)))
+            .collect();
         let mut groups = Groups::new();
         let mut vertical = BTreeSet::new();
         let mut horizontal = BTreeSet::new();
@@ -550,19 +642,42 @@ impl EditSession {
                     let xp = x[..j].to_vec();
                     horizontal.insert(xp.clone());
                     let stats = groups.entry((yp.clone(), xp)).or_insert_with(|| {
-                        (0..measures.len())
+                        (0..summed.len())
                             .map(|_| Stats::default())
                             .collect::<Vec<_>>()
                     });
-                    for (stat, measure) in stats.iter_mut().zip(&measures) {
-                        stat.add(value(s, r, measure.field));
+                    for (stat, c) in stats.iter_mut().zip(&summed) {
+                        if let Some(c) = c {
+                            stat.add(value(s, r, *c));
+                        }
                     }
                 }
             }
             if vertical.len().saturating_mul(horizontal.len())
-                > MAX_EDIT_WORKBOOK_CELLS / measures.len()
+                > MAX_EDIT_WORKBOOK_CELLS / summed.len()
             {
                 return Err(bad());
+            }
+        }
+        if !made.is_empty() {
+            for stats in groups.values_mut() {
+                let (own, sums) = stats.split_at_mut(measures.len());
+                let sums: Vec<_> = needed
+                    .iter()
+                    .zip(sums.iter())
+                    .map(|(at, sum)| match sum.result("sum") {
+                        V::Error(error) => (*at, Err(error)),
+                        V::Number(n) => (*at, Ok(n)),
+                        _ => (*at, Ok(0.)),
+                    })
+                    .collect();
+                let values = formulas.values(&sums);
+                for (stat, measure) in own.iter_mut().zip(&measures) {
+                    let at = measure.field.checked_sub(CALCULATED);
+                    if let Some(found) = at.and_then(|at| values.get(at as usize)) {
+                        stat.made = Some(found.map_or_else(V::Error, V::Number));
+                    }
+                }
             }
         }
         // New items go behind the others in an order that somebody made. They stay there when
@@ -667,6 +782,7 @@ impl EditSession {
         };
         let title = rows.iter().map(|&n| heading(n)).collect::<Vec<_>>();
         let source_name = s.name.clone();
+        let slicers = old_report.map_or_else(Vec::new, |old| old.slicers.clone());
         let is_share = |m: &PivotMeasure| m.show.as_ref().is_some_and(|show| show.mode.is_share());
         let percent = match measures.iter().any(is_share) {
             true => self.intern_style(CellStyle {
@@ -714,7 +830,12 @@ impl EditSession {
             rows = ys.len(),
             columns = xs.len(),
             measures = measures.len(),
+            calc_fields = calculated.len(),
             shown = measures.iter().filter(|m| m.show.is_some()).count(),
+            show_mode = measures
+                .iter()
+                .find_map(|m| m.show.as_ref())
+                .map_or("normal", |show| show.mode.name()),
             "worked out a pivot report"
         );
         let spec = spec
@@ -761,6 +882,8 @@ impl EditSession {
                     order,
                     grand_totals,
                     frame: Some(new_frame),
+                    calculated,
+                    slicers,
                 },
             );
         }

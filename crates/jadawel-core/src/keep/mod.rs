@@ -156,6 +156,8 @@ pub(crate) struct Body {
 pub(crate) struct Comments {
     pub text: BTreeMap<(u32, u32), String>,
     pub bodies: Vec<Body>,
+    /// The entries of each cell, with what only a file knows about them.
+    pub threads: BTreeMap<(u32, u32), Vec<crate::comment_thread::CommentPost>>,
     positions: Arc<std::sync::Mutex<CommentPositions>>,
 }
 
@@ -329,6 +331,12 @@ impl Workbook {
     pub fn cell_comment(&self, index: usize, row: u32, col: u32) -> Option<String> {
         let sheet = self.sheets.get(index)?;
         if let Some(note) = sheet.comments.get(&(row, col)) {
+            let thread = self.comment_thread(index, row, col);
+            if thread.is_conversation {
+                let posts = thread.posts.iter();
+                let lines: Vec<_> = posts.map(crate::CommentPost::line).collect();
+                return Some(lines.join("\n"));
+            }
             return (!note.is_empty()).then(|| note.to_string());
         }
         self.original_comment(sheet, row, col).cloned()
@@ -390,6 +398,13 @@ pub(crate) struct Kept {
     strings: Vec<usize>,
     /// The sheet of the model, without its cells.
     model: Option<Box<Sheet>>,
+}
+
+impl Kept {
+    /// The sheet as it was read, without its cells.
+    pub(crate) fn sheet(&self) -> Option<&Sheet> {
+        self.model.as_deref()
+    }
 }
 
 impl Workbook {
@@ -624,7 +639,58 @@ pub(crate) fn is_opened(wb: &Workbook, bytes: &[u8]) -> bool {
 pub(crate) fn remember(wb: &mut Workbook, bytes: Arc<[u8]>) {
     if source(wb, bytes).is_none() {
         // A strict or damaged file. It is written new, and what that loses is named.
+        adopt_comments(wb);
         wb.source = None;
+    }
+}
+
+/// Take the comments of the opened file over into the model, for a workbook that is written
+/// without that file from now on. Call it as long as the workbook still has its source.
+pub(crate) fn adopt_comments(wb: &mut Workbook) {
+    for index in 0..wb.sheets.len() {
+        let sheet = &wb.sheets[index];
+        let Some(kept) = sheet.kept.as_ref() else {
+            continue;
+        };
+        if kept.comments.text.is_empty() {
+            continue;
+        }
+        let threads = kept.comments.threads.iter();
+        let found: Vec<_> = threads
+            .filter_map(|(&from, posts)| Some((Comments::current(wb, sheet, from)?, posts.clone())))
+            .collect();
+        let sheet = &mut wb.sheets[index];
+        for (at, mut posts) in found {
+            // Somebody changed, replaced or deleted all of it.
+            if sheet.threads.contains_key(&at) {
+                continue;
+            }
+            let Some(first) = posts.first_mut() else {
+                continue;
+            };
+            match sheet.comments.get(&at) {
+                Some(text) if text.is_empty() => continue,
+                Some(text) => first.set_text(text),
+                None => {
+                    sheet.comments.insert(at, first.text.as_str().into());
+                }
+            }
+            if !first.author.is_empty() {
+                let known = sheet.note_authors.entry(at);
+                known.or_insert_with(|| first.author.as_str().into());
+            }
+            // A copy of a sheet cannot have the identities of the original.
+            if !first.id.is_empty() && sheet.copied.is_none() {
+                sheet.threads.insert(at, posts.into());
+            }
+        }
+        // Nothing of the file has to be hidden any more.
+        sheet.comments.retain(|_, text| !text.is_empty());
+        sheet.threads.retain(|_, posts| !posts.is_empty());
+        sheet.has_comments = !sheet.comments.is_empty();
+        if let Some(kept) = sheet.kept.as_mut() {
+            Arc::make_mut(kept).comments = Comments::default();
+        }
     }
 }
 

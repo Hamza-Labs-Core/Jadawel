@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-import { Tokens } from "@maktab-kit/kit.slint";
+import { Tokens, IconButton, EditIcons } from "@maktab-kit/kit.slint";
 import { DialogButton, Field } from "widgets.slint";
+import { Bench, BenchText, BenchField, BenchArea, BenchList, BenchWindow, Chip, Pill } from "workbench.slint";
 
 component Details inherits Rectangle {
     in property <bool> note;
@@ -29,11 +30,11 @@ component Details inherits Rectangle {
                     if back { body.focus(); } else { save.focus(); }
                 } else if save.has-focus {
                     if back { if root.note { body.focus(); } else { caption.focus(); } }
-                    else if !root.note { follow.focus(); } else if root.exists { remove.focus(); } else { cancel.focus(); }
+                    else if !root.note || (root.exists && !root.locked) { follow.focus(); } else if root.exists { remove.focus(); } else { cancel.focus(); }
                 } else if follow.has-focus {
                     if back { save.focus(); } else if root.exists { remove.focus(); } else { cancel.focus(); }
                 } else if remove.has-focus {
-                    if !back { cancel.focus(); } else if root.note { save.focus(); } else { follow.focus(); }
+                    if !back { cancel.focus(); } else if root.note && root.locked { save.focus(); } else { follow.focus(); }
                 } else if !back { body.focus(); } else if root.exists { remove.focus(); } else if root.note { save.focus(); } else { follow.focus(); }
                 return accept;
             }
@@ -81,12 +82,146 @@ component Details inherits Rectangle {
             Text { x: 20px; y: 204px; width: parent.width - 40px; color: Tokens.ink; wrap: word-wrap; text: root.error; horizontal-alignment: root.rtl ? right : left; }
             save := DialogButton { x: root.rtl ? parent.width - 116px : 20px; y: 250px; width: 96px; primary: true; available: !root.locked;
                 label: root.rtl ? "حفظ" : "Save"; clicked => { root.run("save"); } }
-            follow := DialogButton { x: root.rtl ? parent.width - 224px : 128px; y: 250px; width: 96px; visible: !root.note;
-                label: root.rtl ? "فتح" : "Open"; clicked => { root.run("open"); } }
+            follow := DialogButton { x: root.rtl ? parent.width - 224px : 128px; y: 250px; width: 96px; visible: !root.note || (root.exists && !root.locked);
+                label: root.note ? (root.rtl ? "رد" : "Reply") : root.rtl ? "فتح" : "Open"; clicked => { root.run(root.note ? "reply" : "open"); } }
             remove := DialogButton { x: root.rtl ? 128px : parent.width - 224px; y: 250px; width: 96px; visible: root.exists; available: !root.locked;
                 label: root.rtl ? "إزالة" : "Remove"; clicked => { root.run("remove"); } }
             cancel := DialogButton { x: root.rtl ? 20px : parent.width - 116px; y: 250px; width: 96px; ghost: true;
                 label: root.rtl ? "إلغاء" : "Cancel"; clicked => { root.run("cancel"); } }
+        }
+    }
+}
+
+export struct CommentRow { about: string, text: string }
+
+/// What is said about the active cell: a comment and its replies.
+export global CellThread {
+    in property <[CommentRow]> posts;
+    in property <bool> resolved;
+    /// The entry whose text is in the field, or -1 for a new reply.
+    in property <int> editing: -1;
+    /// Whether the first entry is a simple note. Its text mentions nobody.
+    in property <bool> plain;
+    in-out property <string> draft;
+    in-out property <string> author;
+    /// Who can be mentioned. People with one name have more than the name here.
+    in property <[string]> people;
+    in-out property <int> person;
+    in property <string> status;
+    in property <bool> failed;
+    /// Read the active cell. `false` when nobody replied there and nothing can be resolved.
+    callback load() -> bool;
+    /// "send", "edit", "stop", "delete" for an entry, "resolve" and "remove" for all of them.
+    /// "typed" follows the text, and "mention" puts a person behind it.
+    callback run(string, int) -> bool;
+}
+
+export component ThreadDialog inherits FocusScope {
+    in property <bool> locked;
+    callback done();
+    private property <bool> picking;
+    private property <bool> can-mention: !root.locked && !(CellThread.plain && CellThread.editing == 0);
+    init => { draft.start(); }
+    function mention(i: int) { root.picking = false; CellThread.run("mention", i); draft.finish(); }
+    function send() { if !root.locked && CellThread.draft != "" && CellThread.run("send", 0) { posts.content-y = min(0px, posts.height - posts.content-height); draft.start(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Return && (ev.modifiers.control || ev.modifiers.meta) {
+            if !ev.repeat { root.send(); }
+            return accept;
+        }
+        if ev.text == Key.Escape && root.picking { root.picking = false; draft.finish(); return accept; }
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && draft.has-focus { frame.focus-end(); return accept; }
+            // A tab is not a part of a comment.
+            if !ev.modifiers.shift && ev.text == Key.Tab && draft.has-focus {
+                if CellThread.editing < 0 { author.start(); } else if root.can-mention { mention-button.start(); } else { stop-button.start(); }
+                return accept;
+            }
+            if !ev.modifiers.shift && ev.text == Key.Tab && frame.at-end { draft.start(); return accept; }
+        }
+        return reject;
+    }
+    frame := BenchWindow {
+        wide: 540px; high: 516px; status: CellThread.status; failed: CellThread.failed; dismiss: Tokens.rtl ? "إغلاق" : "Close";
+        title: Tokens.rtl ? "محادثة الخلية" : "Cell conversation";
+        done => { root.done(); }
+        Pill {
+            x: Bench.at(540px, 14px, self.width); y: 11px; good: CellThread.resolved;
+            text: CellThread.resolved ? (Tokens.rtl ? "تم الحل" : "Resolved") : (Tokens.rtl ? "مفتوحة" : "Open");
+        }
+        Chip {
+            x: Bench.at(540px, 396px, 130px); y: 8px; width: 130px; available: !root.locked;
+            label: CellThread.resolved ? (Tokens.rtl ? "إعادة الفتح" : "Reopen") : (Tokens.rtl ? "وضع علامة تم الحل" : "Mark as resolved");
+            clicked => { CellThread.run("resolve", 0); }
+        }
+        posts := Flickable {
+            x: 14px; y: 40px; width: 512px; height: 228px; visible: !root.picking; content-width: self.width; content-height: max(self.height, cards.preferred-height);
+            cards := VerticalLayout {
+                x: 0px; y: 0px; width: 512px; spacing: 7px;
+                for post[i] in CellThread.posts: Rectangle {
+                    border-radius: 8px; background: i == CellThread.editing ? Bench.selected : Bench.cell;
+                    border-width: 1px; border-color: i == CellThread.editing ? Bench.line-selected : Bench.line;
+                    accessible-role: groupbox; accessible-label: post.about + " · " + post.text;
+                    VerticalLayout {
+                        // A reply is farther from the start than the comment.
+                        padding-left: Tokens.rtl || i == 0 ? 10px : 26px; padding-right: Tokens.rtl && i > 0 ? 26px : 10px;
+                        padding-top: 7px; padding-bottom: 9px; spacing: 3px;
+                        Rectangle {
+                            height: 28px;
+                            Text {
+                                x: Tokens.rtl ? 64px : 0px; width: parent.width - 64px; height: 100%; text: post.about; font-size: 11px; font-weight: 600; color: Bench.ink-soft;
+                                overflow: elide; vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
+                            }
+                            IconButton {
+                                x: Bench.at(parent.width, parent.width - 60px, 28px); icon: EditIcons.edit; enabled: !root.locked;
+                                text: Tokens.rtl ? "تعديل النص" : "Edit text"; clicked => { CellThread.run("edit", i); draft.start(); }
+                            }
+                            IconButton {
+                                x: Bench.at(parent.width, parent.width - 28px, 28px); icon: EditIcons.delete; destructive: true; enabled: !root.locked;
+                                text: i == 0 ? (Tokens.rtl ? "حذف المحادثة" : "Delete conversation") : (Tokens.rtl ? "حذف الرد" : "Delete reply");
+                                clicked => { if CellThread.run(i == 0 ? "remove" : "delete", i) && CellThread.posts.length == 0 { root.done(); } }
+                            }
+                        }
+                        Text {
+                            text: post.text; font-size: 12px; color: Bench.ink; wrap: word-wrap; horizontal-alignment: Tokens.rtl ? right : left;
+                        }
+                    }
+                }
+            }
+        }
+        if root.picking: BenchList {
+            x: 14px; y: 40px; width: 512px; height: 228px; name: Tokens.rtl ? "الإشارة إلى شخص" : "Mention a person"; rows: CellThread.people; current: CellThread.person;
+            empty: Tokens.rtl ? "لا يوجد في المصنف أشخاص بعد. يظهر هنا كل من كتب ردًا." : "The workbook has no people yet. Everybody who wrote a reply is here.";
+            init => { self.focus(); }
+            pick(i) => { CellThread.person = i; }
+            opened => { root.mention(CellThread.person); }
+        }
+        draft := BenchArea {
+            x: 14px; y: 276px; width: 512px; height: 98px; available: !root.locked; text <=> CellThread.draft;
+            name: CellThread.editing >= 0 ? (Tokens.rtl ? "النص الجديد" : "New text") : (Tokens.rtl ? "رد" : "Reply");
+            edited => { CellThread.run("typed", 0); }
+        }
+        author := BenchField {
+            x: Bench.at(540px, 14px, 160px); y: 382px; width: 160px; words: true; available: !root.locked && CellThread.editing < 0;
+            name: Tokens.rtl ? "اسمك" : "Your name"; text <=> CellThread.author; accepted => { root.send(); }
+        }
+        mention-button := Chip {
+            x: Bench.at(540px, 182px, 110px); y: 400px; width: 110px; height: 26px; available: root.can-mention; checkable: !root.picking; on: root.picking;
+            label: root.picking ? (Tokens.rtl ? "إضافة الاسم" : "Add the name") : (Tokens.rtl ? "@ إشارة" : "@ Mention");
+            description: root.picking ? (Tokens.rtl ? "إضافة الشخص المختار إلى النص" : "Add the chosen person to the text") : (Tokens.rtl ? "الإشارة إلى شخص في النص" : "Mention a person in the text");
+            clicked => {
+                if root.picking && CellThread.person < CellThread.people.length { root.mention(CellThread.person); }
+                else { root.picking = !root.picking; }
+            }
+        }
+        stop-button := Chip {
+            visible: CellThread.editing >= 0; available: CellThread.editing >= 0;
+            x: Bench.at(540px, 300px, 108px); y: 400px; width: self.visible ? 108px : 0px; height: 26px; label: Tokens.rtl ? "ترك التعديل" : "Stop editing";
+            clicked => { CellThread.run("stop", 0); draft.start(); }
+        }
+        Chip {
+            x: Bench.at(540px, 416px, 110px); y: 400px; width: 110px; height: 26px; primary: true; available: !root.locked && CellThread.draft != "";
+            label: CellThread.editing >= 0 ? (Tokens.rtl ? "حفظ" : "Save") : (Tokens.rtl ? "إرسال الرد" : "Send reply"); clicked => { root.send(); }
         }
     }
 }

@@ -21,7 +21,16 @@ mod chart_xml;
 pub mod clipboard;
 pub mod clock;
 pub mod columns;
+mod comment_thread;
+pub use comment_thread::{
+    keep_mentions, CommentMention, CommentPerson, CommentPost, CommentThread, MAX_POSTS,
+};
 pub mod controls;
+mod custom_view;
+pub use custom_view::{CustomView, MAX_CUSTOM_VIEWS};
+mod named_view;
+mod ods_views;
+pub use named_view::{NamedSheetView, SheetSort, MAX_SHEET_VIEWS};
 pub mod decimal;
 mod drawing_shift;
 pub mod edit;
@@ -49,6 +58,11 @@ pub mod numfmt;
 pub mod page_setup;
 pub mod parser;
 pub mod picture;
+mod pivot_calc;
+pub use pivot_calc::{
+    calculated_field_name, CalculatedField, CALCULATED_FORMULA_MESSAGE, CALCULATED_NAME_MESSAGE,
+    MAX_CALCULATED_FIELDS,
+};
 mod pivot_show;
 pub mod recovery;
 pub mod rules;
@@ -56,7 +70,11 @@ mod search;
 pub mod security;
 pub mod shapes;
 mod sheet_view;
+mod slicer;
+mod timeline;
 pub use sheet_view::{SheetMode, Split, ViewChange};
+pub use slicer::{SlicerCard, SlicerItem, SlicerTarget, MAX_SLICERS};
+pub use timeline::TimelineLevel;
 mod shown;
 pub mod sparkline;
 mod special;

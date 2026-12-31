@@ -34,7 +34,7 @@ pub(crate) const OUTLINE: &[&str] = &[
 pub(crate) const PANE: &[&str] = &["xSplit", "ySplit", "topLeftCell", "activePane", "state"];
 pub(crate) type Attributes = BTreeMap<&'static str, String>;
 
-fn read(node: Node<'_, '_>, names: &'static [&'static str]) -> Attributes {
+pub(crate) fn read(node: Node<'_, '_>, names: &'static [&'static str]) -> Attributes {
     names
         .iter()
         .filter_map(|&name| Some((name, node.attribute(name)?.to_owned())))

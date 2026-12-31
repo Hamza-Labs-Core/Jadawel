@@ -168,6 +168,9 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         if !sheet.summaries.is_empty() {
             lost.insert(LossKind::PivotTables);
         }
+        if !sheet.slicers.is_empty() {
+            lost.insert(LossKind::Slicers);
+        }
         if !sheet.controls.is_empty() {
             lost.insert(LossKind::Controls);
         }
@@ -224,9 +227,15 @@ pub fn ods_omissions(wb: &Workbook) -> Vec<LossKind> {
         if covered.links {
             lost.insert(LossKind::Links);
         }
-        if covered.notes {
+        // Another program sees the comment, and none of its replies.
+        if covered.notes || sheet.threads.values().any(|posts| posts.len() > 1) {
             lost.insert(LossKind::Comments);
         }
+    }
+    // The views are in the settings of the file, if all of what they say has a place there.
+    match crate::ods_views::write(wb).1 {
+        true => lost.insert(LossKind::CustomViews),
+        false => lost.remove(LossKind::CustomViews),
     }
     let lost: Vec<_> = lost.iter().collect();
     tracing::debug!(
@@ -249,7 +258,7 @@ fn has_details(
         matches!(
             name.to_ascii_lowercase().as_str(),
             "_xlnm._filterdatabase" | "_jadawel_easternpagedigits"
-        )
+        ) || crate::custom_view::is_place(name)
     };
     // Some programs write all of these for every name.
     let is_off = |key: &str, value: &str| {
@@ -1609,11 +1618,11 @@ pub(crate) fn relationship(kind: &str) -> KindSet {
     let mut found = KindSet::default();
     let kind = kind.rsplit('/').next().unwrap_or_default();
     found.insert(match kind.to_ascii_lowercase().as_str() {
-        "drawing" | "table" | "hyperlink" | "vmldrawing" => return found,
+        "drawing" | "table" | "hyperlink" | "vmldrawing" | "namedsheetview" => return found,
         "comments" | "threadedcomment" => K::Comments,
         "printersettings" => K::PrinterSettings,
         "pivottable" => K::PivotTables,
-        "slicer" | "timeline" => K::Slicers,
+        "slicer" | "timeline" | "timelines" => K::Slicers,
         "oleobject" | "package" => K::EmbeddedObjects,
         "control" | "ctrlprop" | "activexcontrolbinary" => K::Controls,
         "customproperty" => K::CustomXml,
@@ -1640,6 +1649,8 @@ fn part(path: &str) -> Part {
         || path == "xl/calcchain.xml"
         // A small picture of the first page, for lists of files.
         || starts(&["docprops/thumbnail"])
+        // They are written again.
+        || starts(&["xl/namedsheetviews/"])
     {
         return Part::Fine;
     }

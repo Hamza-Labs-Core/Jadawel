@@ -182,7 +182,7 @@ impl FilterRule {
     }
 
     /// A rule as an element of the file, if Jadawel understands it.
-    fn read(column: roxmltree::Node<'_, '_>) -> Option<Self> {
+    pub(crate) fn read(column: roxmltree::Node<'_, '_>) -> Option<Self> {
         let has_only = |node: roxmltree::Node<'_, '_>, names: &[&str]| {
             node.attributes().all(|a| names.contains(&a.name()))
         };
@@ -274,7 +274,7 @@ impl FilterRule {
     }
 
     /// The element for the file. `None` for a rule that is kept as it was.
-    fn xml(&self) -> Option<String> {
+    pub(crate) fn xml(&self) -> Option<String> {
         let escaped =
             |text: &str| crate::table_xml::escape_xml_attr(&crate::xml_text::to_attribute(text));
         let list = |values: &BTreeSet<String>, groups: &BTreeSet<DateGroup>| {
@@ -405,6 +405,16 @@ impl AutoFilter {
     pub(crate) fn read(node: roxmltree::Node<'_, '_>) -> Option<Self> {
         let range = crate::model::parse_range_ref(node.attribute("ref")?)?;
         Self::read_columns(range, node, node.document().input_text())
+    }
+
+    /// The element of a worksheet that says it.
+    pub(crate) fn element(&self) -> String {
+        let columns = self.columns.iter();
+        let columns: String = columns
+            .filter_map(|(id, rule)| rule.column_xml(*id))
+            .collect();
+        let place = crate::page_setup::area_text(&[self.range]);
+        format!(r#"<autoFilter ref="{place}">{columns}</autoFilter>"#)
     }
 
     fn read_columns(range: MergedRange, node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
