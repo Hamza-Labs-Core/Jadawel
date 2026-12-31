@@ -607,6 +607,7 @@ impl Editor {
         self.used = None;
         self.held = None;
         self.places.clear();
+        self.shown_slicers = None;
         self.rules = rules::Pane::default();
         self.pick = None;
         self.home = None;

@@ -34,8 +34,40 @@ pub struct Options {
     pub parents: Vec<Vec<String>>,
     /// A map may encode classes (colorStr) instead of a numeric measure.
     pub map_classes: Option<Vec<String>>,
+    /// The colors of the smallest, the middle and the largest value on a map.
+    pub map_colors: Option<[Color; 3]>,
     pub in_rows: bool,
     pub color: Option<Color>,
+}
+
+/// The colors of a map that has none of its own: smallest, middle and largest value.
+pub const MAP_COLORS: [Color; 3] = [
+    Color::rgb(0xF6, 0xE0, 0x8A),
+    Color::rgb(0xF2, 0xC1, 0xC8),
+    Color::rgb(0xDC, 0x8A, 0x7A),
+];
+
+/// The color at `part` of the way between two others.
+pub(crate) fn between(one: Color, other: Color, part: f64) -> Color {
+    let mix = |a: u8, b: u8| {
+        let value = f64::from(a) + (f64::from(b) - f64::from(a)) * part.clamp(0., 1.);
+        value.round() as u8
+    };
+    Color::rgb(
+        mix(one.r, other.r),
+        mix(one.g, other.g),
+        mix(one.b, other.b),
+    )
+}
+
+/// The color of a region whose value is at `part` of the way from the smallest to the
+/// largest one.
+pub fn map_color([low, middle, high]: [Color; 3], part: f64) -> Color {
+    if part < 0.5 {
+        between(low, middle, part * 2.)
+    } else {
+        between(middle, high, part * 2. - 1.)
+    }
 }
 
 pub trait Canvas {
@@ -684,7 +716,7 @@ impl Plot<'_> {
             self.label(Rect::new(r.x, y, r.w, h), line, true);
             y += h;
         }
-        let mut entry = |plot: &mut Self, name: &str, value: &str, header: bool| {
+        let mut entry = |plot: &mut Self, name: &str, value: &str, header: bool, own| {
             let w = r.w * 0.62;
             plot.line(r.x, y, r.right(), y, plot.tint(plot.ink), 0.8);
             let (a, b) = if plot.rtl {
@@ -692,15 +724,49 @@ impl Plot<'_> {
             } else {
                 (r.x, r.x + w)
             };
-            plot.label(Rect::new(a, y, w, h), name, header);
+            let mut text = Rect::new(a, y, w, h);
+            if let Some(color) = own {
+                // The color of the region is in front of its name.
+                let side = h * 0.55;
+                let gap = (h - side) / 2.;
+                let x = if plot.rtl {
+                    text.right() - gap - side
+                } else {
+                    text.x + gap
+                };
+                plot.rect(Rect::new(x, y + gap, side, side), color);
+                text.w -= h;
+                if !plot.rtl {
+                    text.x += h;
+                }
+            }
+            plot.label(text, name, header);
             plot.label(Rect::new(b, y, r.w - w, h), value, header);
             y += h;
         };
-        entry(self, "Region · المنطقة", "Value · القيمة", true);
+        entry(self, "Region · المنطقة", "Value · القيمة", true, None);
         if let Some(s) = s {
             let count = ((r.h / h).floor() as usize).saturating_sub(3);
-            for (name, value) in map_entries(s).take(count) {
-                entry(self, &name, &value, false);
+            let stops = s.modern.map_colors.unwrap_or(MAP_COLORS);
+            let numbers = || points(s).map(|(_, v)| v);
+            let low = numbers().fold(f64::INFINITY, f64::min);
+            let high = numbers().fold(f64::NEG_INFINITY, f64::max);
+            let has_classes = s.modern.map_classes.is_some();
+            for (i, (name, value)) in map_entries(s).take(count).enumerate() {
+                let own = s
+                    .cached_values
+                    .get(i)
+                    .filter(|v| !has_classes && !s.missing.contains(&i) && v.is_finite());
+                let own = own.map(|v| {
+                    let span = high / 2. - low / 2.;
+                    let part = if span > 0. {
+                        (v / 2. - low / 2.) / span
+                    } else {
+                        0.5
+                    };
+                    map_color(stops, part)
+                });
+                entry(self, &name, &value, false, own);
             }
         }
     }

@@ -156,6 +156,8 @@ pub(crate) struct Body {
 pub(crate) struct Comments {
     pub text: BTreeMap<(u32, u32), String>,
     pub bodies: Vec<Body>,
+    /// The entries of each cell, with what only a file knows about them.
+    pub threads: BTreeMap<(u32, u32), Vec<crate::comment_thread::CommentPost>>,
     positions: Arc<std::sync::Mutex<CommentPositions>>,
 }
 
@@ -329,6 +331,12 @@ impl Workbook {
     pub fn cell_comment(&self, index: usize, row: u32, col: u32) -> Option<String> {
         let sheet = self.sheets.get(index)?;
         if let Some(note) = sheet.comments.get(&(row, col)) {
+            let thread = self.comment_thread(index, row, col);
+            if thread.is_conversation {
+                let posts = thread.posts.iter();
+                let lines: Vec<_> = posts.map(crate::CommentPost::line).collect();
+                return Some(lines.join("\n"));
+            }
             return (!note.is_empty()).then(|| note.to_string());
         }
         self.original_comment(sheet, row, col).cloned()

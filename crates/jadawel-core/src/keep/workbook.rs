@@ -77,10 +77,12 @@ pub(super) fn write(
         .max()
         .unwrap_or(0);
     let mut sheets = String::new();
+    let mut numbers = Vec::new();
     for ((index, sheet), id) in wb.sheets.iter().enumerate().zip(ids) {
         let state = sheet.visibility.as_deref();
         if let Some(position) = from[index] {
             let node = old[position];
+            numbers.push(node.attribute("sheetId").unwrap_or_default().to_owned());
             let same =
                 node.attribute("name") == Some(&*sheet.name) && node.attribute("state") == state;
             other |= position != index || !same;
@@ -117,6 +119,7 @@ pub(super) fn write(
         } else {
             other = true;
             number = number.checked_add(1)?;
+            numbers.push(number.to_string());
             let state = state.map_or(String::new(), |s| format!(" state=\"{}\"", escape(s)));
             let new = format!(
                 r#"<sheet xmlns:r="{R}" name="{}" sheetId="{number}"{state} r:id="{}"/>"#,
@@ -151,9 +154,16 @@ pub(super) fn write(
     }
     let macros = plan.lost.contains(LossKind::Macros);
     other |= names(root, new, &now, macros, &mut edits)?;
-    if plan.views_dropped {
-        if let Some(node) = child(root, "customWorkbookViews") {
-            edits.remove(node);
+    // A named view of a sheet that is gone opens the first one that is there.
+    let first = wb.sheets.iter().position(|sheet| sheet.is_visible());
+    let first = first.and_then(|index| numbers.get(index));
+    for view in child(root, "customWorkbookViews")
+        .into_iter()
+        .flat_map(elements)
+    {
+        let open = view.attribute("activeSheetId").unwrap_or_default();
+        if !numbers.iter().any(|number| number == open) {
+            edits.attribute(view, "activeSheetId", first.map(String::as_str));
             other = true;
         }
     }

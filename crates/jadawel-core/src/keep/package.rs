@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The opened package and the one that is saved.
 pub(crate) mod connections;
+mod extras;
 mod notes;
 mod pivots;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

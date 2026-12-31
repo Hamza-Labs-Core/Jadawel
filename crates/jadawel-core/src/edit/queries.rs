@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Staged value-only imports. Only the host can supply source bytes.
 use super::*;
+mod formula;
+mod script;
 mod transform;
-pub use transform::{Aggregate, Comparison, DataType, Transform};
+pub(crate) use script::SCRIPTS;
+pub use script::{QueryScript, MAX_SCRIPT};
+pub use transform::{Aggregate, Comparison, DataType, GroupValue, JoinKind, Transform};
 const STEPS: &str = "_JadawelStepsV1_";
 use crate::model::parse_cell_ref;
 use crate::parser::csv;
@@ -93,6 +97,8 @@ impl Sheet {
 
 pub struct Import {
     q: Query,
+    /// The script that somebody wrote for it.
+    script: Option<String>,
     headers: BTreeMap<String, u32>,
     sheet: Sheet,
     bytes: u64,
@@ -110,11 +116,38 @@ impl Import {
                 delimiter: ',',
                 page: 0,
             },
+            script: None,
             headers: BTreeMap::new(),
             sheet: Sheet::new("Data"),
             bytes: 0,
         }
     }
+    /// Keep the text of a script with its names and remarks.
+    pub fn with_script(mut self, text: String) -> Self {
+        self.script = Some(text);
+        self
+    }
+
+    /// The names of the columns.
+    pub fn headings(&self) -> Vec<String> {
+        let name = |c: u32| {
+            let cell = self.sheet.get_cell(0, c);
+            cell.map(|cell| cell.value.to_plain_string())
+                .unwrap_or_default()
+        };
+        (0..self.q.columns).map(name).collect()
+    }
+
+    /// The sheet or the table in a workbook file.
+    pub fn selector(&self) -> &str {
+        &self.q.selector
+    }
+
+    /// How many rows there are under the names.
+    pub fn row_count(&self) -> u32 {
+        self.q.rows
+    }
+
     /// Count staged cells so a multi-source refresh can bound the whole batch.
     pub fn cell_count(&self) -> usize {
         self.sheet.cells.len()
@@ -208,6 +241,45 @@ impl Import {
         }
         let mut data = Self::new(format!("table:{name}"), String::new(), false);
         data.stage(sheet, area)?;
+        Ok(data)
+    }
+
+    /// Read the cached values of `table:Name`, which can also be a named range, or of the
+    /// query on a sheet: `query:Sheet`.
+    pub fn from_workbook(book: &Workbook, source: &str) -> Result<Self> {
+        let mut data = Self::new(source.to_owned(), String::new(), false);
+        if let Some(name) = source.strip_prefix("query:") {
+            let mut sheets = book.sheets.iter().filter(|s| s.is_visible());
+            let sheet = sheets.find(|s| s.name == name).ok_or_else(bad)?;
+            let own = sheet.query().ok_or_else(bad)?;
+            data.stage(sheet, MergedRange::clamped(0, 0, own.rows, own.columns - 1))?;
+            return Ok(data);
+        }
+        let name = source.strip_prefix("table:").ok_or_else(bad)?;
+        if let Ok(table) = Self::table(book, name) {
+            return Ok(table);
+        }
+        let mut names = book.defined_names.iter();
+        let (own, target) = names
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .ok_or_else(bad)?;
+        if book.hidden_names.contains(&own.to_lowercase()) {
+            return Err(bad());
+        }
+        let (sheet, area) = target
+            .trim_start_matches('=')
+            .rsplit_once('!')
+            .ok_or_else(bad)?;
+        let sheet = sheet
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map_or_else(|| sheet.to_owned(), |inner| inner.replace("''", "'"));
+        let (from, to) = area.split_once(':').ok_or_else(bad)?;
+        let cell = |text: &str| parse_cell_ref(&text.replace('$', "")).ok_or_else(bad);
+        let (from, to) = (cell(from)?, cell(to)?);
+        let mut sheets = book.sheets.iter().filter(|s| s.is_visible());
+        let sheet = sheets.find(|s| s.name == sheet).ok_or_else(bad)?;
+        data.stage(sheet, MergedRange::clamped(from.0, from.1, to.0, to.1))?;
         Ok(data)
     }
 
@@ -305,6 +377,7 @@ impl Import {
             q.rows + 1
         );
         self.sheet.name = name.into();
+        self.sheet.query_script = self.script.map(Into::into);
         for (key, val) in [
             (SOURCE, format!("\"{}\"", raw.replace('"', "\"\""))),
             (RANGE, range),
@@ -313,6 +386,26 @@ impl Import {
             self.sheet.hidden_names.insert(key.to_lowercase());
         }
         Ok(self.sheet)
+    }
+}
+
+impl Workbook {
+    /// What a query can read here: tables, named ranges and the results of other queries.
+    pub fn query_sources(&self) -> Vec<String> {
+        let sheets = || self.sheets.iter().filter(|s| s.is_visible());
+        let tables = sheets().flat_map(|s| s.tables.iter().filter(|t| t.header_row));
+        let mut all: Vec<_> = tables.map(|t| format!("table:{}", t.name)).collect();
+        let is_range = |(name, target): &(&String, &String)| {
+            let area = target.rsplit_once('!').map_or("", |(_, area)| area);
+            !self.hidden_names.contains(&name.to_lowercase()) && area.contains(':')
+        };
+        let names = self.defined_names.iter().filter(is_range);
+        let mut names: Vec<_> = names.map(|(name, _)| format!("table:{name}")).collect();
+        names.sort();
+        all.extend(names);
+        let queries = sheets().filter(|s| s.query().is_some());
+        all.extend(queries.map(|s| format!("query:{}", s.name)));
+        all
     }
 }
 
@@ -390,6 +483,59 @@ impl EditSession {
                 }
             }
         })?;
+        Ok(())
+    }
+}
+
+impl EditSession {
+    /// Give the query on a sheet other steps, or load it from another place.
+    pub fn change_query(&mut self, index: usize, data: Import) -> Result<()> {
+        self.ensure_editable()?;
+        if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
+            return Err(bad());
+        }
+        let s = self.wb.sheets.get(index).ok_or_else(bad)?;
+        let old = s.query().ok_or_else(bad)?;
+        let width = old.columns.max(data.q.columns);
+        let area = MergedRange::clamped(0, 0, old.rows.max(data.q.rows), width - 1);
+        self.check_content_edit(index, area)?;
+        let is_own = |r: u32, c: u32| r <= old.rows && c < old.columns;
+        if !s.is_visible()
+            || s.protected
+            || !s.tables.is_empty()
+            || !s.merged_cells.is_empty()
+            || s.cells.scan().any(|(&(r, c), cell)| {
+                area.contains(r, c)
+                    && (cell.formula.is_some() || (!is_own(r, c) && !cell.value.is_empty()))
+            })
+        {
+            return Err(bad());
+        }
+        let steps = data.q.steps.len();
+        let fresh = data.finish(&s.name)?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let s = &mut wb.sheets[index];
+            s.cells.retain(|&(r, c), cell| {
+                if r > old.rows || c >= old.columns {
+                    return true;
+                }
+                cell.value = CellValue::Empty;
+                cell.style_id != 0
+            });
+            s.local_names.retain(|name, _| !name.starts_with(STEPS));
+            s.hidden_names
+                .retain(|name| !name.starts_with(&STEPS.to_ascii_lowercase()));
+            s.local_names.extend(fresh.local_names);
+            s.hidden_names.extend(fresh.hidden_names);
+            s.query_script = fresh.query_script;
+            for ((r, c), mut cell) in fresh.cells {
+                if let Some(previous) = s.get_cell(r, c) {
+                    cell.style_id = previous.style_id;
+                }
+                s.set_cell(r, c, cell);
+            }
+        })?;
+        tracing::debug!(query_steps = steps, "changed the steps of a query");
         Ok(())
     }
 }

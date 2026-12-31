@@ -51,6 +51,10 @@ fn connection(id: u32, q: &Query) -> String {
 }
 
 pub(crate) fn attach(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
+    super::extras::attach(wb, queries(wb, saved)?)
+}
+
+fn queries(wb: &Workbook, saved: Vec<u8>) -> crate::Result<Vec<u8>> {
     let queries: Vec<_> = wb
         .sheets
         .iter()

@@ -19,17 +19,17 @@ fn supported(path: &Path) -> bool {
         })
 }
 
-fn load(
+pub(super) fn load(
     book: &jadawel_core::Workbook,
     path: &str,
     selector: &str,
     folder: Option<bool>,
 ) -> Result<Import> {
-    if let Some(name) = path.strip_prefix("table:") {
+    if path.starts_with("table:") || path.starts_with("query:") {
         if !selector.is_empty() || folder == Some(true) {
             return Err(bad());
         }
-        return Import::table(book, name);
+        return Import::from_workbook(book, path);
     }
     let source = Path::new(path);
     if !source.is_absolute()
@@ -123,6 +123,8 @@ fn list(e: &Editor, states: &Status, rtl: bool) -> SharedString {
         let kind = match (q.folder, rtl) {
             (_, true) if path.starts_with("table:") => "جدول",
             (_, false) if path.starts_with("table:") => "Table",
+            (_, true) if path.starts_with("query:") => "استعلام",
+            (_, false) if path.starts_with("query:") => "Query",
             (true, true) => "مجلد",
             (true, false) => "Folder",
             (false, true) => "ملف",
@@ -183,7 +185,8 @@ fn run(e: &mut Editor, status: &mut Status, rtl: bool, import: bool, text: &str)
         let path = parts.next().unwrap_or_default().trim();
         let selector = parts.next().unwrap_or_default().trim();
         let steps = Transform::parse(parts.next().unwrap_or("[]"))?;
-        let data = load(e.session.workbook(), path, selector, None)?.transform(steps)?;
+        let book = e.session.workbook();
+        let data = load(book, path, selector, None)?.transform_in(book, steps)?;
         let index = e.session.import_data(data, rtl)?;
         e.open_sheet(index);
         if let Some(q) = e.session.workbook().sheets[index].query() {
@@ -217,7 +220,7 @@ fn run(e: &mut Editor, status: &mut Status, rtl: bool, import: bool, text: &str)
             }
             let key = (q.path.clone(), q.selector.clone());
             let data = load(e.session.workbook(), &q.path, &q.selector, Some(q.folder))
-                .and_then(|data| data.transform(q.steps))
+                .and_then(|data| data.transform_in(e.session.workbook(), q.steps))
                 .inspect_err(|_| {
                     status.insert(key.clone(), false);
                 })?;

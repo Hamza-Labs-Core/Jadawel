@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// The steps of a query as a script, and tools that write a join or an append into it.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Bench, BenchText, BenchField, BenchList, BenchArea, BenchWindow, Chip, Segments } from "workbench.slint";
+
+export global QueryStudio {
+    /// The first row makes a new query.
+    in property <[string]> queries;
+    in property <int> current;
+    in-out property <string> source;
+    in-out property <string> selector;
+    in-out property <string> script;
+    /// The tables, named ranges and queries that can be joined.
+    in property <[string]> tables;
+    in-out property <int> table;
+    in property <[string]> joins;
+    in-out property <int> join;
+    in-out property <string> left-keys;
+    in-out property <string> right-keys;
+    in-out property <string> columns;
+    in property <string> status;
+    in property <bool> failed;
+    callback load();
+    /// "choose", "start", "merge", "append", "check" and "apply". `false` when it did not work.
+    callback run(string, int) -> bool;
+}
+
+export component QueryStudioDialog inherits FocusScope {
+    in property <bool> locked;
+    callback done();
+    private property <int> tool;
+    init => { queries.focus(); }
+    function submit() { if !root.locked && QueryStudio.run("apply", 0) { root.done(); } }
+    capture-key-pressed(ev) => {
+        if ev.text == Key.Return && (ev.modifiers.control || ev.modifiers.meta) {
+            if !ev.repeat { root.submit(); }
+            return accept;
+        }
+        if ev.text == Key.Tab || ev.text == Key.Backtab {
+            if (ev.modifiers.shift || ev.text == Key.Backtab) && queries.has-focus { apply.start(); return accept; }
+            if !ev.modifiers.shift && ev.text == Key.Tab && apply.has-focus { queries.focus(); return accept; }
+        }
+        return reject;
+    }
+    BenchWindow {
+        wide: 776px; high: 568px; status: QueryStudio.status; failed: QueryStudio.failed;
+        title: Tokens.rtl ? "محرر الاستعلامات" : "Query editor";
+        done => { root.done(); }
+        queries := BenchList {
+            x: Bench.at(776px, 14px, 170px); y: 10px; width: 170px; height: 438px;
+            name: Tokens.rtl ? "الاستعلامات" : "Queries"; rows: QueryStudio.queries; current: QueryStudio.current;
+            pick(i) => { QueryStudio.run("choose", i); }
+        }
+        source := BenchField {
+            x: Bench.at(776px, 194px, 240px); y: 10px; width: 240px; available: !root.locked;
+            name: Tokens.rtl ? "المصدر: ملف أو table:الاسم" : "Source: a file or table:Name"; text <=> QueryStudio.source;
+            accepted => { QueryStudio.run("start", 0); }
+        }
+        BenchField {
+            x: Bench.at(776px, 442px, 90px); y: 10px; width: 90px; available: !root.locked;
+            name: Tokens.rtl ? "الورقة" : "Sheet"; words: true; text <=> QueryStudio.selector; accepted => { QueryStudio.run("start", 0); }
+        }
+        BenchArea {
+            x: Bench.at(776px, 194px, 338px); y: 62px; width: 338px; height: 348px; code: true; available: !root.locked;
+            name: Tokens.rtl ? "خطوات الاستعلام" : "Steps of the query"; text <=> QueryStudio.script;
+        }
+        Chip {
+            x: Bench.at(776px, 194px, 165px); y: 420px; width: 165px; height: 26px; available: !root.locked && QueryStudio.source != "";
+            label: Tokens.rtl ? "البدء من هذا المصدر" : "Start with this source"; clicked => { QueryStudio.run("start", 0); }
+        }
+        Chip {
+            x: Bench.at(776px, 367px, 165px); y: 420px; width: 165px; height: 26px; available: QueryStudio.script != "";
+            label: Tokens.rtl ? "تجربة الخطوات" : "Try the steps"; clicked => { QueryStudio.run("check", 0); }
+        }
+        Rectangle {
+            x: Bench.at(776px, 544px, 218px); y: 10px; width: 218px; height: 438px; border-radius: 8px;
+            background: Bench.cell; border-width: 1px; border-color: Bench.line;
+            Segments {
+                x: 10px; y: 10px; width: 198px; name: Tokens.rtl ? "إضافة خطوة" : "Add a step"; current: root.tool; available: !root.locked;
+                options: Tokens.rtl ? ["دمج", "إلحاق"] : ["Merge", "Append"]; pick(i) => { root.tool = i; }
+            }
+            BenchList {
+                x: 10px; y: 44px; width: 198px; height: 106px; available: !root.locked;
+                name: Tokens.rtl ? "الجدول الآخر" : "Other table"; rows: QueryStudio.tables; current: QueryStudio.table;
+                empty: Tokens.rtl ? "لا توجد جداول أخرى في المصنف." : "The workbook has no other tables."; pick(i) => { QueryStudio.table = i; }
+            }
+            if root.tool == 0: BenchList {
+                x: 10px; y: 156px; width: 198px; height: 94px; available: !root.locked;
+                name: Tokens.rtl ? "نوع الدمج" : "Kind of join"; rows: QueryStudio.joins; current: QueryStudio.join; pick(i) => { QueryStudio.join = i; }
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 256px; width: 198px; words: true; available: !root.locked; name: Tokens.rtl ? "أعمدة المطابقة هنا" : "Matching columns here"; text <=> QueryStudio.left-keys;
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 304px; width: 198px; words: true; available: !root.locked; name: Tokens.rtl ? "أعمدة المطابقة في الآخر" : "Matching columns there"; text <=> QueryStudio.right-keys;
+            }
+            if root.tool == 0: BenchField {
+                x: 10px; y: 352px; width: 198px; words: true; available: !root.locked; name: Tokens.rtl ? "أعمدة تُضاف (فارغ للكل)" : "Columns to add (empty: all)"; text <=> QueryStudio.columns;
+            }
+            if root.tool == 1: BenchText {
+                x: 10px; y: 162px; width: 198px;
+                text: Tokens.rtl ? "تُضاف صفوف الجدول الآخر تحت هذه الصفوف. الأعمدة ذات الاسم نفسه تصبح عمودًا واحدًا." : "Adds the rows of the other table under these. Columns with the same name become one.";
+            }
+            Chip {
+                x: 10px; y: 404px; width: 198px; height: 26px; available: !root.locked && QueryStudio.script != "" && QueryStudio.table < QueryStudio.tables.length;
+                label: root.tool == 0 ? (Tokens.rtl ? "إضافة خطوة الدمج" : "Add the merge step") : (Tokens.rtl ? "إضافة خطوة الإلحاق" : "Add the append step");
+                clicked => { QueryStudio.run(root.tool == 0 ? "merge" : "append", 0); }
+            }
+        }
+        BenchText {
+            x: Bench.at(776px, 14px, 530px); y: 460px; width: 530px;
+            text: Tokens.rtl ? "افصل بين الأعمدة بفاصلة. يعمل المحرر دون اتصال، ويقرأ الملف الذي تكتبه وجداول هذا المصنف فقط." : "Put commas between columns. The editor works offline and reads only the file you name and the tables of this workbook.";
+        }
+        Chip {
+            x: Bench.at(776px, 572px, 90px); y: 460px; width: 90px; height: 26px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.done(); }
+        }
+        apply := Chip {
+            x: Bench.at(776px, 672px, 90px); y: 460px; width: 90px; height: 26px; primary: true; available: !root.locked && QueryStudio.script != "";
+            label: QueryStudio.current > 0 ? (Tokens.rtl ? "تطبيق" : "Apply") : (Tokens.rtl ? "تحميل" : "Load"); clicked => { root.submit(); }
+        }
+    }
+}

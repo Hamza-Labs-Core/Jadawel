@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A closed set of deterministic operations on a staged, value-only table.
-use super::{bad, Import};
+use super::{bad, formula::Formula, Import};
 use crate::edit::{automation, MAX_EDIT_WORKBOOK_CELLS};
-use crate::model::{Cell, CellValue as Value, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS};
+use crate::model::{Cell, CellValue as Value, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Comparison {
@@ -29,6 +29,53 @@ pub enum DataType {
     Number,
     Text,
     Boolean,
+}
+
+/// Which rows of two tables a join keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinKind {
+    Inner,
+    LeftOuter,
+    RightOuter,
+    FullOuter,
+    LeftAnti,
+    RightAnti,
+}
+
+impl JoinKind {
+    pub const ALL: [Self; 6] = [
+        Self::LeftOuter,
+        Self::RightOuter,
+        Self::FullOuter,
+        Self::Inner,
+        Self::LeftAnti,
+        Self::RightAnti,
+    ];
+
+    /// As Power Query names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Inner => "Inner",
+            Self::LeftOuter => "LeftOuter",
+            Self::RightOuter => "RightOuter",
+            Self::FullOuter => "FullOuter",
+            Self::LeftAnti => "LeftAnti",
+            Self::RightAnti => "RightAnti",
+        }
+    }
+
+    pub fn of(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// One new column of grouped rows. `column` is empty for a count of all rows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupValue {
+    pub new: String,
+    pub op: Aggregate,
+    pub column: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +118,47 @@ pub enum Transform {
     },
     TrimClean {
         column: String,
+    },
+    RemoveColumns {
+        columns: Vec<String>,
+    },
+    /// Keep the rows for which the formula is true.
+    KeepRows {
+        formula: String,
+    },
+    AddColumn {
+        new: String,
+        formula: String,
+    },
+    /// Change each value of a column. The formula calls it `_`.
+    TransformColumn {
+        column: String,
+        formula: String,
+    },
+    GroupRows {
+        keys: Vec<String>,
+        values: Vec<GroupValue>,
+    },
+    RemoveSameRows {},
+    FirstRows {
+        count: u32,
+    },
+    SkipRows {
+        count: u32,
+    },
+    /// Join with another table of the workbook: `table:Name` or `query:Sheet`. `columns` are
+    /// those that come along, and `names` what they are called here.
+    Merge {
+        source: String,
+        kind: JoinKind,
+        left: Vec<String>,
+        right: Vec<String>,
+        columns: Vec<String>,
+        names: Vec<String>,
+    },
+    /// Put the rows of other tables below. Columns with one name become one.
+    Append {
+        sources: Vec<String>,
     },
 }
 
@@ -176,10 +264,23 @@ impl<'de> Deserialize<'de> for Record {
     }
 }
 
-struct Data {
+pub(super) struct Data {
     headers: Vec<String>,
     rows: Vec<Vec<Value>>,
 }
+
+/// How much work the steps can still make, counted in cells.
+struct Budget(usize);
+impl Budget {
+    fn take(&mut self, work: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(work).ok_or_else(bad)?;
+        Ok(())
+    }
+}
+
+/// Finds the other tables of joins.
+type Sources<'a> = &'a dyn Fn(&str) -> Result<Data>;
+
 impl Data {
     fn check(&self) -> Result<()> {
         let width = self.headers.len();
@@ -226,7 +327,7 @@ impl Data {
             })
             .collect()
     }
-    fn apply(&mut self, step: &Transform) -> Result<()> {
+    fn apply(&mut self, step: &Transform, sources: Sources, budget: &mut Budget) -> Result<()> {
         use Transform::*;
         match step {
             TrimClean { column } => {
@@ -273,10 +374,7 @@ impl Data {
             }
             SelectColumns { columns } => {
                 let indices = self.indices(columns)?;
-                self.headers = indices.iter().map(|&i| self.headers[i].clone()).collect();
-                for row in &mut self.rows {
-                    *row = indices.iter().map(|&i| row[i].clone()).collect();
-                }
+                self.keep_columns(&indices);
             }
             RenameColumn { column, new } => {
                 let i = self.index(column)?;
@@ -367,8 +465,275 @@ impl Data {
                     .collect();
                 self.headers = vec![self.headers[g].clone(), new.clone()];
             }
+            RemoveColumns { columns } => {
+                let gone: BTreeSet<_> = self.indices(columns)?.into_iter().collect();
+                let left = (0..self.headers.len()).filter(|i| !gone.contains(i));
+                let left: Vec<usize> = left.collect();
+                self.keep_columns(&left);
+            }
+            KeepRows { formula } => {
+                let formula = self.formula(formula, budget)?;
+                let mut left = Vec::with_capacity(self.rows.len());
+                for row in std::mem::take(&mut self.rows) {
+                    if formula.holds(&row)? {
+                        left.push(row);
+                    }
+                }
+                self.rows = left;
+            }
+            AddColumn { new, formula } => {
+                let formula = self.formula(formula, budget)?;
+                self.headers.push(new.clone());
+                self.check()?;
+                for row in &mut self.rows {
+                    let own = formula.value(row, &Value::Empty);
+                    row.push(own.unwrap_or_else(Value::Error));
+                }
+            }
+            TransformColumn { column, formula } => {
+                let i = self.index(column)?;
+                let formula = self.formula(formula, budget)?;
+                for row in &mut self.rows {
+                    let own = formula.value(row, &row[i]);
+                    row[i] = own.unwrap_or_else(Value::Error);
+                }
+            }
+            GroupRows { keys, values } => self.group(keys, values)?,
+            RemoveSameRows {} => {
+                let mut seen = BTreeSet::new();
+                self.rows
+                    .retain(|row| seen.insert(row.iter().map(key).collect::<Vec<_>>()));
+            }
+            FirstRows { count } => self.rows.truncate(*count as usize),
+            SkipRows { count } => {
+                let count = self.rows.len().min(*count as usize);
+                self.rows.drain(..count);
+            }
+            Merge {
+                source,
+                kind,
+                left,
+                right,
+                columns,
+                names,
+            } => {
+                let other = sources(source)?;
+                budget.take((other.rows.len() + 1) * other.headers.len())?;
+                self.merge(&other, *kind, (left, right), (columns, names))?;
+            }
+            Append { sources: names } => {
+                if names.is_empty() {
+                    return Err(bad());
+                }
+                for name in names {
+                    let other = sources(name)?;
+                    budget.take((other.rows.len() + 1) * other.headers.len())?;
+                    self.append(other)?;
+                }
+            }
         }
         self.check()
+    }
+
+    fn keep_columns(&mut self, indices: &[usize]) {
+        self.headers = indices.iter().map(|&i| self.headers[i].clone()).collect();
+        for row in &mut self.rows {
+            *row = indices.iter().map(|&i| row[i].clone()).collect();
+        }
+    }
+
+    fn formula(&self, text: &str, budget: &mut Budget) -> Result<Formula> {
+        let formula = Formula::parse(text, &|name| self.index(name))?;
+        budget.take((self.rows.len() + 1).saturating_mul(formula.nodes))?;
+        Ok(formula)
+    }
+
+    /// Groups come in the order of their first rows.
+    fn group(&mut self, keys: &[String], values: &[GroupValue]) -> Result<()> {
+        let keys = self.indices(keys)?;
+        if values.len() > 64 {
+            return Err(bad());
+        }
+        let columns: Result<Vec<Option<usize>>> = values
+            .iter()
+            .map(|own| match (own.column.is_empty(), &own.op) {
+                (true, Aggregate::Count) => Ok(None),
+                (true, _) => Err(bad()),
+                (false, _) => self.index(&own.column).map(Some),
+            })
+            .collect();
+        let columns = columns?;
+        let mut places = HashMap::new();
+        let mut groups: Vec<(Vec<Value>, Vec<(usize, f64)>)> = Vec::new();
+        for row in &self.rows {
+            let own: Vec<_> = keys.iter().map(|&i| key(&row[i])).collect();
+            let at = *places.entry(own).or_insert_with(|| {
+                let shown = keys.iter().map(|&i| row[i].clone()).collect();
+                groups.push((shown, vec![(0, 0.); values.len()]));
+                groups.len() - 1
+            });
+            for ((n, total), (own, column)) in
+                groups[at].1.iter_mut().zip(values.iter().zip(&columns))
+            {
+                let v = column.map(|i| &row[i]);
+                if v.is_some_and(Value::is_empty) {
+                    continue;
+                }
+                if own.op != Aggregate::Count {
+                    let Some(Value::Number(x)) = v else {
+                        return Err(bad());
+                    };
+                    *total = match own.op {
+                        Aggregate::Min if *n > 0 => total.min(*x),
+                        Aggregate::Max if *n > 0 => total.max(*x),
+                        _ => *total + x,
+                    };
+                    if !total.is_finite() {
+                        return Err(bad());
+                    }
+                }
+                *n += 1;
+            }
+        }
+        let finished = |(own, (n, total)): (&GroupValue, (usize, f64))| match own.op {
+            Aggregate::Count => Value::Number(n as f64),
+            _ if n == 0 => Value::Empty,
+            Aggregate::Average => Value::Number(total / n as f64),
+            _ => Value::Number(total),
+        };
+        self.rows = groups
+            .into_iter()
+            .map(|(mut row, totals)| {
+                row.extend(values.iter().zip(totals).map(finished));
+                row
+            })
+            .collect();
+        let mut headers: Vec<String> = keys.iter().map(|&i| self.headers[i].clone()).collect();
+        headers.extend(values.iter().map(|own| own.new.clone()));
+        self.headers = headers;
+        Ok(())
+    }
+
+    fn merge(
+        &mut self,
+        other: &Self,
+        kind: JoinKind,
+        (left, right): (&[String], &[String]),
+        (columns, names): (&[String], &[String]),
+    ) -> Result<()> {
+        let (left, right) = (self.indices(left)?, other.indices(right)?);
+        if left.len() != right.len() || columns.len() != names.len() {
+            return Err(bad());
+        }
+        let taken = match columns.is_empty() {
+            true => Vec::new(),
+            false => other.indices(columns)?,
+        };
+        let own_key = |row: &[Value], keys: &[usize]| -> Vec<_> {
+            keys.iter().map(|&i| key(&row[i])).collect()
+        };
+        let mut places: HashMap<Vec<(u8, String)>, Vec<usize>> = HashMap::new();
+        for (at, row) in other.rows.iter().enumerate() {
+            places.entry(own_key(row, &right)).or_default().push(at);
+        }
+        let width = self.headers.len() + taken.len();
+        let most = MAX_EDIT_WORKBOOK_CELLS / width.max(1);
+        let mut is_found = vec![false; other.rows.len()];
+        let mut rows = Vec::new();
+        let mut add = |row: Vec<Value>| -> Result<()> {
+            if rows.len() >= most {
+                return Err(bad());
+            }
+            rows.push(row);
+            Ok(())
+        };
+        let of = |at: usize| taken.iter().map(move |&i| other.rows[at][i].clone());
+        let before = self.headers.len();
+        for row in std::mem::take(&mut self.rows) {
+            let found = places.get(&own_key(&row, &left));
+            for at in found.into_iter().flatten() {
+                is_found[*at] = true;
+            }
+            let shows_found = !matches!(kind, JoinKind::LeftAnti | JoinKind::RightAnti);
+            match found {
+                Some(all) if shows_found => {
+                    // Without their columns, more matches make no more rows.
+                    let count = if taken.is_empty() { 1 } else { all.len() };
+                    for at in &all[..count] {
+                        let mut new = row.clone();
+                        new.extend(of(*at));
+                        add(new)?;
+                    }
+                }
+                None if matches!(
+                    kind,
+                    JoinKind::LeftOuter | JoinKind::FullOuter | JoinKind::LeftAnti
+                ) =>
+                {
+                    let mut new = row;
+                    new.resize(width, Value::Empty);
+                    add(new)?;
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            kind,
+            JoinKind::RightOuter | JoinKind::FullOuter | JoinKind::RightAnti
+        ) {
+            for at in (0..other.rows.len()).filter(|at| !is_found[*at]) {
+                let mut new = vec![Value::Empty; before];
+                new.extend(of(at));
+                add(new)?;
+            }
+        }
+        self.rows = rows;
+        self.headers.extend(names.iter().cloned());
+        Ok(())
+    }
+
+    fn append(&mut self, other: Self) -> Result<()> {
+        let mut places = Vec::with_capacity(other.headers.len());
+        for name in other.headers {
+            places.push(match self.index(&name) {
+                Ok(at) => at,
+                Err(_) => {
+                    self.headers.push(name);
+                    self.headers.len() - 1
+                }
+            });
+        }
+        let width = self.headers.len();
+        if self.rows.len() + other.rows.len() > MAX_EDIT_WORKBOOK_CELLS / width.max(1) {
+            return Err(bad());
+        }
+        for row in &mut self.rows {
+            row.resize(width, Value::Empty);
+        }
+        for row in other.rows {
+            let mut new = vec![Value::Empty; width];
+            for (at, v) in places.iter().zip(row) {
+                new[*at] = v;
+            }
+            self.rows.push(new);
+        }
+        Ok(())
+    }
+
+    /// The staged rows of an import.
+    pub fn of(import: &Import) -> Self {
+        let row = |r| {
+            (0..import.q.columns)
+                .map(|c| {
+                    let cell = import.sheet.get_cell(r, c);
+                    cell.map(|v| v.value.clone()).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        };
+        Self {
+            headers: row(0).into_iter().map(|v| v.to_plain_string()).collect(),
+            rows: (1..=import.q.rows).map(row).collect(),
+        }
     }
     fn install(self, import: &mut Import) -> Result<()> {
         self.check()?;
@@ -411,7 +776,18 @@ impl Data {
 
 impl Import {
     /// Apply once after staging all files. A failure discards the staging area.
-    pub fn transform(mut self, steps: Vec<Transform>) -> Result<Self> {
+    pub fn transform(self, steps: Vec<Transform>) -> Result<Self> {
+        self.run(steps, &|_| Err(bad()))
+    }
+
+    /// The same with the other tables of the workbook, for joins.
+    pub fn transform_in(self, book: &Workbook, steps: Vec<Transform>) -> Result<Self> {
+        self.run(steps, &|name| {
+            Ok(Data::of(&Self::from_workbook(book, name)?))
+        })
+    }
+
+    fn run(mut self, steps: Vec<Transform>, sources: Sources) -> Result<Self> {
         check(&steps)?;
         if steps.is_empty() {
             return Ok(self);
@@ -419,31 +795,21 @@ impl Import {
         if self.headers.is_empty() || !self.q.steps.is_empty() {
             return Err(bad());
         }
-        let row = |r| {
-            (0..self.q.columns)
-                .map(|c| {
-                    self.sheet
-                        .get_cell(r, c)
-                        .map(|v| v.value.clone())
-                        .unwrap_or_default()
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut data = Data {
-            headers: row(0).into_iter().map(|v| v.to_plain_string()).collect(),
-            rows: (1..=self.q.rows).map(row).collect(),
-        };
+        let mut data = Data::of(&self);
         data.check()?;
-        let mut budget = 8_000_000usize;
+        let mut budget = Budget(8_000_000);
         for step in &steps {
-            budget = budget
-                .checked_sub((data.rows.len() + 1) * data.headers.len())
-                .ok_or_else(bad)?;
-            data.apply(step)?;
+            budget.take((data.rows.len() + 1) * data.headers.len())?;
+            data.apply(step, sources, &mut budget)?;
         }
         data.install(&mut self)?;
+        let join = steps.iter().find_map(|step| match step {
+            Transform::Merge { kind, .. } => Some(kind.name()),
+            _ => None,
+        });
         tracing::info!(
-            steps = steps.len(),
+            query_steps = steps.len(),
+            join_kind = join.unwrap_or("none"),
             rows = self.q.rows,
             columns = self.q.columns,
             "transformed staged data"

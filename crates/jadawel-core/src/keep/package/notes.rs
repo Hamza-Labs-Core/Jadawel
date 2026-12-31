@@ -28,10 +28,12 @@ fn comments(
             continue;
         };
         if text.is_empty() {
+            // Somebody deleted the comment itself. A reply to nothing would be damage.
             edits.remove(node);
             continue;
         }
         if threaded && node.attribute("parentId").is_some() {
+            // Another text of the comment leaves its replies as they are.
             continue;
         }
         seen.insert(at);

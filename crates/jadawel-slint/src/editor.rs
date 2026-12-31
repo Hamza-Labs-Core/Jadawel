@@ -4,10 +4,13 @@ mod accessibility;
 mod areas;
 mod audit;
 mod auto_sum;
+mod bench;
 mod brush;
+mod cell_thread;
 mod charts;
 mod cleanup;
 mod custom_sort;
+mod custom_views;
 mod cut_numbers;
 mod entry_rules;
 mod filter;
@@ -20,9 +23,11 @@ mod old_results;
 pub(crate) mod over;
 mod page;
 mod pictures;
+mod pivot_studio;
 mod point;
 mod point_sheets;
 mod queries;
+mod query_studio;
 mod scripts;
 use jadawel_core::edit::automation::SheetAction;
 mod replace;
@@ -418,6 +423,7 @@ pub(crate) fn bind_editor_inner(
         default_save_ods: crate::format_pref::current().is_ods(),
         old_page: 0,
         audit: audit::State::default(),
+        shown_slicers: None,
         session,
         source,
         mark,
@@ -844,6 +850,10 @@ pub(crate) fn bind_editor_inner(
     formula_help::bind(win, &editor);
     auto_sum::bind(win, &editor);
     charts::bind(win, &editor);
+    pivot_studio::bind(win, &editor);
+    cell_thread::bind(win, &editor);
+    custom_views::bind(win, &editor);
+    query_studio::bind(win, &editor);
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_prepare_sparkline(move || {
@@ -2066,6 +2076,8 @@ struct Editor {
     /// Which part of the list of old results is shown.
     old_page: usize,
     audit: audit::State,
+    /// The revision, the sheet and the language that the slicers are shown for.
+    shown_slicers: Option<(u64, usize, bool)>,
     session: EditSession,
     source: Option<PathBuf>,
     /// The download mark of the file it was opened from, for its copies. It
@@ -4384,6 +4396,7 @@ impl Editor {
         self.sync_areas(w);
         self.sync_name(w);
         self.sync_charts(w);
+        self.sync_slicers(w);
         let areas = match self.viewport.selection {
             Some(_) => self.selected_areas(),
             None => Vec::new(),

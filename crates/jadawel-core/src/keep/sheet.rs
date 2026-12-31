@@ -13,7 +13,7 @@ use crate::error::JadawelError;
 use crate::model::{Sheet, MAX_EXCEL_COLS};
 
 /// The order of the parts of a sheet.
-const ORDER: [&str; 39] = [
+pub(super) const ORDER: [&str; 39] = [
     "sheetPr",
     "dimension",
     "sheetViews",
@@ -166,7 +166,13 @@ impl Changes<'_, '_> {
             self.edits
                 .attribute(view, "showGridLines", on(sheet.show_gridlines));
         }
-        for key in ["showRowColHeaders", "showFormulas", "showZeros", "view"] {
+        for key in [
+            "showRowColHeaders",
+            "showFormulas",
+            "showZeros",
+            "view",
+            "zoomScale",
+        ] {
             let value = sheet.excel_view.view.get(key);
             if old.excel_view.view.get(key) != value {
                 self.edits.attribute(view, key, value.map(String::as_str));

@@ -21,7 +21,7 @@ const STALE_CHART_MESSAGE: &str =
     "The sheet changed after this chart was copied, so it would show other cells. Copy it again.";
 
 /// The kinds that can be drawn and changed, in the order of the list.
-pub(super) const KINDS: [ChartKind; 31] = [
+pub(super) const KINDS: [ChartKind; 32] = [
     ChartKind::Column,
     ChartKind::Line,
     ChartKind::Area,
@@ -53,7 +53,56 @@ pub(super) const KINDS: [ChartKind; 31] = [
     ChartKind::Treemap,
     ChartKind::Sunburst,
     ChartKind::Funnel,
+    ChartKind::RegionMap,
 ];
+
+/// The short names of the kinds before [`MODERN_START`], for the list in the pane.
+const OLD_KINDS: [(&str, &str); MODERN_START] = [
+    ("Column", "أعمدة"),
+    ("Line", "خطي"),
+    ("Area", "مساحي"),
+    ("Pie", "دائري"),
+    ("Bar", "شريطي"),
+    ("Stacked bar", "شريطي مكدس"),
+    ("100% stacked bar", "شريطي مكدس ١٠٠٪"),
+    ("Stacked column", "أعمدة مكدسة"),
+    ("100% stacked column", "أعمدة مكدسة ١٠٠٪"),
+    ("Stacked line", "خطي مكدس"),
+    ("100% stacked line", "خطي مكدس ١٠٠٪"),
+    ("Stacked area", "مساحي مكدس"),
+    ("100% stacked area", "مساحي مكدس ١٠٠٪"),
+    ("Scatter markers", "مبعثر بنقاط"),
+    ("Straight scatter", "مبعثر بخطوط مستقيمة"),
+    ("Smooth scatter", "مبعثر بخطوط منحنية"),
+    ("Doughnut", "حلقي"),
+    ("Radar", "راداري"),
+    ("Bubble", "فقاعي"),
+    ("High-low-close", "أعلى وأدنى وإغلاق"),
+    ("Open-high-low-close", "افتتاح وأعلى وأدنى وإغلاق"),
+    ("Volume and HLC", "حجم وأعلى وأدنى وإغلاق"),
+    ("Volume and OHLC", "حجم وافتتاح وأعلى وأدنى وإغلاق"),
+    ("Column and line, second axis", "أعمدة وخط بمحور ثانٍ"),
+];
+
+/// The kinds that a chart can become. Those with the same kind of file are first, because
+/// they keep every setting.
+fn kinds_for(kind: ChartKind) -> Vec<ChartKind> {
+    let (old, new) = KINDS.split_at(MODERN_START);
+    if kind.modern() {
+        [new, old].concat()
+    } else {
+        KINDS.to_vec()
+    }
+}
+
+fn short_name(kind: ChartKind, ar: bool) -> &'static str {
+    let at = KINDS.iter().position(|k| *k == kind);
+    match at.and_then(|at| OLD_KINDS.get(at).copied()) {
+        Some((_, arabic)) if ar => arabic,
+        Some((english, _)) => english,
+        None => kind_name(kind, ar),
+    }
+}
 
 const MODERN_START: usize = 24;
 const BINS: [Bins; 5] = [
@@ -268,7 +317,7 @@ pub(super) fn kind_name(kind: ChartKind, ar: bool) -> &'static str {
         ChartKind::Treemap => "مخطط خريطة شجرية",
         ChartKind::Sunburst => "مخطط أشعة الشمس",
         ChartKind::Funnel => "مخطط قمع",
-        ChartKind::RegionMap => "بيانات الخريطة",
+        ChartKind::RegionMap => "خريطة المناطق",
         ChartKind::Surface => "مخطط سطحي",
         _ => "مخطط",
     }
@@ -1147,11 +1196,7 @@ impl Editor {
             }
             "bins" if at < BINS.len() => C::Binning(BINS[at]),
             "subtotal" => C::Subtotal(at),
-            "kind" => match KINDS.get(if info.kind.modern() {
-                at + MODERN_START
-            } else {
-                at
-            }) {
+            "kind" => match kinds_for(info.kind).get(at) {
                 Some(kind) if *kind != info.kind => C::Kind(*kind),
                 _ => return Ok(()),
             },
@@ -1194,6 +1239,14 @@ impl Editor {
                 let color = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
                 C::Color(row, color)
             }
+            "map-color" => {
+                let color = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
+                let Some(mut colors) = info.map_colors else {
+                    return Ok(());
+                };
+                *colors.get_mut(at).ok_or_else(|| invalid(COLOUR_MESSAGE))? = color;
+                C::MapColors(colors)
+            }
             _ => return Ok(()),
         };
         let before = self.place();
@@ -1209,6 +1262,11 @@ impl Editor {
     /// A color for the selected series, from the dialog.
     pub(super) fn color_chart(&mut self, w: &Window, value: &str) -> Result<()> {
         self.run_chart_form(w, "color", 0, value)
+    }
+
+    /// The same for the smallest, the middle or the largest value on a map.
+    pub(super) fn color_map(&mut self, w: &Window, at: i32, value: &str) -> Result<()> {
+        self.run_chart_form(w, "map-color", at, value)
     }
 
     /// The selected cells as a new series: its name, if they begin with one, and its values.
@@ -1411,69 +1469,11 @@ impl Editor {
             info.kind,
             ChartKind::Histogram | ChartKind::Pareto
         ));
-        let kinds = if info.kind.modern() {
-            &KINDS[MODERN_START..]
-        } else {
-            &KINDS[..MODERN_START]
-        };
-        form.set_kinds(if info.kind.modern() {
-            model(kinds.iter().map(|k| kind_name(*k, ar).into()).collect())
-        } else {
-            match ar {
-                true => names(&[
-                    "أعمدة",
-                    "خطي",
-                    "مساحي",
-                    "دائري",
-                    "شريطي",
-                    "شريطي مكدس",
-                    "شريطي مكدس ١٠٠٪",
-                    "أعمدة مكدسة",
-                    "أعمدة مكدسة ١٠٠٪",
-                    "خطي مكدس",
-                    "خطي مكدس ١٠٠٪",
-                    "مساحي مكدس",
-                    "مساحي مكدس ١٠٠٪",
-                    "مبعثر بنقاط",
-                    "مبعثر بخطوط مستقيمة",
-                    "مبعثر بخطوط منحنية",
-                    "حلقي",
-                    "راداري",
-                    "فقاعي",
-                    "أعلى وأدنى وإغلاق",
-                    "افتتاح وأعلى وأدنى وإغلاق",
-                    "حجم وأعلى وأدنى وإغلاق",
-                    "حجم وافتتاح وأعلى وأدنى وإغلاق",
-                    "أعمدة وخط بمحور ثانٍ",
-                ]),
-                false => names(&[
-                    "Column",
-                    "Line",
-                    "Area",
-                    "Pie",
-                    "Bar",
-                    "Stacked bar",
-                    "100% stacked bar",
-                    "Stacked column",
-                    "100% stacked column",
-                    "Stacked line",
-                    "100% stacked line",
-                    "Stacked area",
-                    "100% stacked area",
-                    "Scatter markers",
-                    "Straight scatter",
-                    "Smooth scatter",
-                    "Doughnut",
-                    "Radar",
-                    "Bubble",
-                    "High-low-close",
-                    "Open-high-low-close",
-                    "Volume and HLC",
-                    "Volume and OHLC",
-                    "Column and line, second axis",
-                ]),
-            }
-        });
+        let kinds = kinds_for(info.kind);
+        let kind_names = kinds.iter().map(|kind| short_name(*kind, ar).into());
+        form.set_kinds(model(kind_names.collect()));
+        let map_colors = info.map_colors.iter().flatten().map(|c| shown(*c));
+        form.set_map_colors(model(map_colors.collect()));
         let kind = kinds.iter().position(|kind| *kind == info.kind);
         form.set_kind(kind.map_or(-1, |at| at as i32));
         form.set_kind_name(kind_name(info.kind, ar).into());

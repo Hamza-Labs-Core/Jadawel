@@ -63,6 +63,8 @@ export global ChartForm {
     in property <int> selected-index;
     in property <bool> modern;
     in property <bool> map-data;
+    /// Of a map, for its smallest, its middle and its largest value.
+    in property <[color]> map-colors;
     in property <bool> can-add;
     in property <bool> histogram;
     in property <int> binning;
@@ -241,6 +243,38 @@ component Rows inherits FocusScope {
     }
 }
 
+/// The color of the smallest, the middle or the largest value on a map.
+component MapStop inherits Rectangle {
+    in property <string> name;
+    in property <color> shade;
+    in property <bool> available: true;
+    callback clicked();
+    width: 68px; height: 44px; border-radius: 6px;
+    background: stop-area.has-hover && root.available ? Tokens.surface : transparent;
+    border-width: stop-keys.has-focus ? 2px : 1px;
+    border-color: stop-keys.has-focus ? Tokens.focus : Tokens.border-control;
+    opacity: root.available ? 1 : 0.5;
+    accessible-role: button; accessible-enabled: root.available;
+    accessible-label: Tokens.rtl ? "لون القيمة: " + root.name : "Color of the value: " + root.name;
+    accessible-action-default => { if (root.available) { root.clicked(); } }
+    Rectangle {
+        x: 6px; y: 6px; width: parent.width - 12px; height: 14px; border-radius: 4px;
+        background: root.shade; border-width: 1px; border-color: Tokens.border-control;
+    }
+    Label {
+        x: 2px; y: 23px; width: parent.width - 4px; height: 16px; font-size: 11px;
+        horizontal-alignment: center; text: root.name;
+    }
+    stop-keys := FocusScope {
+        enabled: root.available; focus-on-click: false;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") { if (!ev.repeat) { root.clicked(); } return accept; }
+            reject
+        }
+    }
+    stop-area := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
 export component ChartPane inherits VerticalLayout {
     in property <bool> enabled: true;
     /// The keyboard is in the pane.
@@ -251,6 +285,8 @@ export component ChartPane inherits VerticalLayout {
     callback reveal(length, length);
     /// Ask for a color, which starts with this one.
     callback more-colors(color);
+    /// The same for the smallest (0), the middle or the largest value of a map.
+    callback map-color(int, color);
 
     private property <bool> can-data: root.enabled && ChartForm.has-data;
     private property <bool> can-axes: root.enabled && ChartForm.has-axes;
@@ -268,7 +304,7 @@ export component ChartPane inherits VerticalLayout {
             if (root.keys) { root.focus-first(); }
         }
     }
-    function color-row() { if (root.can-data && root.has-row) { root.more-colors(ChartForm.rows[ChartForm.selected-index].color); } }
+    function color-row() { if (root.can-data && root.has-row && !ChartForm.map-data) { root.more-colors(ChartForm.rows[ChartForm.selected-index].color); } }
 
     VerticalLayout {
         padding: 14px; padding-bottom: 10px; spacing: 6px;
@@ -298,20 +334,25 @@ export component ChartPane inherits VerticalLayout {
             available: root.can-data; keys: root.keys;
             pick(i) => { ChartForm.run("kind", i, ""); }
         }
-        if !ChartForm.has-data: Text {
+        if ChartForm.map-data: Text {
             width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.ink-body;
-            text: ChartForm.map-data ? (Tokens.rtl ? "يعرض جداول بيانات المناطق دون إرسال المواقع إلى الإنترنت، ويحفظ الخريطة الأصلية." : "Jadawel shows the region data offline and keeps the original map. No locations are sent online.") : Tokens.rtl ? "يحفظ جداول بيانات هذا المخطط ونوعه كما هما، ولا يستطيع تغييرهما بعد."
+            text: Tokens.rtl ? "يعرض جداول المناطق وألوانها في قائمة دون إرسال المواقع إلى الإنترنت. يرسم Excel الخريطة نفسها." : "Jadawel lists the regions with their colors and sends no locations online. Excel draws the map itself.";
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        if !ChartForm.has-data && !ChartForm.map-data: Text {
+            width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.ink-body;
+            text: Tokens.rtl ? "يحفظ جداول بيانات هذا المخطط ونوعه كما هما، ولا يستطيع تغييرهما بعد."
                 : "Jadawel keeps the data and the type of this chart as they are. It cannot change them yet.";
             horizontal-alignment: Tokens.rtl ? right : left;
         }
         TextLine {
-            name: Tokens.rtl ? "العنوان" : "Title"; field: "title"; value: ChartForm.title; available: root.enabled && !ChartForm.map-data;
+            name: Tokens.rtl ? "العنوان" : "Title"; field: "title"; value: ChartForm.title; available: root.enabled;
             entered => { root.entered(); }
         }
         Caption { height: 16px; text: Tokens.rtl ? "وسيلة الإيضاح" : "Legend"; }
         Choice {
             title: Tokens.rtl ? "وسيلة الإيضاح" : "Legend"; options: ChartForm.legends; current: ChartForm.legend;
-            available: root.enabled && !ChartForm.map-data; keys: root.keys;
+            available: root.enabled; keys: root.keys;
             pick(i) => { ChartForm.run("legend", i, ""); }
         }
         Check {
@@ -322,6 +363,15 @@ export component ChartPane inherits VerticalLayout {
     }
     if ChartForm.has-data: VerticalLayout {
         padding: 14px; spacing: 6px;
+        if ChartForm.map-colors.length == 3: Caption { height: 16px; text: Tokens.rtl ? "الألوان بحسب القيمة" : "Colors by value"; }
+        if ChartForm.map-colors.length == 3: Rectangle {
+            width: 216px; height: 44px;
+            for shade[i] in ChartForm.map-colors: MapStop {
+                x: root.start(i * 74px, 68px); y: 0px; shade: shade; available: root.can-data;
+                name: Tokens.rtl ? ["الأصغر", "الأوسط", "الأكبر"][i] : ["Smallest", "Middle", "Largest"][i];
+                clicked => { root.map-color(i, shade); }
+            }
+        }
         if ChartForm.histogram: Choice {
             title: Tokens.rtl ? "فئات المدرج" : "Histogram bins";
             options: Tokens.rtl ? ["تلقائي", "٥ فئات", "١٠ فئات", "٢٠ فئة", "حسب التسمية"] : ["Automatic", "5 bins", "10 bins", "20 bins", "By category"];
@@ -396,7 +446,7 @@ export component ChartPane inherits VerticalLayout {
             height: 28px;
             if !ChartForm.is-pie && ChartForm.can-add: IconButton { x: root.start(0px, 28px); y: 0px; icon: EditIcons.new; text: Tokens.rtl ? "إضافة سلسلة" : "Add series"; enabled: root.can-data;
                 checked: ChartForm.adding; clicked => { ChartForm.run(ChartForm.adding ? "no-new" : "new", 0, ""); } }
-            IconButton { x: root.start(ChartForm.is-pie ? 0px : 32px, 28px); y: 0px; icon: EditIcons.edit; text: Tokens.rtl ? "اللون" : "Color"; enabled: root.can-data && root.has-row;
+            IconButton { x: root.start(ChartForm.is-pie ? 0px : 32px, 28px); y: 0px; icon: EditIcons.edit; text: Tokens.rtl ? "اللون" : "Color"; enabled: root.can-data && root.has-row && !ChartForm.map-data;
                 clicked => { root.color-row(); } }
             if !ChartForm.is-pie: IconButton { x: root.start(64px, 28px); y: 0px; icon: EditIcons.move-up; text: Tokens.rtl ? "نقل السلسلة إلى أعلى" : "Move series up";
                 enabled: root.can-data && ChartForm.selected-index > 0; clicked => { ChartForm.run("up", 0, ""); } }

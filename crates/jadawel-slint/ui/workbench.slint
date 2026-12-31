@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MPL-2.0
+// The parts that the analysis windows and cards share: quiet surfaces, small type, thin
+// lines and one accent. Every ink here has a contrast of 4.5:1 or more on its surface.
+import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Label, Field } from "widgets.slint";
+import { CellFormat } from "cell-format.slint";
+
+export global Bench {
+    out property <color> panel: Tokens.dark ? #181b22 : #ffffff;
+    out property <color> cell: Tokens.dark ? #15181f : #fefefe;
+    out property <color> subtle: Tokens.dark ? #1d212a : #fafafa;
+    out property <color> control: Tokens.dark ? #222631 : #f5f5f5;
+    out property <color> hover: Tokens.dark ? #2b303e : #ececee;
+    out property <color> selected: Tokens.dark ? #1c3245 : #e3f3fb;
+    out property <color> code: Tokens.dark ? #13161c : #fafbfd;
+    out property <color> ink: Tokens.dark ? #f3f5f8 : #242424;
+    out property <color> ink-soft: Tokens.dark ? #c5cbd6 : #5c6068;
+    out property <color> ink-quiet: Tokens.dark ? #9ca4b3 : #666a72;
+    out property <color> ink-selected: Tokens.dark ? #7ec0f5 : #1b669e;
+    out property <color> ink-code: Tokens.dark ? #a8b6c8 : #4a5b6e;
+    out property <color> accent: Tokens.dark ? #52aef8 : #1f6fb0;
+    out property <color> on-accent: Tokens.dark ? #0b1620 : #ffffff;
+    out property <color> line-panel: Tokens.dark ? #272c37 : #eeeeee;
+    out property <color> line: Tokens.dark ? #313746 : #e6e6e6;
+    out property <color> line-selected: Tokens.dark ? #2d4c66 : #b9d3e2;
+    out property <color> good: Tokens.dark ? #1b3124 : #e8f5e9;
+    out property <color> good-ink: Tokens.dark ? #7fd191 : #2f6b3c;
+    out property <color> busy: Tokens.dark ? #332a19 : #fdf6e8;
+    out property <color> busy-ink: Tokens.dark ? #e2be6e : #7a5a14;
+    /// Where something of this width is that begins so far from the start of a line.
+    pure public function at(whole: length, start: length, width: length) -> length {
+        return Tokens.rtl ? whole - start - width : start;
+    }
+}
+
+/// A caption over a list or a field.
+export component BenchLabel inherits Text {
+    color: Bench.ink-soft; font-size: 11px; font-weight: 600; height: 16px;
+    vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left; overflow: elide;
+}
+
+/// A sentence that explains.
+export component BenchText inherits Text {
+    color: Bench.ink-quiet; font-size: 11.5px; wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? right : left;
+}
+
+/// A state, in one or two words.
+export component Pill inherits Rectangle {
+    in property <string> text;
+    in property <bool> good;
+    height: 18px; width: words.preferred-width + 16px; border-radius: 9px;
+    background: root.good ? Bench.good : Bench.busy;
+    words := Text {
+        x: 8px; width: parent.width - 16px; height: 100%; text: root.text; font-size: 10.5px; font-weight: 600;
+        color: root.good ? Bench.good-ink : Bench.busy-ink; vertical-alignment: center; horizontal-alignment: center;
+    }
+}
+
+/// A button or a choice that is on or off.
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <string> description: root.label;
+    in property <bool> on;
+    in property <bool> checkable;
+    in property <bool> available: true;
+    in property <bool> primary;
+    /// Without data for the other choices.
+    in property <bool> faint;
+    in property <bool> to-start;
+    out property <bool> has-focus: keys.has-focus;
+    /// Whether Ctrl or Cmd was held.
+    callback clicked(bool);
+    public function start() { keys.focus(); }
+    height: 24px; border-radius: 6px; opacity: root.available ? 1 : 0.45;
+    background: root.primary ? (area.has-hover ? Bench.accent.darker(0.08) : Bench.accent)
+        : root.on ? Bench.selected : area.has-hover ? Bench.hover : Bench.control;
+    border-width: keys.has-focus ? 2px : root.primary ? 0px : 1px;
+    border-color: keys.has-focus ? Tokens.focus : root.on ? Bench.line-selected : Bench.line;
+    accessible-role: button; accessible-label: root.description;
+    accessible-checkable: root.checkable; accessible-checked: root.checkable && root.on; accessible-enabled: root.available;
+    accessible-action-default => { if (root.available) { root.clicked(root.checkable); } }
+    Text {
+        x: 8px; width: parent.width - 16px; height: 100%; text: root.label; font-size: 11.5px; font-weight: root.on || root.primary ? 600 : 500;
+        overflow: elide; vertical-alignment: center;
+        horizontal-alignment: !root.to-start ? center : Tokens.rtl ? right : left;
+        color: root.primary ? Bench.on-accent : root.on ? Bench.ink-selected : root.faint ? Bench.ink-quiet : Bench.ink;
+        font-italic: root.faint;
+    }
+    keys := FocusScope {
+        enabled: root.available; focus-on-click: false;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                if (!ev.repeat) { root.clicked(ev.modifiers.control || ev.modifiers.meta || ev.modifiers.shift); }
+                return accept;
+            }
+            reject
+        }
+    }
+    area := TouchArea {
+        enabled: root.available; mouse-cursor: pointer;
+        property <bool> held;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { self.held = ev.modifiers.control || ev.modifiers.meta || ev.modifiers.shift; } }
+        clicked => { root.clicked(self.held); }
+    }
+}
+
+/// A field with its name above it.
+export component BenchField inherits Rectangle {
+    in property <string> name;
+    in-out property <string> text <=> input.text;
+    /// Words begin on the side that their language does. Cells and formulas read from the left.
+    in property <bool> words;
+    in property <bool> available: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted();
+    public function start() { input.focus(); input.select-all(); }
+    height: 44px;
+    BenchLabel { x: 0px; y: 0px; width: 100%; text: root.name; }
+    Rectangle {
+        x: 0px; y: 18px; width: 100%; height: 26px; border-radius: 6px; clip: true; opacity: root.available ? 1 : 0.5;
+        background: Bench.cell; border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Bench.line;
+        input := Field {
+            x: 8px; width: parent.width - 16px; height: 100%; font-size: 12px; color: Bench.ink; enabled: root.available;
+            accessible-label: root.name;
+            horizontal-alignment: root.words && (self.text == "" ? Tokens.rtl : CellFormat.reads-right(self.text)) ? right : left;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+/// A list with one choice. The arrow keys go from one to the next.
+export component BenchList inherits FocusScope {
+    in property <string> name;
+    in property <[string]> rows;
+    in property <int> current: -1;
+    in property <bool> available: true;
+    /// What it says when it is empty.
+    in property <string> empty;
+    callback pick(int);
+    callback opened();
+    private property <length> line: 24px;
+    private property <int> shown: root.current;
+    focus-on-click: false; enabled: root.available;
+    accessible-role: list; accessible-item-count: root.rows.length; accessible-enabled: root.available;
+    accessible-label: root.name + (root.current >= 0 && root.current < root.rows.length ? " · " + root.rows[root.current] : root.rows.length == 0 ? " · " + root.empty : "");
+    function show(at: int) {
+        if (at < 0) { return; }
+        if (at * root.line < -view.content-y) { view.content-y = -at * root.line; }
+        else if ((at + 1) * root.line > view.height - view.content-y) { view.content-y = view.height - (at + 1) * root.line; }
+    }
+    function go(at: int) {
+        if (root.rows.length > 0) {
+            let to = clamp(at, 0, root.rows.length - 1);
+            root.show(to);
+            root.pick(to);
+        }
+    }
+    changed shown => { root.show(root.shown); }
+    key-pressed(ev) => {
+        if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
+        if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+        if (ev.text == Key.Home) { root.go(0); return accept; }
+        if (ev.text == Key.End) { root.go(root.rows.length - 1); return accept; }
+        if (ev.text == Key.Return && root.current >= 0) { if (!ev.repeat) { root.opened(); } return accept; }
+        reject
+    }
+    BenchLabel { x: 0px; y: 0px; width: 100%; text: root.name; }
+    Rectangle {
+        x: 0px; y: 18px; width: 100%; height: parent.height - 18px; border-radius: 8px; clip: true; opacity: root.available ? 1 : 0.5;
+        background: Bench.subtle; border-width: root.has-focus ? 2px : 1px; border-color: root.has-focus ? Tokens.focus : Bench.line;
+        if root.rows.length == 0: BenchText {
+            x: 8px; y: 6px; width: parent.width - 16px; text: root.empty; accessible-role: none;
+        }
+        view := Flickable {
+            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+            content-width: self.width; content-height: max(self.height, root.rows.length * root.line);
+            for text[i] in root.rows: Rectangle {
+                x: 2px; y: i * root.line; width: view.width - 4px; height: root.line - 1px; border-radius: 6px;
+                background: i == root.current ? Bench.selected : area.has-hover && root.available ? Bench.hover : transparent;
+                accessible-role: list-item; accessible-label: text; accessible-item-selected: i == root.current;
+                accessible-action-default => { if (root.available) { root.pick(i); } }
+                Text {
+                    x: 7px; width: parent.width - 14px; height: 100%; text: text; font-size: 11.5px; overflow: elide;
+                    font-weight: i == root.current ? 600 : 400; color: i == root.current ? Bench.ink-selected : Bench.ink;
+                    vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                area := TouchArea {
+                    enabled: root.available; mouse-cursor: pointer;
+                    clicked => { root.focus(); root.pick(i); }
+                    double-clicked => { root.opened(); }
+                }
+            }
+        }
+    }
+}
+
+/// Two to four choices beside each other.
+export component Segments inherits Rectangle {
+    in property <string> name;
+    in property <[string]> options;
+    in property <int> current;
+    in property <bool> available: true;
+    callback pick(int);
+    height: 26px; border-radius: 6px; background: Bench.control; border-width: 1px; border-color: Bench.line;
+    accessible-role: groupbox; accessible-label: root.name;
+    private property <length> each: root.options.length == 0 ? 0px : (root.width - 4px) / root.options.length;
+    for text[i] in root.options: Rectangle {
+        x: Bench.at(root.width - 4px, i * root.each, root.each) + 2px; y: 2px; width: root.each; height: 22px; border-radius: 5px;
+        background: i == root.current ? Bench.panel : part.has-hover ? Bench.hover : transparent;
+        border-width: keys.has-focus ? 2px : i == root.current ? 1px : 0px; border-color: keys.has-focus ? Tokens.focus : Bench.line;
+        accessible-role: button; accessible-label: root.name + ": " + text; accessible-checkable: true; accessible-checked: i == root.current;
+        accessible-enabled: root.available;
+        accessible-action-default => { if (root.available) { root.pick(i); } }
+        Text {
+            width: 100%; height: 100%; text: text; font-size: 11.5px; font-weight: i == root.current ? 600 : 500; overflow: elide;
+            color: i == root.current ? Bench.ink : Bench.ink-soft; vertical-alignment: center; horizontal-alignment: center;
+        }
+        keys := FocusScope {
+            enabled: root.available; focus-on-click: false;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") { root.pick(i); return accept; }
+                reject
+            }
+        }
+        part := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.pick(i); } }
+    }
+}
+
+/// A window over the sheet. What it holds has the place under its title, and can be moved
+/// when the window of the program is smaller.
+export component BenchWindow inherits Rectangle {
+    in property <string> title;
+    in property <length> wide: 640px;
+    in property <length> high: 480px;
+    /// What went wrong, or what was done.
+    in property <string> status;
+    in property <bool> failed;
+    callback done();
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Rectangle {
+        width: min(root.wide, root.width - 16px); height: min(root.high, root.height - 16px);
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        background: Bench.panel; border-width: 1px; border-color: Bench.line-panel; border-radius: 12px; clip: true;
+        accessible-role: groupbox; accessible-label: root.title;
+        Text {
+            x: Tokens.rtl ? 44px : 14px; y: 0px; width: parent.width - 58px; height: 40px; text: root.title;
+            font-size: 13px; font-weight: 600; color: Bench.ink; vertical-alignment: center; overflow: elide;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        IconButton {
+            x: Tokens.rtl ? 8px : parent.width - 36px; y: 6px; icon: AppIcons.close;
+            text: Tokens.rtl ? "إغلاق" : "Close"; clicked => { root.done(); }
+        }
+        Rectangle { x: 0px; y: 40px; width: 100%; height: 1px; background: Bench.line-panel; }
+        Flickable {
+            x: 0px; y: 41px; width: 100%; height: parent.height - 41px - 32px;
+            content-width: max(self.width, root.wide); content-height: max(self.height, root.high - 73px);
+            Rectangle {
+                x: 0px; y: 0px; width: root.wide; height: root.high - 73px;
+                @children
+            }
+        }
+        Text {
+            x: 14px; y: parent.height - 32px; width: parent.width - 28px; height: 28px; text: root.status; font-size: 11.5px;
+            color: root.failed ? Tokens.err-ink : Bench.ink-soft; overflow: elide; vertical-alignment: center;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-label: self.text; accessible-live-region: root.failed ? assertive : polite;
+        }
+    }
+}
+
+/// Scripts and long texts, over several lines.
+export component BenchArea inherits Rectangle {
+    in property <string> name;
+    in-out property <string> text <=> input.text;
+    in property <bool> code;
+    in property <bool> available: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited();
+    public function start() { input.focus(); }
+    BenchLabel { x: 0px; y: 0px; width: 100%; text: root.name; }
+    Rectangle {
+        x: 0px; y: 18px; width: 100%; height: parent.height - 18px; border-radius: 8px; clip: true; opacity: root.available ? 1 : 0.6;
+        background: root.code ? Bench.code : Bench.cell;
+        border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Bench.line;
+        page := Flickable {
+            x: 8px; y: 6px; width: parent.width - 16px; height: parent.height - 12px;
+            content-width: self.width; content-height: max(self.height, input.preferred-height);
+            input := Field {
+                width: page.width; height: max(page.height, self.preferred-height); single-line: false; wrap: word-wrap;
+                font-size: 11.5px; color: root.code ? Bench.ink-code : Bench.ink; read-only: !root.available;
+                vertical-alignment: top; accessible-label: root.name;
+                horizontal-alignment: !root.code && (self.text == "" ? Tokens.rtl : CellFormat.reads-right(self.text)) ? right : left;
+                edited => { root.edited(); }
+                cursor-position-changed(at) => {
+                    if (at.y < -page.content-y) { page.content-y = -at.y; }
+                    else if (at.y + 18px > page.height - page.content-y) { page.content-y = page.height - at.y - 18px; }
+                }
+            }
+        }
+    }
+}

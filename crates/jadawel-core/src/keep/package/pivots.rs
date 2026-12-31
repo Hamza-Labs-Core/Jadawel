@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Patch linked parts in place. Leave the package relationships, extension lists,
 //! cache IDs and unedited pivot tables with the original file.
+mod calculated;
+
 use super::{child, elements, escape, Document, Edits, Plan};
 use crate::keep::is_on;
-use crate::model::{format_cell_ref, PivotSummary};
+use crate::model::{format_cell_ref, PivotSummary, Workbook};
+use crate::pivot_calc::CALCULATED;
 use crate::pivot_show::{
     arranged, extension, item_value, items_of, key, measure_in, mode_in, name_attributes,
     name_extension, name_in, newer_in, BaseItem, Key, PivotMeasure,
@@ -15,6 +18,7 @@ use std::fmt::Write;
 
 pub(super) fn update(plan: &mut Plan<'_>) -> Option<()> {
     let wb = plan.wb;
+    let mut fits = HashMap::new();
     for p in wb.sheets.iter().flat_map(|s| s.summaries.values()) {
         let Some(origin) = p.origin.as_ref().filter(|o| o.dirty) else {
             continue;
@@ -32,7 +36,18 @@ pub(super) fn update(plan: &mut Plan<'_>) -> Option<()> {
             .cloned()
             .or_else(|| plan.archive.text(&cache))?;
         let source = wb.sheets.iter().find(|s| s.name == p.source)?;
-        let (new_table, new_cache) = patch(p, source, &original, &cache_xml, wb.date_1904)?;
+        // Those with one cache have the same calculated fields, so the first one changes it.
+        let is_first = !fits.contains_key(&cache);
+        if is_first {
+            fits.insert(cache.clone(), calculated::fit(plan, p, &cache, &cache_xml)?);
+        }
+        let fit = fits.get(&cache)?;
+        let cache_xml = match is_first {
+            true => fit.cache(&cache_xml, &p.calculated)?,
+            false => cache_xml,
+        };
+        let original = fit.table(&original)?;
+        let (new_table, new_cache) = patch(p, source, &original, &cache_xml, (wb, fit))?;
         if let Some(records) = plan
             .archive
             .links(&cache)
@@ -55,8 +70,9 @@ fn patch(
     source: &crate::Sheet,
     xml: &str,
     cache: &str,
-    date_1904: bool,
+    (wb, fit): (&Workbook, &calculated::Fit),
 ) -> Option<(String, String)> {
+    let date_1904 = wb.date_1904;
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
     let cd = Document::parse(cache).ok()?;
@@ -87,13 +103,40 @@ fn patch(
     // Where the items are that values are compared with, in the list of their field. Totals in
     // the list are no items.
     let mut places: HashMap<u32, Vec<Option<Key>>> = HashMap::new();
+    let width = (p.range.end_col - p.range.start_col + 1) as usize;
+    let (made, made_places) = crate::parser::xlsx::pivots::calculated(&cached);
+    // The number in the file for a field of the model, and the other way round.
+    let number_of = |field: u32| match field.checked_sub(CALCULATED) {
+        None => Some(field - p.range.start_col),
+        Some(at) => {
+            let name = p.calculated.get(at as usize)?.name.to_lowercase();
+            let at = made
+                .iter()
+                .position(|own| own.name.to_lowercase() == name)?;
+            Some(made_places[at] as u32)
+        }
+    };
+    let shown: HashSet<u32> = p
+        .measures
+        .iter()
+        .filter_map(|m| number_of(m.field))
+        .collect();
     for (i, node) in elements(fields).enumerate() {
+        if i >= width {
+            changes.attribute(node, "axis", None);
+            let is_shown = shown.contains(&(i as u32));
+            changes.attribute(node, "dataField", is_shown.then_some("1"));
+            continue;
+        }
         let c = p.range.start_col + i as u32;
+        let is_sliced = p.is_sliced(c, wb);
         let axis = if p.rows.contains(&c) {
             Some("axisRow")
         } else if p.columns.contains(&c) {
             Some("axisCol")
-        } else if p.filters.contains_key(&c) {
+        } else if p.filters.contains_key(&c)
+            && (!is_sliced || node.attribute("axis") == Some("axisPage"))
+        {
             pages.push(i);
             Some("axisPage")
         } else {
@@ -114,7 +157,7 @@ fn patch(
         };
         if selected.is_some() {
             changes.attribute(node, "multipleItemSelectionAllowed", Some("1"));
-        } else if compared.is_empty() && p.order_of(c).is_empty() {
+        } else if compared.is_empty() && p.order_of(c).is_empty() && !is_sliced {
             show_all(&mut changes);
             continue;
         }
@@ -147,7 +190,7 @@ fn patch(
                 let mut rows = p.range.start_row + 1..=p.range.end_row;
                 compared.iter().all(is_there)
                     && order.iter().all(has)
-                    && (order.is_empty() || rows.all(|r| has(in_cell(r))))
+                    && ((order.is_empty() && !is_sliced) || rows.all(|r| has(in_cell(r))))
             };
             if is_whole {
                 show_all(&mut changes);
@@ -272,7 +315,13 @@ fn patch(
         .flat_map(elements)
         .collect::<Vec<_>>();
     let all_fields = elements(fields).collect::<Vec<_>>();
-    let column = |raw: &str| p.range.start_col.checked_add(raw.parse().ok()?);
+    let column = |raw: &str| {
+        let number = raw.parse::<usize>().ok()?;
+        match number < width {
+            true => Some(p.range.start_col + number as u32),
+            false => Some(fit.field_at(number, &p.calculated)),
+        }
+    };
     let old_measures = old_nodes
         .iter()
         .map(|n| measure_in(*n, &all_fields, &cached, date_1904, column))
@@ -300,7 +349,7 @@ fn patch(
         }
     }
     for (index, measure) in p.measures.iter().enumerate() {
-        let fld = (measure.field - p.range.start_col).to_string();
+        let fld = number_of(measure.field)?.to_string();
         let op = &measure.op;
         let show = measure.show.as_ref();
         let place = show.and_then(|show| {
@@ -318,7 +367,13 @@ fn patch(
         }
         if let Some(at) = from[index] {
             let name = (!keeps_name[index]).then_some(name.as_str());
-            layout.push_str(&patched(xml, old_nodes[at], measure, name, (base, place)));
+            layout.push_str(&patched(
+                xml,
+                (old_nodes[at], &fld),
+                measure,
+                name,
+                (base, place),
+            ));
             continue;
         }
         let (attributes, inner) = show.map(|show| show.xml(base, place)).unwrap_or_default();
@@ -347,12 +402,13 @@ fn patch(
     Some((changes.finish(), cache_edits.finish()))
 }
 
-/// The element of a measure with only the changes to it. It gets `name` if there is one.
+/// The element of a measure with only the changes to it. `field` is the number of its own
+/// field. It gets `name` if there is one.
 /// `base` is the number of the field that its values are compared in, and `place` that of the
 /// item, with its kind.
 fn patched(
     xml: &str,
-    old: Node<'_, '_>,
+    (old, field): (Node<'_, '_>, &str),
     measure: &PivotMeasure,
     name: Option<&str>,
     (base, place): (Option<u32>, Option<(usize, u8)>),
@@ -362,6 +418,9 @@ fn patched(
     let before = mode_in(old);
     let is_same = before == Ok(mode);
     let mut node = Edits::new(xml);
+    if old.attribute("fld") != Some(field) {
+        node.attribute(old, "fld", Some(field));
+    }
     node.attribute(old, "subtotal", Some(&measure.op));
     if name.is_some() {
         node.attribute(old, "name", name);

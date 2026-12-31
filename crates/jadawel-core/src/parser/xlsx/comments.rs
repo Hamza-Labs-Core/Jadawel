@@ -133,7 +133,7 @@ pub(super) fn read(
                 let time = node.attribute("dT").unwrap_or_default();
                 if !account_optional(
                     bytes,
-                    body.len() + author.len() + time.len() + 160 + id.len() + ends.len() * 8,
+                    2 * body.len() + author.len() + time.len() + 160 + id.len() + ends.len() * 8,
                     limits,
                 ) {
                     return;
@@ -141,6 +141,8 @@ pub(super) fn read(
                 if threaded {
                     threads.insert(at);
                 }
+                let post = crate::CommentPost::read(node, author, &body);
+                comments.threads.entry(at).or_default().push(post);
                 let out = comments.text.entry(at).or_default();
                 if !out.is_empty() {
                     out.push('\n');

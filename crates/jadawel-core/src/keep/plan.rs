@@ -26,8 +26,6 @@ pub(super) struct Plan<'a> {
     pub dropped: HashSet<String>,
     /// Parts by their lower-case names that point to other cells now.
     pub edited: HashMap<String, String>,
-    /// Saved views name every sheet, so they go when one of the sheets does.
-    pub views_dropped: bool,
     /// What is lost outside the sheets.
     pub lost: KindSet,
 }
@@ -342,7 +340,6 @@ impl<'a> Plan<'a> {
             sheets: Vec::new(),
             dropped: HashSet::new(),
             edited: HashMap::new(),
-            views_dropped: false,
             lost: KindSet::default(),
         };
         // The part of the file belongs to the sheet that was in it, also when a copy comes
@@ -380,13 +377,6 @@ impl<'a> Plan<'a> {
         for (sheet, own) in wb.sheets.iter().zip(&mut plan.sheets) {
             let nothing = sheet.charts.is_empty() && sheet.drawing_parts.is_none();
             own.same_drawing &= still || nothing || (sheet.lost_drawings && !sheet.moved);
-        }
-        if deleted {
-            let book = plan.archive.text("xl/workbook.xml")?;
-            plan.views_dropped = book.contains("customWorkbookViews");
-            if plan.views_dropped {
-                plan.lost.insert(K::CustomViews);
-            }
         }
         let changed = plan.changed();
         plan.drop_parts(&changed)?;
@@ -560,7 +550,9 @@ impl<'a> Plan<'a> {
         }
         for name in &gone {
             if !unnamed.contains(name) && !name.ends_with(".rels") {
-                if let Some(kind) = losses::part_kind(name) {
+                // Known slicers are written again when the rest of the file is finished.
+                let comes_back = name.starts_with("xl/slicer") && !self.wb.loses_slicers();
+                if let Some(kind) = losses::part_kind(name).filter(|_| !comes_back) {
                     self.lost.insert(kind);
                 }
             }
@@ -776,6 +768,11 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
+            if name == "customSheetViews" && (own.copy || wb.rewrites_views(sheet)) {
+                // They are written from the model, and the copy of a sheet has none.
+                own.dropped.insert(node.range().start);
+                continue;
+            }
             let is_new = |family: Family| family.has(node) && family.own(sheet).is_some();
             if is_new(Family::Formats) || is_new(Family::Entries) {
                 own.dropped.insert(node.range().start);
@@ -798,7 +795,6 @@ impl<'a> Plan<'a> {
                 own.dropped.insert(node.range().start);
             } else if outcome.gone
                 || (undrawn && matches!(name, "legacyDrawing" | "oleObjects" | "controls"))
-                || (self.views_dropped && name == "customSheetViews")
                 || ids.iter().any(missing)
             {
                 own.dropped.insert(node.range().start);

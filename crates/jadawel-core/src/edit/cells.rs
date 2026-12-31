@@ -107,6 +107,7 @@ impl EditSession {
             if matches!(kind, All | Comments) {
                 sheet.comments.retain(|&(r, c), _| !selected(r, c));
                 sheet.note_authors.retain(|&(r, c), _| !selected(r, c));
+                sheet.threads.retain(|&(r, c), _| !selected(r, c));
                 if sheet.has_comments {
                     let step = Step::ClearNotes {
                         sheet: sheet.name.clone(),
@@ -252,6 +253,10 @@ impl EditSession {
                 .filter_map(|(p, v)| Some((place(p)?, v)))
                 .collect();
             sheet.note_authors = std::mem::take(&mut sheet.note_authors)
+                .into_iter()
+                .filter_map(|(p, v)| Some((place(p)?, v)))
+                .collect();
+            sheet.threads = std::mem::take(&mut sheet.threads)
                 .into_iter()
                 .filter_map(|(p, v)| Some((place(p)?, v)))
                 .collect();

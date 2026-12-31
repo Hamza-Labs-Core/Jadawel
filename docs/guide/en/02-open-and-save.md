@@ -119,9 +119,9 @@ Jadawel deletes the copy when you save, or when you choose **Discard changes**. 
 
 ## Pivot tables, slicers and timelines
 
-Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. To change a result, edit the source data, save the workbook and refresh the pivot table in Excel.
+Use the arrow keys to enter a pivot table. The status bar and screen reader give its range and say it is read only. You can edit the rest of the report. If the pivot table reads cells of the same workbook, you can [change its values and calculated fields](06-sort-filter-and-charts.md#values-and-calculated-fields), [filter it with slicers](06-sort-filter-and-charts.md#slicers) and refresh it here. For other sources, edit the source data, save the workbook and refresh the pivot table in Excel.
 
-When you save in Excel format, Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. An ODS copy keeps the displayed results and sheet direction but loses the interactive pivot table, slicers and timelines. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
+When you save in Excel format, Jadawel keeps the pivot table, its saved data, slicers, timelines and sheet direction. An ODS copy keeps the displayed results and sheet direction but loses the interactive pivot table, slicers and timelines. Jadawel says so before it saves. Insert or delete whole rows above the table or columns before it to move it. On a right-to-left sheet, earlier columns are on the right. If a change splits the table, undo it before saving.
 
 ## What a saved file loses
 

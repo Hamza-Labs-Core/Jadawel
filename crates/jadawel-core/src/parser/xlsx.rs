@@ -31,8 +31,9 @@ use crate::xml_text::from_file;
 
 mod cell_pictures;
 mod comments;
-mod pivots;
+pub(crate) mod pivots;
 mod previews;
+mod slicers;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
 pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
@@ -86,7 +87,7 @@ pub(crate) const PROPERTY_PARTS: [(&str, &str, &str); 3] = [
 ];
 
 /// Parses an `.xlsx` workbook from an already-validated [`SafeZip`].
-#[tracing::instrument(skip(zip, limits), fields(title))]
+#[tracing::instrument(skip_all, fields(title_len = title.chars().count()))]
 pub fn parse_xlsx_from_zip(
     zip: &mut SafeZip,
     title: &str,
@@ -256,8 +257,23 @@ pub fn parse_xlsx_from_zip(
     let mut hidden_names = HashMap::new();
     let mut attributes = HashMap::<usize, std::collections::BTreeMap<_, _>>::new();
     let mut sheet_index = 0;
+    // The sheets by their numbers, and which one each named view opens.
+    let mut numbers = HashMap::<String, usize>::new();
+    let mut open_in = Vec::<(String, String)>::new();
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
+            "customWorkbookView" => {
+                let is_known = |guid: &str| wb.custom_views.iter().any(|v| v.guid == guid);
+                let view = crate::custom_view::CustomView::read(node)
+                    .filter(|_| wb.custom_views.len() < crate::custom_view::MAX_CUSTOM_VIEWS)
+                    .filter(|view| !is_known(&view.guid));
+                if let Some(view) = view {
+                    if let Some(sheet) = node.attribute("activeSheetId") {
+                        open_in.push((sheet.to_owned(), view.guid.clone()));
+                    }
+                    wb.custom_views.push(view);
+                }
+            }
             "workbookProtection" if node.parent_element() == Some(wb_doc.root_element()) => {
                 wb.structure_locked = is_xml_true(node.attribute("lockStructure"));
                 wb.workbook_protection = Some(protection_attributes(node));
@@ -329,6 +345,9 @@ pub fn parse_xlsx_from_zip(
             "sheet" => {
                 let index = sheet_index;
                 sheet_index += 1;
+                if let Some(number) = node.attribute("sheetId") {
+                    numbers.entry(number.to_owned()).or_insert(index);
+                }
                 let name = node.attribute("name").unwrap_or("Sheet").to_string();
                 let Some(target) = sheet_part(zip, &wb_rels, node, sheet_entries.len())? else {
                     continue;
@@ -351,6 +370,7 @@ pub fn parse_xlsx_from_zip(
         return Err(no_sheets());
     }
 
+    debug!(custom_views = wb.custom_views.len(), "read named views");
     if local_names.keys().any(|&index| index >= sheet_index) {
         wb.omitted_names = true;
     }
@@ -385,6 +405,15 @@ pub fn parse_xlsx_from_zip(
         }
     }
 
+    let paths: Vec<String> = sheet_entries.iter().map(|own| own.1.clone()).collect();
+    // A sheet that leads nowhere has a number too, and no place.
+    let places: HashMap<String, usize> = numbers
+        .iter()
+        .filter_map(|(number, index)| {
+            let place = sheet_entries.iter().position(|own| own.2 == *index)?;
+            Some((number.clone(), place))
+        })
+        .collect();
     let mut filters = crate::filter::Pass::default();
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -434,6 +463,10 @@ pub fn parse_xlsx_from_zip(
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open, &mut filters)
             .apply(&mut sheet);
         sheet.visibility = visibility;
+        let opens = open_in
+            .iter()
+            .filter(|(number, _)| numbers.get(number) == Some(&index));
+        sheet.views.open_in = opens.map(|(_, guid)| guid.clone()).collect();
         sheet.name_attributes = attributes.remove(&index).unwrap_or_default();
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         query_destinations(zip, &sheet_path, &sheet_rels, &sheet, &mut wb, limits);
@@ -468,6 +501,22 @@ pub fn parse_xlsx_from_zip(
         wb.sheets.push(sheet);
     }
 
+    slicers::read(zip, &mut wb, &wb_rels, &paths, &places, limits);
+    let scripts = wb_rels
+        .values()
+        .filter(|rel| !rel.external && rel.rel_type.ends_with("/customXml"));
+    for rel in scripts {
+        let path = resolve_ooxml_target("xl", &rel.target);
+        let Some(xml) = path.ok().and_then(|path| zip.read_utf8(&path).ok()?) else {
+            continue;
+        };
+        // Others can be anything, and stay as they are.
+        if xml.contains(crate::edit::queries::SCRIPTS) {
+            if let Ok(doc) = parse_xml_safe("customXml", &xml, limits) {
+                wb.read_scripts(doc.root_element());
+            }
+        }
+    }
     normalize_parsed_tables(&mut wb);
     if lost_content.only_spills {
         read_sheets.insert("xl/metadata.xml".into());
@@ -2180,6 +2229,10 @@ fn parse_worksheet(
                     sheet.tab_color = parse_color_node(tc, theme_colors, indexed_colors);
                     sheet.excel_view.read_color(tc, sheet.tab_color);
                 }
+            }
+            "customSheetViews" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.views.read(section);
             }
             "scenarios" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;

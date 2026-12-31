@@ -9,8 +9,8 @@ pub mod accessibility;
 pub(crate) mod worksheet_pictures;
 pub use crate::chart_xml::Changeable;
 use crate::{
-    chart::{cells_text, series_of, source, MAX_TICKS},
-    chart_look::{child, LegendPlace},
+    chart::{cells_text, series_of, source, source_block, MAX_TICKS},
+    chart_look::{child, ChartLook, LegendPlace},
     chart_parts::{self, Frame, MAX_PART_BYTES, MAX_STORED_BYTES},
     chart_xml::{self as xml, Cells},
     drawing_shift::{
@@ -53,6 +53,8 @@ const LEAST_SIZE: f64 = 32.;
 pub enum ChartChange {
     Kind(ChartKind),
     Binning(crate::modern_chart::Bins),
+    /// The colors of a map for its smallest, its middle and its largest value.
+    MapColors([Color; 3]),
     /// Toggle a zero-based waterfall point between change and subtotal.
     Subtotal(usize),
     Trendline(usize, Option<Trend>, bool, bool),
@@ -124,6 +126,8 @@ pub struct ChartInfo {
     pub series: Vec<SeriesInfo>,
     /// The names and colors of the slices of a pie.
     pub slices: Vec<(String, Color)>,
+    /// The colors of a map for its smallest, its middle and its largest value.
+    pub map_colors: Option<[Color; 3]>,
 }
 
 /// A chart that was copied, with everything that belongs to it.
@@ -854,7 +858,7 @@ impl EditSession {
         });
         let changeable = if model.kind.modern() {
             Changeable {
-                data: model.kind != ChartKind::RegionMap && !model.series.is_empty(),
+                data: !model.series.is_empty(),
                 axes: false,
             }
         } else {
@@ -890,6 +894,10 @@ impl EditSession {
                 .map_or_else(String::new, |s| cells(&s.categories_formula)),
             series: series.collect(),
             slices: slices.collect(),
+            map_colors: (model.kind == ChartKind::RegionMap).then(|| {
+                let own = model.series.first().and_then(|s| s.modern.map_colors);
+                own.unwrap_or(crate::modern_chart::MAP_COLORS)
+            }),
         })
     }
 
@@ -915,9 +923,19 @@ impl EditSession {
     #[tracing::instrument(skip_all, fields(sheet_index = index, chart_index = chart))]
     pub fn change_chart(&mut self, index: usize, chart: usize, change: &ChartChange) -> Result<()> {
         self.check_permission(index, crate::edit::SheetPermission::Objects)?;
+        let sheet = self.workbook().sheets.get(index);
+        let old = sheet.and_then(|s| s.charts.get(chart)).map(|c| c.kind);
         self.change_charts(index, |book, sheet, charts| {
             charts.change(book, sheet, chart, change)
-        })
+        })?;
+        if let (Some(old), ChartChange::Kind(new)) = (old, change) {
+            tracing::info!(
+                from_modern = old.modern(),
+                to_modern = new.modern(),
+                "changed the kind of a chart"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -937,11 +955,235 @@ impl Charts {
         if all.filter(|p| p.to_ascii_lowercase() == path).count() > 1 {
             return Err(refused(CHART_SHARED_MESSAGE));
         }
+        match change {
+            ChartChange::Kind(kind) if kind.modern() != self.models[chart].kind.modern() => {
+                return self.convert(book, sheet, chart, *kind);
+            }
+            _ => {}
+        }
         let mut part = self.parts[chart].to_string();
         change_part(book, sheet, &self.models[chart], &mut part, change)?;
         self.parts[chart] = part.into();
         self.read(chart, &book.theme_colors)
     }
+
+    /// Between the charts of the first and of the second kind of file. The chart gets a new
+    /// file, and stays where it is with its name, its description, its title and its cells.
+    fn convert(
+        &mut self,
+        book: &Workbook,
+        sheet: &Sheet,
+        at: usize,
+        kind: ChartKind,
+    ) -> Result<()> {
+        let old = &self.models[at];
+        let can = old.kind.modern() || xml::changeable(&self.parts[at]).data;
+        if !can || old.series.is_empty() {
+            return Err(refused(CHART_FIXED_MESSAGE));
+        }
+        let part = converted(book, sheet, old, &self.colors[at], kind)?;
+        let mut used = chart_parts::reserved(book);
+        used.extend(self.paths.iter().map(|path| path.to_ascii_lowercase()));
+        let file = if kind.modern() {
+            chart_parts::allocate_extended(&mut used, &mut 1)
+        } else {
+            let number = book.sheets.iter().position(|s| std::ptr::eq(s, sheet));
+            let prefix = format!("chart{}", number.unwrap_or(0) + 1);
+            chart_parts::allocate(&mut used, &prefix, &mut 1)
+        };
+        let mut drawing = self.drawing.as_deref().cloned().ok_or_else(gone)?;
+        let (xml, rels) = self
+            .with_anchor(at, |doc, anchor| {
+                reframed(doc, &drawing.rels, anchor, &file, kind.modern())
+            })?
+            .ok_or_else(gone)?;
+        (drawing.xml, drawing.rels) = (xml.into(), rels.into());
+        // The colors, the style and the workbook of the old file are of no use to the new one.
+        drop_unreachable(&mut drawing);
+        self.drawing = Some(drawing.into());
+        self.paths[at] = format!("xl/charts/{file}");
+        self.parts[at] = part.into();
+        self.read(at, &book.theme_colors)
+    }
+}
+
+/// The drawing and its relationships with another file for the chart in `anchor`. Charts of
+/// the second kind had a picture beside them for older programs, which goes with the old one.
+fn reframed(
+    doc: &Document<'_>,
+    rels: &str,
+    anchor: Node<'_, '_>,
+    file: &str,
+    extended: bool,
+) -> Option<(String, String)> {
+    let source = doc.input_text();
+    let (object, frame) = anchor.children().find_map(|object| {
+        let frame = crate::chart_ex::frame(object)?;
+        chart_id(frame).map(|_| (object, frame))
+    })?;
+    let id = chart_id(frame)?;
+    let data = frame
+        .descendants()
+        .find(|n| n.has_tag_name("graphicData"))?;
+    let (uri, tag, kind) = if extended {
+        (crate::chart_ex::CX, "cx", crate::chart_ex::REL)
+    } else {
+        (chart_parts::C, "c", chart_parts::REL)
+    };
+    let (all, data) = (frame.range(), data.range());
+    let mut text = format!(
+        r#"{}<a:graphicData xmlns:a="{}" uri="{uri}"><{tag}:chart xmlns:{tag}="{uri}" xmlns:r="{}" r:id="{}"/></a:graphicData>{}"#,
+        &source[all.start..data.start],
+        chart_parts::A,
+        chart_parts::R,
+        escape_xml_attr(id),
+        &source[data.end..all.end]
+    );
+    // Names that were declared around the frame go with it.
+    let end = text[1..].find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))? + 1;
+    let open = text[..text.find('>')?].to_owned();
+    for name in frame.namespaces() {
+        let is_known = anchor
+            .namespaces()
+            .any(|n| n.name() == name.name() && n.uri() == name.uri());
+        let attribute = name
+            .name()
+            .map_or_else(|| " xmlns=".to_owned(), |n| format!(" xmlns:{n}="));
+        if !is_known && !open.contains(&attribute) {
+            let new = format!(r#"{attribute}"{}""#, escape_xml_attr(name.uri()));
+            text.insert_str(end, &new);
+        }
+    }
+    let pictures: Vec<_> = object
+        .children()
+        .filter(|n| n.has_tag_name("Fallback"))
+        .map(|n| n.range())
+        .collect();
+    let rels = drop_relationships(doc, rels, &pictures);
+    let links = Document::parse(&rels).ok()?;
+    let link = links
+        .root_element()
+        .children()
+        .find(|n| n.attribute("Id") == Some(id))?;
+    let edits = vec![
+        (link.attribute_node("Type")?.range_value(), kind.to_owned()),
+        (
+            link.attribute_node("Target")?.range_value(),
+            format!("../charts/{file}"),
+        ),
+    ];
+    let new = apply_edits(&rels, edits);
+    Some((apply_edits(source, vec![(object.range(), text)]), new))
+}
+
+/// The file of a chart that becomes one of the other kind of file. What only the old kind
+/// can have, such as a trend line or an axis of its own, is not in it.
+fn converted(
+    book: &Workbook,
+    sheet: &Sheet,
+    old: &ChartModel,
+    colors: &[Option<Color>],
+    kind: ChartKind,
+) -> Result<String> {
+    let mut series = old.series.clone();
+    if kind.modern() && kind != ChartKind::BoxWhisker {
+        // The others are not drawn in this kind.
+        series.truncate(1);
+    }
+    if matches!(kind, ChartKind::Unknown | ChartKind::Surface) {
+        return Err(refused(CHART_FIXED_MESSAGE));
+    }
+    if !kind.accepts(series.len()) {
+        return Err(refused(CHART_RANGE_MESSAGE));
+    }
+    let is_pie = |kind: ChartKind| matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
+    for (at, s) in series.iter_mut().enumerate() {
+        let color = match old.kind.modern() {
+            true => s.modern.color,
+            false => colors
+                .get(at)
+                .copied()
+                .flatten()
+                .filter(|_| !is_pie(old.kind)),
+        };
+        let values = s.values_formula.as_deref();
+        let values = values.and_then(|f| source(book, sheet, f));
+        let in_rows = values.is_some_and(|(_, range)| {
+            range.start_row == range.end_row && range.start_col != range.end_col
+        });
+        if !kind.modern() {
+            // The names of the groups have no place there. Those of the points have.
+            let names = s.categories_formula.as_deref();
+            if let Some((of, mut range)) = names.and_then(|f| source_block(book, sheet, f)) {
+                if in_rows {
+                    range.start_row = range.end_row;
+                } else if range.start_row != range.end_row {
+                    range.start_col = range.end_col;
+                }
+                s.categories_formula = Some(cells_text(of, range));
+            }
+        }
+        s.modern = crate::modern_chart::Options {
+            in_rows: in_rows && kind.modern(),
+            color,
+            ..Default::default()
+        };
+    }
+    crate::chart::configure(kind, &mut series);
+    let title = old.display_title(book, sheet);
+    let model = ChartModel {
+        kind,
+        show_legend: old.show_legend,
+        look: ChartLook {
+            has_no_title: title.is_none(),
+            legend: old.look.legend,
+            labels: old.look.labels.filter(|shows| *shows),
+            ..Default::default()
+        },
+        title,
+        series,
+        anchor: old.anchor.clone(),
+        ..Default::default()
+    };
+    let mut new = model.workbook_cache(book, sheet);
+    let is_empty = |s: &ChartSeries| s.too_large || s.missing.len() >= s.cached_values.len();
+    if new.series.iter().any(is_empty) {
+        return Err(refused(CHART_CELLS_MESSAGE));
+    }
+    check_pie(kind, &new.series)?;
+    check_modern(kind, &new.series)?;
+    if kind == ChartKind::Waterfall {
+        for s in &mut new.series {
+            let names = s.cached_categories.iter().enumerate();
+            let totals = names.filter(|(_, name)| crate::chart::is_total(name));
+            s.modern.subtotals = totals.map(|(at, _)| at).collect();
+        }
+    }
+    let colors: Vec<_> = new.series.iter().map(|s| s.modern.color).collect();
+    let look = new.look.clone();
+    let mut part = chart_parts::fresh(book, sheet, new)?;
+    if kind.modern() {
+        return Ok(part);
+    }
+    if look.has_no_title {
+        xml::set_title(&mut part, None)?;
+    }
+    let place = match old.show_legend {
+        true => look.legend,
+        false => LegendPlace::Hidden,
+    };
+    xml::set_legend(&mut part, place)?;
+    if look.labels == Some(true) {
+        xml::set_labels(&mut part, true, None)?;
+    }
+    if !is_pie(kind) {
+        for (at, color) in colors.into_iter().enumerate() {
+            if let Some(color) = color {
+                xml::set_color(&mut part, at, color)?;
+            }
+        }
+    }
+    Ok(part)
 }
 
 /// The series with the values of now, as the file has them.
@@ -975,6 +1217,19 @@ fn check_pie(kind: ChartKind, series: &[ChartSeries]) -> Result<()> {
     Ok(())
 }
 
+/// Parts of a whole cannot be less than nothing.
+fn check_modern(kind: ChartKind, series: &[ChartSeries]) -> Result<()> {
+    let is_whole = matches!(
+        kind,
+        ChartKind::Funnel | ChartKind::Treemap | ChartKind::Sunburst
+    );
+    let mut values = series.iter().flat_map(|s| &s.cached_values);
+    if is_whole && values.any(|v| *v < 0.) {
+        return Err(refused(CHART_RANGE_MESSAGE));
+    }
+    Ok(())
+}
+
 fn change_part(
     book: &Workbook,
     sheet: &Sheet,
@@ -984,11 +1239,7 @@ fn change_part(
 ) -> Result<()> {
     use ChartChange as C;
     let modern = model.kind.modern();
-    if model.kind == ChartKind::RegionMap
-        || matches!(change, C::Kind(k) if k.modern() != modern || *k == ChartKind::RegionMap)
-    {
-        return Err(refused(CHART_FIXED_MESSAGE));
-    }
+    let is_map = model.kind == ChartKind::RegionMap;
     let can = if modern {
         Changeable {
             data: !model.series.is_empty(),
@@ -1044,9 +1295,18 @@ fn change_part(
                 new.show_legend = *place != LegendPlace::Hidden;
             }
             C::Labels(show) => new.look.labels = Some(*show),
-            C::Color(at, c) => new.series.get_mut(*at).ok_or_else(gone)?.modern.color = Some(*c),
+            C::MapColors(colors) if is_map => {
+                new.series.first_mut().ok_or_else(gone)?.modern.map_colors = Some(*colors);
+            }
+            C::Color(at, c) if !is_map => {
+                new.series.get_mut(*at).ok_or_else(gone)?.modern.color = Some(*c)
+            }
             C::Kind(k) => {
                 new.kind = *k;
+                if !is_map && *k == ChartKind::RegionMap {
+                    // The numbers of the regions, not what a tree or a plot made of them.
+                    new.look.labels = None;
+                }
             }
             C::Binning(bins) if matches!(new.kind, ChartKind::Histogram | ChartKind::Pareto) => {
                 use crate::modern_chart::Bins;
@@ -1083,14 +1343,19 @@ fn change_part(
                 }
                 new.series = series_of(book, of, r, new.kind, *in_rows)
                     .ok_or_else(|| refused(CHART_RANGE_MESSAGE))?;
+                let colors = model.series.first().and_then(|s| s.modern.map_colors);
+                for s in &mut new.series {
+                    s.modern.map_colors = colors;
+                }
             }
             C::SeriesName(at, t) => {
                 let s = new.series.get_mut(*at).ok_or_else(gone)?;
                 (s.name, s.name_formula) = named(t);
             }
             C::SeriesValues(at, t) => {
-                new.series.get_mut(*at).ok_or_else(gone)?.values_formula =
-                    Some(line(t, CHART_CELLS_MESSAGE)?.0);
+                let s = new.series.get_mut(*at).ok_or_else(gone)?;
+                s.values_formula = Some(line(t, CHART_CELLS_MESSAGE)?.0);
+                s.modern.map_classes = None;
             }
             C::Categories(t) => {
                 let formula = if t.trim().is_empty() {
@@ -1134,21 +1399,20 @@ fn change_part(
         }
         crate::chart::configure(new.kind, &mut new.series);
         let new = new.workbook_cache(book, sheet);
-        if new.series.iter().any(|s| s.too_large || !has_numbers(s)) {
+        // A map can show words instead of numbers.
+        let is_empty = |s: &ChartSeries| {
+            let has_words = new.kind == ChartKind::RegionMap && s.modern.map_classes.is_some();
+            s.too_large || !(has_words || has_numbers(s))
+        };
+        if new.series.iter().any(is_empty) {
             return Err(refused(CHART_CELLS_MESSAGE));
         }
-        if matches!(
-            new.kind,
-            ChartKind::Funnel | ChartKind::Treemap | ChartKind::Sunburst
-        ) && new
-            .series
-            .iter()
-            .flat_map(|s| &s.cached_values)
-            .any(|v| *v < 0.)
-        {
-            return Err(refused(CHART_RANGE_MESSAGE));
-        }
-        *part = crate::chart_ex::generate(&new);
+        check_modern(new.kind, &new.series)?;
+        *part = if is_map && new.kind == ChartKind::RegionMap {
+            crate::chart_ex::set_map(part, model, &new).ok_or_else(gone)?
+        } else {
+            crate::chart_ex::generate(&new)
+        };
         return Ok(());
     }
     let ordinary = |k| {
@@ -1180,7 +1444,7 @@ fn change_part(
             .ok_or_else(|| refused(CHART_FIXED_MESSAGE))
     };
     match change {
-        C::Binning(_) | C::Subtotal(_) => Err(refused(CHART_FIXED_MESSAGE)),
+        C::Binning(_) | C::Subtotal(_) | C::MapColors(_) => Err(refused(CHART_FIXED_MESSAGE)),
         C::DataTable(on) => xml::analysis(part, 0, "dTable", on.then_some(chart_parts::TABLE)),
         C::Trendline(at, t, eq, r2) => {
             analysis(*at)?;

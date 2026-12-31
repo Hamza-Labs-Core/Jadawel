@@ -594,6 +594,10 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32], bounds: Option<(MergedR
         .into_iter()
         .map(|(at, v)| (target(at), v))
         .collect();
+    sheet.threads = std::mem::take(&mut sheet.threads)
+        .into_iter()
+        .map(|(at, v)| (target(at), v))
+        .collect();
     sheet.comments = std::mem::take(&mut sheet.comments)
         .into_iter()
         .map(|(at, v)| (target(at), v))

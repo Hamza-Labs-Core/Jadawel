@@ -4,8 +4,8 @@
 use crate::{
     chart_look::{child, title_text, LegendPlace},
     chart_parts::escape,
-    model::{ChartKind, ChartModel, ChartSeries, DrawingAnchor},
-    modern_chart::Bins,
+    model::{ChartKind, ChartModel, ChartSeries, Color, DrawingAnchor},
+    modern_chart::{between, Bins, MAP_COLORS},
 };
 use roxmltree::{Document, Node};
 use std::{collections::HashMap, fmt::Write};
@@ -205,6 +205,9 @@ pub(crate) fn read(doc: &Document<'_>, anchor: DrawingAnchor) -> ChartModel {
         s.modern.color = child(n, "spPr")
             .and_then(|p| p.descendants().find(|c| c.has_tag_name("srgbClr")))
             .and_then(|c| crate::model::Color::from_hex(c.attribute("val")?));
+        if kind == RegionMap {
+            s.modern.map_colors = child(n, "valueColors").map(map_colors);
+        }
         if let Some(pr) = child(n, "layoutPr") {
             let opt = &mut s.modern;
             if let Some(vis) = child(pr, "visibility") {
@@ -247,6 +250,81 @@ pub(crate) fn read(doc: &Document<'_>, anchor: DrawingAnchor) -> ChartModel {
     }
     chart
 }
+
+/// The colors of a map, from the smallest value to the largest one. What only the theme
+/// knows is as in a map without colors of its own.
+fn map_colors(node: Node<'_, '_>) -> [Color; 3] {
+    let stop = |name: &str| {
+        let found = child(node, name)?
+            .descendants()
+            .find(|n| n.has_tag_name("srgbClr"))?;
+        Color::from_hex(found.attribute("val")?)
+    };
+    let low = stop("minColor").unwrap_or(MAP_COLORS[0]);
+    let high = stop("maxColor").unwrap_or(MAP_COLORS[2]);
+    // Two colors have nothing else than their mixture in the middle.
+    let middle = stop("midColor").unwrap_or_else(|| match child(node, "midColor") {
+        Some(_) => MAP_COLORS[1],
+        None => between(low, high, 0.5),
+    });
+    [low, middle, high]
+}
+
+fn map_colors_xml(colors: [Color; 3]) -> String {
+    let mut xml = String::from(
+        r#"<cx:valueColors xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+    );
+    for (name, color) in ["minColor", "midColor", "maxColor"].into_iter().zip(colors) {
+        write!(
+            xml,
+            r#"<cx:{name}><a:srgbClr val="{}"/></cx:{name}>"#,
+            crate::chart_parts::rgb(color)
+        )
+        .unwrap();
+    }
+    xml.push_str(r#"</cx:valueColors><cx:valueColorPositions count="3"><cx:min><cx:extremeValue/></cx:min><cx:mid><cx:percent val="50"/></cx:mid><cx:max><cx:extremeValue/></cx:max></cx:valueColorPositions>"#);
+    xml
+}
+
+/// The cells with the names and the values of a series, and what they had.
+fn data_xml(kind: ChartKind, s: &ChartSeries) -> String {
+    let mut xml = String::new();
+    if s.categories_formula.is_some() || !s.cached_categories.is_empty() {
+        write!(
+            xml,
+            r#"<cx:strDim type="cat">{}{}</cx:strDim>"#,
+            formula(&s.categories_formula, s.modern.in_rows),
+            levels(s, false)
+        )
+        .unwrap();
+    }
+    let values = formula(&s.values_formula, s.modern.in_rows);
+    let is_map = kind == ChartKind::RegionMap;
+    if let Some(classes) = s.modern.map_classes.as_ref().filter(|_| is_map) {
+        write!(
+            xml,
+            r#"<cx:strDim type="colorStr">{values}<cx:lvl ptCount="{}">"#,
+            classes.len()
+        )
+        .unwrap();
+        for (i, class) in classes.iter().enumerate() {
+            write!(xml, r#"<cx:pt idx="{i}">{}</cx:pt>"#, escape(class)).unwrap();
+        }
+        xml.push_str("</cx:lvl></cx:strDim>");
+        return xml;
+    }
+    let dimension = if is_map { "colorVal" } else { "val" };
+    write!(
+        xml,
+        r#"<cx:numDim type="{dimension}">{values}{}</cx:numDim>"#,
+        levels(s, true)
+    )
+    .unwrap();
+    xml
+}
+
+const LABELS: &str =
+    r#"<cx:dataLabels><cx:visibility seriesName="0" categoryName="1" value="1"/></cx:dataLabels>"#;
 
 fn formula(f: &Option<String>, rows: bool) -> String {
     let dir = if rows { "row" } else { "col" };
@@ -380,23 +458,8 @@ pub(crate) fn generate(chart: &ChartModel) -> String {
     let mut plot = String::new();
     let axes = matches!(chart.kind, Waterfall | Histogram | Pareto | BoxWhisker);
     for (i, s) in chart.series.iter().enumerate() {
-        write!(xml, r#"<cx:data id="{i}">"#).unwrap();
-        if s.categories_formula.is_some() || !s.cached_categories.is_empty() {
-            write!(
-                xml,
-                r#"<cx:strDim type="cat">{}{}</cx:strDim>"#,
-                formula(&s.categories_formula, s.modern.in_rows),
-                levels(s, false)
-            )
-            .unwrap();
-        }
-        write!(
-            xml,
-            r#"<cx:numDim type="val">{}{}</cx:numDim></cx:data>"#,
-            formula(&s.values_formula, s.modern.in_rows),
-            levels(s, true)
-        )
-        .unwrap();
+        let data = data_xml(chart.kind, s);
+        write!(xml, r#"<cx:data id="{i}">{data}</cx:data>"#).unwrap();
         write!(plot, r#"<cx:series layoutId="{layout}" formatIdx="{i}">"#).unwrap();
         if let Some(name) = &s.name {
             plot.push_str(&tx(name, &s.name_formula));
@@ -409,12 +472,15 @@ pub(crate) fn generate(chart: &ChartModel) -> String {
             )
             .unwrap();
         }
+        if chart.kind == RegionMap {
+            plot.push_str(&map_colors_xml(s.modern.map_colors.unwrap_or(MAP_COLORS)));
+        }
         if chart
             .look
             .labels
             .unwrap_or(matches!(chart.kind, Treemap | Sunburst | Funnel))
         {
-            plot.push_str(r#"<cx:dataLabels><cx:visibility seriesName="0" categoryName="1" value="1"/></cx:dataLabels>"#);
+            plot.push_str(LABELS);
         }
         let pr = properties(chart.kind, s);
         write!(
@@ -456,13 +522,17 @@ pub(crate) fn generate(chart: &ChartModel) -> String {
 // Patch only caches whose local sources changed. In particular never rebuild
 // geography, external data, vendor extensions or map caches on ordinary save.
 pub(crate) fn refresh(raw: &str, chart: &ChartModel, old: &ChartModel) -> String {
-    if chart.kind == ChartKind::RegionMap || chart.series == old.series {
+    if chart.series == old.series {
         return raw.to_owned();
     }
     let Ok(doc) = Document::parse(raw) else {
         return raw.to_owned();
     };
     let root = doc.root_element();
+    // The places that a map found belong to the names it had then.
+    if series(root).any(|n| n.descendants().any(|n| n.has_tag_name("geography"))) {
+        return raw.to_owned();
+    }
     let mut data = data(root);
     let mut edits = Vec::new();
     for ((node, s), before) in series(root)
@@ -489,6 +559,7 @@ pub(crate) fn refresh(raw: &str, chart: &ChartModel, old: &ChartModel) -> String
                 s.cached_values != before.cached_values || s.missing != before.missing
             } else {
                 dim.has_tag_name("strDim")
+                    && dim.attribute("type") != Some("colorStr")
                     && (s.cached_categories != before.cached_categories
                         || s.modern.parents != before.modern.parents)
             };
@@ -525,6 +596,79 @@ pub(crate) fn set_caption(raw: &str, chart: &ChartModel, is_title: bool) -> Opti
     let mut result = raw.to_owned();
     result.replace_range(old, &replacement);
     Some(result)
+}
+
+/// A change of a map leaves its projection, its area and everything else that is not known
+/// here as it was. Only the places of regions that are not on it any more are forgotten.
+pub(crate) fn set_map(raw: &str, old: &ChartModel, new: &ChartModel) -> Option<String> {
+    const ORDER: [&str; 10] = [
+        "tx",
+        "spPr",
+        "valueColors",
+        "valueColorPositions",
+        "dataPt",
+        "dataLabels",
+        "dataId",
+        "layoutPr",
+        "axisId",
+        "extLst",
+    ];
+    let doc = Document::parse(raw).ok()?;
+    let root = doc.root_element();
+    let node = series(root).next()?;
+    let (s, before) = (new.series.first()?, old.series.first()?);
+    let mut edits = Vec::new();
+    let rank = |name: &str| ORDER.iter().position(|n| *n == name);
+    let place = |name: &str| {
+        let next = node
+            .children()
+            .filter(Node::is_element)
+            .find(|n| rank(n.tag_name().name()) >= rank(name))?;
+        let range = next.range();
+        Some(match next.has_tag_name(name) {
+            true => range,
+            false => range.start..range.start,
+        })
+    };
+    if (&s.name, &s.name_formula) != (&before.name, &before.name_formula) {
+        let name = s.name.as_ref().map(|name| tx(name, &s.name_formula));
+        edits.push((place("tx")?, with_prefix(node, &name.unwrap_or_default())));
+    }
+    if s.modern.map_colors != before.modern.map_colors {
+        let mut range = place("valueColors")?;
+        if let Some(positions) = child(node, "valueColorPositions") {
+            range.end = positions.range().end;
+        }
+        let colors = map_colors_xml(s.modern.map_colors.unwrap_or(MAP_COLORS));
+        edits.push((range, with_prefix(node, &colors)));
+    }
+    if new.look.labels != old.look.labels {
+        let labels = if new.look.labels == Some(true) {
+            LABELS
+        } else {
+            ""
+        };
+        edits.push((place("dataLabels")?, with_prefix(node, labels)));
+    }
+    let cells = |s: &ChartSeries| {
+        (
+            s.categories_formula.clone(),
+            s.values_formula.clone(),
+            s.modern.map_classes.is_some(),
+        )
+    };
+    if cells(s) != cells(before) {
+        let own = data(root).remove(id(node)?)?;
+        let dims = || {
+            own.children()
+                .filter(|n| n.has_tag_name("strDim") || n.has_tag_name("numDim"))
+        };
+        let range = dims().next()?.range().start..dims().next_back()?.range().end;
+        edits.push((range, with_prefix(own, &data_xml(new.kind, s))));
+        let places = node.descendants().find(|n| n.has_tag_name("geoCache"));
+        edits.extend(places.map(|n| (n.range(), String::new())));
+    }
+    Some(crate::drawing_shift::apply_edits(raw, edits))
 }
 
 fn with_prefix(parent: Node<'_, '_>, xml: &str) -> String {

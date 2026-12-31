@@ -603,25 +603,55 @@ impl PageParts {
             "writing worksheet print settings"
         );
         let mut out = String::new();
-        for (name, attributes) in [
-            ("printOptions", &self.options),
-            ("pageMargins", &self.margins),
-            ("pageSetup", &self.page),
-        ] {
+        self.settings(["printOptions", "pageMargins", "pageSetup"], &mut out);
+        self.breaks(&mut out);
+        out
+    }
+
+    /// The same parts in the order that a custom view has them in.
+    pub(crate) fn in_view(&self) -> String {
+        let mut out = String::new();
+        self.breaks(&mut out);
+        self.settings(["pageMargins", "printOptions", "pageSetup"], &mut out);
+        out
+    }
+
+    /// Whether the sheet is made smaller to fit on a number of pages.
+    pub(crate) fn fits_pages(&self) -> bool {
+        on(&self.properties, "fitToPage")
+    }
+
+    pub(crate) fn set_fits_pages(&mut self, fits: bool) {
+        self.properties.retain(|(key, _)| key != "fitToPage");
+        if fits {
+            put(&mut self.properties, "fitToPage", 1);
+        }
+    }
+
+    fn settings(&self, names: [&str; 3], out: &mut String) {
+        for name in names {
+            let attributes = match name {
+                "printOptions" => &self.options,
+                "pageMargins" => &self.margins,
+                _ => &self.page,
+            };
             // Excel takes no margins with one of the six missing.
             if !attributes.is_empty() && (name != "pageMargins" || attributes.len() == 6) {
-                start(name, attributes, "/>", &mut out);
+                start(name, attributes, "/>", out);
             }
         }
         if let Some((attributes, texts)) = &self.header {
-            start("headerFooter", attributes, ">", &mut out);
+            start("headerFooter", attributes, ">", out);
             for (name, text) in texts {
-                start(name, &Vec::new(), ">", &mut out);
-                escaped(text, &mut out);
+                start(name, &Vec::new(), ">", out);
+                escaped(text, out);
                 out.push_str(&format!("</{name}>"));
             }
             out.push_str("</headerFooter>");
         }
+    }
+
+    fn breaks(&self, out: &mut String) {
         for (name, breaks) in [("rowBreaks", &self.rows), ("colBreaks", &self.cols)] {
             if breaks.is_empty() {
                 continue;
@@ -644,7 +674,6 @@ impl PageParts {
             }
             out.push_str(&format!("</{name}>"));
         }
-        out
     }
 
     /// Rows or columns were put in or taken out at `at`.

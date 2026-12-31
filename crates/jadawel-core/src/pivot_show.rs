@@ -633,8 +633,23 @@ impl BaseItem {
     }
 }
 
+/// An item of a filter as a command has it.
+pub(crate) fn packed_item(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() || matches!(c, '%' | '|') {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// A text without the signs that have a meaning in a command.
-fn packed(text: &str) -> String {
+pub(crate) fn packed(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_whitespace() || matches!(c, '%' | '|' | ',' | ':' | '(') {
@@ -648,7 +663,7 @@ fn packed(text: &str) -> String {
     out
 }
 
-fn unpacked(text: &str) -> Option<String> {
+pub(crate) fn unpacked(text: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, after)) = rest.split_first() {

@@ -31,6 +31,10 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/validation-pane.slint");
     println!("cargo:rerun-if-changed=ui/entry-list.slint");
     println!("cargo:rerun-if-changed=ui/chart-pane.slint");
+    println!("cargo:rerun-if-changed=ui/workbench.slint");
+    println!("cargo:rerun-if-changed=ui/pivot-studio.slint");
+    println!("cargo:rerun-if-changed=ui/query-studio.slint");
+    println!("cargo:rerun-if-changed=ui/view-switcher.slint");
     println!("cargo:rerun-if-changed=tests/embed_host.slint");
     println!("cargo:rerun-if-changed=../../assets/logo.png");
     // The UI tests find elements in the accessibility tree with the testing backend's

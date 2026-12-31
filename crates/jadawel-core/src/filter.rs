@@ -407,6 +407,16 @@ impl AutoFilter {
         Self::read_columns(range, node, node.document().input_text())
     }
 
+    /// The element of a worksheet that says it.
+    pub(crate) fn element(&self) -> String {
+        let columns = self.columns.iter();
+        let columns: String = columns
+            .filter_map(|(id, rule)| rule.column_xml(*id))
+            .collect();
+        let place = crate::page_setup::area_text(&[self.range]);
+        format!(r#"<autoFilter ref="{place}">{columns}</autoFilter>"#)
+    }
+
     fn read_columns(range: MergedRange, node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
         let mut filter = Self::new(range);
         let namespaces = std::sync::Arc::new(

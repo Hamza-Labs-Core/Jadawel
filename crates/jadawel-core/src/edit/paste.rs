@@ -667,6 +667,8 @@ impl EditSession {
             if notes {
                 let sheet = &mut wb.sheets[sheet_idx];
                 for (at, note) in note_changes {
+                    // A pasted note takes the place of a comment and its replies.
+                    sheet.threads.insert(at, Arc::default());
                     if let Some(text) = note {
                         sheet.comments.insert(at, text);
                     } else {

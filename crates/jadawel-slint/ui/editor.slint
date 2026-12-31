@@ -9,7 +9,7 @@ import {
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     RecoveredAnswer, RecoveredDialog, MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
-import { LinkDialog, CommentDialog } from "cell-details.slint";
+import { LinkDialog, CommentDialog, CellThread, ThreadDialog } from "cell-details.slint";
 import { TextExport } from "text-options.slint";
 import { StyleDialog } from "style-dialog.slint";
 import { TitleBar } from "editor-caption.slint";
@@ -33,6 +33,9 @@ import { ChartBox, ChartForm, ChartOutline, ChartPane } from "chart-pane.slint";
 import { Accessibility, AccessibilityPane } from "accessibility.slint";
 import { Audit, AuditPane } from "audit.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
+import { PivotStudio, PivotStudioDialog, Slicers, SlicerPane } from "pivot-studio.slint";
+import { QueryStudio, QueryStudioDialog } from "query-studio.slint";
+import { CustomViews, CustomViewsDialog } from "view-switcher.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { Card, Entry, ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
@@ -775,7 +778,9 @@ export component JadawelEditor inherits Window {
         : root.entering ? (root.ui-rtl ? "إدخال" : "Enter") : (root.ui-rtl ? "تحرير" : "Edit");
     in-out property <string> parameter;
     in-out property <string> dialog;
-    private property <bool> what-if-open: root.dialog == "goal-seek" || root.dialog == "scenarios" || root.dialog == "data-table" || root.dialog == "forecast";
+    /// The windows of the analysis tools have keys and a surface of their own.
+    private property <bool> bench-open: root.dialog == "pivot-values" || root.dialog == "query-editor" || root.dialog == "custom-views" || root.dialog == "comment-thread";
+    private property <bool> what-if-open: root.bench-open || root.dialog == "goal-seek" || root.dialog == "scenarios" || root.dialog == "data-table" || root.dialog == "forecast";
     in-out property <string> message;
     /// What the user asked for, in the place of a message but without the look of a warning.
     in-out property <string> info;
@@ -885,7 +890,7 @@ export component JadawelEditor inherits Window {
         root.apply-data(root.inserting ? EditAction.insert-cells : EditAction.delete-cells,choice);
     }
     private property <int> more-chart: 0;
-    private property <[string]> more-types: root.ui-rtl ? ["شريطي","شريطي مكدس","شريطي مكدس ١٠٠٪","أعمدة مكدسة","أعمدة مكدسة ١٠٠٪","خطي مكدس","خطي مكدس ١٠٠٪","مساحي مكدس","مساحي مكدس ١٠٠٪","مبعثر بنقاط","مبعثر بخطوط مستقيمة","مبعثر بخطوط منحنية","حلقي","راداري","فقاعي","أعلى وأدنى وإغلاق","افتتاح وأعلى وأدنى وإغلاق","حجم وأعلى وأدنى وإغلاق","حجم وافتتاح وأعلى وأدنى وإغلاق","أعمدة وخط بمحور ثانٍ","شلال","مدرج تكراري","باريتو","صندوق وطرفان","خريطة شجرية","أشعة الشمس","قمع"] : ["Bar","Stacked bar","100% stacked bar","Stacked column","100% stacked column","Stacked line","100% stacked line","Stacked area","100% stacked area","Scatter markers","Straight scatter","Smooth scatter","Doughnut","Radar","Bubble","High-low-close","Open-high-low-close","Volume and HLC","Volume and OHLC","Column and line, second axis","Waterfall","Histogram","Pareto","Box and whisker","Treemap","Sunburst","Funnel"];
+    private property <[string]> more-types: root.ui-rtl ? ["شريطي","شريطي مكدس","شريطي مكدس ١٠٠٪","أعمدة مكدسة","أعمدة مكدسة ١٠٠٪","خطي مكدس","خطي مكدس ١٠٠٪","مساحي مكدس","مساحي مكدس ١٠٠٪","مبعثر بنقاط","مبعثر بخطوط مستقيمة","مبعثر بخطوط منحنية","حلقي","راداري","فقاعي","أعلى وأدنى وإغلاق","افتتاح وأعلى وأدنى وإغلاق","حجم وأعلى وأدنى وإغلاق","حجم وافتتاح وأعلى وأدنى وإغلاق","أعمدة وخط بمحور ثانٍ","شلال","مدرج تكراري","باريتو","صندوق وطرفان","خريطة شجرية","أشعة الشمس","قمع","خريطة المناطق"] : ["Bar","Stacked bar","100% stacked bar","Stacked column","100% stacked column","Stacked line","100% stacked line","Stacked area","100% stacked area","Scatter markers","Straight scatter","Smooth scatter","Doughnut","Radar","Bubble","High-low-close","Open-high-low-close","Volume and HLC","Volume and OHLC","Column and line, second axis","Waterfall","Histogram","Pareto","Box and whisker","Treemap","Sunburst","Funnel","Region map"];
     private property <bool> start-spark;
     private property <int> chart-focus;
     function show-chart(spark: bool) {
@@ -1190,6 +1195,7 @@ export component JadawelEditor inherits Window {
     function close-rules() {
         Accessibility.open = false;
         OldResults.open = false;
+        Slicers.open = false;
         Audit.open = false;
         if (RuleForm.open) {
             RuleForm.run("cancel",0,"");
@@ -1337,11 +1343,31 @@ export component JadawelEditor inherits Window {
         inspector.content-y = 0px;
         old-results.enter();
     }
+    /// The slicers, instead of the format pane.
+    public function open-slicers() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.close-rules();
+        Slicers.open = true;
+        root.inspector-open = true;
+        root.in-pane = true;
+        inspector.content-y = 0px;
+        slicers.enter();
+    }
+    /// The windows of the analysis tools.
+    function open-bench(kind: string) {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        if (kind == "pivot-values" && !PivotStudio.prepare()) { return; }
+        if (kind == "query-editor") { QueryStudio.load(); }
+        if (kind == "custom-views") { CustomViews.load(); }
+        root.message = "";
+        root.dialog = kind;
+    }
     /// The rules for conditional formatting, instead of the format pane.
     public function open-rules() {
         if (root.update-installing || root.read-only || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         Accessibility.open = false;
         OldResults.open = false;
+        Slicers.open = false;
         Audit.open = false;
         root.close-validation();
         root.close-chart();
@@ -1356,10 +1382,11 @@ export component JadawelEditor inherits Window {
         colours.start = start;
         root.open-colours(target);
     }
-    private property <bool> coloring-rule: root.colour-target != "chart" && root.colour-target != "tab" && root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
+    private property <bool> coloring-map: root.colour-target == "map-0" || root.colour-target == "map-1" || root.colour-target == "map-2";
+    private property <bool> coloring-rule: !root.coloring-map && root.colour-target != "chart" && root.colour-target != "tab" && root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
     function leave-colours() {
         root.dismiss();
-        if (root.colour-target == "chart" && ChartForm.open) { root.in-pane = true; root.chart-focus += 1; }
+        if ((root.colour-target == "chart" || root.coloring-map) && ChartForm.open) { root.in-pane = true; root.chart-focus += 1; }
         else if (root.coloring-rule && RuleForm.open) { root.in-pane = true; rules.focus-first(); }
     }
     /// For the sheet that is open.
@@ -1645,6 +1672,7 @@ export component JadawelEditor inherits Window {
     private property <bool> reviewing-cell;
     function detail-action(operation:string) {
         if operation == "cancel" { root.dismiss(); root.focus-grid(); return; }
+        if operation == "reply" { CellThread.load(); root.message = ""; root.dialog = "comment-thread"; return; }
         if !root.cell-details(root.dialog,operation) { return; }
         let external = operation == "open" && root.external-cell-link(root.detail-text);
         root.dismiss();
@@ -1936,12 +1964,16 @@ export component JadawelEditor inherits Window {
         { id: 293, ar: "ورقة التنبؤ", en: "Forecast Sheet", keys: "" },
         { id: 155, ar: "إنشاء جدول محوري", en: "Create pivot table", keys: "" },
         { id: 156, ar: "عرض تفاصيل الجدول المحوري", en: "Show pivot details", keys: "" },
+        { id: 324, ar: "قيم الجدول المحوري وحقوله المحسوبة", en: "PivotTable values and calculated fields", keys: "" },
+        { id: 325, ar: "مقسمات طرق العرض", en: "Slicers", keys: "" },
         { id: 320, ar: "بدء تسجيل إجراءات الورقة", en: "Record sheet actions", keys: "" },
         { id: 321, ar: "حفظ التسجيل", en: "Save recording", keys: "" },
         { id: 322, ar: "مراجعة تسجيل وتشغيله", en: "Inspect and run recording", keys: "" },
         { id: 323, ar: "إلغاء التسجيل", en: "Cancel recording", keys: "" },
         { id: 170, ar: "الحصول على بيانات", en: "Get Data", keys: "" },
         { id: 171, ar: "الاستعلامات والاتصالات", en: "Queries & Connections", keys: "" },
+        { id: 326, ar: "محرر الاستعلامات", en: "Query editor", keys: "" },
+        { id: 327, ar: "طرق العرض المخصصة", en: "Custom views", keys: "" },
         { id: 172, ar: "تحديث الكل", en: "Refresh All", keys: "" },
         { id: 128, ar: "المصنفات المرتبطة", en: "Linked workbooks", keys: "" },
         { id: 127, ar: "قص ورقة لنقلها إلى مصنف آخر", en: "Cut sheet to another workbook", keys: "" },
@@ -1978,6 +2010,7 @@ export component JadawelEditor inherits Window {
         { id: 304, ar: "إدراج مخطط خريطة شجرية", en: "Insert Treemap", keys: "" },
         { id: 305, ar: "إدراج مخطط أشعة الشمس", en: "Insert Sunburst", keys: "" },
         { id: 306, ar: "إدراج مخطط قمع", en: "Insert Funnel", keys: "" },
+        { id: 307, ar: "إدراج خريطة المناطق", en: "Insert Region map", keys: "" },
         { id: 119, ar: "المخطط التالي", en: "Next chart", keys: "" },
         { id: 120, ar: "تغيير المخطط", en: "Change chart", keys: "" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
@@ -2181,6 +2214,7 @@ export component JadawelEditor inherits Window {
         if id == 235 || id == 236 {
             if root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0) { return; }
             let kind = id == 235 ? "cell-link" : "cell-note";
+            if id == 236 && CellThread.load() { root.message = ""; root.dialog = "comment-thread"; return; }
             if root.cell-details(kind,"load") { root.message = ""; root.dialog = kind; }
             return;
         }
@@ -2255,7 +2289,7 @@ export component JadawelEditor inherits Window {
             return;
         }
         if id == 35 { root.show-chart(false); return; }
-        if id >= 300 && id <= 306 {
+        if id >= 300 && id <= 307 {
             if !root.update-installing && !root.read-only && root.dialog == "" && root.action(EditAction.commit,0) {
                 root.more-chart = 20 + (id - 300);
                 root.apply-data(EditAction.insert-chart,root.more-chart + 4);
@@ -2286,6 +2320,10 @@ export component JadawelEditor inherits Window {
             root.run-size(["group","ungroup","expand","collapse","clear-outline","auto-outline","","remove-totals","","group-cols","ungroup-cols","expand-cols","collapse-cols"][id - 270],"");
             return;
         }
+        if id == 324 { root.open-bench("pivot-values"); return; }
+        if id == 325 { root.open-slicers(); return; }
+        if id == 326 { root.open-bench("query-editor"); return; }
+        if id == 327 { root.open-bench("custom-views"); return; }
         if id == 155 { root.pivot-index = 0; root.prepare-pivot(); root.open-dialog("pivot", root.pivot-initial); return; }
         if id == 156 { if (root.action(EditAction.commit,0) && root.pivot("details")) { root.focus-grid(); } return; }
         if id == 170 { root.open-dialog("get-data", ""); return; }
@@ -3265,9 +3303,9 @@ export component JadawelEditor inherits Window {
                     width: 100%; height: max(0px, parent.height - foot.height);
                 inspector := Flickable {
                     width: 100%; height: 100%; content-width: self.width;
-                    content-height: max(self.height,sections.height + checker.height + rules.height + audit-pane.height + old-results.height + validation.height + chart-pane.height);
+                    content-height: max(self.height,sections.height + checker.height + rules.height + audit-pane.height + old-results.height + slicers.height + validation.height + chart-pane.height);
                     sections := VerticalLayout {
-                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || Accessibility.open || Audit.open || OldResults.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !Accessibility.open && !Audit.open && !OldResults.open && !EntryForm.open && !ChartForm.open;
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || Accessibility.open || Audit.open || OldResults.open || Slicers.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !Accessibility.open && !Audit.open && !OldResults.open && !Slicers.open && !EntryForm.open && !ChartForm.open;
                         pane := FormatPane {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
@@ -3327,6 +3365,11 @@ export component JadawelEditor inherits Window {
                         leave => { OldResults.open = false; root.focus-work(false); }
                         reveal(top, bottom) => { panel.reveal(top,bottom); }
                     }
+                    slicers := SlicerPane {
+                        x: 0px; y: 0px; width: 244px; height: Slicers.open ? self.preferred-height : 0px; visible: Slicers.open;
+                        enabled: !root.update-installing && !root.read-only;
+                        leave => { Slicers.open = false; root.focus-work(false); }
+                    }
                     chart-pane := VerticalLayout {
                         x: 0px; y: 0px; width: 244px; height: ChartForm.open ? self.preferred-height : 0px;
                         if ChartForm.open: ChartPane {
@@ -3337,6 +3380,7 @@ export component JadawelEditor inherits Window {
                             entered => { root.in-pane = true; }
                             leave => { root.focus-work(false); }
                             more-colors(start) => { root.open-rule-color("chart",start); }
+                            map-color(at, start) => { root.open-rule-color("map-" + at,start); }
                             reveal(top, bottom) => { panel.reveal(top,bottom); }
                         }
                     }
@@ -3794,7 +3838,7 @@ export component JadawelEditor inherits Window {
             warning-bar := Rectangle {
                 /// The list has more to say about this.
                 property <bool> has-picture: root.picture-address != "" && root.warning == root.old-note;
-                property <bool> has-list: !self.has-picture && OldResults.count > 0 && !Audit.open && !OldResults.open && !root.shows-info
+                property <bool> has-list: !self.has-picture && OldResults.count > 0 && !Audit.open && !OldResults.open && !Slicers.open && !root.shows-info
                     && (root.warning == root.recalc-warning || root.warning == root.old-note);
                 property <length> end: root.message != "" || root.shows-info ? 32px : (self.has-list || self.has-picture) ? 104px : 0px;
                 x: surface.x; y: parent.height - 32px - self.height; width: surface.width;
@@ -4324,6 +4368,18 @@ export component JadawelEditor inherits Window {
             column: root.sizing-columns; message: root.message;
             apply(kind,value) => { if (CellSize.apply(kind,value)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
+        }
+        if root.dialog == "comment-thread": ThreadDialog {
+            width: 100%; height: 100%; locked: root.read-only; done => { root.dismiss(); root.focus-grid(); }
+        }
+        if root.dialog == "pivot-values": PivotStudioDialog {
+            width: 100%; height: 100%; done => { root.dismiss(); }
+        }
+        if root.dialog == "query-editor": QueryStudioDialog {
+            width: 100%; height: 100%; locked: root.read-only; done => { root.dismiss(); }
+        }
+        if root.dialog == "custom-views": CustomViewsDialog {
+            width: 100%; height: 100%; locked: root.read-only; done => { root.dismiss(); }
         }
         if root.dialog == "goal-seek": GoalSeekDialog {
             width: 100%; height: 100%; done => { root.dismiss(); }

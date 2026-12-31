@@ -357,6 +357,20 @@ pub(crate) fn cells_text(sheet: &Sheet, range: MergedRange) -> String {
     }
 }
 
+/// Whether the name of a point says that it is a total of those before it.
+pub(crate) fn is_total(label: &str) -> bool {
+    matches!(
+        label.trim().to_lowercase().as_str(),
+        "total"
+            | "subtotal"
+            | "grand total"
+            | "المجموع"
+            | "الإجمالي"
+            | "المجموع الفرعي"
+            | "الإجمالي الفرعي"
+    )
+}
+
 pub(crate) fn configure(kind: ChartKind, series: &mut Vec<ChartSeries>) {
     use ChartKind::*;
     if kind == Bubble && series.len() == 2 && series[0].size_formula.is_none() {
@@ -453,16 +467,7 @@ pub(crate) fn series_of(
                 if kind == ChartKind::Waterfall {
                     let (r, c) = Line::of(categories).at(index);
                     let label = sheet.formatted_cell_text(r, c, book);
-                    if matches!(
-                        label.trim().to_lowercase().as_str(),
-                        "total"
-                            | "subtotal"
-                            | "grand total"
-                            | "المجموع"
-                            | "الإجمالي"
-                            | "المجموع الفرعي"
-                            | "الإجمالي الفرعي"
-                    ) {
+                    if is_total(&label) {
                         modern.subtotals.insert(index as usize);
                     }
                 }
