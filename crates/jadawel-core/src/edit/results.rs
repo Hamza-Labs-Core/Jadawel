@@ -1328,6 +1328,176 @@ mod tests {
         }
     }
 
+    /// A table without a header, with 5 in each row of its last column. A formula starts the
+    /// other range. Somebody cleared all of its results, which stay there as in [`book`].
+    fn with_table(mode: Mode, table: &str, claim: &str) -> EditSession {
+        let (table, claim) = (area(table), area(claim));
+        let mut s = EditSession::new_blank(false);
+        for row in table.start_row..=table.end_row {
+            s.wb.sheets[0].set_cell(row, table.end_col, cell(5.));
+        }
+        let plain = TableCreateOptions {
+            header_row: false,
+            ..TableCreateOptions::default()
+        };
+        let (r1, c1, r2, c2) = (
+            table.start_row,
+            table.start_col,
+            table.end_row,
+            table.end_col,
+        );
+        s.create_table(0, r1, c1, r2, c2, plain).unwrap();
+        let rows = claim.end_row - claim.start_row + 1;
+        let cols = claim.end_col - claim.start_col + 1;
+        let formula = |text: String, area: MergedRange| Cell {
+            formula: Some(text.into()),
+            spill: Some(Arc::new(Spill {
+                cleared: spill::size_of(area) - 1,
+                ..Spill::default()
+            })),
+            array_range: Some(area),
+            ..cell(1.)
+        };
+        let sheet = &mut s.wb.sheets[0];
+        sheet.set_cell(0, 0, formula("SEQUENCE(3)".into(), area("A1:A100")));
+        let own = formula(format!("SEQUENCE({rows},{cols})"), claim);
+        sheet.set_cell(claim.start_row, claim.start_col, own);
+        s.wb.limits = limits(102);
+        s.wb.calculation.mode = mode;
+        let at = (claim.start_row, claim.start_col);
+        assert!(s.results_to_keep(0).contains(&(at, claim)));
+        s
+    }
+
+    fn set_table(s: &mut EditSession, header_row: bool, total_row: bool) -> Result<()> {
+        let table = &s.wb.sheets[0].tables[0];
+        let (id, setup) = (table.id, TableSetup::of(table));
+        let setup = TableSetup {
+            header_row,
+            total_row,
+            ..setup
+        };
+        s.change_table(0, id, &setup)
+    }
+
+    fn text_at(s: &EditSession, name: &str) -> String {
+        let at = area(name);
+        let cell = s.wb.sheets[0].get_cell(at.start_row, at.start_col);
+        cell.map_or(String::new(), |cell| cell.value.to_plain_string())
+    }
+
+    #[test]
+    fn a_header_does_not_go_among_results_that_stay() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // E3 is empty, and the results still want it. The header gets a row of its own.
+            let mut s = with_table(mode, "E4:F5", "E1:E3");
+            let before = s.snapshot();
+            set_table(&mut s, true, false).unwrap();
+            let sheet = &s.wb.sheets[0];
+            assert_eq!(sheet.tables[0].range, area("E4:F6"));
+            let name = sheet.tables[0].columns[0].name.clone();
+            assert_eq!(text_at(&s, "E4"), name);
+            assert!(s.undo());
+            assert!(s.wb.sheets[0].cells == before.sheets[0].cells);
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F5"));
+            assert!(s.redo());
+            work_out(&mut s);
+            assert_eq!(text_at(&s, "E4"), name);
+            assert_eq!(column(&s, 0, 4), ["1", "2", "3"]);
+
+            // Results beside the table are in nobody's way.
+            let mut s = with_table(mode, "E4:F5", "H1:H3");
+            set_table(&mut s, true, false).unwrap();
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E3:F5"));
+            work_out(&mut s);
+            assert_eq!(text_at(&s, "E3"), name);
+            assert_eq!(column(&s, 0, 7), ["1", "2", "3"]);
+        }
+    }
+
+    #[test]
+    fn a_total_does_not_go_among_results_that_stay() {
+        let stays = [Mode::Manual, Mode::Automatic].map(|mode| with_table(mode, "E3:F4", "D5:F5"));
+        // Results that are taken back are in the way as well.
+        let mut taken_back = with_table(Mode::Automatic, "E3:F4", "D5:F5");
+        work_out(&mut taken_back);
+        assert!(taken_back.results_to_keep(0).is_empty());
+        for mut s in stays.into_iter().chain([taken_back]) {
+            let before = s.snapshot();
+            set_table(&mut s, false, true).unwrap();
+            let totals = |s: &EditSession| ["E5", "F5", "D6"].map(|name| text_at(s, name));
+            assert_eq!(text_at(&s, "E5"), "Total");
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E3:F5"));
+            assert!(s.undo());
+            assert!(s.wb.sheets[0].cells == before.sheets[0].cells);
+            assert!(s.redo());
+            work_out(&mut s);
+            assert_eq!(totals(&s), ["Total", "10", "1"]);
+            assert_eq!(["E6", "F6"].map(|name| text_at(&s, name)), ["2", "3"]);
+        }
+    }
+
+    #[test]
+    fn a_table_row_through_results_is_refused() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // A new row would be one of the results, too.
+            let mut s = with_table(mode, "E4:F5", "E1:E9");
+            for (header, total) in [(true, false), (false, true), (true, true)] {
+                let (before, steps) = (s.snapshot(), history(&s));
+                let error = set_table(&mut s, header, total).unwrap_err().to_string();
+                assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
+                let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+                assert!(old.cells == new.cells && old.tables == new.tables);
+                assert_eq!(history(&s), steps);
+            }
+            let id = s.wb.sheets[0].tables[0].id;
+            let header = TableOptionsPatch {
+                header_row: Some(true),
+                ..Default::default()
+            };
+            let total = TableOptionsPatch {
+                total_row: Some(true),
+                ..Default::default()
+            };
+            for patch in [header, total] {
+                refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+                    s.update_table_options(0, id, &patch)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_table_writes_no_header_over_results_that_stay() {
+        let create = |s: &mut EditSession, name: &str| {
+            let at = area(name);
+            let options = TableCreateOptions::default();
+            s.create_table(
+                0,
+                at.start_row,
+                at.start_col,
+                at.end_row,
+                at.end_col,
+                options,
+            )
+            .map(drop)
+        };
+        for mut s in books() {
+            refused(&mut s, INPUT_SPILL_MESSAGE, |s| create(s, "E2:F4"));
+            refused(&mut s, INPUT_SPILL_MESSAGE, |s| create(s, "D3:F6"));
+            // The header takes the place of the formula, and its results go as well.
+            create(&mut s, "D1:F3").unwrap();
+            assert_eq!(results(&s), ["1", "", "", ""]);
+            assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
+            assert!(s.undo());
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert!(s.redo());
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "", "", ""]);
+            assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
+        }
+    }
+
     #[test]
     fn results_that_are_taken_back_do_not_stop_a_move() {
         let mut s = book(Mode::Automatic);

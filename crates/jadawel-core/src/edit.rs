@@ -3757,7 +3757,18 @@ impl EditSession {
             dirty: true,
         };
 
+        let old_results = if table.header_row {
+            let cols = range.start_col..=range.end_col;
+            self.check_results(sheet_idx, || {
+                cols.map(|col| (range.start_row, col)).collect()
+            })?
+        } else {
+            results::OldResults::default()
+        };
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            if !old_results.is_empty() {
+                old_results.take_away(wb);
+            }
             if table.header_row {
                 for (i, col) in table.columns.iter().enumerate() {
                     let c = table.range.start_col.saturating_add(i as u32);
@@ -3904,6 +3915,16 @@ impl EditSession {
                         TABLE_MERGE_MESSAGE.to_string(),
                     ));
                 }
+                // The table would say that the results are totals of its own.
+                let is_result = |(_, area): &(_, MergedRange)| {
+                    spill::size_of(*area) > 1 && ranges_intersect(*area, added_row)
+                };
+                if spill::claims(&self.wb.sheets[sheet_idx])
+                    .iter()
+                    .any(is_result)
+                {
+                    return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+                }
                 next.range.end_row = new_end_row;
                 next.total_row = true;
                 next.totals_row_shown = true;
@@ -3988,8 +4009,15 @@ impl EditSession {
                     "workbook cell budget exceeded".to_string(),
                 ));
             }
+            let cols = next.range.start_col..=next.range.end_col;
+            let header = next.range.start_row;
+            let old_results =
+                self.check_results(sheet_idx, || cols.map(|col| (header, col)).collect())?;
             let pass = self.filter_pass(Pass::AFTER_EDIT);
             self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+                if !old_results.is_empty() {
+                    old_results.take_away(wb);
+                }
                 let mut used = HashSet::new();
                 for (i, col) in next.columns.iter_mut().enumerate() {
                     let c = next.range.start_col.saturating_add(i as u32);

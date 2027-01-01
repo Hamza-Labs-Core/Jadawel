@@ -343,6 +343,12 @@ impl EditSession {
         if row >= last || falls_out || page.tables.iter().any(splits) {
             return refuse(MOVE_SPACE_MESSAGE);
         }
+        // Results without their formula would move as if somebody typed them, and come out of
+        // it again in the new row.
+        let splits = |area| ranges_intersect(area, source) && !holds(source, area);
+        if spill::claims(page).iter().any(|(_, area)| splits(*area)) {
+            return refuse(results::MOVE_RESULTS_MESSAGE);
+        }
         self.move_cells(sheet, source, sheet, (row + 1, *cols.start()), true)?;
         Ok(())
     }

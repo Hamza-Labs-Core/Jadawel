@@ -478,9 +478,18 @@ impl EditSession {
         Ok(())
     }
 
-    /// Whether a row above or under a table has room for a header or a total.
-    fn is_free(&self, sheet: usize, row: u32, table: &Table) -> bool {
-        let sheet = &self.wb.sheets[sheet];
+    /// Before a header or a total is written. One among results that stay would go away with
+    /// them in a later calculation.
+    fn check_line(&self, sheet: usize, row: u32, table: &Table) -> Result<()> {
+        let cols = table.range.start_col..=table.range.end_col;
+        self.check_results(sheet, || cols.map(|col| (row, col)).collect())
+            .map(drop)
+    }
+
+    /// Whether a row above or under a table has room for a header or a total. Results of a
+    /// formula take their room also where somebody cleared them.
+    fn is_free(&self, index: usize, row: u32, table: &Table) -> bool {
+        let sheet = &self.wb.sheets[index];
         let line = MergedRange {
             start_row: row,
             end_row: row,
@@ -502,11 +511,25 @@ impl EditSession {
                 .any(|m| ranges_intersect(*m, line))
             && !sheet.filtered_out(row)
             && !sheet.is_row_hidden(row)
+            && !spill::claims(sheet)
+                .iter()
+                .any(|(_, area)| ranges_intersect(*area, line))
     }
 
     /// Make `row` free for a header or a total. Cells under the table move down alone when
     /// there are others beside them. Nothing beside the table is split.
     fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
+        // A new row among the results of a formula is one of them.
+        let crosses = |area: MergedRange| {
+            area.start_row < row
+                && row <= area.end_row
+                && area.start_col <= table.range.end_col
+                && area.end_col >= table.range.start_col
+        };
+        let results = spill::claims(&self.wb.sheets[sheet]);
+        if results.iter().any(|(_, area)| crosses(*area)) {
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
         let page = &self.wb.sheets[sheet];
         let cols = table.range.start_col..=table.range.end_col;
         let filled = |cell: &Cell| !cell.value.is_empty() || cell.formula.is_some();
@@ -542,6 +565,8 @@ impl EditSession {
             if !above.is_some_and(|row| self.is_free(sheet, row, &table)) {
                 self.make_room(sheet, table.range.start_row, &table, false)?;
             }
+            let row = self.table(sheet, id)?.range.start_row - 1;
+            self.check_line(sheet, row, &table)?;
         } else if table.data_row_bounds().is_none() {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
@@ -613,6 +638,7 @@ impl EditSession {
             if !self.is_free(sheet, row, &table) {
                 self.make_room(sheet, row, &table, true)?;
             }
+            self.check_line(sheet, row, &table)?;
             row
         } else {
             table.range.end_row
