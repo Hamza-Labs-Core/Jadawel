@@ -2116,6 +2116,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, false);
                     sheet.shift_comments(at_row, count, true, false);
                     sheet.shift_scenarios(at_row, count, true, false);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2132,6 +2133,9 @@ impl EditSession {
                         sheet.cells.insert((nr, c), cell);
                     }
                     sheet.max_row = new_max_row;
+                    let moved = |n: u32| if n >= at_row { n + count } else { n };
+                    let known = known.into_iter().map(|(r, c)| (moved(r), c));
+                    results::keep_known_results(sheet, known);
 
                     let old_rows = std::mem::take(&mut sheet.rows);
                     for (r, spec) in old_rows {
@@ -2307,6 +2311,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, true);
                     sheet.shift_comments(at_row, count, true, true);
                     sheet.shift_scenarios(at_row, count, true, true);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -2320,6 +2325,11 @@ impl EditSession {
                         sheet.cells.insert((nr, c), cell);
                     }
                     recompute_sheet_extents(sheet);
+                    let moved = |n: u32| if n >= del_end { n - count } else { n };
+                    let mut known = known;
+                    known.retain(|(r, _)| !(at_row..del_end).contains(r));
+                    let known = known.into_iter().map(|(r, c)| (moved(r), c));
+                    results::keep_known_results(sheet, known);
 
                     let old_rows = std::mem::take(&mut sheet.rows);
                     for (r, spec) in old_rows {
@@ -2500,6 +2510,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, false);
                     sheet.shift_comments(at_col, count, false, false);
                     sheet.shift_scenarios(at_col, count, false, false);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2516,6 +2527,9 @@ impl EditSession {
                         sheet.cells.insert((r, nc), cell);
                     }
                     sheet.max_col = new_max_col;
+                    let moved = |n: u32| if n >= at_col { n + count } else { n };
+                    let known = known.into_iter().map(|(r, c)| (r, moved(c)));
+                    results::keep_known_results(sheet, known);
 
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
@@ -2686,6 +2700,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, true);
                     sheet.shift_comments(at_col, count, false, true);
                     sheet.shift_scenarios(at_col, count, false, true);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -2699,6 +2714,11 @@ impl EditSession {
                         sheet.cells.insert((r, nc), cell);
                     }
                     recompute_sheet_extents(sheet);
+                    let moved = |n: u32| if n >= del_end { n - count } else { n };
+                    let mut known = known;
+                    known.retain(|(_, c)| !(at_col..del_end).contains(c));
+                    let known = known.into_iter().map(|(r, c)| (r, moved(c)));
+                    results::keep_known_results(sheet, known);
 
                     let last_col = sheet.columns.get(&(MAX_EXCEL_COLS - 1)).cloned();
                     let old_cols = std::mem::take(&mut sheet.columns);

@@ -157,6 +157,7 @@ impl EditSession {
         let mut report = ReplaceReport::default();
         let mut plan: Vec<Planned> = Vec::new();
         let mut old_results = Vec::new();
+        let mut staying = spill::Staying::new(&self.wb, self.deferred());
         let mut written = 0;
         let sheets = match place {
             ReplaceIn::Cell(sheet, row, col) => {
@@ -248,11 +249,12 @@ impl EditSession {
                 report.cells += 1;
                 plan.push(((index, row, col), change));
             }
-            let places = || {
-                let own = plan[first..].iter();
-                own.map(|&((_, row, col), _)| (row, col)).collect()
-            };
-            old_results.push(self.results_of_changed(index, places)?);
+            let own = plan[first..].iter();
+            let places: HashSet<_> = own.map(|&((_, row, col), _)| (row, col)).collect();
+            if !places.is_empty() {
+                let results = staying.on(&self.wb, index);
+                old_results.push(self.old_results(index, &results, &places)?);
+            }
         }
         let Some(&((sheet, row, col), _)) = plan.first() else {
             return Ok(report);
