@@ -374,18 +374,18 @@ impl EditSession {
         if setup.header_row && range.start_row == range.end_row {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
+        // Without the filter, a formula can have more results, which nobody selected.
+        let before = self.snapshot();
         self.as_one_step(|edit| {
             let filter = edit.wb.sheets[sheet].auto_filter.as_ref();
             if filter.is_some_and(|f| ranges_intersect(f.range, range)) {
                 // The table brings a filter of its own.
                 edit.clear_filter(sheet)?;
             }
-            let id = edit.create_table(
+            let id = edit.create_table_since(
+                Some(&before),
                 sheet,
-                range.start_row,
-                range.start_col,
-                range.end_row,
-                range.end_col,
+                range,
                 TableCreateOptions {
                     name: (!setup.name.trim().is_empty()).then(|| setup.name.clone()),
                     header_row: setup.header_row,

@@ -3640,6 +3640,18 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        self.create_table_since(None, sheet_idx, range, opts)
+    }
+
+    /// The same as a part of an edit that began with the workbook in `start`. Formulas are
+    /// compared with what they were then.
+    fn create_table_since(
+        &mut self,
+        start: Option<&Workbook>,
+        sheet_idx: usize,
+        range: MergedRange,
+        opts: TableCreateOptions,
+    ) -> Result<u32> {
         if opts.header_row && opts.total_row && range.start_row == range.end_row {
             return Err(JadawelError::MalformedContent(
                 "A table with both a header row and a total row needs at least two rows."
@@ -3793,10 +3805,6 @@ impl EditSession {
         } else {
             results::OldResults::default()
         };
-        // Somebody who selects results makes a table of them, and the formula says so.
-        let mut selected = spill::claims(&self.wb.sheets[sheet_idx]);
-        selected.retain(|(_, area)| ranges_intersect(*area, range));
-        let selected: HashSet<(u32, u32)> = selected.into_iter().map(|(at, _)| at).collect();
         let change = |wb: &mut Workbook| {
             if !old_results.is_empty() {
                 old_results.take_away(wb);
@@ -3822,6 +3830,11 @@ impl EditSession {
             wb.sheets[sheet_idx].tables.push(table);
         };
         let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {
+            let before = start.unwrap_or(before);
+            // Somebody who selects results makes a table of them, and the formula says so.
+            let mut selected = spill::claims(&before.sheets[sheet_idx]);
+            selected.retain(|(_, area)| ranges_intersect(*area, range));
+            let selected = selected.into_iter().map(|(at, _)| at).collect();
             edit.check_room(sheet_idx, before, report, &selected, |at| at)
         };
         self.run_checked_transaction(ArrayBudgetProjection::None, change, check)?;

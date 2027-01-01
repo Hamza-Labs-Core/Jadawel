@@ -265,7 +265,7 @@ struct Held {
     expected: (u32, u32),
     /// The size that it had in this pass.
     found: Option<(u32, u32)>,
-    /// Whether other content was in the way of its results in this pass.
+    /// Whether it has a `#SPILL!` of its own in this pass.
     blocked: bool,
     /// The cells that it fills now.
     now: Option<MergedRange>,

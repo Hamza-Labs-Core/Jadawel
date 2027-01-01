@@ -1788,6 +1788,64 @@ mod tests {
         }
     }
 
+    fn format_with_header(s: &mut EditSession, name: &str) -> Result<()> {
+        let setup = TableSetup {
+            name: String::new(),
+            header_row: true,
+            total_row: false,
+            banded_rows: true,
+            banded_columns: false,
+            first_column: false,
+            last_column: false,
+            style: None,
+            total_label: "Total".into(),
+        };
+        s.format_as_table(0, area(name), &setup).map(drop)
+    }
+
+    #[test]
+    fn a_table_in_place_of_a_filter_leaves_formulas_their_room() {
+        // Without the filter, H1 counts two rows, and E1 has one more result.
+        let book = |formula: &str, mode: Mode| {
+            let mut s = EditSession::new_blank(false);
+            let inputs = [
+                ("F3", "Size"),
+                ("F4", "1"),
+                ("F5", "2"),
+                ("H1", "=SUBTOTAL(2,F4:F5)"),
+                ("E1", formula),
+            ];
+            type_in(&mut s, &inputs);
+            let shown = ["1".to_string()].into_iter().collect();
+            s.filter_values(0, area("F3:F5"), 5, shown).unwrap();
+            type_in(&mut s, &[]);
+            assert!(s.wb.sheets[0].filtered_out(4));
+            assert_eq!(text_at(&s, "H1"), "1");
+            s.wb.calculation.mode = mode;
+            s
+        };
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = book("=SEQUENCE(1+H1)", mode);
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+            table_refused(&mut s, |s| format_with_header(s, "E3:F5"));
+            assert!(s.can_undo() && s.can_redo());
+            let sheet = &s.wb.sheets[0];
+            assert!(sheet.auto_filter.is_some() && sheet.filtered_out(4));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+
+            // One less, and the table takes the place of the filter.
+            let mut s = book("=SEQUENCE(H1)", mode);
+            assert_eq!(results(&s), ["1", "", "", ""]);
+            format_with_header(&mut s, "E3:F5").unwrap();
+            let sheet = &s.wb.sheets[0];
+            assert!(sheet.auto_filter.is_none() && !sheet.filtered_out(4));
+            assert_eq!(sheet.tables[0].range, area("E3:F5"));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s)[..2], ["1", "2"]);
+        }
+    }
+
     #[test]
     fn a_header_of_a_selected_range_leaves_formulas_their_room() {
         let header = |on| TableOptionsPatch {
@@ -1800,20 +1858,7 @@ mod tests {
             type_in(&mut s, &inputs);
             s.wb.calculation.mode = mode;
             table_refused(&mut s, |s| create_with(s, "E3:F5", true, false));
-            let setup = TableSetup {
-                name: String::new(),
-                header_row: true,
-                total_row: false,
-                banded_rows: true,
-                banded_columns: false,
-                first_column: false,
-                last_column: false,
-                style: None,
-                total_label: "Total".into(),
-            };
-            table_refused(&mut s, |s| {
-                s.format_as_table(0, area("E3:F5"), &setup).map(drop)
-            });
+            table_refused(&mut s, |s| format_with_header(s, "E3:F5"));
             assert!(s.can_undo() && s.can_redo());
             // Without a header, nothing is written in F3.
             create_with(&mut s, "E3:F5", false, false).unwrap();
