@@ -531,27 +531,26 @@ impl EditSession {
                 .any(|(_, area)| ranges_intersect(*area, line))
     }
 
-    /// Make `row` free for a header or a total. Cells under the table move down alone when
-    /// there are others beside them. Nothing beside the table is split. An error
-    /// if a formula has no room for its results any more, because they got more.
-    fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
-        let before = results::blocked(&self.wb.sheets[sheet]);
-        let alone = self.insert_line(sheet, row, table, under)?;
-        // Another formula can have room again, so they are compared one by one.
+    /// After a header or a total is there, with a new row at `row` if that was `inserted` (see
+    /// [`Self::insert_line`]). An error if a formula has no room for its results any more: the
+    /// row, or what was written in it, can give it more of them.
+    fn check_line_left_room(
+        &self,
+        sheet: usize,
+        before: &Workbook,
+        (row, inserted): (u32, Option<bool>),
+        table: &Table,
+    ) -> Result<()> {
         let cols = table.range.start_col..=table.range.end_col;
-        let moved = |(r, c): (u32, u32)| {
-            let goes = r >= row && (!alone || cols.contains(&c));
+        self.check_room(sheet, before, |(r, c)| {
+            let goes = inserted.is_some_and(|alone| r >= row && (!alone || cols.contains(&c)));
             (r + u32::from(goes), c)
-        };
-        let known: HashSet<(u32, u32)> = before.into_iter().map(moved).collect();
-        let now = results::blocked(&self.wb.sheets[sheet]);
-        if now.iter().any(|at| !known.contains(at)) {
-            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
-        }
-        Ok(())
+        })
     }
 
-    /// `true` if only the cells of these columns went down.
+    /// Make `row` free for a header or a total. Cells under the table move down alone when
+    /// there are others beside them, and then `true` comes back. Nothing beside the table is
+    /// split.
     fn insert_line(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<bool> {
         // A new row among the results of a formula is one of them.
         let crosses = |area: MergedRange| {
@@ -594,10 +593,12 @@ impl EditSession {
     /// back. No row of data is taken for one.
     fn set_header_row(&mut self, sheet: usize, id: u32, on: bool) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
+        let before = self.snapshot();
+        let mut inserted = None;
         if on {
             let above = table.range.start_row.checked_sub(1);
             if !above.is_some_and(|row| self.is_free(sheet, row, &table)) {
-                self.make_room(sheet, table.range.start_row, &table, false)?;
+                inserted = Some(self.insert_line(sheet, table.range.start_row, &table, false)?);
             }
             let row = self.table(sheet, id)?.range.start_row - 1;
             self.check_line(sheet, row, &table)?;
@@ -649,6 +650,10 @@ impl EditSession {
             recompute_sheet_extents(page);
             sort_filter::refresh_visibility(wb, sheet, pass);
         })?;
+        if on {
+            let row = table.range.start_row;
+            self.check_line_left_room(sheet, &before, (row, inserted), &table)?;
+        }
         Ok(())
     }
 
@@ -664,13 +669,15 @@ impl EditSession {
         sums: &[u32],
     ) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
+        let before = self.snapshot();
+        let mut inserted = None;
         let row = if on {
             let row = table.range.end_row + 1;
             if row >= MAX_EXCEL_ROWS {
                 return Err(JadawelError::MalformedContent(SHEET_END_MESSAGE.into()));
             }
             if !self.is_free(sheet, row, &table) {
-                self.make_room(sheet, row, &table, true)?;
+                inserted = Some(self.insert_line(sheet, row, &table, true)?);
             }
             self.check_line(sheet, row, &table)?;
             row
@@ -771,6 +778,9 @@ impl EditSession {
                 );
             }
         })?;
+        if on {
+            self.check_line_left_room(sheet, &before, (row, inserted), &table)?;
+        }
         Ok(())
     }
 
