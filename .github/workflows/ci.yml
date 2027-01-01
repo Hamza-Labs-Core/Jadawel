@@ -362,7 +362,7 @@ jobs:
           fi
           cargo tree --locked -p jadawel --features cloud -e normal --prefix none | grep '^maktab-desktop '
       - name: Edit a shared workbook
-        run: cargo test --locked -j 4 --no-fail-fast -p jadawel-slint --features cloud --test cloud
+        run: cargo test --locked -j 4 --no-fail-fast -p jadawel-slint --features cloud --test cloud --test cloud_isolation
       - name: Local workbooks work the same with the shared parts built in
         if: ${{ !cancelled() }}
         run: cargo test --locked -j 4 --no-fail-fast -p jadawel-slint --features cloud --test editor --test unsaved --test unsaved_copy

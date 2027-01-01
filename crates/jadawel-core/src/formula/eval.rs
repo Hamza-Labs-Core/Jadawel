@@ -127,8 +127,9 @@ pub struct RecalcReport {
     pub evaluated_coords: BTreeSet<CellCoord>,
     /// Formula cells participating in a circular reference cycle.
     pub circular_coords: BTreeSet<CellCoord>,
-    /// Formulas whose results have no room, because other content is in the way. A formula
-    /// that only passes on the `#SPILL!` of another one is not among them.
+    /// Formulas with a `#SPILL!` of their own: other content is in the way of their results,
+    /// they would go over the edge of the sheet, or their size still changes after many
+    /// passes. A formula that only passes on the error of another one is not among them.
     pub blocked_coords: BTreeSet<CellCoord>,
     /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits.
     pub unsupported_coords: BTreeSet<CellCoord>,
