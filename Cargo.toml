@@ -47,11 +47,11 @@ maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.
 i-slint-backend-testing = "=1.19.1"
 # Shared documents. Only the `cloud` features of `jadawel-slint` and `jadawel` build these,
 # and all of them come from one commit on Maktab's main.
-maktab-collab = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4966c0319ac6b92f359bc7d0e1e25b307b7e6b34" }
-maktab-desktop = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4966c0319ac6b92f359bc7d0e1e25b307b7e6b34" }
-maktab-protocol = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4966c0319ac6b92f359bc7d0e1e25b307b7e6b34" }
-maktab-sdk = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4966c0319ac6b92f359bc7d0e1e25b307b7e6b34" }
-maktab-slint = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4966c0319ac6b92f359bc7d0e1e25b307b7e6b34" }
+maktab-collab = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4bb0b0f1be86f0927e51640a2762d2cd1e78627d" }
+maktab-desktop = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4bb0b0f1be86f0927e51640a2762d2cd1e78627d" }
+maktab-protocol = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4bb0b0f1be86f0927e51640a2762d2cd1e78627d" }
+maktab-sdk = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4bb0b0f1be86f0927e51640a2762d2cd1e78627d" }
+maktab-slint = { git = "https://github.com/Hamza-Labs-Core/Maktab", rev = "4bb0b0f1be86f0927e51640a2762d2cd1e78627d" }
 uuid = { version = "1", default-features = false }
 
 [profile.release]

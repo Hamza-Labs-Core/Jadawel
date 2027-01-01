@@ -4205,7 +4205,7 @@ checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 [[package]]
 name = "maktab-collab"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -4223,7 +4223,7 @@ dependencies = [
 [[package]]
 name = "maktab-crypto"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -4246,7 +4246,7 @@ dependencies = [
 [[package]]
 name = "maktab-desktop"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -4297,7 +4297,7 @@ dependencies = [
 [[package]]
 name = "maktab-pdf"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "harfrust",
  "maktab-protocol",
@@ -4327,7 +4327,7 @@ dependencies = [
 [[package]]
 name = "maktab-protocol"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "serde",
  "tracing",
@@ -4341,7 +4341,7 @@ dependencies = [
 [[package]]
 name = "maktab-sdk"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "aes-gcm 0.10.3",
  "maktab-collab",
@@ -4363,7 +4363,7 @@ dependencies = [
 [[package]]
 name = "maktab-slint"
 version = "0.1.1"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4966c0319ac6b92f359bc7d0e1e25b307b7e6b34#4966c0319ac6b92f359bc7d0e1e25b307b7e6b34"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab?rev=4bb0b0f1be86f0927e51640a2762d2cd1e78627d#4bb0b0f1be86f0927e51640a2762d2cd1e78627d"
 dependencies = [
  "maktab-protocol",
  "slint",
