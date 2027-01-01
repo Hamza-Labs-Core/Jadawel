@@ -2039,6 +2039,27 @@ mod tests {
         s.remove_subtotals(0, KEY_AND_SUM).unwrap();
         assert_eq!(report(&s)[..3], [["Group", "Sum"], ["a", "10"], ["", ""]]);
 
+        // The grand total is an older array formula, with two more cells under it.
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = make(&typed_labels);
+            let sheet = &mut s.wb.sheets[0];
+            sheet.get_cell_mut(3, 1).unwrap().array_range = Some(area("B4:B6"));
+            for row in [4, 5] {
+                sheet.set_cell(row, 1, cell(10.));
+            }
+            s.wb.calculation.mode = mode;
+            let (before, steps) = (s.snapshot(), history(&s));
+            let error = s.remove_subtotals(0, KEY_AND_SUM).unwrap_err();
+            assert!(error.to_string().contains("outline or summary"), "{error}");
+            let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+            assert!(old.cells == new.cells);
+            assert_eq!(new.outline_depths(), [2, 0]);
+            assert_eq!(history(&s), steps);
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["A4", "B4", "B5", "B6"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["Grand Total", "10", "10", "10"]);
+        }
+
         let all = [("A1", "Group"), ("A2", "=FILTER(D11:D13,D11:D13<>\"\")")];
         // Only the last one is a label.
         let some = [

@@ -459,7 +459,8 @@ impl EditSession {
         })
     }
     /// Only remove complete reports with a grand total and standalone summary rows. A result
-    /// of a formula is no label of one, whatever it says.
+    /// of a formula is no label of one, whatever it says. A total that is an array formula with
+    /// several cells is no summary either: its row would go without the other cells.
     pub fn remove_subtotals(&mut self, sheet: usize, a: MergedRange) -> Result<()> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
@@ -490,7 +491,11 @@ impl EditSession {
             let Some((&(_, k), name)) = names.next() else {
                 continue;
             };
-            if names.next().is_some() || name.formula.is_some() || filled.has(r, k) {
+            if names.next().is_some()
+                || name.formula.is_some()
+                || filled.has(r, k)
+                || filled.has(r, c)
+            {
                 continue;
             }
             let text = name.value.to_plain_string();
