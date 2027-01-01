@@ -7,8 +7,8 @@ use crate::table_looks::Painted;
 /// Shown when two of the inputs are for the same cell.
 pub const INPUT_TWICE_MESSAGE: &str = "Each cell can only be filled once at a time.";
 /// Shown when something is typed or pasted over a result of a formula in another cell that
-/// stays there for now, because the workbook is only calculated on request or has no room to
-/// work it out again. The next calculation could put the result back over it.
+/// stays there for now, because the workbook is only calculated on request or the results are
+/// too many to work out again. A later calculation could put the result back over it.
 pub const INPUT_SPILL_MESSAGE: &str =
     "These cells show results of one formula. Change that formula first.";
 /// Shown when column names of a table would not stay as they are typed.
@@ -208,6 +208,7 @@ pub(super) fn count_in(places: &HashSet<(u32, u32)>, areas: &[MergedRange]) -> V
     let mut cols: Vec<u32> = places.iter().map(|&(_, col)| col).collect();
     cols.sort_unstable();
     cols.dedup();
+    let before_col = |end: u32| cols.partition_point(|&col| col < end);
     // From the top down. What is above an area goes off what is above its end.
     let mut edges: Vec<(u32, usize, bool)> = Vec::with_capacity(areas.len() * 2);
     for (i, area) in areas.iter().enumerate() {
@@ -216,27 +217,27 @@ pub(super) fn count_in(places: &HashSet<(u32, u32)>, areas: &[MergedRange]) -> V
     }
     edges.sort_unstable();
     // A Fenwick tree with the number of places in each column so far.
-    let mut tree = vec![0usize; cols.len() + 1];
+    let mut tree = vec![0usize; cols.len()];
     let mut places = places.into_iter().peekable();
     for (row, i, is_end) in edges {
         while let Some((_, col)) = places.next_if(|place| place.0 < row) {
-            let mut at = cols.partition_point(|&other| other <= col);
-            while at < tree.len() {
-                tree[at] += 1;
-                at += at & at.wrapping_neg();
+            let mut at = before_col(col);
+            while let Some(count) = tree.get_mut(at) {
+                *count += 1;
+                at |= at + 1;
             }
         }
         let before = |end: usize| {
             let (mut at, mut sum) = (end, 0);
             while at > 0 {
-                sum += tree[at];
+                sum += tree[at - 1];
                 at &= at - 1;
             }
             sum
         };
         let area = areas[i];
-        let above = before(cols.partition_point(|&col| col <= area.end_col))
-            - before(cols.partition_point(|&col| col < area.start_col));
+        let above =
+            before(before_col(area.end_col.saturating_add(1))) - before(before_col(area.start_col));
         found[i] = if is_end { above - found[i] } else { above };
     }
     found
@@ -260,9 +261,7 @@ impl EditSession {
     /// The results on a sheet that stay in their cells during an edit, and that a later
     /// calculation may still take away with everything that was put over them.
     pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
-        let mut results = spill::staying(&self.wb, sheet, self.deferred());
-        results.retain(|(_, area)| spill::may_go_later(*area));
-        results
+        spill::staying(&self.wb, sheet, self.deferred())
     }
 
     /// One input can replace the formula, but not one of its results that stays.
@@ -344,8 +343,8 @@ impl EditSession {
     /// - a cell that a merged one covers, as [`PASTE_MERGE_MESSAGE`],
     /// - a part of an array formula. All of its cells together can be replaced,
     /// - the same for results that a formula filled in, as [`INPUT_SPILL_MESSAGE`], if they are
-    ///   not taken back for this edit: the workbook is only calculated on request, or there is
-    ///   no room in it to work all of them out again,
+    ///   not taken back for this edit: the workbook is only calculated on request, or they are
+    ///   too many to work out again,
     /// - table headers that would get another name than the typed one, because it is empty or
     ///   another column has it. Columns can swap their names. New formulas in the same call
     ///   see the new names,
@@ -1029,19 +1028,56 @@ mod tests {
     }
 
     #[test]
-    fn results_that_are_always_too_large_can_be_typed_over() {
+    fn results_that_deleted_rows_make_small_are_not_typed_over() {
         use crate::calculation::Mode;
         for mode in [Mode::Manual, Mode::Automatic] {
             // One cell more than is ever taken back.
             let last = MAX_RANGE_EDIT_CELLS as u32;
             let mut s = claimed(&[(0, 2, last)], MAX_RANGE_EDIT_CELLS * 2);
             s.wb.calculation.mode = mode;
+            s.watch_commits();
+            let before = state(&s);
             for result in ways_to_fill_a2(&mut s) {
-                result.unwrap();
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(INPUT_SPILL_MESSAGE), "{mode:?}: {error}");
             }
+            assert_same(&s, &before);
+            // A cell beside them takes its input, and that is all that changed.
+            s.set_cell_input(0, 1, 1, "50").unwrap();
+            let commit = s.take_commit();
+            assert_eq!(commit, Commit::Cells(vec![(0, 1, 1)]), "{mode:?}");
+            // Three rows are left of them, which the next calculation takes back.
+            s.delete_rows(0, 3, last - 2).unwrap();
             s.recalculate_with_date(Some(day())).unwrap();
-            assert_eq!(a2(&s), CellValue::Number(50.), "{mode:?}");
+            assert_eq!(a2(&s), CellValue::Number(2.), "{mode:?}");
+            let sheet = &s.wb.sheets[0];
+            let beside = sheet.get_cell(1, 1).unwrap().value.clone();
+            assert_eq!(beside, CellValue::Number(50.));
         }
+    }
+
+    #[test]
+    fn names_on_the_way_to_others_stay_short() {
+        let mut s = EditSession::new_blank(false);
+        let marks = "\u{E000}".repeat(5000);
+        let sheet = &mut s.wb.sheets[0];
+        let formulas = [
+            format!("LEN(\"{marks}\")"),
+            // Three names that are taken. The apostrophe in the second one says nothing.
+            "SUM(Sales[\u{E000}1],Sales[\u{E000}1'2],Sales[\u{E000}3])".into(),
+            format!("Sales[\u{E000}{}]", "9".repeat(50)),
+        ];
+        for (row, formula) in (0..).zip(formulas) {
+            let cell = Cell {
+                formula: Some(formula.into()),
+                ..Cell::default()
+            };
+            sheet.set_cell(row, 0, cell);
+        }
+        let gone = ["\u{E000}2", "a"];
+        let names = paste::unused_names(&s.wb, gone.into_iter(), 9);
+        let numbers = [4, 5, 6, 7, 8, 9, 10, 11, 13];
+        assert_eq!(names, numbers.map(|n| format!("\u{E000}{n}")));
     }
 
     #[test]

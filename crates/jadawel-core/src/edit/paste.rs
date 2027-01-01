@@ -1283,39 +1283,55 @@ fn format_style(
     }
 }
 
-/// What no name of a column and no formula has in it, in cells, names, charts or shapes.
-/// Nothing that starts with it can be meant by a reference that is there already.
-fn unused_mark<'a>(wb: &Workbook, gone: impl Iterator<Item = &'a str>) -> String {
+/// Some names that no column has and that no formula uses, in cells, names, charts or shapes.
+/// They are short, whatever is in the workbook, because each can go into many formulas.
+pub(super) fn unused_names<'a>(
+    wb: &Workbook,
+    gone: impl Iterator<Item = &'a str>,
+    count: usize,
+) -> Vec<String> {
     const MARK: char = '\u{E000}';
-    // An apostrophe in a reference goes away when it is read, so it parts nothing here.
-    let longest = |text: &str| {
-        let runs = text.split(|c: char| c != MARK && c != '\'');
-        let marks = runs.map(|run| run.chars().filter(|&c| c == MARK).count());
-        marks.max().unwrap_or(0)
+    // The numbers that are after a mark somewhere.
+    let used = std::cell::RefCell::new(HashSet::<u64>::new());
+    let see = |text: &str| {
+        // An apostrophe in a reference goes away when it is read, so it parts nothing here.
+        let mut rest = text.chars().filter(|&c| c != '\'').peekable();
+        while let Some(c) = rest.next() {
+            if c != MARK {
+                continue;
+            }
+            let mut number = Some(0u64);
+            while let Some(digit) = rest.peek().and_then(|c| c.to_digit(10)) {
+                let longer = |n: u64| n.checked_mul(10)?.checked_add(digit.into());
+                number = number.and_then(longer);
+                rest.next();
+            }
+            // None of the new names has a longer one.
+            used.borrow_mut().extend(number);
+        }
     };
-    let name = |name: &str| longest(&column_text(name));
-    let sheets = wb.sheets.iter();
-    let in_sheets = sheets.map(|sheet| {
-        let columns = sheet.tables.iter().flat_map(|table| &table.columns);
-        let columns = columns.map(|column| {
+    for name in gone {
+        see(&column_text(name));
+    }
+    for sheet in &wb.sheets {
+        for column in sheet.tables.iter().flat_map(|table| &table.columns) {
+            see(&column_text(&column.name));
             let formulas = [
                 &column.calculated_column_formula,
                 &column.totals_row_formula,
             ];
-            let formulas = formulas.into_iter().flatten().map(|f| longest(f));
-            formulas.fold(name(&column.name), usize::max)
-        });
+            formulas.into_iter().flatten().for_each(|f| see(f));
+        }
         let cells = sheet.cells.busy();
-        let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref().map(longest));
-        let names = sheet.local_names.values().map(|f| longest(f));
-        let drawn = std::cell::Cell::new(0);
-        crate::chart_parts::each_reference(sheet, |f| drawn.set(drawn.get().max(longest(f))));
-        let all = columns.chain(cells).chain(names);
-        all.max().unwrap_or(0).max(drawn.get())
-    });
-    let names = wb.defined_names.values().map(|f| longest(f));
-    let most = gone.map(name).chain(in_sheets).chain(names).max();
-    MARK.to_string().repeat(most.unwrap_or(0) + 1)
+        let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref());
+        cells.for_each(see);
+        sheet.local_names.values().for_each(|f| see(f));
+        crate::chart_parts::each_reference(sheet, see);
+    }
+    wb.defined_names.values().for_each(|f| see(f));
+    let used = used.into_inner();
+    let free = (0..).filter(|number| !used.contains(number));
+    free.take(count).map(|n| format!("{MARK}{n}")).collect()
 }
 
 /// Header cells name the columns of their table: give each a text that no other column
@@ -1378,8 +1394,10 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
     // Columns that swap their names need a name in between that nobody has.
     let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
     let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
-    let mark = (renamed.iter().any(swaps))
-        .then(|| unused_mark(wb, renamed.iter().map(|r| r.before.as_str())));
+    let between = (renamed.iter().any(swaps)).then(|| {
+        let gone = renamed.iter().map(|r| r.before.as_str());
+        unused_names(wb, gone, renamed.len())
+    });
     let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
         let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
             table_name,
@@ -1393,13 +1411,12 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
         }
     };
-    if let Some(mark) = mark {
-        let between = |i: usize| format!("{mark}{i}");
-        for (i, r) in renamed.iter().enumerate() {
-            rename(r, &r.before, &between(i));
+    if let Some(between) = between {
+        for (r, name) in renamed.iter().zip(&between) {
+            rename(r, &r.before, name);
         }
-        for (i, r) in renamed.iter().enumerate() {
-            rename(r, &between(i), &r.after);
+        for (r, name) in renamed.iter().zip(&between) {
+            rename(r, name, &r.after);
         }
     } else {
         for r in &renamed {

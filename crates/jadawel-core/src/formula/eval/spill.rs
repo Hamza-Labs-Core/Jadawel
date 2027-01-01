@@ -103,7 +103,7 @@ fn update_extents(sheet: &mut Sheet) {
 }
 
 /// The formulas whose results are in cells of their own, and all of their cells.
-fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
+pub(crate) fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
     let cells = sheet.cells.busy();
     cells
         .filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some())
@@ -139,7 +139,9 @@ fn goes(range: MergedRange, room: &mut usize) -> bool {
 }
 
 /// The results on a sheet that stay in their cells when an edit begins, because [`retract`]
-/// has no room for them or, if `deferred`, does not run.
+/// has no room for them or, if `deferred`, does not run. Another calculation can still take
+/// each of them back, with all that was put over them until then: the limit of the workbook
+/// can go up, other results can go away, and deleted rows make a large one small.
 pub(crate) fn staying(
     wb: &Workbook,
     index: usize,
@@ -157,13 +159,6 @@ pub(crate) fn staying(
     }
     own.retain(|(_, range)| !goes(*range, &mut room));
     own
-}
-
-/// Whether another calculation may take these results back, with all that was typed over
-/// them until then. How much room there is now says nothing about that: the limit of the
-/// workbook can go up, and other results can go away.
-pub(crate) fn may_go_later(range: MergedRange) -> bool {
-    goes(range, &mut usize::MAX)
 }
 
 /// Take all results back into their formulas.

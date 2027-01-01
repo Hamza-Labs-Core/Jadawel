@@ -133,10 +133,8 @@ impl EditSession {
 
 /// The cells that results of a formula fill, without the one with the formula.
 fn filled(sheet: &Sheet) -> Vec<MergedRange> {
-    let busy = sheet.cells.busy();
-    busy.filter(|(_, cell)| cell.spill.is_some())
-        .filter_map(|(_, cell)| cell.array_range)
-        .collect()
+    let claims = spill::claims(sheet).into_iter();
+    claims.map(|(_, area)| area).collect()
 }
 
 /// The cell, unless it only shows a result of a formula in another one.
