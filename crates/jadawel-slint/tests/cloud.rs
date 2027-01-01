@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::{ChartKind, MergedRange};
 use jadawel_core::validation::{EntryRule, EntryTest, ListSource};
 use jadawel_core::what_if::Scenario;
@@ -1213,20 +1213,6 @@ fn press(w: &JadawelEditor, keys: &[SharedString]) {
     wait(1);
 }
 
-fn click(w: &JadawelEditor, label: &str, role: AccessibleRole) {
-    let found = ElementHandle::find_by_accessible_label(w, label)
-        .find(|e| e.accessible_role() == Some(role) && e.size().width > 0.)
-        .unwrap_or_else(|| panic!("nothing is called {label:?}"));
-    let (at, size) = (found.absolute_position(), found.size());
-    let position = LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
-    let button = PointerEventButton::Left;
-    w.window()
-        .dispatch_event(WindowEvent::PointerPressed { position, button });
-    w.window()
-        .dispatch_event(WindowEvent::PointerReleased { position, button });
-    wait(1);
-}
-
 const NO_OPTIONS: &str = "Calculation options are not available in a shared workbook.";
 const NO_OPTIONS_AR: &str = "خيارات الحساب غير متاحة في المصنف المشترك.";
 
@@ -1256,16 +1242,21 @@ fn change_pane(w: &JadawelEditor, what: &str) {
         "rule" => assert!(rule.invoke_run("field".into(), 0, "2".into())),
         "validation" => assert!(entry.invoke_run("one".into(), 0, "yes, no".into())),
         _ => {
-            click(w, what, AccessibleRole::TextInput);
-            let text = if what == "Font size" { "17" } else { "Courier" };
+            let (kind, text) = match what {
+                "Font size" => ("size", "17"),
+                _ => ("font", "Courier"),
+            };
+            press(w, &[Key::Control.into(), "a".into()]);
             for letter in text.chars() {
                 press(w, &[letter.into()]);
             }
+            assert_eq!(w.global::<CellFormat>().get_waiting_kind(), kind);
         }
     }
 }
 
-/// Show a pane with nothing changed in it.
+/// Show a pane with nothing changed in it. The fields of the format pane are reached with the
+/// keyboard, because a release build without debug info has no elements to click.
 fn open_pane(w: &JadawelEditor, what: &str) {
     let (rule, entry) = (w.global::<RuleForm>(), w.global::<EntryForm>());
     match what {
@@ -1277,12 +1268,20 @@ fn open_pane(w: &JadawelEditor, what: &str) {
             w.invoke_run_command(113);
             assert!(entry.invoke_run("new".into(), 0, "".into()));
         }
-        "Font name" => {
-            let label = format!("Font: {}", w.get_font_name());
-            click(w, &label, AccessibleRole::Button);
-            wait(600);
+        "Font size" => {
+            w.invoke_run_command(64);
+            // Number format, font, smaller, then the size.
+            for _ in 0..3 {
+                press(w, &[Key::Tab.into()]);
+            }
         }
-        _ => {}
+        _ => {
+            w.invoke_run_command(64);
+            // The button of the font opens the list, which begins with the field.
+            press(w, &[Key::Tab.into()]);
+            press(w, &[Key::Return.into()]);
+            press(w, &[Key::Tab.into()]);
+        }
     }
     wait(1);
 }
