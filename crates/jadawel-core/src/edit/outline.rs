@@ -312,13 +312,18 @@ fn function(name: &str) -> Result<u8> {
         _ => Err(bad()),
     }
 }
+fn among_results() -> JadawelError {
+    tracing::debug!("refused subtotals among the results of a formula");
+    JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into())
+}
 fn label(sh: &Sheet, r: u32, c: u32) -> String {
     sh.get_cell(r, c)
         .map(|cell| cell.value.to_plain_string())
         .unwrap_or_default()
 }
 impl EditSession {
-    /// Columns are one-based within the selected range, including its header.
+    /// Columns are one-based within the selected range, including its header. Nothing changes
+    /// if a label or a total would be among the results of a formula, or leave no room for them.
     pub fn subtotals(
         &mut self,
         sheet: usize,
@@ -376,6 +381,18 @@ impl EditSession {
         {
             return Err(bad());
         }
+        // A new row among the results of a formula is one of them.
+        let mut crossed = results::filled_areas(sh);
+        crossed.retain_mut(|area| {
+            area.start_row += 1;
+            area.start_row <= area.end_row
+        });
+        let mut crossed = results::Coverage::of(&crossed);
+        let mut is_crossed = |row| crossed.has(row, key) || crossed.has(row, measure);
+        if totals.iter().any(|&(_, end, _)| is_crossed(end + 1)) {
+            return Err(among_results());
+        }
+        let blocked = results::count_blocked(sh);
         self.as_one_step(|e| {
             // Insert from bottom to top so all source coordinates stay valid.
             for &(_, end, _) in totals.iter().rev() {
@@ -392,6 +409,15 @@ impl EditSession {
                 }
                 .into(),
             ));
+            let sh = &e.wb.sheets[sheet];
+            // The new rows can give a formula more results.
+            let mut filled = results::Coverage::of(&results::filled_areas(sh));
+            for (offset, &(_, end, _)) in totals.iter().enumerate() {
+                let row = end + 1 + if end == last { 0 } else { offset as u32 };
+                if filled.has(row, key) || filled.has(row, measure) {
+                    return Err(among_results());
+                }
+            }
             e.push_undo_checkpoint();
             e.note_inputs();
             let sh = &mut e.wb.sheets[sheet];
@@ -423,10 +449,14 @@ impl EditSession {
                 sh.adjust(false, start, end, true)?;
             }
             e.recalc = e.recalculate()?;
+            if results::count_blocked(&e.wb.sheets[sheet]) > blocked {
+                return Err(among_results());
+            }
             Ok(())
         })
     }
-    /// Only remove complete reports with a grand total and standalone summary rows.
+    /// Only remove complete reports with a grand total and standalone summary rows. A result
+    /// of a formula is no label of one, whatever it says.
     pub fn remove_subtotals(&mut self, sheet: usize, a: MergedRange) -> Result<()> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
@@ -434,6 +464,7 @@ impl EditSession {
         let sh = &self.wb.sheets[sheet];
         let mut rows = BTreeSet::new();
         let mut spans = Vec::new();
+        let mut filled = results::Coverage::of(&results::filled_areas(sh));
         for (&(r, c), cell) in sh.cells.busy() {
             let Some(args) = cell
                 .formula
@@ -456,7 +487,7 @@ impl EditSession {
             let Some((&(_, k), name)) = names.next() else {
                 continue;
             };
-            if names.next().is_some() || name.formula.is_some() {
+            if names.next().is_some() || name.formula.is_some() || filled.has(r, k) {
                 continue;
             }
             let text = name.value.to_plain_string();

@@ -524,16 +524,9 @@ impl EditSession {
     /// there are others beside them. Nothing beside the table is split.
     /// An error if a formula has no room for its results any more, because they got more.
     fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
-        let blocked = |edit: &Self| {
-            let cells = edit.wb.sheets[sheet].cells.busy();
-            let cells = cells.filter(|(_, cell)| cell.formula.is_some());
-            cells
-                .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
-                .count()
-        };
-        let before = blocked(self);
+        let before = results::count_blocked(&self.wb.sheets[sheet]);
         self.insert_line(sheet, row, table, under)?;
-        if blocked(self) > before {
+        if results::count_blocked(&self.wb.sheets[sheet]) > before {
             return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
         }
         Ok(())
