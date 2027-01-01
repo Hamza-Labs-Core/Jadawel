@@ -125,10 +125,11 @@ pub(super) fn filled_areas(sheet: &Sheet) -> Vec<MergedRange> {
         .collect()
 }
 
-/// The formulas that have no room for their results.
+/// The formulas that have no room for their results. A sum has the same error if one of them
+/// is among its numbers, but it needs no room.
 pub(super) fn blocked(sheet: &Sheet) -> Vec<(u32, u32)> {
     let cells = sheet.cells.busy();
-    let cells = cells.filter(|(_, cell)| cell.formula.is_some());
+    let cells = cells.filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some());
     cells
         .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
         .map(|(&at, _)| at)
@@ -220,6 +221,63 @@ fn unclear() -> JadawelError {
 }
 
 impl EditSession {
+    /// After an edit, an error if a formula on this sheet has no room for its results and had
+    /// it `before`. They are compared one by one, because another one can have room again.
+    /// `moved` tells where a formula is now.
+    ///
+    /// On request only, the cells do not show that yet. A copy is calculated then, within the
+    /// limits of any calculation, and nothing of it is kept. What it has no time for passes,
+    /// as it does when each edit is calculated.
+    pub(super) fn check_room(
+        &self,
+        index: usize,
+        before: &Workbook,
+        moved: impl Fn((u32, u32)) -> (u32, u32),
+    ) -> Result<()> {
+        let sheet = &self.wb.sheets[index];
+        let deferred = self.deferred();
+        let now = if !deferred {
+            blocked(sheet)
+        } else if sheet.cells.busy().any(|(_, cell)| cell.spill.is_some()) {
+            self.blocked_later(&self.wb, index, true)
+        } else {
+            return Ok(());
+        };
+        if now.is_empty() {
+            return Ok(());
+        }
+        // What was typed since the last calculation is not the fault of this edit.
+        let known = if deferred {
+            self.blocked_later(before, index, false)
+        } else {
+            blocked(&before.sheets[index])
+        };
+        let known: HashSet<(u32, u32)> = known.into_iter().map(moved).collect();
+        if now.iter().any(|at| !known.contains(at)) {
+            tracing::debug!("refused an edit that leaves no room for results");
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
+    /// The formulas that the next calculation has no room for. With `reached`, only those that
+    /// it has the time to work out.
+    fn blocked_later(&self, wb: &Workbook, index: usize, reached: bool) -> Vec<(u32, u32)> {
+        let mut trial = self.simulation_of(wb);
+        let report = match trial.calculate_now(None) {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::debug!(%error, "no calculation to look for results without room");
+                return Vec::new();
+            }
+        };
+        let mut found = blocked(&trial.wb.sheets[index]);
+        found.retain(|&(row, col)| {
+            !(reached && report.timed_out_coords.contains(&(index, row, col)))
+        });
+        found
+    }
+
     /// The results on a sheet that stay in their cells during an edit, and that a later
     /// calculation may still take away with everything that was put over them.
     pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
@@ -1674,7 +1732,7 @@ mod tests {
     }
 
     /// As it is on request only, with room for all results, and with a claim in J1 that
-    /// leaves too little of it. The results of the formula in this cell stay in two of them.
+    /// leaves it for one cell. The results of the formula in this cell stay in two of them.
     fn in_each_mode(make: impl Fn() -> EditSession, formula: &str) -> Vec<EditSession> {
         let at = area(formula);
         let at = (at.start_row, at.start_col);
@@ -1690,7 +1748,7 @@ mod tests {
             ..cell(1.)
         };
         crowded.wb.sheets[0].set_cell(0, 9, claim);
-        crowded.wb.limits = limits(102);
+        crowded.wb.limits = limits(101);
         assert!(stays(&manual) && !stays(&automatic) && stays(&crowded));
         let all = vec![manual, automatic, crowded];
         all.iter().for_each(|s| s.ensure_complete().unwrap());
@@ -1778,6 +1836,59 @@ mod tests {
             assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
             assert!(s.can_undo() && s.can_redo());
             s.recalculate_with_date(None).unwrap();
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn a_later_calculation_takes_no_room_from_subtotals() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // The row of the first total moves D4, and B2 gets one more result.
+            let mut s = typed(&[
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "b"),
+                ("B2", "=SEQUENCE(ROW(D4)-2)"),
+                ("B4", "30"),
+            ]);
+            s.wb.calculation.mode = mode;
+            let before = report(&s);
+            assert_eq!(before[1..4], [["a", "1"], ["a", "2"], ["b", "30"]]);
+            table_refused(&mut s, sums);
+            assert!(s.can_undo() && s.can_redo() && !s.wb.needs_calculation);
+            assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn subtotals_can_add_up_an_error_that_was_there() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = typed(&[
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "b"),
+                ("B2", "=SEQUENCE(2)"),
+                ("B3", "20"),
+                ("B4", "30"),
+            ]);
+            s.wb.calculation.mode = mode;
+            assert_eq!(blocked(&s.wb.sheets[0]), [(1, 1)]);
+            let before = report(&s);
+            sums(&mut s).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            let wanted = [
+                ["a", "#SPILL!"],
+                ["a", "20"],
+                ["a Total", "#SPILL!"],
+                ["b", "30"],
+                ["b Total", "30"],
+                ["Grand Total", "#SPILL!"],
+            ];
+            assert_eq!(report(&s)[1..7], wanted);
+            assert_eq!(blocked(&s.wb.sheets[0]), [(1, 1)]);
+            assert!(s.undo() && s.undo());
             assert_eq!(report(&s), before);
         }
     }
@@ -1920,6 +2031,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_later_calculation_takes_no_room_from_a_header() {
+        for formula in ["=SEQUENCE(ROW(A4)-1)", "=SEQUENCE(ROW(A4)*2-5)"] {
+            let mut s = above_table(formula);
+            s.wb.calculation.mode = Mode::Manual;
+            table_refused(&mut s, |s| set_table(s, true, false));
+            assert!(s.can_undo() && s.can_redo() && !s.wb.needs_calculation);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F5"));
+        }
+
+        // H1 has no room either way, which nobody has calculated yet.
+        let mut s = above_table("=SEQUENCE(ROW(A3))");
+        s.wb.calculation.mode = Mode::Manual;
+        type_in(&mut s, &[("H1", "=SEQUENCE(2)"), ("H2", "x")]);
+        let shown = text_at(&s, "H1");
+        assert_ne!(shown, "#SPILL!");
+        set_table(&mut s, true, false).unwrap();
+        let name = text_at(&s, "E4");
+        assert!(!name.is_empty());
+        assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F6"));
+        // The edit itself calculates nothing that can be seen.
+        assert!(s.wb.needs_calculation);
+        assert_eq!(text_at(&s, "H1"), shown);
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(results(&s), ["1", "2", "3", name.as_str()]);
+        assert_eq!(text_at(&s, "H1"), "#SPILL!");
+    }
+
+    /// A table without a header in E4:F5 with nothing around it, and one more formula.
+    fn near_table(name: &str, formula: &str, mode: Mode) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        type_in(&mut s, &[("F4", "5"), ("F5", "5"), (name, formula)]);
+        create_with(&mut s, "E4:F5", false, false).unwrap();
+        type_in(&mut s, &[]);
+        s.wb.calculation.mode = mode;
+        s
+    }
+
+    #[test]
+    fn a_table_row_that_gives_a_formula_more_results_leaves_them_room() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // The header in F3 makes one more result, which would go where the other one is.
+            let mut s = near_table("E1", "=SEQUENCE(2+COUNTA(F3))", mode);
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+            table_refused(&mut s, |s| set_table(s, true, false));
+            assert!(s.can_undo() && s.can_redo());
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+
+            // The same with a total in F6.
+            let across = |s: &EditSession| ["D6", "E6", "F6"].map(|name| text_at(s, name));
+            let mut s = near_table("D6", "=SEQUENCE(1,1+COUNTA(F6))", mode);
+            assert_eq!(across(&s), ["1", "", ""]);
+            table_refused(&mut s, |s| set_table(s, false, true));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(across(&s), ["1", "", ""]);
+
+            // One more result has room here.
+            let mut s = near_table("E1", "=SEQUENCE(1+COUNTA(F3))", mode);
+            set_table(&mut s, true, false).unwrap();
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E3:F5"));
+            let name = text_at(&s, "E3");
+            let second = if mode == Mode::Manual { "" } else { "2" };
+            assert_eq!(results(&s)[..3], ["1", second, name.as_str()]);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s)[..3], ["1", "2", name.as_str()]);
+        }
+    }
+
+    #[test]
+    fn a_total_of_an_error_is_no_formula_without_room() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // F4 wants F5, and both are numbers of the table.
+            let mut s = near_table("H1", "=SEQUENCE(2)", mode);
+            let mut error = s.wb.sheets[0].get_cell(0, 7).unwrap().clone();
+            error.array_range = None;
+            error.value = CellValue::Error(CellError::Spill);
+            s.wb.sheets[0].set_cell(3, 5, error);
+            set_table(&mut s, false, true).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(text_at(&s, "E6"), "Total");
+            assert_eq!(["F4", "F6"].map(|name| text_at(&s, name)), ["#SPILL!"; 2]);
+            assert_eq!(blocked(&s.wb.sheets[0]), [(3, 5)]);
+        }
+    }
+
     /// More inputs, and again a step to undo and one to do again.
     fn type_in(s: &mut EditSession, inputs: &[(&str, &str)]) {
         for (name, raw) in inputs.iter().chain(&[("Z30", "x"), ("Z31", "y")]) {
@@ -1985,10 +2184,10 @@ mod tests {
     }
 
     /// A paste of 1 to 600 in P1:P600 that waits for an answer, because the long texts there
-    /// do not fit in the history.
+    /// do not fit in the history. P3 is empty, so a new row 4 splits nothing.
     fn waiting_paste(formula: &str) -> EditSession {
         let mut s = above_table(formula);
-        for row in 0..600 {
+        for row in (0..600).filter(|&row| row != 2) {
             let text = CellValue::text("x".repeat(30_000));
             let cell = Cell {
                 value: text,
@@ -2018,7 +2217,7 @@ mod tests {
 
         assert!(s.confirm_range_edit(true).unwrap());
         assert!(s.revision >= issued);
-        for (name, value) in [("P1", "1"), ("P300", "300"), ("P600", "600")] {
+        for (name, value) in [("P1", "1"), ("P3", "3"), ("P4", "4"), ("P600", "600")] {
             assert_eq!(text_at(&s, name), value);
         }
         assert_eq!(results(&s), ["1", "2", "3", ""]);

@@ -393,11 +393,12 @@ impl EditSession {
             return Err(among_results());
         }
         // Where the formulas without room are when the new rows are there, two at the end.
+        let ends: Vec<u32> = totals.iter().map(|&(_, end, _)| end).collect();
         let moved = |(r, c): (u32, u32)| {
-            let above = totals.partition_point(|&(_, end, _)| end < r) as u32;
+            let above = ends.partition_point(|&end| end < r) as u32;
             (r + above + u32::from(r > a.end_row), c)
         };
-        let blocked: HashSet<(u32, u32)> = results::blocked(sh).into_iter().map(moved).collect();
+        let before = self.snapshot();
         self.as_one_step(|e| {
             // Insert from bottom to top so all source coordinates stay valid.
             for &(_, end, _) in totals.iter().rev() {
@@ -454,11 +455,7 @@ impl EditSession {
                 sh.adjust(false, start, end, true)?;
             }
             e.recalc = e.recalculate()?;
-            let now = results::blocked(&e.wb.sheets[sheet]);
-            if now.iter().any(|at| !blocked.contains(at)) {
-                return Err(among_results());
-            }
-            Ok(())
+            e.check_room(sheet, &before, moved)
         })
     }
     /// Only remove complete reports with a grand total and standalone summary rows. A result
