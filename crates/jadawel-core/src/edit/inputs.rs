@@ -196,6 +196,52 @@ pub(super) fn style_above(wb: &Workbook, at: CellCoord, table: Option<usize>) ->
         .filter(|&id| id < wb.styles.len())
 }
 
+/// How many of the places are in each of the areas. An area can be as large as a damaged
+/// file says and nothing goes through its cells.
+pub(super) fn count_in(places: &HashSet<(u32, u32)>, areas: &[MergedRange]) -> Vec<usize> {
+    let mut found = vec![0; areas.len()];
+    if areas.is_empty() {
+        return found;
+    }
+    let mut places: Vec<(u32, u32)> = places.iter().copied().collect();
+    places.sort_unstable();
+    let mut cols: Vec<u32> = places.iter().map(|&(_, col)| col).collect();
+    cols.sort_unstable();
+    cols.dedup();
+    // From the top down. What is above an area goes off what is above its end.
+    let mut edges: Vec<(u32, usize, bool)> = Vec::with_capacity(areas.len() * 2);
+    for (i, area) in areas.iter().enumerate() {
+        edges.push((area.start_row, i, false));
+        edges.push((area.end_row.saturating_add(1), i, true));
+    }
+    edges.sort_unstable();
+    // A Fenwick tree with the number of places in each column so far.
+    let mut tree = vec![0usize; cols.len() + 1];
+    let mut places = places.into_iter().peekable();
+    for (row, i, is_end) in edges {
+        while let Some((_, col)) = places.next_if(|place| place.0 < row) {
+            let mut at = cols.partition_point(|&other| other <= col);
+            while at < tree.len() {
+                tree[at] += 1;
+                at += at & at.wrapping_neg();
+            }
+        }
+        let before = |end: usize| {
+            let (mut at, mut sum) = (end, 0);
+            while at > 0 {
+                sum += tree[at];
+                at &= at - 1;
+            }
+            sum
+        };
+        let area = areas[i];
+        let above = before(cols.partition_point(|&col| col <= area.end_col))
+            - before(cols.partition_point(|&col| col < area.start_col));
+        found[i] = if is_end { above - found[i] } else { above };
+    }
+    found
+}
+
 /// About how many bytes the history counts for a step.
 fn step_bytes(state: &UndoState) -> usize {
     match state {
@@ -215,7 +261,7 @@ impl EditSession {
     /// calculation may still take away with everything that was put over them.
     pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
         let mut results = spill::staying(&self.wb, sheet, self.deferred());
-        results.retain(|(_, area)| spill::may_go_later(&self.wb, *area));
+        results.retain(|(_, area)| spill::may_go_later(*area));
         results
     }
 
@@ -382,17 +428,11 @@ impl EditSession {
         // input from a result later.
         let results = self.results_to_keep(sheet_idx);
         let results = results.iter().map(|&(_, area)| (area, INPUT_SPILL_MESSAGE));
-        for (array, message) in fixed.chain(results) {
+        let (arrays, messages): (Vec<_>, Vec<_>) = fixed.chain(results).unzip();
+        let found = count_in(&places, &arrays);
+        for ((array, message), filled) in arrays.iter().zip(messages).zip(found) {
             let rows = u64::from(array.end_row - array.start_row) + 1;
             let size = rows * (u64::from(array.end_col - array.start_col) + 1);
-            let filled = if size <= places.len() as u64 {
-                let cells = (array.start_row..=array.end_row)
-                    .flat_map(|row| (array.start_col..=array.end_col).map(move |col| (row, col)));
-                cells.filter(|at| places.contains(at)).count()
-            } else {
-                let inputs = inputs.iter();
-                inputs.filter(|at| array.contains(at.row, at.col)).count()
-            };
             if filled > 0 && (filled as u64) < size {
                 return Err(JadawelError::MalformedContent(message.into()));
             }
@@ -913,34 +953,117 @@ mod tests {
         assert_eq!(sheet.get_cell(5, 0).unwrap().value, CellValue::Number(4.));
     }
 
-    /// `=SEQUENCE(3)` in A1 and C1 as a file has them, with five cells of the six and room
-    /// for no more.
-    fn tight() -> EditSession {
+    /// `=SEQUENCE(3)` at the top of some columns as a file has it: how many of the results
+    /// have a cell, and the last row that the file claims for them.
+    fn claimed(spills: &[(u32, u32, u32)], budget: usize) -> EditSession {
         let mut s = EditSession::new_blank(false);
         let sheet = &mut s.wb.sheets[0];
-        for (col, rows) in [(0, 2), (2, 3)] {
+        for &(col, rows, last) in spills {
             for row in 0..rows {
                 let is_first = row == 0;
                 let cell = Cell {
                     value: CellValue::Number(f64::from(row + 1)),
                     formula: is_first.then(|| Arc::from("SEQUENCE(3)")),
                     spill: is_first.then(Arc::default),
-                    array_range: is_first.then(|| MergedRange::clamped(0, col, 2, col)),
+                    array_range: is_first.then(|| MergedRange::clamped(0, col, last, col)),
                     ..Cell::default()
                 };
                 sheet.set_cell(row, col, cell);
             }
         }
-        s.wb.limits = Arc::new(SecurityLimits {
-            max_materialized_cells: 5,
-            ..SecurityLimits::default()
-        });
+        s.wb.limits = limits(budget);
         s
+    }
+
+    fn limits(max_materialized_cells: usize) -> Arc<SecurityLimits> {
+        Arc::new(SecurityLimits {
+            max_materialized_cells,
+            ..SecurityLimits::default()
+        })
+    }
+
+    /// Put 50 in A2, in each of the ways to do that.
+    fn ways_to_fill_a2(s: &mut EditSession) -> [Result<()>; 3] {
+        let input = CellInput {
+            row: 1,
+            col: 0,
+            raw: "50",
+        };
+        let clip = crate::clipboard::Clip::from_text("50").unwrap();
+        let area = MergedRange::clamped(1, 0, 1, 0);
+        [
+            s.set_cell_inputs_on(0, &[input], day()).map(drop),
+            s.set_cell_input(0, 1, 0, "50").map(drop),
+            s.paste(0, area, &clip, PasteMode::Values).map(drop),
+        ]
+    }
+
+    fn a2(s: &EditSession) -> CellValue {
+        s.wb.sheets[0].get_cell(1, 0).unwrap().value.clone()
+    }
+
+    #[test]
+    fn results_that_a_higher_limit_takes_back_are_not_typed_over() {
+        use crate::calculation::Mode;
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = claimed(&[(0, 2, 2)], 2);
+            s.wb.calculation.mode = mode;
+            let before = state(&s);
+            for result in ways_to_fill_a2(&mut s) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(INPUT_SPILL_MESSAGE), "{mode:?}: {error}");
+            }
+            assert_same(&s, &before);
+            s.set_workbook_limits(&limits(5));
+            s.recalculate_with_date(Some(day())).unwrap();
+            assert_eq!(a2(&s), CellValue::Number(2.), "{mode:?}");
+            if mode == Mode::Automatic {
+                // Now they can be taken back first, and what is typed stays.
+                for result in ways_to_fill_a2(&mut s) {
+                    result.unwrap();
+                }
+                s.recalculate_with_date(Some(day())).unwrap();
+                assert_eq!(a2(&s), CellValue::Number(50.));
+            }
+        }
+    }
+
+    #[test]
+    fn results_that_are_always_too_large_can_be_typed_over() {
+        use crate::calculation::Mode;
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // One cell more than is ever taken back.
+            let last = MAX_RANGE_EDIT_CELLS as u32;
+            let mut s = claimed(&[(0, 2, last)], MAX_RANGE_EDIT_CELLS * 2);
+            s.wb.calculation.mode = mode;
+            for result in ways_to_fill_a2(&mut s) {
+                result.unwrap();
+            }
+            s.recalculate_with_date(Some(day())).unwrap();
+            assert_eq!(a2(&s), CellValue::Number(50.), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn places_are_counted_in_areas_of_any_size() {
+        let places: HashSet<_> = (0..40).map(|n| (n * 7 % 13, n * 5 % 11)).collect();
+        let mut areas = vec![MergedRange::clamped(0, 0, u32::MAX - 1, u32::MAX - 1)];
+        for n in 0..60 {
+            let (row, col) = (n * 3 % 14, n * 7 % 12);
+            areas.push(MergedRange::clamped(row, col, row + n % 5, col + n % 4));
+        }
+        let found = count_in(&places, &areas);
+        for (area, found) in areas.iter().zip(found) {
+            let inside = places.iter().filter(|at| area.contains(at.0, at.1));
+            assert_eq!(found, inside.count(), "{area:?}");
+        }
+        assert_eq!(count_in(&HashSet::new(), &areas), vec![0; areas.len()]);
     }
 
     #[test]
     fn results_without_room_to_take_them_back_are_not_typed_over() {
-        let mut s = tight();
+        // Five cells of the six, and room for no more.
+        let mut s = claimed(&[(0, 2, 2), (2, 3, 2)], 5);
         // Only the first one fits in what may be taken back.
         let at = |row, col, raw| CellInput { row, col, raw };
         let staying = s.results_to_keep(0);
@@ -991,6 +1114,13 @@ mod tests {
         });
         let sheet = &mut s.wb.sheets[0];
         sheet.charts.push(chart);
+        // Apostrophes that a name does not need say nothing, so this is three in a row.
+        let escaped = "SUM(Sales[\u{E000}'\u{E000}'\u{E000}0])";
+        let cell = Cell {
+            formula: Some(escaped.into()),
+            ..Cell::default()
+        };
+        sheet.set_cell(5, 5, cell);
         // A file can write the same character as a number.
         let shape = second.replace('\u{E000}', "&#xE000;");
         let xml = format!(r#"<d><sp textlink="{shape}"/><sp textlink="Sales[b]"/></d>"#);
@@ -1015,6 +1145,8 @@ mod tests {
         let series = &sheet.charts[0].series[0];
         assert_eq!(series.categories_formula.as_deref(), Some(first));
         assert_eq!(series.values_formula.as_deref(), Some("Sales[b]"));
+        let cell = sheet.get_cell(5, 5).unwrap();
+        assert_eq!(cell.formula.as_deref(), Some(escaped));
         let drawing = sheet.drawing_parts.as_ref().unwrap();
         assert_eq!(&*drawing.xml, xml.replace("Sales[b]", "Sales[a]"));
     }

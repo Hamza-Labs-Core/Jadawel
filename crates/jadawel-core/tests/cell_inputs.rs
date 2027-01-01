@@ -10,7 +10,7 @@ use jadawel_core::model::MergedRange;
 use jadawel_core::typing::{DateStyle, Region};
 use jadawel_core::{
     Cell, CellInput, CellValue, CivilDate, Clip, EditSession, MetricTextMeasurer, PasteMode,
-    SecurityLimits, StylePatch, TableCreateOptions,
+    PasteOptions, SecurityLimits, StylePatch, TableCreateOptions,
 };
 
 fn day() -> CivilDate {
@@ -381,6 +381,44 @@ fn results_that_are_not_taken_back_cannot_be_typed_over_in_part() {
     s.recalculate_with_date(Some(day())).unwrap();
     for (row, number) in [(0, 7.), (1, 8.), (2, 9.)] {
         assert_eq!(value(&s, row, 2), CellValue::Number(number));
+    }
+}
+
+#[test]
+fn a_paste_of_what_a_result_shows_now_is_still_a_paste() {
+    let mut s = book();
+    put(&mut s, &[(1, 0, "1"), (0, 2, "=SEQUENCE(3,1,A2)")]);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    s.set_range_style(0, 1, 0, 1, 2, &bold).unwrap();
+    let mut wb = s.workbook().clone();
+    wb.calculation.mode = jadawel_core::calculation::Mode::Manual;
+    let mut s = EditSession::from_workbook(wb);
+    let row = MergedRange::clamped(1, 0, 1, 2);
+    let clip = Clip::from_text("10\t50\t2").unwrap();
+    let before = s.snapshot();
+    assert_eq!(value(&s, 1, 2), CellValue::Number(2.));
+    for mode in [PasteMode::Values, PasteMode::All, PasteMode::Formulas] {
+        let error = s.paste(0, row, &clip, mode).unwrap_err().to_string();
+        assert!(error.contains(INPUT_SPILL_MESSAGE), "{mode:?}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot()) && !s.can_undo());
+    }
+    // A format alone writes nothing in it, and a blank that is skipped does not either.
+    let copied = Clip::copy(s.workbook(), &s.workbook().sheets[0], row);
+    s.paste(0, row, &copied, PasteMode::Formats).unwrap();
+    assert_eq!(value(&s, 1, 2), CellValue::Number(2.));
+    let clip = Clip::from_text("10\t50\t").unwrap();
+    let options = PasteOptions {
+        mode: PasteMode::Values,
+        skip_blanks: true,
+        ..Default::default()
+    };
+    s.paste_special(0, row, &clip, options).unwrap();
+    s.recalculate_with_date(Some(day())).unwrap();
+    for (col, number) in [(0, 10.), (1, 50.), (2, 11.)] {
+        assert_eq!(value(&s, 1, col), CellValue::Number(number));
     }
 }
 

@@ -160,9 +160,10 @@ pub(crate) fn staying(
 }
 
 /// Whether another calculation may take these results back, with all that was typed over
-/// them until then.
-pub(crate) fn may_go_later(wb: &Workbook, range: MergedRange) -> bool {
-    goes(range, &mut wb.max_cells())
+/// them until then. How much room there is now says nothing about that: the limit of the
+/// workbook can go up, and other results can go away.
+pub(crate) fn may_go_later(range: MergedRange) -> bool {
+    goes(range, &mut usize::MAX)
 }
 
 /// Take all results back into their formulas.

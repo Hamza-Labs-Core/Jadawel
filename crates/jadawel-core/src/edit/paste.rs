@@ -611,7 +611,11 @@ impl EditSession {
         if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
-        self.check_results(sheet_idx, &planned)?;
+        // All other plans write what a cell has in it, also if that looks the same now. Cells
+        // that are skipped are not in them.
+        if mode != PasteMode::Formats {
+            self.check_results(sheet_idx, &planned)?;
+        }
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
         if self.total_cells().saturating_add_signed(net_added) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
@@ -763,20 +767,13 @@ impl EditSession {
         if results.is_empty() {
             return Ok(());
         }
-        fn content(cell: Option<&Cell>) -> Option<(&CellValue, Option<&str>)> {
-            cell.map(|cell| (&cell.value, cell.formula.as_deref()))
-                .filter(|(value, formula)| !value.is_empty() || formula.is_some())
-        }
-        let sheet = &self.wb.sheets[sheet_idx];
         let places: HashSet<(u32, u32)> = planned.iter().map(|(at, _)| *at).collect();
-        for ((row, col), next) in planned {
-            let next = next.as_ref().map(|(cell, _)| cell);
-            let is_lost = |(at, range): &((u32, u32), MergedRange)| {
-                range.contains(*row, *col) && !places.contains(at)
-            };
-            if content(next) != content(sheet.get_cell(*row, *col)) && results.iter().any(is_lost) {
-                return refuse(INPUT_SPILL_MESSAGE);
-            }
+        let (formulas, areas): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+        let found = inputs::count_in(&places, &areas);
+        let mut results = formulas.iter().zip(found);
+        if results.any(|(at, filled)| filled > 0 && !places.contains(at)) {
+            tracing::debug!("refused a paste over results that stay");
+            return refuse(INPUT_SPILL_MESSAGE);
         }
         Ok(())
     }
@@ -1290,9 +1287,11 @@ fn format_style(
 /// Nothing that starts with it can be meant by a reference that is there already.
 fn unused_mark<'a>(wb: &Workbook, gone: impl Iterator<Item = &'a str>) -> String {
     const MARK: char = '\u{E000}';
+    // An apostrophe in a reference goes away when it is read, so it parts nothing here.
     let longest = |text: &str| {
-        let runs = text.split(|c: char| c != MARK);
-        runs.map(|run| run.chars().count()).max().unwrap_or(0)
+        let runs = text.split(|c: char| c != MARK && c != '\'');
+        let marks = runs.map(|run| run.chars().filter(|&c| c == MARK).count());
+        marks.max().unwrap_or(0)
     };
     let name = |name: &str| longest(&column_text(name));
     let sheets = wb.sheets.iter();
