@@ -459,8 +459,9 @@ impl EditSession {
         })
     }
     /// Only remove complete reports with a grand total and standalone summary rows. A result
-    /// of a formula is no label of one, whatever it says. A total that is an array formula with
-    /// several cells is no summary either: its row would go without the other cells.
+    /// of a formula is no label of one, whatever it says. A row with some cells of a formula that
+    /// fills several is no summary either, also if they are empty now: it would go without the
+    /// others. Nothing changes if a formula has no room for its results afterwards.
     pub fn remove_subtotals(&mut self, sheet: usize, a: MergedRange) -> Result<()> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
@@ -468,7 +469,12 @@ impl EditSession {
         let sh = &self.wb.sheets[sheet];
         let mut rows = BTreeSet::new();
         let mut spans = Vec::new();
-        let mut filled = results::Coverage::of(&results::filled_areas(sh));
+        // Whole rows go, so only the rows of the areas matter.
+        let mut filled = results::filled_areas(sh);
+        for area in &mut filled {
+            (area.start_col, area.end_col) = (0, 0);
+        }
+        let mut filled = results::Coverage::of(&filled);
         for (&(r, c), cell) in sh.cells.busy() {
             let Some(args) = cell
                 .formula
@@ -491,11 +497,7 @@ impl EditSession {
             let Some((&(_, k), name)) = names.next() else {
                 continue;
             };
-            if names.next().is_some()
-                || name.formula.is_some()
-                || filled.has(r, k)
-                || filled.has(r, c)
-            {
+            if names.next().is_some() || name.formula.is_some() || filled.has(r, 0) {
                 continue;
             }
             let text = name.value.to_plain_string();
@@ -515,6 +517,7 @@ impl EditSession {
         if spans.is_empty() {
             return Err(bad());
         }
+        let before = self.snapshot();
         self.as_one_step(|e| {
             e.push_undo_checkpoint();
             let sh = &mut e.wb.sheets[sheet];
@@ -531,10 +534,16 @@ impl EditSession {
                 }
             }
             sh.excel_view.depths[0] = 0;
-            for row in delete.into_iter().rev() {
+            let delete: Vec<u32> = delete.into_iter().collect();
+            for &row in delete.iter().rev() {
                 e.delete_rows(sheet, row, 1)?;
             }
-            Ok(())
+            // Cells that come up can be in the way, and a formula can have more results.
+            let moved = |(r, c): (u32, u32)| {
+                let above = delete.partition_point(|&row| row < r) as u32;
+                (r - above, c)
+            };
+            e.check_room(sheet, &before, &e.recalc, &HashSet::new(), moved)
         })
     }
 }

@@ -2060,6 +2060,62 @@ mod tests {
             assert_eq!(shown, ["Grand Total", "10", "10", "10"]);
         }
 
+        // Other results are in the rows of both totals, also where somebody cleared them.
+        let kept = |s: &mut EditSession| {
+            let (before, steps) = (s.snapshot(), history(s));
+            assert!(s.remove_subtotals(0, KEY_AND_SUM).is_err());
+            let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+            assert!(old.cells == new.cells);
+            assert_eq!(new.outline_depths(), [2, 0]);
+            assert_eq!(history(s), steps);
+            assert!(s.can_undo() && s.can_redo());
+        };
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = make(&typed_labels);
+            type_in(&mut s, &[("G2", "=SEQUENCE(3)"), ("G5", "x")]);
+            s.wb.calculation.mode = mode;
+            if mode == Mode::Manual {
+                s.clear_range(0, 2, 6, 3, 6).unwrap();
+                type_in(&mut s, &[]);
+                assert_eq!(["G3", "G4"].map(|name| text_at(&s, name)), ["", ""]);
+            }
+            kept(&mut s);
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["G2", "G3", "G4", "G5"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["1", "2", "3", "x"]);
+
+            // Without the two rows, G1 has three results, and G5 comes up to G3.
+            let formula = ("G1", "=SEQUENCE(IF(ROWS(A2:A5)<4,3,1))");
+            let mut s = make(&typed_labels);
+            type_in(&mut s, &[formula, ("G5", "x")]);
+            s.wb.calculation.mode = mode;
+            kept(&mut s);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(["G1", "G5"].map(|name| text_at(&s, name)), ["1", "x"]);
+
+            // They have room here. G6 has none before or after, and J6 goes up whole.
+            let mut s = make(&typed_labels);
+            let others = [
+                formula,
+                ("G6", "=SEQUENCE(2)"),
+                ("G7", "x"),
+                ("J6", "=SEQUENCE(2)"),
+            ];
+            type_in(&mut s, &others);
+            s.wb.calculation.mode = mode;
+            s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["G1", "G2", "G3", "G4", "G5"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["1", "2", "3", "#SPILL!", "x"]);
+            assert_eq!(["J4", "J5"].map(|name| text_at(&s, name)), ["1", "2"]);
+            assert_eq!(text_at(&s, "A3"), "");
+            assert!(s.undo() && s.undo());
+            assert_eq!(
+                ["A3", "A4"].map(|name| text_at(&s, name)),
+                ["a Total", "Grand Total"]
+            );
+        }
+
         let all = [("A1", "Group"), ("A2", "=FILTER(D11:D13,D11:D13<>\"\")")];
         // Only the last one is a label.
         let some = [
