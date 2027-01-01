@@ -3757,6 +3757,19 @@ impl EditSession {
             dirty: true,
         };
 
+        if table.total_row {
+            let line = MergedRange {
+                start_row: range.end_row,
+                ..range
+            };
+            let header = MergedRange {
+                end_row: range.start_row,
+                ..range
+            };
+            // The header takes the place of a formula, and its results go with it.
+            let goes = |(row, col)| table.header_row && header.contains(row, col);
+            results::check_no_results(&self.wb.sheets[sheet_idx], line, goes)?;
+        }
         let old_results = if table.header_row {
             let cols = range.start_col..=range.end_col;
             self.check_results(sheet_idx, || {
@@ -3915,16 +3928,7 @@ impl EditSession {
                         TABLE_MERGE_MESSAGE.to_string(),
                     ));
                 }
-                // The table would say that the results are totals of its own.
-                let is_result = |(_, area): &(_, MergedRange)| {
-                    spill::size_of(*area) > 1 && ranges_intersect(*area, added_row)
-                };
-                if spill::claims(&self.wb.sheets[sheet_idx])
-                    .iter()
-                    .any(is_result)
-                {
-                    return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
-                }
+                results::check_no_results(&self.wb.sheets[sheet_idx], added_row, |_| false)?;
                 next.range.end_row = new_end_row;
                 next.total_row = true;
                 next.totals_row_shown = true;

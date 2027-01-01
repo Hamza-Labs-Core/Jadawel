@@ -479,11 +479,15 @@ impl EditSession {
     }
 
     /// Before a header or a total is written. One among results that stay would go away with
-    /// them in a later calculation.
+    /// them in a later calculation, and it would stand in the way of others. They can be there
+    /// only since the row was made, which changes what formulas such as `ROW(A4)` give.
     fn check_line(&self, sheet: usize, row: u32, table: &Table) -> Result<()> {
-        let cols = table.range.start_col..=table.range.end_col;
-        self.check_results(sheet, || cols.map(|col| (row, col)).collect())
-            .map(drop)
+        let line = MergedRange {
+            start_row: row,
+            end_row: row,
+            ..table.range
+        };
+        results::check_no_results(&self.wb.sheets[sheet], line, |_| false)
     }
 
     /// Whether a row above or under a table has room for a header or a total. Results of a
@@ -518,7 +522,24 @@ impl EditSession {
 
     /// Make `row` free for a header or a total. Cells under the table move down alone when
     /// there are others beside them. Nothing beside the table is split.
+    /// An error if a formula has no room for its results any more, because they got more.
     fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
+        let blocked = |edit: &Self| {
+            let cells = edit.wb.sheets[sheet].cells.busy();
+            let cells = cells.filter(|(_, cell)| cell.formula.is_some());
+            cells
+                .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
+                .count()
+        };
+        let before = blocked(self);
+        self.insert_line(sheet, row, table, under)?;
+        if blocked(self) > before {
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
+    fn insert_line(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
         // A new row among the results of a formula is one of them.
         let crosses = |area: MergedRange| {
             area.start_row < row

@@ -112,6 +112,23 @@ impl Coverage {
     }
 }
 
+/// A total row cannot have results of a formula in it: the table would say that they are totals
+/// of its own, and take some of them away with the row. `goes` tells which formulas go away.
+pub(super) fn check_no_results(
+    sheet: &Sheet,
+    line: MergedRange,
+    goes: impl Fn((u32, u32)) -> bool,
+) -> Result<()> {
+    let is_there = |(at, area): ((u32, u32), MergedRange)| {
+        spill::size_of(area) > 1 && ranges_intersect(area, line) && !goes(at)
+    };
+    if spill::claims(sheet).into_iter().any(is_there) {
+        tracing::debug!("refused a row of a table over results");
+        return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+    }
+    Ok(())
+}
+
 /// The cells in these areas with content that is no formula.
 fn filled(sheet: &Sheet, areas: &[MergedRange]) -> Vec<(u32, u32)> {
     let first = areas.iter().map(|area| area.start_row).min();
@@ -1446,12 +1463,7 @@ mod tests {
             // A new row would be one of the results, too.
             let mut s = with_table(mode, "E4:F5", "E1:E9");
             for (header, total) in [(true, false), (false, true), (true, true)] {
-                let (before, steps) = (s.snapshot(), history(&s));
-                let error = set_table(&mut s, header, total).unwrap_err().to_string();
-                assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
-                let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
-                assert!(old.cells == new.cells && old.tables == new.tables);
-                assert_eq!(history(&s), steps);
+                table_refused(&mut s, |s| set_table(s, header, total));
             }
             let id = s.wb.sheets[0].tables[0].id;
             let header = TableOptionsPatch {
@@ -1499,6 +1511,124 @@ mod tests {
             assert_eq!(results(&s), ["1", "", "", ""]);
             assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
         }
+    }
+
+    /// The edit of a table is refused, and nothing is different afterwards.
+    fn table_refused(s: &mut EditSession, edit: impl FnOnce(&mut EditSession) -> Result<()>) {
+        let (before, steps) = (s.snapshot(), history(s));
+        let error = edit(s).unwrap_err().to_string();
+        assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
+        let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+        assert!(old.cells == new.cells && old.tables == new.tables);
+        assert_eq!(history(s), steps);
+    }
+
+    fn create_with(s: &mut EditSession, name: &str, header: bool, total: bool) -> Result<()> {
+        let at = area(name);
+        let options = TableCreateOptions {
+            header_row: header,
+            total_row: total,
+            ..TableCreateOptions::default()
+        };
+        s.create_table(
+            0,
+            at.start_row,
+            at.start_col,
+            at.end_row,
+            at.end_col,
+            options,
+        )
+        .map(drop)
+    }
+
+    #[test]
+    fn a_new_table_takes_no_results_for_its_totals() {
+        let across = |s: &EditSession| ["E5", "F5", "G5"].map(|name| text_at(s, name));
+        for (mode, room) in [
+            (Mode::Manual, 10_000),
+            (Mode::Automatic, 102),
+            (Mode::Automatic, 10_000),
+        ] {
+            let mut s = EditSession::new_blank(false);
+            s.set_cell_input(0, 4, 4, "=SEQUENCE(1,3)").unwrap();
+            s.set_cell_input(0, 7, 7, "x").unwrap();
+            assert!(s.undo());
+            let claim = Cell {
+                formula: Some("SEQUENCE(3)".into()),
+                spill: Some(Arc::default()),
+                array_range: Some(area("A1:A100")),
+                ..cell(1.)
+            };
+            s.wb.sheets[0].set_cell(0, 0, claim);
+            s.wb.limits = limits(room);
+            s.wb.calculation.mode = mode;
+            let stays = s.results_to_keep(0);
+            let stays = stays.contains(&((4, 4), area("E5:G5")));
+            assert_eq!(stays, mode == Mode::Manual || room == 102);
+            assert_eq!(across(&s), ["1", "2", "3"]);
+            for (name, header) in [("E3:F5", true), ("E3:F5", false), ("F3:G5", true)] {
+                table_refused(&mut s, |s| create_with(s, name, header, true));
+            }
+            // Right above them there is room, and the totals can go again.
+            create_with(&mut s, "E2:F4", true, true).unwrap();
+            set_table(&mut s, true, false).unwrap();
+            work_out(&mut s);
+            assert_eq!(across(&s), ["1", "2", "3"]);
+        }
+    }
+
+    #[test]
+    fn a_header_can_replace_a_formula_with_results_in_the_total_row() {
+        for mut s in books() {
+            create_with(&mut s, "D1:F3", true, true).unwrap();
+            assert_eq!(results(&s), ["1", "", "", ""]);
+            assert!(s.undo());
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert!(s.redo());
+            set_table(&mut s, true, false).unwrap();
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "", "", ""]);
+            assert_eq!(column(&s, 0, 3), ["42", "50", ""]);
+        }
+    }
+
+    /// A table without a header in E4:F5, and a formula in E1 with three results above it.
+    fn above_table(formula: &str) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        for row in [3, 4] {
+            s.set_cell_input(0, row, 5, "5").unwrap();
+        }
+        create_with(&mut s, "E4:F5", false, false).unwrap();
+        s.set_cell_input(0, 0, 4, formula).unwrap();
+        s.set_cell_input(0, 7, 7, "x").unwrap();
+        assert!(s.undo());
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+        s
+    }
+
+    #[test]
+    fn a_header_makes_no_room_that_results_take() {
+        // With a new row, they would get as far as the header, or as far as the table.
+        for formula in ["=SEQUENCE(ROW(A4)-1)", "=SEQUENCE(ROW(A4)*2-5)"] {
+            let mut s = above_table(formula);
+            table_refused(&mut s, |s| set_table(s, true, false));
+            assert!(s.can_redo());
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F5"));
+        }
+        // These stay as many.
+        let mut s = above_table("=SEQUENCE(ROW(A3))");
+        set_table(&mut s, true, false).unwrap();
+        let sheet = &s.wb.sheets[0];
+        assert_eq!(sheet.tables[0].range, area("E4:F6"));
+        let name = sheet.tables[0].columns[0].name.clone();
+        let wanted = ["1", "2", "3", name.as_str()];
+        assert_eq!(results(&s), wanted);
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(results(&s), wanted);
+        assert!(s.undo() && s.undo());
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
     }
 
     #[test]
