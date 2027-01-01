@@ -202,10 +202,12 @@ impl EditSession {
             check(tbl.range, "The shift would change part of a table.")?;
         }
         for (&pos, cell) in sheet.cells.busy() {
-            if let Some(r) = cell
-                .array_range
-                .or_else(|| cell.spill.as_ref().map(|s| s.range(pos)))
-            {
+            let block = match (&cell.spill, cell.array_range) {
+                (Some(_), Some(range)) => Some(spill::claimed(pos, range)),
+                (Some(spill), None) => Some(spill.range(pos)),
+                (None, range) => range,
+            };
+            if let Some(r) = block {
                 check(r, "The shift would split an array formula or spill.")?;
             }
         }

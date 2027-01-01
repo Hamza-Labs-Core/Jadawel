@@ -31,7 +31,7 @@ mod protection;
 pub mod queries;
 mod replace;
 mod results;
-pub use results::RESULTS_UNCLEAR_MESSAGE;
+pub use results::{MOVE_RESULTS_MESSAGE, RESULTS_UNCLEAR_MESSAGE};
 mod rules;
 pub mod series;
 mod sheet_ranges;

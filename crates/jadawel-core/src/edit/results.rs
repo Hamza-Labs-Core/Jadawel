@@ -8,6 +8,10 @@ use super::*;
 pub const RESULTS_UNCLEAR_MESSAGE: &str =
     "It is not clear which cells show results of this formula. Nothing was changed.";
 
+/// Shown when only some of the cells with a formula and its results would move.
+pub const MOVE_RESULTS_MESSAGE: &str =
+    "Some of these cells show results of one formula. Select the formula and all of its results to move them.";
+
 /// The old results of formulas that an edit replaces. They go away together with them.
 #[derive(Default)]
 pub(super) struct OldResults {
@@ -236,6 +240,51 @@ impl EditSession {
         }
         old.sheet = index;
         Ok(old)
+    }
+
+    /// The formulas that move together with their results, which stay in their cells, and the
+    /// cells of each in `source`. Any other result that stays has to be out of the way, or go
+    /// away as a whole with its formula: a later calculation would take what came over it,
+    /// and results without their formula would look like something that was typed.
+    pub(super) fn results_that_move(
+        &self,
+        (from, source): (usize, MergedRange),
+        (to, target): (usize, MergedRange),
+    ) -> Result<Vec<((u32, u32), MergedRange)>> {
+        let (moving, others): (Vec<_>, Vec<_>) = self
+            .results_to_keep(from)
+            .into_iter()
+            .partition(|(_, area)| cut::holds(source, *area));
+        if others
+            .iter()
+            .any(|(_, area)| ranges_intersect(*area, source))
+        {
+            tracing::debug!("refused to move a part of results that stay");
+            return Err(JadawelError::MalformedContent(MOVE_RESULTS_MESSAGE.into()));
+        }
+        let others = if from == to {
+            others
+        } else {
+            self.results_to_keep(to)
+        };
+        let is_torn = |area| ranges_intersect(area, target) && !cut::holds(target, area);
+        if others.iter().any(|(_, area)| is_torn(*area)) {
+            tracing::debug!("refused a move over results that stay");
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
+        if moving.is_empty() {
+            return Ok(moving);
+        }
+        let formulas: HashSet<(u32, u32)> = moving.iter().map(|(at, _)| *at).collect();
+        self.old_results(from, &moving, &formulas)?;
+        // Nobody knows whose the cells in two of them are.
+        let areas: Vec<MergedRange> = moving.iter().map(|(_, area)| *area).collect();
+        let mut places = formulas;
+        places.extend(filled(&self.wb.sheets[from], &areas));
+        if inputs::count_in(&places, &areas).iter().sum::<usize>() != places.len() {
+            return Err(unclear());
+        }
+        Ok(moving)
     }
 
     /// What is left of the results whose formulas are among the written cells. This is an
@@ -927,6 +976,300 @@ mod tests {
             let seen = spill::SHEETS_SEEN.with(|seen| seen.get());
             assert_eq!(seen, sheets);
         }
+    }
+
+    fn area(name: &str) -> MergedRange {
+        let (_, (a, b)) = parse_a1_cell_or_range(name).unwrap();
+        let b = b.unwrap_or(a);
+        MergedRange::clamped(a.row, a.col, b.row, b.col)
+    }
+
+    fn shift(s: &mut EditSession, from: (usize, &str), to: (usize, &str)) -> Result<()> {
+        let at = area(to.1);
+        s.move_range(from.0, area(from.1), to.0, (at.start_row, at.start_col))
+            .map(drop)
+    }
+
+    /// The first rows of a column.
+    fn column<const N: usize>(s: &EditSession, sheet: usize, col: u32) -> [String; N] {
+        std::array::from_fn(|row| {
+            let cell = s.wb.sheets[sheet].get_cell(row as u32, col);
+            cell.map_or(String::new(), |cell| cell.value.to_plain_string())
+        })
+    }
+
+    #[test]
+    fn a_move_does_not_go_over_a_part_of_results_that_stay() {
+        for mut s in books() {
+            let mut other = EditSession::new_blank(false).wb.sheets[0].clone();
+            other.name = "Other".into();
+            other.set_cell(0, 0, cell(7.));
+            s.wb.sheets.push(other);
+            // A step to undo and one to do again.
+            s.set_cell_input(1, 5, 5, "one").unwrap();
+            s.set_cell_input(1, 5, 5, "two").unwrap();
+            assert!(s.undo());
+            // The first edit worked out the other formula, which needs its room again.
+            s.wb.limits = limits(2);
+            assert!(s.results_to_keep(0).iter().any(|(at, _)| *at == FORMULA));
+            s.watch_commits();
+            for (from, to) in [
+                ((0, "B2"), (0, "E2")),
+                ((0, "B2"), (0, "E3")),
+                // The formula goes away, but not all of its results.
+                ((0, "B2"), (0, "E1")),
+                ((0, "D1:D2"), (0, "E1")),
+                ((0, "D2:D3"), (0, "E3")),
+                ((0, "C2:D2"), (0, "D2")),
+                // An empty cell, too.
+                ((0, "H8"), (0, "E2")),
+                ((1, "A1"), (0, "E2")),
+            ] {
+                refused(&mut s, INPUT_SPILL_MESSAGE, |s| shift(s, from, to));
+            }
+            assert_eq!(s.take_commit(), Commit::None);
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert_eq!(column(&s, 0, 1), ["", "50", ""]);
+            assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
+            assert_eq!(column(&s, 1, 0), ["7"]);
+        }
+    }
+
+    #[test]
+    fn a_part_of_results_that_stay_does_not_move() {
+        for mut s in books() {
+            for from in ["E1", "E2", "E3", "E1:E2", "E2:E3", "D1:E2", "E2:F9"] {
+                for to in ["H1", "E6"] {
+                    refused(&mut s, MOVE_RESULTS_MESSAGE, |s| {
+                        shift(s, (0, from), (0, to))
+                    });
+                }
+            }
+            // Over its own place.
+            refused(&mut s, MOVE_RESULTS_MESSAGE, |s| {
+                shift(s, (0, "E1:E2"), (0, "E2"))
+            });
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+        }
+    }
+
+    #[test]
+    fn other_cells_move_past_results_that_stay() {
+        for mut s in books() {
+            shift(&mut s, (0, "B2"), (0, "E4")).unwrap();
+            shift(&mut s, (0, "D1:D3"), (0, "F1")).unwrap();
+            assert_eq!(results(&s), ["1", "2", "3", "50"]);
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "2", "3", "50"]);
+            assert_eq!(column(&s, 0, 5), ["42", "50", "60"]);
+        }
+    }
+
+    #[test]
+    fn a_move_can_replace_a_formula_with_all_of_its_results() {
+        for mut s in books() {
+            shift(&mut s, (0, "D1:D3"), (0, "E1")).unwrap();
+            assert_eq!(results(&s), ["42", "50", "60", ""]);
+            assert!(s.undo());
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
+            assert!(s.redo());
+            work_out(&mut s);
+            assert_eq!(results(&s), ["42", "50", "60", ""]);
+        }
+    }
+
+    #[test]
+    fn a_formula_moves_with_all_of_its_results() {
+        // Away, one cell further over its own place, back over other cells, and with others.
+        for (from, to, col, first, others) in [
+            ("E1:E3", "H1", 7, 0, None),
+            ("E1:E3", "E2", 4, 1, None),
+            ("E1:E3", "D1", 3, 0, None),
+            ("D1:E3", "E1", 5, 0, Some(4)),
+            ("E1:F4", "D1", 3, 0, None),
+        ] {
+            for mut s in books() {
+                let wanted = |s: &EditSession| {
+                    let moved: [String; 5] = column(s, 0, col);
+                    let mut all = [""; 5];
+                    all[first..first + 3].copy_from_slice(&["1", "2", "3"]);
+                    assert_eq!(moved, all, "{from} {to}");
+                    if let Some(other) = others {
+                        assert_eq!(column(s, 0, other), ["42", "50", "60"]);
+                    } else if col != 4 {
+                        assert_eq!(results(s), ["", "", "", ""]);
+                    }
+                    let (at, sheet) = (first as u32, &s.wb.sheets[0]);
+                    let formula = sheet.get_cell(at, col).unwrap();
+                    assert_eq!(formula.formula.as_deref(), Some("SEQUENCE(3)"));
+                    let own = MergedRange::clamped(at, col, at + 2, col);
+                    assert_eq!(formula.array_range, Some(own));
+                };
+                shift(&mut s, (0, from), (0, to)).unwrap();
+                wanted(&s);
+                assert!(s.undo());
+                assert_eq!(results(&s), ["1", "2", "3", ""]);
+                assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
+                assert!(s.redo());
+                wanted(&s);
+                work_out(&mut s);
+                wanted(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn results_that_stay_move_to_another_sheet() {
+        for mut s in books() {
+            let mut other = EditSession::new_blank(false).wb.sheets[0].clone();
+            other.name = "Other".into();
+            s.wb.sheets.push(other);
+            shift(&mut s, (0, "E1:E3"), (1, "B1")).unwrap();
+            assert_eq!(results(&s), ["", "", "", ""]);
+            assert_eq!(column(&s, 1, 1), ["1", "2", "3", ""]);
+            work_out(&mut s);
+            assert_eq!(results(&s), ["", "", "", ""]);
+            assert_eq!(column(&s, 1, 1), ["1", "2", "3", ""]);
+        }
+    }
+
+    #[test]
+    fn a_cleared_result_stays_cleared_on_the_way() {
+        let mut s = book(Mode::Manual);
+        s.clear_range(0, 1, 4, 1, 4).unwrap();
+        shift(&mut s, (0, "E1:E3"), (0, "H1")).unwrap();
+        assert_eq!(column(&s, 0, 7), ["1", "", "3"]);
+        // All of them are still known.
+        s.set_cell_input(0, 0, 7, "42").unwrap();
+        assert_eq!(column(&s, 0, 7), ["42", "", ""]);
+    }
+
+    #[test]
+    fn results_move_only_if_nothing_else_can_be_among_them() {
+        let book = |cells: &[(u32, u32)], claims: &[(u32, u32, u32, u32)]| {
+            let mut s = EditSession::new_blank(false);
+            s.wb.calculation.mode = Mode::Manual;
+            let sheet = &mut s.wb.sheets[0];
+            for &(row, col) in cells {
+                sheet.set_cell(row, col, cell(5.));
+            }
+            for &(row, col, end_row, end_col) in claims {
+                let claim = Cell {
+                    formula: Some("SEQUENCE(3)".into()),
+                    spill: Some(Arc::default()),
+                    array_range: Some(MergedRange::clamped(row, col, end_row, end_col)),
+                    ..cell(1.)
+                };
+                sheet.set_cell(row, col, claim);
+            }
+            s
+        };
+        // A gap that nobody knows, and two formulas for the same cells.
+        let gap = book(&[(1, 4), (2, 4), (4, 4)], &[(0, 4, 4, 4)]);
+        let twice = book(&[(1, 5), (2, 5), (2, 4)], &[(0, 5, 2, 5), (1, 4, 2, 5)]);
+        for mut s in [gap, twice] {
+            for to in ["E2", "H1"] {
+                refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+                    shift(s, (0, "E1:F5"), (0, to))
+                });
+            }
+        }
+        let mut s = book(&[(1, 4), (2, 4)], &[(0, 4, 2, 4)]);
+        s.wb.sheets[0].merged_cells.push(area("E3:F3"));
+        refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+            shift(s, (0, "E1:F3"), (0, "H1"))
+        });
+        // A claim on the whole sheet keeps everything in its place, without a look at each cell.
+        let mut s = book(&[(7, 7)], &[(0, 0, MAX_EXCEL_ROWS - 1, MAX_EXCEL_COLS - 1)]);
+        refused(&mut s, MOVE_RESULTS_MESSAGE, |s| {
+            shift(s, (0, "H8"), (0, "J8"))
+        });
+    }
+
+    #[test]
+    fn a_damaged_range_takes_nothing_from_other_cells_on_the_way() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = book(mode);
+            s.wb.limits = limits(10_000);
+            let sheet = &mut s.wb.sheets[0];
+            sheet.cells.remove(&(0, 0));
+            // The results are right of D1:D3, whatever the file says.
+            sheet.get_cell_mut(0, 4).unwrap().array_range = Some(area("D1:E3"));
+            shift(&mut s, (0, "D1:E3"), (0, "H1")).unwrap();
+            assert_eq!(column(&s, 0, 7), ["42", "50", "60"], "{mode:?}");
+            assert_eq!(column(&s, 0, 8), ["1", "2", "3"], "{mode:?}");
+            assert_eq!(column(&s, 0, 3), ["", "", ""], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn rows_that_are_made_in_columns_leave_results_whole() {
+        for mut s in books() {
+            for row in [1, 2] {
+                refused(&mut s, MOVE_RESULTS_MESSAGE, |s| {
+                    s.insert_cells(0, row, 4..=5)
+                });
+            }
+            // Beside them, and then above them.
+            s.insert_cells(0, 1, 3..=3).unwrap();
+            assert_eq!(column(&s, 0, 3), ["42", "", "50", "60"]);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            s.insert_cells(0, 0, 4..=4).unwrap();
+            assert_eq!(results(&s), ["", "1", "2", "3"]);
+            work_out(&mut s);
+            assert_eq!(results(&s), ["", "1", "2", "3"]);
+        }
+    }
+
+    #[test]
+    fn cells_are_not_shifted_through_results() {
+        let mut s = book(Mode::Manual);
+        // The file leaves out the cell with the formula.
+        let formula = s.wb.sheets[0].get_cell_mut(0, 4).unwrap();
+        formula.array_range = Some(area("E2:E3"));
+        refused(&mut s, "split an array formula or spill", |s| {
+            s.shift_cells(0, area("E2"), true, false).map(drop)
+        });
+        s.shift_cells(0, area("E1"), true, false).unwrap();
+        assert_eq!(results(&s), ["", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn results_that_are_taken_back_do_not_stop_a_move() {
+        let mut s = book(Mode::Automatic);
+        s.wb.sheets[0].cells.remove(&(0, 0));
+        assert!(s.results_to_keep(0).is_empty());
+        shift(&mut s, (0, "B2"), (0, "E2")).unwrap();
+        assert_eq!(column(&s, 0, 4), ["#SPILL!", "50", "", ""]);
+        assert!(s.undo());
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+        shift(&mut s, (0, "E1"), (0, "H1")).unwrap();
+        assert_eq!(results(&s), ["", "", "", ""]);
+        assert_eq!(column(&s, 0, 7), ["1", "2", "3"]);
+
+        // A hidden sheet before this one uses up the room.
+        let mut s = book(Mode::Automatic);
+        let mut shown = s.wb.sheets[0].clone();
+        shown.name = "Shown".into();
+        shown.cells.remove(&(0, 0));
+        s.wb.sheets.push(shown);
+        let hidden = &mut s.wb.sheets[0];
+        hidden.visibility = Some("hidden".into());
+        for row in 0..3 {
+            hidden.cells.remove(&(row, 4));
+        }
+        refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+            shift(s, (1, "B2"), (1, "E2"))
+        });
+        refused(&mut s, MOVE_RESULTS_MESSAGE, |s| {
+            shift(s, (1, "E1"), (1, "H1"))
+        });
+        refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+            shift(s, (0, "B2"), (1, "E2"))
+        });
     }
 
     #[test]
