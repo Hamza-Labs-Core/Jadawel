@@ -1227,11 +1227,25 @@ fn click(w: &JadawelEditor, label: &str, role: AccessibleRole) {
     wait(1);
 }
 
-fn says(w: &JadawelEditor, text: &str) -> bool {
-    ElementHandle::find_by_accessible_label(w, text).count() > 0
-}
-
 const NO_OPTIONS: &str = "Calculation options are not available in a shared workbook.";
+const NO_OPTIONS_AR: &str = "خيارات الحساب غير متاحة في المصنف المشترك.";
+
+/// The open dialog with the calculation options says why they are not available, and what to
+/// do, in both languages. A release build without debug info has no texts to look at.
+fn assert_dialog_says(w: &JadawelEditor, english: &str, arabic: &str) {
+    if !jadawel_slint::ui_has_debug_info() {
+        return;
+    }
+    let expected = [
+        (true, format!("{NO_OPTIONS_AR} {arabic}")),
+        (false, format!("{NO_OPTIONS} {english}")),
+    ];
+    for (rtl, text) in expected {
+        w.set_ui_rtl(rtl);
+        let found = ElementHandle::find_by_accessible_label(w, &text).count();
+        assert!(found > 0, "nothing says {text:?}");
+    }
+}
 
 const PANES: [&str; 4] = ["rule", "validation", "Font size", "Font name"];
 
@@ -1509,7 +1523,7 @@ fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
         assert!(!w.invoke_calculate("settings".into()));
         assert_eq!(w.get_message(), NO_OPTIONS);
         assert_eq!(shared.state(), Ok(state));
-        assert!(says(&w, &format!("{NO_OPTIONS} Choose Cancel to go back.")));
+        assert_dialog_says(&w, "Choose Cancel to go back.", "اختر «إلغاء» للعودة.");
         is_kept();
     };
     is_refused(SharedState::Pending);
@@ -1531,8 +1545,11 @@ fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
     wait(1);
     assert!(w.window().is_visible());
     is_kept();
-    let asked = format!("{NO_OPTIONS} Choose Cancel before you close the window.");
-    assert!(says(&w, &asked));
+    assert_dialog_says(
+        &w,
+        "Choose Cancel before you close the window.",
+        "اختر «إلغاء» قبل إغلاق النافذة.",
+    );
 
     w.invoke_dismiss();
     assert!(shared.can_close());
@@ -1573,8 +1590,7 @@ fn calculation_options_are_refused_before_they_change_a_shared_workbook() {
     is_refused(SharedState::Ready);
     w.set_ui_rtl(true);
     w.invoke_run_command(162);
-    let message = w.get_message();
-    assert_eq!(message, "خيارات الحساب غير متاحة في المصنف المشترك.");
+    assert_eq!(w.get_message(), NO_OPTIONS_AR);
     w.set_ui_rtl(false);
     assert_eq!(w.get_draft(), "Travel");
     assert!(!w.get_can_undo());
@@ -1616,7 +1632,7 @@ fn calculation_options_that_were_open_before_sharing_can_only_be_cancelled() {
     assert_eq!(w.get_dialog(), "calculation");
     w.set_calculation_mode(2);
     wait(1);
-    assert!(says(&w, &format!("{NO_OPTIONS} Choose Cancel to go back.")));
+    assert_dialog_says(&w, "Choose Cancel to go back.", "اختر «إلغاء» للعودة.");
     // From the mode over the other options to Cancel: Apply is not on the way.
     for _ in 0..5 {
         press(&w, &[Key::Tab.into()]);
