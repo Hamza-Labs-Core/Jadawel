@@ -1035,6 +1035,9 @@ mod tests {
             let sheet = &s.wb.sheets[0];
             let beside = sheet.get_cell(1, 1).unwrap().value.clone();
             assert_eq!(beside, CellValue::Number(50.));
+            // This one was never there before.
+            let last = sheet.get_cell(2, 0).map(|cell| cell.value.clone());
+            assert_eq!(last, Some(CellValue::Number(3.)), "{mode:?}");
         }
     }
 

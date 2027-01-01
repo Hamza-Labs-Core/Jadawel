@@ -179,6 +179,7 @@ pub(crate) fn retract(wb: &mut Workbook) {
                 cols: range.end_col - range.start_col + 1,
                 values: take(sheet, at, range),
                 out: true,
+                cleared: 0,
             };
             if let Some(cell) = sheet.cells.get_mut(&at) {
                 cell.array_range = None;

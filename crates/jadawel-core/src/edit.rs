@@ -1433,11 +1433,18 @@ impl EditSession {
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
+        // Old results can be much more than what is typed. Without room to undo that, nothing
+        // may change, and the steps before it stay.
+        let history = if old_results.is_empty() || self.trial {
+            None
+        } else {
+            self.keep_history()
+        };
         if let Some(t_idx) = header_table_idx {
             // Editing a table header cell renames the table column, keeps the header cell
             // as a matching unique non-empty text value (preserving spaces verbatim), and
             // rewrites all structured references across the entire workbook in one undo step.
-            return self.run_recalc_transaction(
+            let result = self.run_recalc_transaction(
                 ArrayBudgetProjection::SetCell {
                     sheet: sheet_idx,
                     row,
@@ -1450,6 +1457,12 @@ impl EditSession {
                     rename_table_header(wb, sheet_idx, t_idx, row, col, raw)
                 },
             );
+            if result.is_err() {
+                self.put_history_back(history);
+            } else {
+                self.add_to_history(history)?;
+            }
+            return result;
         }
 
         // Typing directly under a table (without a total row) extends the table and its
@@ -1462,7 +1475,7 @@ impl EditSession {
             .then_some(grown)
             .and_then(|table| inputs::style_above(&self.wb, (sheet_idx, row, col), table));
         let existing_style = style_above.unwrap_or(existing_style);
-        let report = self.run_recalc_transaction(
+        let result = self.run_recalc_transaction(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -1487,7 +1500,11 @@ impl EditSession {
                     tables::dress_row(wb, sheet_idx, table, row, &mut Default::default());
                 }
             },
-        )?;
+        );
+        if result.is_err() {
+            self.put_history_back(history);
+            return result;
+        }
         let sheet = &self.wb.sheets[sheet_idx];
         let wraps = sheet.get_cell(row, col).is_some_and(|cell| {
             let a = self.wb.style(cell.style_id).alignment;
@@ -1497,7 +1514,8 @@ impl EditSession {
             self.refit_rows(sheet_idx, row..=row);
         }
         self.widen_for_number(sheet_idx, row, col);
-        Ok(report)
+        self.add_to_history(history)?;
+        result
     }
 
     /// Fill an inclusive rectangular range down (`Ctrl+D`) or right (`Ctrl+R`) matching Excel

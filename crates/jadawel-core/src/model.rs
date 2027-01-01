@@ -679,6 +679,8 @@ pub struct Spill {
     pub(crate) values: Vec<CellValue>,
     /// They were in the cells until an edit began.
     pub(crate) out: bool,
+    /// How many of the results somebody cleared while they are in the cells.
+    pub(crate) cleared: usize,
 }
 
 impl Spill {
