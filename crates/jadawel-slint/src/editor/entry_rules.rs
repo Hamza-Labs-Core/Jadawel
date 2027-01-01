@@ -560,14 +560,18 @@ impl Editor {
     /// The form has something that waits for its button. Then it shows, for what there is to
     /// say about it.
     pub(super) fn brings_changed_entry(&mut self, w: &Window) -> bool {
-        let is_changed = |e: &Self| e.entries.form.as_ref().is_some_and(Form::is_changed);
-        if !w.global::<EntryForm>().get_open() || !is_changed(self) {
+        if !w.global::<EntryForm>().get_open() || !self.has_changed_entry() {
             return false;
         }
         w.set_inspector_open(true);
         // The rule may be gone by now.
         self.sync_entry_pane(w);
-        is_changed(self)
+        self.has_changed_entry()
+    }
+
+    /// Somebody changed the rule in the form, and it waits for its button.
+    pub(super) fn has_changed_entry(&self) -> bool {
+        self.entries.form.as_ref().is_some_and(Form::is_changed)
     }
 
     /// Keep what is typed. `false` when it is something else to do.

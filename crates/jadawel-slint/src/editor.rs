@@ -410,6 +410,7 @@ fn bind_editor_parts(
     session.set_workbook_limits(&jadawel_core::SecurityLimits::desktop());
     set_up(&mut session);
     win.set_all_sheets_hidden(all_hidden);
+    win.set_shared_book(false);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
         .workbook()
@@ -1040,6 +1041,8 @@ fn bind_editor_parts(
                     full_precision: !w.get_precision_shown(),
                 })
             }
+            #[cfg(feature = "cloud")]
+            "sheet" | "book" if e.cloud.is_some() => Err(e.refuse_calculation(&w)),
             "sheet" => e.session.calculate_sheet(sheet),
             "book" => e.session.recalculate_with_date(None).map(|_| ()),
             _ => return false,

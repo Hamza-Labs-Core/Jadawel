@@ -10,17 +10,19 @@ mod test_platform;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::model::{ChartKind, MergedRange};
 use jadawel_core::what_if::Scenario;
 use jadawel_core::{
     write_ods, write_xlsx, Cell, CellValue, EditSession, Sheet, SourceFormat, Workbook,
 };
 use jadawel_slint::{
-    bind_shared_workbook, open_editor_file, ApprovedCheckpoint, AxisOrder, ChartForm,
-    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, JadawelEditor,
-    MemoryClipboard, RemoteUpdate, SharedDocument, SharedEditor, SharedError, SharedState,
-    SheetTools,
+    bind_shared_workbook, open_editor_file, ApprovedCheckpoint, AxisOrder, CellFormat, ChartForm,
+    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, EntryForm, JadawelEditor,
+    MemoryClipboard, RemoteUpdate, RuleForm, SharedDocument, SharedEditor, SharedError,
+    SharedState, SheetTools,
 };
 use maktab_collab::adapters::jadawel::Location;
 use maktab_collab::engine::{CollabEngine, EngineCapabilities, EngineConfig};
@@ -33,8 +35,8 @@ use maktab_protocol::drive::ItemId;
 use maktab_protocol::{ActorId, DocumentId, DocumentRole, HomeRegion};
 use maktab_sdk::mirror::{self, Batch, Fence, Grant, Mirror, Scope, SyncState};
 use package::Package;
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, LogicalSize, Model, SharedString};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 use uuid::Uuid;
 
 const ME: u64 = 9;
@@ -159,6 +161,19 @@ fn book(cells: &[(u32, u32, &str)]) -> EditSession {
     let mut s = EditSession::new_blank(false);
     for (row, col, raw) in cells {
         s.set_cell_input(0, *row, *col, raw).unwrap();
+    }
+    s
+}
+
+/// A workbook with these sheets, by name and what is in A1.
+fn sheets_book(sheets: &[(&str, &str)]) -> EditSession {
+    let mut s = EditSession::new_blank(false);
+    s.rename_sheet(0, sheets[0].0).unwrap();
+    for (name, _) in &sheets[1..] {
+        s.add_sheet(name, false).unwrap();
+    }
+    for (at, (_, value)) in sheets.iter().enumerate() {
+        s.set_cell_input(at, 0, 0, value).unwrap();
     }
     s
 }
@@ -354,7 +369,7 @@ fn a_typed_value_reaches_the_other_person_through_the_store() {
     assert!(store.send().is_none());
     shared.flush(&mut store.db, 5).unwrap();
     assert_eq!(shared.state(), Ok(SharedState::Ready));
-    assert!(!w.get_read_only() && shared.can_close());
+    assert!(!w.get_read_only() && !w.get_dirty() && shared.can_close());
 
     let batch = store.send().unwrap();
     assert!(store.send().is_none());
@@ -380,11 +395,18 @@ fn a_refused_edit_is_not_shared() {
     let (me, _) = joined();
     let (w, mut store) = (window(), Store::new());
     let shared = share(&w, me);
-    assert!(!enter(&w, 0, 0, &"x".repeat(40_000)));
+    let long = "x".repeat(40_000);
+    assert!(!enter(&w, 0, 0, &long));
     assert!(!w.get_message().is_empty());
     assert_eq!(shared.state(), Ok(SharedState::Ready));
-    assert!(shared.can_close());
+    // The text is still there to be put right, and would be lost.
+    assert!(w.get_draft() == long.as_str() && !shared.can_close());
     shared.flush(&mut store.db, 5).unwrap();
+    assert!(w.get_draft() == long.as_str() && !shared.can_close());
+    assert!(w.invoke_action(A::Cancel, 0));
+    assert_eq!(w.get_draft(), "Rent");
+    assert!(shared.can_close());
+    shared.flush(&mut store.db, 6).unwrap();
     assert!(store.send().is_none());
 }
 
@@ -679,19 +701,8 @@ fn typing_on_several_sheets_follows_them_when_others_move_them() {
         (id(at as u128), names[at], cells)
     });
     let (me, mut peer) = joined_sheets(sheets.collect());
-    let book = |sheets: &[(&str, &str)]| {
-        let mut s = EditSession::new_blank(false);
-        s.rename_sheet(0, sheets[0].0).unwrap();
-        for (name, _) in &sheets[1..] {
-            s.add_sheet(name, false).unwrap();
-        }
-        for (at, (_, value)) in sheets.iter().enumerate() {
-            s.set_cell_input(at, 0, 0, value).unwrap();
-        }
-        s
-    };
     let (w, mut store) = (window(), Store::new());
-    let first = book(&[("Jan", "1"), ("Feb", "2"), ("Mar", "3")]);
+    let first = sheets_book(&[("Jan", "1"), ("Feb", "2"), ("Mar", "3")]);
     let shared = share_book(&w, me, first);
     let tools = w.global::<SheetTools>();
     let marked = || tools.get_marked().iter().collect::<Vec<_>>();
@@ -706,7 +717,7 @@ fn typing_on_several_sheets_follows_them_when_others_move_them() {
         new_parent: None,
         index: Some(0),
     });
-    let moved = book(&[("Mar", "3"), ("Jan", "1"), ("Feb", "2")]);
+    let moved = sheets_book(&[("Mar", "3"), ("Jan", "1"), ("Feb", "2")]);
     shared.apply_remote(update_book(1, delta, &moved)).unwrap();
     assert_eq!(w.get_sheet_name(), "Mar");
     assert_eq!(marked(), [true, true, false]);
@@ -719,7 +730,7 @@ fn typing_on_several_sheets_follows_them_when_others_move_them() {
 
     // The open sheet goes away. Nobody chose to type in the one that is open then.
     let delta = peer.edit(Intent::DeleteNode { id: id(2) });
-    let left = book(&[("Jan", "42"), ("Feb", "2")]);
+    let left = sheets_book(&[("Jan", "42"), ("Feb", "2")]);
     shared.apply_remote(update_book(2, delta, &left)).unwrap();
     assert_eq!(w.get_sheet_name(), "Jan");
     assert_eq!(marked(), [false, false]);
@@ -1184,6 +1195,235 @@ fn a_window_with_something_half_typed_for_a_chart_cannot_close() {
         // As it was.
         assert!(form.invoke_run(field.into(), 0, was));
         assert!(shared.can_close(), "{field}");
+    }
+}
+
+fn wait(ms: u64) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+}
+
+fn press(w: &JadawelEditor, keys: &[SharedString]) {
+    for text in keys.iter().cloned() {
+        w.window().dispatch_event(WindowEvent::KeyPressed { text });
+    }
+    for text in keys.iter().rev().cloned() {
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    }
+    wait(1);
+}
+
+fn click(w: &JadawelEditor, label: &str, role: AccessibleRole) {
+    let found = ElementHandle::find_by_accessible_label(w, label)
+        .find(|e| e.accessible_role() == Some(role) && e.size().width > 0.)
+        .unwrap_or_else(|| panic!("nothing is called {label:?}"));
+    let (at, size) = (found.absolute_position(), found.size());
+    let position = LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    wait(1);
+}
+
+const PANES: [&str; 4] = ["rule", "validation", "Font size", "Font name"];
+
+/// Change something in a pane beside the sheet that waits for its button or its Enter.
+fn change_pane(w: &JadawelEditor, what: &str) {
+    let (rule, entry) = (w.global::<RuleForm>(), w.global::<EntryForm>());
+    match what {
+        "rule" => assert!(rule.invoke_run("field".into(), 0, "2".into())),
+        "validation" => assert!(entry.invoke_run("one".into(), 0, "yes, no".into())),
+        _ => {
+            click(w, what, AccessibleRole::TextInput);
+            let text = if what == "Font size" { "17" } else { "Courier" };
+            for letter in text.chars() {
+                press(w, &[letter.into()]);
+            }
+        }
+    }
+}
+
+/// Show a pane with nothing changed in it.
+fn open_pane(w: &JadawelEditor, what: &str) {
+    let (rule, entry) = (w.global::<RuleForm>(), w.global::<EntryForm>());
+    match what {
+        "rule" => {
+            w.invoke_run_command(80);
+            assert!(rule.invoke_run("new".into(), 0, "".into()));
+        }
+        "validation" => {
+            w.invoke_run_command(113);
+            assert!(entry.invoke_run("new".into(), 0, "".into()));
+        }
+        "Font name" => {
+            let label = format!("Font: {}", w.get_font_name());
+            click(w, &label, AccessibleRole::Button);
+            wait(600);
+        }
+        _ => {}
+    }
+    wait(1);
+}
+
+fn cancel_pane(w: &JadawelEditor, what: &str) {
+    let (rule, entry) = (w.global::<RuleForm>(), w.global::<EntryForm>());
+    match what {
+        "rule" => assert!(rule.invoke_run("cancel".into(), 0, "".into())),
+        "validation" => assert!(entry.invoke_run("cancel".into(), 0, "".into())),
+        _ => w.invoke_focus_grid(),
+    }
+    wait(1);
+}
+
+#[test]
+fn what_waits_in_a_pane_is_not_lost_to_closing_or_to_an_update() {
+    let id = |number: u128| EntityId(Uuid::from_u128(0x100 + number));
+    for what in PANES {
+        let cells = |value| map(&[("c:0:0", value)]);
+        let sheets = vec![(id(0), "Jan", cells("1")), (id(1), "Feb", cells("2"))];
+        let (me, mut peer) = joined_sheets(sheets);
+        let (w, mut store) = (window(), Store::new());
+        let shared = share_book(&w, me, sheets_book(&[("Jan", "1"), ("Feb", "2")]));
+        // Somebody puts February first.
+        let delta = peer.edit(Intent::MoveNode {
+            id: id(1),
+            new_parent: None,
+            index: Some(0),
+        });
+        let moved = sheets_book(&[("Feb", "2"), ("Jan", "1")]);
+
+        open_pane(&w, what);
+        assert!(shared.can_close(), "{what}: nothing is changed yet");
+        change_pane(&w, what);
+        let is_kept = || {
+            let waiting = w.global::<CellFormat>().get_waiting();
+            match what {
+                "rule" => w.global::<RuleForm>().get_editing(),
+                "validation" => w.global::<EntryForm>().get_editing(),
+                "Font size" => waiting == "17",
+                _ => waiting == "Courier",
+            }
+        };
+        assert!(is_kept() && !shared.can_close(), "{what}");
+        for _ in 0..2 {
+            let busy = shared.apply_remote(update_book(1, delta.clone(), &moved));
+            assert_eq!(busy, Err(SharedError::Busy), "{what}");
+            assert!(is_kept() && !shared.can_close(), "{what}");
+        }
+        assert_eq!(shared.state(), Ok(SharedState::Ready), "{what}");
+
+        cancel_pane(&w, what);
+        assert!(!is_kept() && shared.can_close(), "{what}");
+        shared.apply_remote(update_book(1, delta, &moved)).unwrap();
+        assert_eq!(w.get_sheet_name(), "Jan", "{what}");
+        assert!(shared.can_close(), "{what}");
+        shared.flush(&mut store.db, 5).unwrap();
+        assert!(store.send().is_none(), "{what}");
+    }
+}
+
+#[test]
+fn a_stored_edit_is_not_asked_about_and_one_that_waits_is() {
+    let (me, _) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    assert!(w.get_shared_book());
+    assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
+    assert!(shared.flush(&mut store.db, END).is_err());
+    assert!(w.get_dirty());
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    wait(1);
+    assert!(w.get_unsaved_open() && w.window().is_visible());
+    press(&w, &[Key::Escape.into()]);
+    assert!(!w.get_unsaved_open() && w.get_dirty());
+
+    shared.flush(&mut store.db, 5).unwrap();
+    assert!(!w.get_dirty() && shared.can_close());
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    wait(1);
+    assert!(!w.get_unsaved_open() && !w.window().is_visible());
+}
+
+#[test]
+fn storing_an_edit_leaves_what_waits_in_a_form() {
+    for what in ["rule", "validation"] {
+        let (me, _) = joined();
+        let (w, mut store) = (window(), Store::new());
+        let shared = share(&w, me);
+        open_pane(&w, what);
+        change_pane(&w, what);
+        w.invoke_focus_grid();
+        wait(1);
+        assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
+        let is_kept = || match what {
+            "rule" => w.global::<RuleForm>().get_editing(),
+            _ => w.global::<EntryForm>().get_editing(),
+        };
+        assert!(shared.flush(&mut store.db, END).is_err());
+        assert!(w.get_dirty() && is_kept() && !shared.can_close(), "{what}");
+        shared.flush(&mut store.db, 5).unwrap();
+        assert!(!w.get_dirty() && is_kept(), "{what}");
+        assert!(!shared.can_close(), "{what}");
+        cancel_pane(&w, what);
+        assert!(shared.can_close(), "{what}");
+    }
+}
+
+#[test]
+fn calculating_by_command_is_refused_before_it_changes_a_shared_workbook() {
+    let (me, mut peer) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    let is_refused = |what: &str| {
+        let message = w.get_message();
+        let text = "not available in a shared workbook";
+        assert!(message.contains(text), "{what}: {message}");
+        assert_eq!(shared.state(), Ok(SharedState::Ready), "{what}");
+        assert!(!w.get_read_only() && !w.get_dirty(), "{what}");
+        assert!(!w.get_can_undo(), "{what}");
+        w.set_message("".into());
+    };
+    for kind in ["book", "sheet"] {
+        assert!(!w.invoke_calculate(kind.into()));
+        is_refused(kind);
+    }
+    let (shift, f9): (SharedString, SharedString) = (Key::Shift.into(), Key::F9.into());
+    press(&w, &[f9.clone()]);
+    is_refused("F9");
+    press(&w, &[shift, f9]);
+    is_refused("Shift+F9");
+    // The commands do not store what is typed on their way.
+    go(&w, 2, 0);
+    w.set_draft("half".into());
+    for command in [163, 164] {
+        w.invoke_run_command(command);
+        is_refused("command");
+        assert_eq!(w.get_draft(), "half");
+    }
+    assert!(w.invoke_action(A::Cancel, 0) && shared.can_close());
+
+    // Formulas follow an edit as always.
+    assert!(enter(&w, 0, 1, "1500"), "{}", w.get_message());
+    shared.flush(&mut store.db, 5).unwrap();
+    let batch = store.send().unwrap();
+    assert!(store.send().is_none());
+    peer.take(&batch.delta);
+    assert_eq!(peer.cells()["c:0:1"], "1500");
+    let stored = EditSession::open(&batch.projection, Some("a.xlsx"), &Default::default());
+    let stored = stored.unwrap();
+    let result = stored.workbook().sheets[0].get_cell(1, 1).unwrap();
+    assert_eq!(result.value.to_plain_string(), "3000");
+
+    // A workbook of one's own is calculated as before.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("local.xlsx");
+    std::fs::write(&file, bytes(&book(&FIRST))).unwrap();
+    let own = window();
+    open_editor_file(&own, file).unwrap();
+    assert!(!own.get_shared_book());
+    for kind in ["book", "sheet"] {
+        assert!(own.invoke_calculate(kind.into()), "{}", own.get_message());
     }
 }
 

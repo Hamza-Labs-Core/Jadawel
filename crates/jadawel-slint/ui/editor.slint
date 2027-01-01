@@ -807,6 +807,8 @@ export component JadawelEditor inherits Window {
     in property <string> original;
     in property <bool> dirty;
     in property <bool> read-only;
+    /// The workbook is shared on purpose, and has no file of its own.
+    in property <bool> shared-book;
     in property <bool> frame-truncated;
     in property <bool> recalc-incomplete;
     in property <bool> unsupported-formulas;
@@ -1653,6 +1655,11 @@ export component JadawelEditor inherits Window {
     callback calculate(string) -> bool;
     function calculation-command(id: int) {
         if root.update-installing || PrintState.open || root.dialog != "" || (id == 162 && root.read-only) { return; }
+        // A shared workbook refuses this, so what is typed does not go into it first.
+        if root.shared-book && id != 162 {
+            root.leave-command(root.calculate(id == 163 ? "book" : "sheet"));
+            return;
+        }
         if !root.action(EditAction.commit,0) { return; }
         if id == 162 {
             root.calculation-error = false;

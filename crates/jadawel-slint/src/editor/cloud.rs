@@ -679,6 +679,25 @@ impl Editor {
             || w.get_draft() != w.get_original()
             || !w.get_dialog().is_empty()
             || self.has_open_chart_edit()
+            || self.has_changed_rule()
+            || self.has_changed_entry()
+            // A font or a size without its Enter.
+            || !w.global::<crate::CellFormat>().get_waiting_kind().is_empty()
+    }
+
+    /// Calculating by command is a step of its own that the shared document cannot hold, so it
+    /// is refused before it changes anything. The formulas still follow every edit.
+    pub(super) fn refuse_calculation(&mut self, w: &Window) -> JadawelError {
+        if let Err(held) = self.tell_held() {
+            return held;
+        }
+        let text = if w.get_ui_rtl() {
+            "أمر الحساب غير متاح في المصنف المشترك."
+        } else {
+            "Calculate is not available in a shared workbook."
+        };
+        self.told = Some(text.into());
+        invalid(text)
     }
 
     /// Hand what was just edited to the shared document, if the workbook is one.
@@ -698,6 +717,10 @@ impl Editor {
         if let Err(reason) = captured {
             tracing::warn!(?reason, "a shared workbook takes no more edits");
             shared.blocked.get_or_insert(reason);
+        }
+        // The store has every edit, so nothing here is unsaved.
+        if shared.can_close() {
+            self.session.mark_saved();
         }
         let can_edit = shared.can_edit();
         self.session.hold_edits(!can_edit);
@@ -784,6 +807,7 @@ pub fn bind_shared_workbook(
         e.stop_recovery();
         e.cloud = Some(shared);
         e.session.watch_commits();
+        win.set_shared_book(true);
         e.show_shared(win);
     }
     Ok(SharedEditor {
@@ -805,7 +829,7 @@ impl SharedEditor {
     }
 
     /// Whether nothing would be lost that the shared document does not have yet. That is also
-    /// what is still being typed, in a cell, a dialog or the pane of a chart. In
+    /// what is still being typed or chosen, in a cell, a dialog or a pane beside the sheet. In
     /// [`SharedState::Pending`] and [`SharedState::Recovery`] the answer is always no.
     pub fn can_close(&self) -> bool {
         let can = self.with(|e, w| {
@@ -817,7 +841,8 @@ impl SharedEditor {
     }
 
     /// Put the edit that waits in the store. It goes on waiting after an error, and the same
-    /// one is tried the next time. This blocks as long as the store takes.
+    /// one is tried the next time. Once it is stored the window has no unsaved changes, and what
+    /// is still being typed stays as it is. This blocks as long as the store takes.
     pub fn flush(&self, store: &mut Mirror, now: i64) -> Done {
         self.with(|e, w| {
             let shared = e.cloud.as_mut().ok_or(SharedError::Window)?;
