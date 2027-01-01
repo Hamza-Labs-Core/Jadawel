@@ -11,6 +11,18 @@ description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and
 [features]
 # Native window move and edge resize for the frameless editor window.
 winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
+# The binding of a shared workbook to the editor. Nothing in the app starts it yet.
+cloud = [
+    "dep:maktab-collab",
+    "dep:maktab-desktop",
+    "dep:maktab-protocol",
+    "dep:maktab-sdk",
+    "dep:maktab-slint",
+    "dep:uuid",
+    "maktab-desktop/pilot",
+    "maktab-sdk/cloud",
+    "maktab-slint/cloud",
+]
 
 [dependencies]
 nosos-spell = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "a34d68945ded43c6e03fdbc0e01145d34db5d3bf" }
@@ -25,6 +37,12 @@ slint.workspace = true
 tracing.workspace = true
 # A word that an input method has not finished. Slint has no public way to take it.
 i-slint-core = { version = "=1.19.1", default-features = false }
+maktab-collab = { workspace = true, optional = true }
+maktab-desktop = { workspace = true, optional = true }
+maktab-protocol = { workspace = true, optional = true }
+maktab-sdk = { workspace = true, optional = true }
+maktab-slint = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Reads the spreadsheet format that Excel puts on the clipboard. arboard uses it too.

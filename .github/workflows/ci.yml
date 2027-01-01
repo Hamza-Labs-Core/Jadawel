@@ -321,6 +321,58 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The opt-in parts for workbooks that are shared on purpose. No release has them.
+  shared-workbooks:
+    name: shared workbooks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SLINT_EMIT_DEBUG_INFO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
+          components: clippy
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y pkg-config libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: The app as it is released has none of it
+        shell: bash
+        run: |
+          cargo tree --locked -p jadawel --target all -e normal,build --prefix none > "$RUNNER_TEMP/app-tree"
+          grep '^jadawel-slint ' "$RUNNER_TEMP/app-tree"
+          if grep -E '^(maktab-(collab|crypto|desktop|pdf|protocol|sdk|slint)|loro|yrs|rusqlite) ' "$RUNNER_TEMP/app-tree"; then
+            exit 1
+          fi
+          cargo tree --locked -p jadawel --features cloud -e normal --prefix none | grep '^maktab-desktop '
+      - name: Edit a shared workbook
+        run: cargo test --locked -j 4 --no-fail-fast -p jadawel-slint --features cloud --test cloud
+      - name: Local workbooks work the same with the shared parts built in
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -j 4 --no-fail-fast -p jadawel-slint --features cloud --test editor --test unsaved --test unsaved_copy
+      - name: The app still refuses to open a shared document by itself
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -j 4 -p jadawel --features cloud --test hub_ipc
+      - name: Clippy
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo clippy --keep-going -p jadawel-slint -p jadawel --features jadawel/cloud --all-targets --locked -- -D warnings
+
   license-check:
     name: cargo-deny (licenses)
     runs-on: ubuntu-24.04
