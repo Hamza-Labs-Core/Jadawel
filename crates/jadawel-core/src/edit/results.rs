@@ -1705,28 +1705,10 @@ mod tests {
         assert_eq!(blocked(&s.wb.sheets[0]), [(5, 7), (7, 4)]);
     }
 
-    #[test]
-    fn a_refused_table_row_leaves_a_waiting_edit() {
-        let mut s = above_table("=SEQUENCE(ROW(A4)-1)");
-        for row in 0..600 {
-            let text = format!("{row}{}", "x".repeat(30_000));
-            let cell = Cell {
-                value: CellValue::text(text),
-                ..Cell::default()
-            };
-            s.wb.sheets[0].set_cell(row, 15, cell);
-        }
-        let error = s.clear_range(0, 0, 15, 599, 15).unwrap_err();
-        assert!(matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING));
-        assert!(s.pending_range.is_some());
-        table_refused(&mut s, |s| set_table(s, true, false));
-        assert!(s.wb.sheets[0].get_cell(599, 15).is_some());
-        // It can still be answered.
-        assert!(s.confirm_range_edit(true).unwrap());
-        assert!(s.wb.sheets[0].get_cell(599, 15).is_none());
-        assert_eq!(results(&s), ["1", "2", "3", ""]);
-        // Not after an edit that went through.
-        let mut s = above_table("=SEQUENCE(3)");
+    /// A paste of 1 to 600 in P1:P600 that waits for an answer, because the long texts there
+    /// do not fit in the history.
+    fn waiting_paste(formula: &str) -> EditSession {
+        let mut s = above_table(formula);
         for row in 0..600 {
             let text = CellValue::text("x".repeat(30_000));
             let cell = Cell {
@@ -1735,10 +1717,40 @@ mod tests {
             };
             s.wb.sheets[0].set_cell(row, 15, cell);
         }
-        s.clear_range(0, 0, 15, 599, 15).unwrap_err();
+        let lines: Vec<String> = (1..=600).map(|n| n.to_string()).collect();
+        let clip = Clip::from_text(&lines.join("\n")).unwrap();
+        let error = s.paste(0, area("P1"), &clip, PasteMode::Values);
+        let error = error.map(drop).unwrap_err();
+        assert!(matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING));
+        assert!(s.pending_range.is_some());
+        assert!(text_at(&s, "P600").starts_with('x'));
+        s
+    }
+
+    #[test]
+    fn a_refused_table_row_leaves_a_waiting_paste() {
+        let mut s = waiting_paste("=SEQUENCE(ROW(A4)-1)");
+        let (revision, next) = (s.revision, s.next_revision);
+        table_refused(&mut s, |s| set_table(s, true, false));
+        // The row went in and out again. No number of a state is used twice.
+        let issued = s.next_revision;
+        assert!(s.revision == revision && issued > next);
+        assert!(text_at(&s, "P600").starts_with('x'));
+
+        assert!(s.confirm_range_edit(true).unwrap());
+        assert!(s.revision >= issued);
+        for (name, value) in [("P1", "1"), ("P300", "300"), ("P600", "600")] {
+            assert_eq!(text_at(&s, name), value);
+        }
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+        assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F5"));
+        assert!(!s.confirm_range_edit(true).unwrap());
+
+        // After an edit that went through, the paste is for another state.
+        let mut s = waiting_paste("=SEQUENCE(3)");
         set_table(&mut s, true, false).unwrap();
         assert!(!s.confirm_range_edit(true).unwrap());
-        assert!(s.wb.sheets[0].get_cell(600, 15).is_some());
+        assert!(text_at(&s, "P601").starts_with('x'));
     }
 
     #[test]
