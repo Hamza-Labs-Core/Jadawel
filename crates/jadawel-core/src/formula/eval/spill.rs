@@ -102,21 +102,13 @@ fn update_extents(sheet: &mut Sheet) {
     (sheet.max_row, sheet.max_col) = sheet.cells.extent();
 }
 
-/// Take all results back into their formulas.
-pub(crate) fn retract(wb: &mut Workbook) {
-    // Only a damaged file has claims on more cells than a workbook can have here.
-    let mut room = wb.max_cells();
-    for sheet in &mut wb.sheets {
-        let out: Vec<((u32, u32), MergedRange)> = sheet
-            .cells
-            .busy()
-            .filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some())
-            .filter_map(|(&at, cell)| Some((at, cell.array_range?)))
-            .collect();
-        if out.is_empty() {
-            continue;
-        }
-        for (at, range) in out {
+/// The formulas whose results are in cells of their own, and all of their cells.
+fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
+    let cells = sheet.cells.busy();
+    cells
+        .filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some())
+        .filter_map(|(&at, cell)| {
+            let range = cell.array_range?;
             // A damaged file can say anything here.
             let range = MergedRange {
                 start_row: at.0,
@@ -124,17 +116,71 @@ pub(crate) fn retract(wb: &mut Workbook) {
                 end_row: range.end_row.max(at.0),
                 end_col: range.end_col.max(at.1),
             };
-            let rows = range.end_row - range.start_row + 1;
-            let cols = range.end_col - range.start_col + 1;
-            // Too large to work out here. It keeps the results of the file.
-            let size = (rows as usize).saturating_mul(cols as usize);
-            if size > crate::edit::MAX_RANGE_EDIT_CELLS.min(room) {
+            Some((at, range))
+        })
+        .collect()
+}
+
+fn size_of(range: MergedRange) -> usize {
+    let rows = range.end_row - range.start_row + 1;
+    let cols = range.end_col - range.start_col + 1;
+    (rows as usize).saturating_mul(cols as usize)
+}
+
+/// Whether [`retract`] takes back a result, which uses up some of the `room`. One that is
+/// too large to work out here keeps the results of the file.
+fn goes(range: MergedRange, room: &mut usize) -> bool {
+    let size = size_of(range);
+    let goes = size <= crate::edit::MAX_RANGE_EDIT_CELLS.min(*room);
+    if goes {
+        *room -= size;
+    }
+    goes
+}
+
+/// The results on a sheet that stay in their cells when an edit begins, because [`retract`]
+/// has no room for them or, if `deferred`, does not run.
+pub(crate) fn staying(
+    wb: &Workbook,
+    index: usize,
+    deferred: bool,
+) -> Vec<((u32, u32), MergedRange)> {
+    let mut own = claims(&wb.sheets[index]);
+    if own.is_empty() || deferred {
+        return own;
+    }
+    let mut room = wb.max_cells();
+    for sheet in &wb.sheets[..index] {
+        for (_, range) in claims(sheet) {
+            goes(range, &mut room);
+        }
+    }
+    own.retain(|(_, range)| !goes(*range, &mut room));
+    own
+}
+
+/// Whether another calculation may take these results back, with all that was typed over
+/// them until then.
+pub(crate) fn may_go_later(wb: &Workbook, range: MergedRange) -> bool {
+    goes(range, &mut wb.max_cells())
+}
+
+/// Take all results back into their formulas.
+pub(crate) fn retract(wb: &mut Workbook) {
+    // Only a damaged file has claims on more cells than a workbook can have here.
+    let mut room = wb.max_cells();
+    for sheet in &mut wb.sheets {
+        let out = claims(sheet);
+        if out.is_empty() {
+            continue;
+        }
+        for (at, range) in out {
+            if !goes(range, &mut room) {
                 continue;
             }
-            room -= size;
             let spill = Spill {
-                rows,
-                cols,
+                rows: range.end_row - range.start_row + 1,
+                cols: range.end_col - range.start_col + 1,
                 values: take(sheet, at, range),
                 out: true,
             };

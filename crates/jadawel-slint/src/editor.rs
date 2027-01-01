@@ -1864,6 +1864,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
+            jadawel_core::edit::INPUT_SPILL_MESSAGE => "تعرض هذه الخلايا نتائج صيغة واحدة. غيّر تلك الصيغة أولًا.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "The shift would push cells past the edge of the sheet." => "ستدفع الإزاحة خلايا خارج حدود الورقة.",
             "The shift would split a merged cell." => "ستقسم الإزاحة خلية مدمجة. حدّد الخلية المدمجة بالكامل.",

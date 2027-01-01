@@ -9,8 +9,8 @@ use jadawel_core::edit::{
 use jadawel_core::model::MergedRange;
 use jadawel_core::typing::{DateStyle, Region};
 use jadawel_core::{
-    Cell, CellInput, CellValue, CivilDate, EditSession, MetricTextMeasurer, SecurityLimits,
-    StylePatch, TableCreateOptions,
+    Cell, CellInput, CellValue, CivilDate, Clip, EditSession, MetricTextMeasurer, PasteMode,
+    SecurityLimits, StylePatch, TableCreateOptions,
 };
 
 fn day() -> CivilDate {
@@ -230,6 +230,8 @@ fn a_share_below_a_table_is_read_like_the_ones_above_it() {
     };
     let s = same_as_one_by_one(new, &[at(3, 0, ""), at(3, 1, "10")]);
     assert_eq!(value(&s, 3, 1), CellValue::Number(0.1));
+    let s = same_as_one_by_one(new, &[at(3, 1, "10")]);
+    assert_eq!(value(&s, 3, 1), CellValue::Number(0.1));
     // The table grows here too, so the number has to fit its format.
     let mut s = new();
     s.set_cell_inputs_on(0, &[at(3, 1, "10")], day()).unwrap();
@@ -268,6 +270,63 @@ fn a_table_that_grows_leaves_the_one_beside_it_alone() {
     assert_eq!(s.workbook().format_code_for(style), Some("0%"));
 }
 
+/// A table in A1:B3 with a share in B3, next to one that is longer and comes first. A4 may
+/// change, and B4 is empty.
+fn beside_a_longer_one(is_locked: bool) -> EditSession {
+    let mut s = book();
+    put(
+        &mut s,
+        &[
+            (0, 3, "c"),
+            (0, 4, "d"),
+            (3, 3, "x"),
+            (0, 0, "a"),
+            (0, 1, "b"),
+            (2, 0, "1"),
+            (2, 1, "20%"),
+        ],
+    );
+    let options = TableCreateOptions::default;
+    s.create_table(0, 0, 3, 3, 4, options()).unwrap();
+    s.create_table(0, 0, 0, 2, 1, options()).unwrap();
+    let unlocked = StylePatch {
+        unlocked: Some(true),
+        ..Default::default()
+    };
+    s.set_range_style(0, 3, 0, 3, 0, &unlocked).unwrap();
+    let mut wb = s.workbook().clone();
+    assert!(wb.sheets[0].get_cell(3, 1).is_none());
+    wb.sheets[0].protected = is_locked;
+    EditSession::from_workbook(wb)
+}
+
+#[test]
+fn no_way_to_fill_a_cell_changes_a_locked_one_beside_it() {
+    type Fill = fn(&mut EditSession);
+    let ways: [Fill; 3] = [
+        |s| drop(s.set_cell_input_on(0, 3, 0, "7", day()).unwrap()),
+        |s| drop(s.set_cell_inputs_on(0, &[at(3, 0, "7")], day()).unwrap()),
+        |s| {
+            let clip = Clip::from_text("7").unwrap();
+            let area = MergedRange::clamped(3, 0, 3, 0);
+            s.paste(0, area, &clip, PasteMode::All).unwrap();
+        },
+    ];
+    for (i, fill) in ways.into_iter().enumerate() {
+        for is_locked in [true, false] {
+            let mut s = beside_a_longer_one(is_locked);
+            fill(&mut s);
+            assert_eq!(value(&s, 3, 0), CellValue::Number(7.), "{i}");
+            let sheet = &s.workbook().sheets[0];
+            let ends: Vec<_> = sheet.tables.iter().map(|t| t.range.end_row).collect();
+            assert_eq!(ends, [3, if is_locked { 2 } else { 3 }], "{i}");
+            assert_eq!(sheet.get_cell(3, 1).is_none(), is_locked, "{i}");
+            assert!(sheet.get_cell(3, 4).is_none(), "{i}");
+            assert!(s.undo() && !s.can_undo(), "{i}");
+        }
+    }
+}
+
 #[test]
 fn a_table_does_not_grow_over_locked_cells() {
     let locked = |last_col: u32| {
@@ -303,6 +362,20 @@ fn results_that_are_not_taken_back_cannot_be_typed_over_in_part() {
     for input in [at(1, 2, "50"), at(0, 2, "50"), at(2, 2, "")] {
         refused(&mut s, &[at(9, 9, "1"), input], INPUT_SPILL_MESSAGE);
     }
+    let before = s.snapshot();
+    let clip = Clip::from_text("50").unwrap();
+    let area = MergedRange::clamped(1, 2, 1, 2);
+    let errors = [
+        s.set_cell_input_on(0, 1, 2, "50", day()).map(drop),
+        s.paste(0, area, &clip, PasteMode::Values).map(drop),
+    ];
+    for error in errors.map(Result::unwrap_err) {
+        assert!(error.to_string().contains(INPUT_SPILL_MESSAGE), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &s.snapshot()) && !s.can_undo());
+    // The formula itself can change.
+    s.set_cell_input_on(0, 0, 2, "=SEQUENCE(2)", day()).unwrap();
+    assert!(s.undo());
     let all = [at(0, 2, "7"), at(1, 2, "8"), at(2, 2, "9")];
     s.set_cell_inputs_on(0, &all, day()).unwrap();
     s.recalculate_with_date(Some(day())).unwrap();

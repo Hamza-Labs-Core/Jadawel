@@ -1699,6 +1699,46 @@ fn many_inputs_stop_at_pivot_results_and_take_everything_back() {
 }
 
 #[test]
+fn a_table_does_not_grow_over_pivot_results_that_moved() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = open(&sliced(false));
+    session.insert_rows(1, 0, 4).unwrap();
+    // The table is in C2:D4, and the results are in D5:E7.
+    for (row, col, raw) in [(1, 2, "a"), (1, 3, "b"), (3, 2, "1"), (3, 3, "20%")] {
+        session.set_cell_input(1, row, col, raw).unwrap();
+    }
+    let options = jadawel_core::TableCreateOptions::default();
+    session.create_table(1, 1, 2, 3, 3, options).unwrap();
+    let end = |s: &EditSession| s.workbook().sheets[1].tables[0].range.end_row;
+    let beside = |s: &EditSession| s.workbook().sheets[1].get_cell(4, 3).cloned();
+    let before = beside(&session);
+    assert_eq!(end(&session), 3);
+    for way in 0..3 {
+        match way {
+            0 => drop(session.set_cell_input(1, 4, 2, "7").unwrap()),
+            1 => {
+                let input = CellInput {
+                    row: 4,
+                    col: 2,
+                    raw: "7",
+                };
+                drop(session.set_cell_inputs_on(1, &[input], day).unwrap());
+            }
+            _ => {
+                let clip = Clip::from_text("7").unwrap();
+                let area = MergedRange::clamped(4, 2, 4, 2);
+                session.paste(1, area, &clip, PasteMode::All).unwrap();
+            }
+        }
+        let typed = session.workbook().sheets[1].get_cell(4, 2).unwrap();
+        assert_eq!(typed.value, CellValue::Number(7.), "{way}");
+        assert_eq!(end(&session), 3, "{way}");
+        assert_eq!(beside(&session), before, "{way}");
+        assert!(session.undo(), "{way}");
+    }
+}
+
+#[test]
 fn rtl_pivot_and_timeline_follow_rows_and_columns_on_save() {
     let pivot = "xl/pivotTables/pivotTable1.xml";
     let cache = "xl/pivotCache/pivotCacheDefinition1.xml";

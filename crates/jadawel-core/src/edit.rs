@@ -1226,73 +1226,11 @@ impl EditSession {
     }
 
     fn check_pivot(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
-        if self
-            .wb
-            .pivot_ranges(sheet)
-            .any(|pivot| ranges_intersect(pivot, area))
-        {
-            tracing::debug!("refused pivot table edit");
-            return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
-        }
-        Ok(())
+        check_pivot(&self.wb, sheet, area)
     }
 
     fn check_unlocked(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
-        self.check_pivot(sheet, area)?;
-        if !sheet.protected {
-            return Ok(());
-        }
-        let locked = |id| !self.wb.style(id).unlocked;
-        let cols = area.start_col..=area.end_col;
-        let rows = area.start_row..=area.end_row;
-        if cols.is_empty() || rows.is_empty() {
-            return Ok(());
-        }
-        // Count inherited locks by column and row, then account for explicit cells.
-        // A selection of whole columns must never visit every grid coordinate.
-        let width = u64::from(area.end_col - area.start_col + 1);
-        let mut inherited_rows = u64::from(area.end_row - area.start_row + 1);
-        let mut count = 0;
-        for (_, spec) in sheet.rows.range(rows) {
-            if let Some(id) = spec.default_style_id {
-                inherited_rows -= 1;
-                if locked(id) {
-                    count += width;
-                }
-            }
-        }
-        for col in cols {
-            if locked(
-                sheet
-                    .columns
-                    .get(&col)
-                    .and_then(|spec| spec.default_style_id)
-                    .unwrap_or(0),
-            ) {
-                count += inherited_rows;
-            }
-        }
-        let start = (area.start_row, area.start_col);
-        let end = (area.end_row, area.end_col);
-        for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
-            if !area.contains(row, col) {
-                continue;
-            }
-            if locked(cell.style_id) {
-                count += 1;
-                break;
-            }
-            if locked(sheet.empty_style(row, col).unwrap_or(0)) {
-                count -= 1;
-            }
-        }
-        if count > 0 {
-            tracing::debug!("refused locked cell edit");
-            return Err(JadawelError::MalformedContent(
-                "This cell is locked on a protected sheet.".into(),
-            ));
-        }
-        Ok(())
+        check_unlocked(&self.wb, sheet, area)
     }
 
     // All content edits, including paste and fill, must pass both checks before mutation.
@@ -1461,6 +1399,7 @@ impl EditSession {
         self.check_coords(sheet_idx, row, col)?;
         self.check_content_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
+        self.check_result_cell(sheet_idx, row, col)?;
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
             .tables
@@ -1508,9 +1447,14 @@ impl EditSession {
             );
         }
 
+        // Typing directly under a table (without a total row) extends the table and its
+        // autofilter, unless something is in the way of the new row.
+        let grown = (grows_table && !raw.is_empty())
+            .then(|| self.table_for_input(sheet_idx, row, col))
+            .flatten();
         // The first cell of a new row in a table is read like the ones above it.
-        let style_above = (grows_table && existing_style == 0 && !raw.is_empty())
-            .then(|| table_to_extend(&self.wb.sheets[sheet_idx], row, col))
+        let style_above = (existing_style == 0)
+            .then_some(grown)
             .and_then(|table| inputs::style_above(&self.wb, (sheet_idx, row, col), table));
         let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction(
@@ -1532,11 +1476,8 @@ impl EditSession {
                 if inputs::write(wb, at, &input, &mut Default::default()) {
                     recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                 }
-                // Typing directly under a table (without a total row) extends the table
-                // and its autofilter, unless the new row would overlap another table or a merge.
-                let grown = (header_table_idx.is_none() && grows_table && !raw.is_empty())
-                    .then(|| maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col));
-                if let Some(table) = grown.flatten() {
+                if let Some(table) = grown {
+                    extend_table(&mut wb.sheets[sheet_idx].tables[table], row);
                     tables::dress_row(wb, sheet_idx, table, row, &mut Default::default());
                 }
             },
@@ -4246,8 +4187,88 @@ fn rewrite_workbook_structured_refs(
     drawings.finish(wb);
 }
 
+fn check_pivot(wb: &Workbook, sheet: &Sheet, area: MergedRange) -> Result<()> {
+    if wb
+        .pivot_ranges(sheet)
+        .any(|pivot| ranges_intersect(pivot, area))
+    {
+        tracing::debug!("refused pivot table edit");
+        return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
+    }
+    Ok(())
+}
+
+/// Whether all of an area may change, also by an edit that only reaches it indirectly.
+fn check_unlocked(wb: &Workbook, sheet: &Sheet, area: MergedRange) -> Result<()> {
+    check_pivot(wb, sheet, area)?;
+    if !sheet.protected {
+        return Ok(());
+    }
+    let locked = |id| !wb.style(id).unlocked;
+    let cols = area.start_col..=area.end_col;
+    let rows = area.start_row..=area.end_row;
+    if cols.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    // Count inherited locks by column and row, then account for explicit cells.
+    // A selection of whole columns must never visit every grid coordinate.
+    let width = u64::from(area.end_col - area.start_col + 1);
+    let mut inherited_rows = u64::from(area.end_row - area.start_row + 1);
+    let mut count = 0;
+    for (_, spec) in sheet.rows.range(rows) {
+        if let Some(id) = spec.default_style_id {
+            inherited_rows -= 1;
+            if locked(id) {
+                count += width;
+            }
+        }
+    }
+    for col in cols {
+        if locked(
+            sheet
+                .columns
+                .get(&col)
+                .and_then(|spec| spec.default_style_id)
+                .unwrap_or(0),
+        ) {
+            count += inherited_rows;
+        }
+    }
+    let start = (area.start_row, area.start_col);
+    let end = (area.end_row, area.end_col);
+    for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
+        if !area.contains(row, col) {
+            continue;
+        }
+        if locked(cell.style_id) {
+            count += 1;
+            break;
+        }
+        if locked(sheet.empty_style(row, col).unwrap_or(0)) {
+            count -= 1;
+        }
+    }
+    if count > 0 {
+        tracing::debug!("refused locked cell edit");
+        return Err(JadawelError::MalformedContent(
+            "This cell is locked on a protected sheet.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The table that gets this row when something is typed in the cell.
 fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    table_to_extend_unless(sheet, row, col, |area| touches_array(sheet, area))
+}
+
+/// The same for a caller that knows what else is in the way of a new row.
+fn table_to_extend_unless(
+    sheet: &Sheet,
+    row: u32,
+    col: u32,
+    is_blocked: impl Fn(MergedRange) -> bool,
+) -> Option<usize> {
     let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
@@ -4269,15 +4290,8 @@ fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    let is_free = !overlaps_other_table && !overlaps_merge && !is_blocked(candidate);
     is_free.then_some(t_idx)
-}
-
-/// The table that got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> Option<usize> {
-    let t_idx = table_to_extend(sheet, row, col)?;
-    extend_table(&mut sheet.tables[t_idx], row);
-    Some(t_idx)
 }
 
 /// Whether an array formula of several cells is in a range. Excel refuses a file that has

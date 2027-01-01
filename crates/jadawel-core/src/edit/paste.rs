@@ -611,6 +611,7 @@ impl EditSession {
         if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
+        self.check_results(sheet_idx, &planned)?;
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
         if self.total_cells().saturating_add_signed(net_added) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
@@ -707,14 +708,14 @@ impl EditSession {
                 sheet.merged_cells.extend(merges);
             }
             rename_table_headers(wb, sheet_idx, &written);
-            let sheet = &mut wb.sheets[sheet_idx];
             if let Some(last) = last_content {
                 let ends = |sheet: &Sheet| -> Vec<u32> {
                     sheet.tables.iter().map(|t| t.range.end_row).collect()
                 };
-                let before = ends(sheet);
-                extend_tables(sheet, &rows, last, target);
-                let grown: Vec<_> = before.into_iter().zip(ends(sheet)).collect();
+                let before = ends(&wb.sheets[sheet_idx]);
+                extend_tables(wb, sheet_idx, &rows, last, target);
+                let after = ends(&wb.sheets[sheet_idx]);
+                let grown: Vec<_> = before.into_iter().zip(after).collect();
                 if !formatted {
                     let mut known = Default::default();
                     for (table, (old, new)) in grown.into_iter().enumerate() {
@@ -753,6 +754,31 @@ impl EditSession {
             entries_left,
             rules_kept,
         })
+    }
+
+    /// A paste over results that stay in their cells would be lost in the next calculation,
+    /// unless their formula goes too.
+    fn check_results(&self, sheet_idx: usize, planned: &[Planned]) -> Result<()> {
+        let results = self.results_to_keep(sheet_idx);
+        if results.is_empty() {
+            return Ok(());
+        }
+        fn content(cell: Option<&Cell>) -> Option<(&CellValue, Option<&str>)> {
+            cell.map(|cell| (&cell.value, cell.formula.as_deref()))
+                .filter(|(value, formula)| !value.is_empty() || formula.is_some())
+        }
+        let sheet = &self.wb.sheets[sheet_idx];
+        let places: HashSet<(u32, u32)> = planned.iter().map(|(at, _)| *at).collect();
+        for ((row, col), next) in planned {
+            let next = next.as_ref().map(|(cell, _)| cell);
+            let is_lost = |(at, range): &((u32, u32), MergedRange)| {
+                range.contains(*row, *col) && !places.contains(at)
+            };
+            if content(next) != content(sheet.get_cell(*row, *col)) && results.iter().any(is_lost) {
+                return refuse(INPUT_SPILL_MESSAGE);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a formula from elsewhere means the same in this workbook. One that needs
@@ -1260,8 +1286,8 @@ fn format_style(
     }
 }
 
-/// What no name of a column and no formula has in it. Nothing that starts with it can be
-/// meant by a reference that is there already.
+/// What no name of a column and no formula has in it, in cells, names, charts or shapes.
+/// Nothing that starts with it can be meant by a reference that is there already.
 fn unused_mark<'a>(wb: &Workbook, gone: impl Iterator<Item = &'a str>) -> String {
     const MARK: char = '\u{E000}';
     let longest = |text: &str| {
@@ -1283,7 +1309,10 @@ fn unused_mark<'a>(wb: &Workbook, gone: impl Iterator<Item = &'a str>) -> String
         let cells = sheet.cells.busy();
         let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref().map(longest));
         let names = sheet.local_names.values().map(|f| longest(f));
-        columns.chain(cells).chain(names).max().unwrap_or(0)
+        let drawn = std::cell::Cell::new(0);
+        crate::chart_parts::each_reference(sheet, |f| drawn.set(drawn.get().max(longest(f))));
+        let all = columns.chain(cells).chain(names);
+        all.max().unwrap_or(0).max(drawn.get())
     });
     let names = wb.defined_names.values().map(|f| longest(f));
     let most = gone.map(name).chain(in_sheets).chain(names).max();
@@ -1381,8 +1410,15 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
 }
 
 /// A table grows over rows that are pasted right below it, as it does when typing there.
-fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange) {
-    for t in 0..sheet.tables.len() {
+fn extend_tables(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    rows: &[u32],
+    last: u32,
+    target: MergedRange,
+) {
+    for t in 0..wb.sheets[sheet_idx].tables.len() {
+        let sheet = &wb.sheets[sheet_idx];
         let table = &sheet.tables[t];
         let end = table.range.end_row;
         let starts = table.range.start_row..=end + 1;
@@ -1408,9 +1444,10 @@ fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange
             .filter(|(i, _)| *i != t)
             .any(|(_, other)| ranges_intersect(other.range, new))
             || sheet.merged_cells.iter().any(|&m| ranges_intersect(m, new))
-            || touches_array(sheet, new);
+            || touches_array(sheet, new)
+            || check_unlocked(wb, sheet, new).is_err();
         if !blocked {
-            extend_table(&mut sheet.tables[t], last);
+            extend_table(&mut wb.sheets[sheet_idx].tables[t], last);
         }
     }
 }

@@ -6,10 +6,11 @@ use crate::table_looks::Painted;
 
 /// Shown when two of the inputs are for the same cell.
 pub const INPUT_TWICE_MESSAGE: &str = "Each cell can only be filled once at a time.";
-/// Shown when an input is for a cell that shows a result of a formula in another one, or for
-/// that formula, while the results are only worked out on request.
+/// Shown when something is typed or pasted over a result of a formula in another cell that
+/// stays there for now, because the workbook is only calculated on request or has no room to
+/// work it out again. The next calculation could put the result back over it.
 pub const INPUT_SPILL_MESSAGE: &str =
-    "These cells show results of one formula. Calculate the workbook before changing them.";
+    "These cells show results of one formula. Change that formula first.";
 /// Shown when column names of a table would not stay as they are typed.
 pub const INPUT_HEADER_MESSAGE: &str =
     "Each column of a table needs a name of its own. Nothing was changed.";
@@ -210,6 +211,48 @@ fn history_full() -> JadawelError {
 }
 
 impl EditSession {
+    /// The results on a sheet that stay in their cells during an edit, and that a later
+    /// calculation may still take away with everything that was put over them.
+    pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
+        let mut results = spill::staying(&self.wb, sheet, self.deferred());
+        results.retain(|(_, area)| spill::may_go_later(&self.wb, *area));
+        results
+    }
+
+    /// One input can replace the formula, but not one of its results that stays.
+    pub(super) fn check_result_cell(&self, sheet: usize, row: u32, col: u32) -> Result<()> {
+        let results = self.results_to_keep(sheet);
+        let is_result =
+            |(at, area): &((u32, u32), MergedRange)| *at != (row, col) && area.contains(row, col);
+        if results.iter().any(is_result) {
+            tracing::debug!("refused an input over a result that stays");
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
+        Ok(())
+    }
+
+    /// The table that gets this row when something is typed in the cell. Results that are
+    /// taken back first are not in the way, and neither is an array formula that the input
+    /// replaces. Locked cells and pivot tables are, because all of the new row changes.
+    pub(super) fn table_for_input(&self, index: usize, row: u32, col: u32) -> Option<usize> {
+        let sheet = &self.wb.sheets[index];
+        table_to_extend_unless(sheet, row, col, |area| {
+            let blocks = |at: (u32, u32), array: MergedRange| {
+                let is_one = (array.start_row, array.start_col) == (array.end_row, array.end_col);
+                at != (row, col) && !is_one && ranges_intersect(array, area)
+            };
+            let fixed = |(&at, cell): (&(u32, u32), &Cell)| {
+                let is_fixed = cell.formula.is_none() || cell.spill.is_none();
+                let array = cell.array_range.filter(|_| is_fixed);
+                array.is_some_and(|array| blocks(at, array))
+            };
+            let results = spill::staying(&self.wb, index, self.deferred());
+            self.check_unlocked(sheet, area).is_err()
+                || sheet.cells.busy().any(fixed)
+                || results.iter().any(|&(at, array)| blocks(at, array))
+        })
+    }
+
     /// The formula in an input, as the file has it. A cell for text keeps what is typed,
     /// unless it has a formula already.
     pub(super) fn formula_in(
@@ -255,7 +298,8 @@ impl EditSession {
     /// - a cell that a merged one covers, as [`PASTE_MERGE_MESSAGE`],
     /// - a part of an array formula. All of its cells together can be replaced,
     /// - the same for results that a formula filled in, as [`INPUT_SPILL_MESSAGE`], if they are
-    ///   not taken back for this edit because the workbook is only calculated on request,
+    ///   not taken back for this edit: the workbook is only calculated on request, or there is
+    ///   no room in it to work all of them out again,
     /// - table headers that would get another name than the typed one, because it is empty or
     ///   another column has it. Columns can swap their names. New formulas in the same call
     ///   see the new names,
@@ -330,18 +374,17 @@ impl EditSession {
         if bytes > MAX_HISTORY_BYTES {
             return Err(history_full());
         }
-        for (_, cell) in sheet.cells.busy() {
-            let Some(array) = cell.array_range.filter(|_| cell.formula.is_some()) else {
-                continue;
-            };
+        let fixed = sheet.cells.busy().filter_map(|(_, cell)| {
+            let array = cell.fixed_array().filter(|_| cell.formula.is_some())?;
+            Some((array, PART_OF_ARRAY_MESSAGE))
+        });
+        // Other results are taken back before the inputs go in. Here nobody could tell an
+        // input from a result later.
+        let results = self.results_to_keep(sheet_idx);
+        let results = results.iter().map(|&(_, area)| (area, INPUT_SPILL_MESSAGE));
+        for (array, message) in fixed.chain(results) {
             let rows = u64::from(array.end_row - array.start_row) + 1;
             let size = rows * (u64::from(array.end_col - array.start_col) + 1);
-            let is_result = cell.spill.is_some();
-            // Other results are taken back before the inputs go in. Here nobody could tell an
-            // input from a result later.
-            if is_result && !self.deferred() && size <= MAX_RANGE_EDIT_CELLS as u64 {
-                continue;
-            }
             let filled = if size <= places.len() as u64 {
                 let cells = (array.start_row..=array.end_row)
                     .flat_map(|row| (array.start_col..=array.end_col).map(move |col| (row, col)));
@@ -351,10 +394,6 @@ impl EditSession {
                 inputs.filter(|at| array.contains(at.row, at.col)).count()
             };
             if filled > 0 && (filled as u64) < size {
-                let message = match is_result {
-                    true => INPUT_SPILL_MESSAGE,
-                    false => PART_OF_ARRAY_MESSAGE,
-                };
                 return Err(JadawelError::MalformedContent(message.into()));
             }
         }
@@ -872,6 +911,112 @@ mod tests {
         let sheet = &s.wb.sheets[0];
         assert!(sheet.get_cell(3, 1).is_some() && sheet.get_cell(4, 1).is_none());
         assert_eq!(sheet.get_cell(5, 0).unwrap().value, CellValue::Number(4.));
+    }
+
+    /// `=SEQUENCE(3)` in A1 and C1 as a file has them, with five cells of the six and room
+    /// for no more.
+    fn tight() -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        let sheet = &mut s.wb.sheets[0];
+        for (col, rows) in [(0, 2), (2, 3)] {
+            for row in 0..rows {
+                let is_first = row == 0;
+                let cell = Cell {
+                    value: CellValue::Number(f64::from(row + 1)),
+                    formula: is_first.then(|| Arc::from("SEQUENCE(3)")),
+                    spill: is_first.then(Arc::default),
+                    array_range: is_first.then(|| MergedRange::clamped(0, col, 2, col)),
+                    ..Cell::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+        }
+        s.wb.limits = Arc::new(SecurityLimits {
+            max_materialized_cells: 5,
+            ..SecurityLimits::default()
+        });
+        s
+    }
+
+    #[test]
+    fn results_without_room_to_take_them_back_are_not_typed_over() {
+        let mut s = tight();
+        // Only the first one fits in what may be taken back.
+        let at = |row, col, raw| CellInput { row, col, raw };
+        let staying = s.results_to_keep(0);
+        assert_eq!(staying, [((0, 2), MergedRange::clamped(0, 2, 2, 2))]);
+        let before = state(&s);
+        let refused = |result: Result<()>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
+        };
+        for raw in ["50", "=1", ""] {
+            let inputs = [at(0, 0, ""), at(1, 2, raw)];
+            refused(s.set_cell_inputs_on(0, &inputs, day()).map(drop));
+            assert_same(&s, &before);
+            refused(s.set_cell_input(0, 1, 2, raw).map(drop));
+            assert_same(&s, &before);
+        }
+        let clip = crate::clipboard::Clip::from_text("50").unwrap();
+        let area = MergedRange::clamped(1, 2, 1, 2);
+        refused(s.paste(0, area, &clip, PasteMode::Values).map(drop));
+        assert_same(&s, &before);
+        // All of them together can go, and what is typed stays.
+        let inputs = [at(0, 0, ""), at(0, 2, "7"), at(1, 2, "50"), at(2, 2, "9")];
+        s.set_cell_inputs_on(0, &inputs, day()).unwrap();
+        s.recalculate_with_date(Some(day())).unwrap();
+        let cells = &s.wb.sheets[0].cells;
+        let numbers: Vec<_> = (0..3).map(|row| cells[&(row, 2)].value.clone()).collect();
+        assert_eq!(numbers, [7., 50., 9.].map(CellValue::Number));
+    }
+
+    #[test]
+    fn a_swap_of_names_keeps_what_charts_and_shapes_refer_to() {
+        let mut s = EditSession::new_blank(false);
+        for (row, col, raw) in [(0, 0, "a"), (0, 1, "b"), (1, 0, "1"), (1, 1, "2")] {
+            s.set_cell_input(0, row, col, raw).unwrap();
+        }
+        let options = TableCreateOptions {
+            name: Some("Sales".into()),
+            ..Default::default()
+        };
+        s.create_table(0, 0, 0, 1, 1, options).unwrap();
+        // Columns that are gone, with the names that a swap could use on its way.
+        let (first, second) = ("Sales[\u{E000}0]", "Sales[\u{E000}\u{E000}1]");
+        let mut chart = crate::model::ChartModel::default();
+        chart.series.push(crate::model::ChartSeries {
+            categories_formula: Some(first.into()),
+            values_formula: Some("Sales[a]".into()),
+            ..Default::default()
+        });
+        let sheet = &mut s.wb.sheets[0];
+        sheet.charts.push(chart);
+        // A file can write the same character as a number.
+        let shape = second.replace('\u{E000}', "&#xE000;");
+        let xml = format!(r#"<d><sp textlink="{shape}"/><sp textlink="Sales[b]"/></d>"#);
+        sheet.drawing_parts = Some(Arc::new(crate::model::DrawingParts {
+            xml: xml.as_str().into(),
+            ..Default::default()
+        }));
+        let inputs = [
+            CellInput {
+                row: 0,
+                col: 0,
+                raw: "b",
+            },
+            CellInput {
+                row: 0,
+                col: 1,
+                raw: "a",
+            },
+        ];
+        s.set_cell_inputs_on(0, &inputs, day()).unwrap();
+        let sheet = &s.wb.sheets[0];
+        let series = &sheet.charts[0].series[0];
+        assert_eq!(series.categories_formula.as_deref(), Some(first));
+        assert_eq!(series.values_formula.as_deref(), Some("Sales[b]"));
+        let drawing = sheet.drawing_parts.as_ref().unwrap();
+        assert_eq!(&*drawing.xml, xml.replace("Sales[b]", "Sales[a]"));
     }
 
     #[test]
