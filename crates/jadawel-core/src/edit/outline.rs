@@ -455,7 +455,7 @@ impl EditSession {
                 sh.adjust(false, start, end, true)?;
             }
             e.recalc = e.recalculate()?;
-            e.check_room(sheet, &before, moved)
+            e.check_room(sheet, &before, &e.recalc, &HashSet::new(), moved)
         })
     }
     /// Only remove complete reports with a grand total and standalone summary rows. A result
