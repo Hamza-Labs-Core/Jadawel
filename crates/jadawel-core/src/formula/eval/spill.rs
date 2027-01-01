@@ -121,6 +121,22 @@ pub(crate) fn claimed(at: (u32, u32), range: MergedRange) -> MergedRange {
     }
 }
 
+/// Write the range of each result as it is read, before cells move. One that starts somewhere
+/// else would not follow its formula.
+pub(crate) fn mend_ranges(sheet: &mut Sheet) {
+    for (at, range) in claims(sheet) {
+        let Some(cell) = sheet.cells.get(&at) else {
+            continue;
+        };
+        if cell.array_range == Some(range) {
+            continue;
+        }
+        if let Some(cell) = sheet.cells.get_mut(&at) {
+            cell.array_range = Some(range);
+        }
+    }
+}
+
 pub(crate) fn size_of(range: MergedRange) -> usize {
     let rows = range.end_row - range.start_row + 1;
     let cols = range.end_col - range.start_col + 1;

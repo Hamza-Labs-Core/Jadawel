@@ -1238,6 +1238,97 @@ mod tests {
     }
 
     #[test]
+    fn results_with_a_damaged_range_follow_their_formula() {
+        type Shift = fn(&mut EditSession, bool, MergedRange) -> Result<RecalcReport>;
+        let shifts: [(bool, Shift); 4] = [
+            (true, |s, in_rows, at| s.shift_cells(0, at, in_rows, true)),
+            (false, |s, in_rows, at| s.shift_cells(0, at, in_rows, false)),
+            (true, |s, in_rows, _| match in_rows {
+                true => s.delete_rows(0, 0, 1),
+                false => s.delete_cols(0, 0, 1),
+            }),
+            (false, |s, in_rows, _| match in_rows {
+                true => s.insert_rows(0, 0, 1),
+                false => s.insert_cols(0, 0, 1),
+            }),
+        ];
+        for in_rows in [true, false] {
+            // `=SEQUENCE(3)` in E2 with E2:E4 and 50 in E5, or the same across in row 5.
+            let place = |n: u32| if in_rows { (n, 4) } else { (4, n) };
+            let block = |first: u32| {
+                let ((row, col), (end_row, end_col)) = (place(first), place(first + 2));
+                MergedRange::clamped(row, col, end_row, end_col)
+            };
+            let book = |damaged| {
+                let mut s = EditSession::new_blank(false);
+                s.wb.calculation.mode = Mode::Manual;
+                let sheet = &mut s.wb.sheets[0];
+                for (n, value) in [(1, 1.), (2, 2.), (3, 3.), (4, 50.)] {
+                    let (row, col) = place(n);
+                    sheet.set_cell(row, col, cell(value));
+                }
+                let (row, col) = place(1);
+                let formula = sheet.get_cell_mut(row, col).unwrap();
+                let text = if in_rows {
+                    "SEQUENCE(3)"
+                } else {
+                    "SEQUENCE(1,3)"
+                };
+                formula.formula = Some(text.into());
+                formula.spill = Some(Arc::default());
+                formula.array_range = Some(damaged);
+                s
+            };
+            let shown = |s: &EditSession| -> Vec<String> {
+                let cells = (0..6).map(place);
+                let cells = cells.map(|(row, col)| s.wb.sheets[0].get_cell(row, col));
+                let texts = cells.map(|c| c.map_or(String::new(), |c| c.value.to_plain_string()));
+                texts.collect()
+            };
+            // It starts beside the formula, or after it.
+            let beside = if in_rows { "D2:E4" } else { "B4:D5" };
+            let after = if in_rows { "E3:E4" } else { "C5:D5" };
+            for damaged in [beside, after].map(area) {
+                for (i, (deletes, shift)) in shifts.into_iter().enumerate() {
+                    let mut s = book(damaged);
+                    let (row, col) = place(0);
+                    let at = MergedRange::clamped(row, col, row, col);
+                    let before = s.snapshot();
+                    shift(&mut s, in_rows, at).unwrap();
+                    let (first, wanted) = if deletes {
+                        (0, ["1", "2", "3", "50", "", ""])
+                    } else {
+                        (2, ["", "", "1", "2", "3", "50"])
+                    };
+                    let check = |s: &EditSession| {
+                        assert_eq!(shown(s), wanted, "{in_rows} {damaged:?} {i}");
+                        let (row, col) = place(first);
+                        let formula = s.wb.sheets[0].get_cell(row, col).unwrap();
+                        assert!(formula.formula.is_some());
+                        assert_eq!(formula.array_range, Some(block(first)));
+                    };
+                    check(&s);
+                    assert!(s.undo());
+                    assert!(s.wb.sheets[0].cells == before.sheets[0].cells);
+                    assert!(s.redo());
+                    check(&s);
+                    s.recalculate_with_date(None).unwrap();
+                    check(&s);
+                }
+                // Through the results.
+                for delete in [true, false] {
+                    let mut s = book(damaged);
+                    let (row, col) = place(2);
+                    let at = MergedRange::clamped(row, col, row, col);
+                    refused(&mut s, "split an array formula or spill", |s| {
+                        s.shift_cells(0, at, in_rows, delete).map(drop)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn results_that_are_taken_back_do_not_stop_a_move() {
         let mut s = book(Mode::Automatic);
         s.wb.sheets[0].cells.remove(&(0, 0));

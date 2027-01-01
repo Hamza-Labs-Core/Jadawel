@@ -247,6 +247,7 @@ impl EditSession {
             let sheet = &mut wb.sheets[index];
             sheet.moved = true;
             sheet.remap_scenarios(place);
+            spill::mend_ranges(sheet);
             sheet.cells = std::mem::take(&mut sheet.cells)
                 .into_iter()
                 .filter_map(|(pos, mut cell)| {
