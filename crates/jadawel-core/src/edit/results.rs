@@ -2008,6 +2008,132 @@ mod tests {
         assert_eq!(text_at(&s, "A6"), "Grand Total");
     }
 
+    /// A report of one row with its two totals in rows 3 and 4, and more inputs. The filter
+    /// shows only the rows with these labels.
+    fn filtered_report(labels: &[&str], others: &[(&str, &str)], mode: Mode) -> EditSession {
+        use super::outline::Outline;
+        let own = [
+            ("A1", "Group"),
+            ("A2", "a"),
+            ("A3", "a Total"),
+            ("A4", "Grand Total"),
+            ("B1", "Sum"),
+            ("B2", "10"),
+            ("B3", "=SUBTOTAL(9,B2:B2)"),
+            ("B4", "=SUBTOTAL(9,B2:B3)"),
+        ];
+        let mut s = typed(&[&own[..], others].concat());
+        s.outline(0, false, 1, 2, Outline::Group).unwrap();
+        s.outline(0, false, 1, 1, Outline::Group).unwrap();
+        if !labels.is_empty() {
+            let shown = labels.iter().map(|label| label.to_string()).collect();
+            s.filter_values(0, KEY_AND_SUM, 0, shown).unwrap();
+        }
+        type_in(&mut s, &[]);
+        s.wb.calculation.mode = mode;
+        s
+    }
+
+    /// The totals stay, and with them all that the sheet has.
+    fn totals_stay(s: &mut EditSession, why: &str) {
+        let (before, steps) = (s.snapshot(), history(s));
+        let error = s.remove_subtotals(0, KEY_AND_SUM).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+        assert!(old.cells == new.cells);
+        assert!(old.rows == new.rows);
+        assert_eq!(old.filter_hidden_rows, new.filter_hidden_rows);
+        assert!(old.auto_filter == new.auto_filter);
+        assert_eq!(old.outline_depths(), new.outline_depths());
+        assert_eq!(history(s), steps);
+        assert!(s.can_undo() && s.can_redo());
+    }
+
+    #[test]
+    fn totals_that_a_filter_hides_are_not_removed_in_part() {
+        const FILTER: &str = "Clear the current filter first.";
+        // Without one of the rows, G5 loses its room where G6 had none.
+        let others = [
+            ("G5", "=SEQUENCE(1,IF(ROWS(A2:A5)<4,3,2))"),
+            ("I5", "x"),
+            ("G6", "=SEQUENCE(IF(ROWS(A2:A5)<4,1,2))"),
+            ("G7", "x"),
+        ];
+        let all = ["a", "a Total", "Grand Total"];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            for (labels, hidden) in [
+                (&["a", "a Total"][..], 3),
+                (&["a", "Grand Total"][..], 2),
+                (&["a"][..], 2),
+            ] {
+                let mut s = filtered_report(labels, &others, mode);
+                assert!(s.wb.sheets[0].filtered_out(hidden));
+                let shown =
+                    |s: &EditSession| ["G5", "H5", "I5", "G6", "G7"].map(|name| text_at(s, name));
+                let before = shown(&s);
+                assert_eq!(before, ["1", "2", "x", "#SPILL!", "x"]);
+                totals_stay(&mut s, FILTER);
+                s.recalculate_with_date(None).unwrap();
+                assert_eq!(shown(&s), before);
+                // With all rows there, the formula is what stands in the way.
+                s.clear_filter(0).unwrap();
+                type_in(&mut s, &[]);
+                totals_stay(&mut s, INPUT_SPILL_MESSAGE);
+            }
+
+            // Somebody hid the row, and there is a filter.
+            let mut s = filtered_report(&all, &[], mode);
+            s.hide_rows(0, 2..=2).unwrap();
+            type_in(&mut s, &[]);
+            totals_stay(&mut s, FILTER);
+        }
+    }
+
+    #[test]
+    fn totals_that_show_or_are_only_folded_are_removed() {
+        use super::outline::Outline;
+        let all = ["a", "a Total", "Grand Total"];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let visible = filtered_report(&all, &[], mode);
+            // The filter hides the row of the group, and not its totals.
+            let detail = filtered_report(&all[1..], &[], mode);
+            assert!(detail.wb.sheets[0].filtered_out(1));
+            let mut folded = filtered_report(&all, &[], mode);
+            folded
+                .outline(0, false, 3, 3, Outline::Detail(false))
+                .unwrap();
+            assert!(folded.wb.sheets[0].filtered_out(2));
+            // Without a filter, a hidden row goes like any other.
+            let mut by_hand = filtered_report(&[], &[], mode);
+            by_hand.hide_rows(0, 2..=2).unwrap();
+            for (mut s, hides) in [
+                (visible, false),
+                (detail, true),
+                (folded, false),
+                (by_hand, false),
+            ] {
+                s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+                let check = |s: &EditSession| {
+                    assert_eq!(
+                        report(s)[..4],
+                        [["Group", "Sum"], ["a", "10"], ["", ""], ["", ""]]
+                    );
+                    assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+                    assert_eq!(s.wb.sheets[0].is_row_hidden(1), hides);
+                };
+                check(&s);
+                assert!(s.undo());
+                assert_eq!(
+                    ["A3", "A4"].map(|name| text_at(&s, name)),
+                    ["a Total", "Grand Total"]
+                );
+                assert!(s.redo());
+                s.recalculate_with_date(None).unwrap();
+                check(&s);
+            }
+        }
+    }
+
     #[test]
     fn a_result_is_no_label_of_a_subtotal() {
         use super::outline::Outline;

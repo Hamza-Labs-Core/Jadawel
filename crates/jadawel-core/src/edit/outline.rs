@@ -461,7 +461,8 @@ impl EditSession {
     /// Only remove complete reports with a grand total and standalone summary rows. A result
     /// of a formula is no label of one, whatever it says. A row with some cells of a formula that
     /// fills several is no summary either, also if they are empty now: it would go without the
-    /// others. Nothing changes if a formula has no room for its results afterwards.
+    /// others. Nothing changes if a filter keeps one of the rows out of edits, or if a formula
+    /// has no room for its results afterwards.
     pub fn remove_subtotals(&mut self, sheet: usize, a: MergedRange) -> Result<()> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
@@ -534,6 +535,13 @@ impl EditSession {
                 }
             }
             sh.excel_view.depths[0] = 0;
+            // The groups are open now. A row that still does not show stays when rows are deleted
+            // in a list with a filter, and a part of the report would be left.
+            if delete.iter().any(|&row| sh.filtered_out(row)) {
+                return Err(JadawelError::MalformedContent(
+                    "Clear the current filter first.".into(),
+                ));
+            }
             let delete: Vec<u32> = delete.into_iter().collect();
             for &row in delete.iter().rev() {
                 e.delete_rows(sheet, row, 1)?;
