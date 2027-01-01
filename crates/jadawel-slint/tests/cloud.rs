@@ -1688,7 +1688,7 @@ fn calculating_by_command_is_refused_before_it_changes_a_shared_workbook() {
         is_refused(kind);
     }
     let (shift, f9): (SharedString, SharedString) = (Key::Shift.into(), Key::F9.into());
-    press(&w, &[f9.clone()]);
+    press(&w, std::slice::from_ref(&f9));
     is_refused("F9");
     press(&w, &[shift, f9]);
     is_refused("Shift+F9");
