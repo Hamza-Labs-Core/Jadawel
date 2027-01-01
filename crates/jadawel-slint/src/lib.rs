@@ -40,8 +40,8 @@ pub use editor::{
 };
 #[cfg(feature = "cloud")]
 pub use editor::{
-    bind_shared_workbook, AxisOrder, RemoteUpdate, SharedDocument, SharedEditor, SharedError,
-    SharedState,
+    bind_shared_workbook, ApprovedCheckpoint, AxisOrder, RemoteUpdate, SharedDocument,
+    SharedEditor, SharedError, SharedState,
 };
 
 #[cfg(not(target_os = "macos"))]

@@ -48,8 +48,8 @@ mod what_if;
 use areas::Go;
 #[cfg(feature = "cloud")]
 pub use cloud::{
-    bind_shared_workbook, AxisOrder, RemoteUpdate, SharedDocument, SharedEditor, SharedError,
-    SharedState,
+    bind_shared_workbook, ApprovedCheckpoint, AxisOrder, RemoteUpdate, SharedDocument,
+    SharedEditor, SharedError, SharedState,
 };
 pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
 
@@ -754,6 +754,7 @@ fn bind_editor_parts(
         };
         let mut e = model.borrow_mut();
         let mut refresh = || -> Result<()> {
+            e.tell_held()?;
             let bad = || invalid("Cannot update workbook link");
             let (number, path) = typed
                 .trim()
@@ -783,7 +784,7 @@ fn bind_editor_parts(
             e.session.update_link(index, source.workbook())
         };
         let result = refresh();
-        if result.is_err() {
+        if result.is_err() && e.tell_held().is_ok() {
             e.told = Some(
                 if w.get_ui_rtl() {
                     "تعذر التحديث. تحقق من الرقم والمسار وأسماء الأوراق والخلايا المحفوظة."

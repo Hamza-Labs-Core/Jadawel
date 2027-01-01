@@ -769,6 +769,20 @@ impl Editor {
         self.session.preview_chart(self.sheet, chart, &change).ok()
     }
 
+    /// Something is typed for a chart or moved, and is not in the workbook. Unlike in
+    /// [`Self::chart_state`], a text that does not fit counts too.
+    #[cfg(feature = "cloud")]
+    pub(super) fn has_open_chart_edit(&self) -> bool {
+        let moving = self.charts.moving;
+        let has_moved = moving.is_some_and(|m| m.has_moved && m.now != m.was);
+        let is_open = |(field, index, text): &(String, i32, String)| {
+            let change = (self.charts.shown)
+                .map(|chart| self.typed_change(chart, field, *index as usize, text));
+            !matches!(change, Some(Ok(None)))
+        };
+        has_moved || self.charts.has_new() || self.charts.typed.as_ref().is_some_and(is_open)
+    }
+
     /// A number for what waits, or 0 if nothing does.
     pub(super) fn chart_state(&self) -> u64 {
         // Most looks end here.

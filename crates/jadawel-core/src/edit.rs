@@ -503,6 +503,7 @@ impl EditSession {
 
     /// Refresh only from a workbook the caller explicitly supplied.
     pub fn update_link(&mut self, index: usize, source: &Workbook) -> Result<()> {
+        self.ensure_not_held()?;
         let link = self
             .wb
             .links
@@ -531,6 +532,7 @@ impl EditSession {
 
     /// Evaluate this sheet against the last saved values of the other sheets.
     pub fn calculate_sheet(&mut self, index: usize) -> Result<()> {
+        self.ensure_not_held()?;
         if index >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent("Missing sheet".into()));
         }
@@ -670,6 +672,7 @@ impl EditSession {
     /// Explicitly recalculate the workbook using an optional journaled [`CivilDate`],
     /// recording an undo checkpoint atomically.
     pub fn recalculate_with_date(&mut self, date: Option<CivilDate>) -> Result<RecalcReport> {
+        self.ensure_not_held()?;
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.force_calculation = true;
@@ -685,6 +688,7 @@ impl EditSession {
         &mut self,
         date: Option<CivilDate>,
     ) -> Result<RecalcReport> {
+        self.ensure_not_held()?;
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.note_inputs();
@@ -738,6 +742,12 @@ impl EditSession {
     /// Whether an edit is possible: the workbook is complete, and no host holds its edits.
     pub fn ensure_editable(&self) -> Result<()> {
         self.ensure_complete()?;
+        self.ensure_not_held()
+    }
+
+    /// Fail while a host holds the edits. A workbook that is not complete can still be
+    /// calculated, so this is all that stands in the way of that.
+    fn ensure_not_held(&self) -> Result<()> {
         if self.held {
             return Err(JadawelError::SecurityLimit(HELD_MESSAGE.to_string()));
         }

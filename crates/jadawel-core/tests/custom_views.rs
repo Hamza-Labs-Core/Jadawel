@@ -1043,7 +1043,8 @@ fn a_workbook_says_whether_a_save_can_have_named_views() {
     let has = |file: &Package| open(&file.bytes()).workbook().has_named_views();
     assert!(!EditSession::new_blank(false).workbook().has_named_views());
     assert!(!has(&Package::new()));
-    let edits: [(&str, fn(&mut EditSession)); 2] = [
+    type ViewEdit = fn(&mut EditSession);
+    let edits: [(&str, ViewEdit); 2] = [
         ("xl/namedSheetViews/namedSheetView1.xml", |e| {
             e.save_sheet_view(0, "Mine", None).unwrap();
         }),

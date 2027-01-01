@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas with a link to another workbook, or to several sheets at once: the result that
 //! Excel saved stays, on the screen and in the file.
+use jadawel_core::edit::HELD_MESSAGE;
 use jadawel_core::{write_xlsx, EditSession};
 
 mod cells;
@@ -273,6 +274,14 @@ fn arabic_source_and_cached_numbers_survive_edit_refresh_and_save() {
     assert_eq!(shown(&reopened, "B20"), "12");
     let mut source = session(&[("A1", "20")]);
     source.rename_sheet(0, "Data").unwrap();
+    // Nothing changes while a host holds the workbook.
+    let before = (s.revision(), s.can_undo(), saved(&s));
+    s.hold_edits(true);
+    let refused = s.update_link(0, source.workbook()).unwrap_err();
+    assert!(refused.to_string().contains(HELD_MESSAGE), "{refused}");
+    assert_eq!(shown(&s, "A20"), "19");
+    assert!(before == (s.revision(), s.can_undo(), saved(&s)));
+    s.hold_edits(false);
     s.update_link(0, source.workbook()).unwrap();
     assert_eq!(shown(&open(&saved(&s)), "A20"), "27");
 }

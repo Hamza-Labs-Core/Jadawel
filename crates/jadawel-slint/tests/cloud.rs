@@ -3,17 +3,24 @@
 //! store that the app would use. There is no account and no server here: what a host checks
 //! before it shares a workbook is made up by these tests.
 #![cfg(feature = "cloud")]
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
 #[path = "support/platform.rs"]
 mod test_platform;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use jadawel_core::{write_xlsx, EditSession};
+use jadawel_core::model::{ChartKind, MergedRange};
+use jadawel_core::what_if::Scenario;
+use jadawel_core::{
+    write_ods, write_xlsx, Cell, CellValue, EditSession, Sheet, SourceFormat, Workbook,
+};
 use jadawel_slint::{
-    bind_shared_workbook, open_editor_file, AxisOrder, ClipboardProvider, CustomViews,
-    EditAction as A, JadawelEditor, RemoteUpdate, SharedDocument, SharedEditor, SharedError,
-    SharedState, SheetTools,
+    bind_shared_workbook, open_editor_file, ApprovedCheckpoint, AxisOrder, ChartForm,
+    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, JadawelEditor,
+    MemoryClipboard, RemoteUpdate, SharedDocument, SharedEditor, SharedError, SharedState,
+    SheetTools,
 };
 use maktab_collab::adapters::jadawel::Location;
 use maktab_collab::engine::{CollabEngine, EngineCapabilities, EngineConfig};
@@ -25,6 +32,7 @@ use maktab_protocol::collab::{
 use maktab_protocol::drive::ItemId;
 use maktab_protocol::{ActorId, DocumentId, DocumentRole, HomeRegion};
 use maktab_sdk::mirror::{self, Batch, Fence, Grant, Mirror, Scope, SyncState};
+use package::Package;
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 use uuid::Uuid;
@@ -234,9 +242,24 @@ fn window() -> JadawelEditor {
     w
 }
 
-fn document(engine: Person, access: Access) -> SharedDocument {
+fn bytes(book: &EditSession) -> Vec<u8> {
+    write_xlsx(book.workbook()).unwrap()
+}
+
+/// What a host brings that joined the document and got this workbook with it.
+fn document(engine: Person, access: Access, book: &EditSession) -> SharedDocument {
+    document_from(engine, access, bytes(book))
+}
+
+fn document_from(engine: Person, access: Access, package: Vec<u8>) -> SharedDocument {
     SharedDocument {
         session: Session::attach(binding(), access, 0),
+        checkpoint: ApprovedCheckpoint {
+            binding: binding(),
+            sequence: 0,
+            at: engine.0.stamp(),
+            package,
+        },
         engine: engine.0,
         actor: ActorId(Uuid::from_u128(u128::from(ME))),
         role: DocumentRole::Editor,
@@ -248,9 +271,22 @@ fn share(w: &JadawelEditor, me: Person) -> SharedEditor {
     share_book(w, me, book(&FIRST))
 }
 
+fn bind(w: &JadawelEditor, document: SharedDocument) -> Result<SharedEditor, SharedError> {
+    bind_shared_workbook(w, document, Arc::new(NoClipboard))
+}
+
 fn share_book(w: &JadawelEditor, me: Person, book: EditSession) -> SharedEditor {
-    let document = document(me, Access::Editable);
-    let shared = bind_shared_workbook(w, book, document, Arc::new(NoClipboard)).unwrap();
+    share_with(w, me, &book, Arc::new(NoClipboard))
+}
+
+fn share_with(
+    w: &JadawelEditor,
+    me: Person,
+    book: &EditSession,
+    clipboard: Arc<dyn ClipboardProvider>,
+) -> SharedEditor {
+    let document = document(me, Access::Editable, book);
+    let shared = bind_shared_workbook(w, document, clipboard).unwrap();
     w.show().unwrap();
     w.invoke_focus_grid();
     assert_eq!(shared.state(), Ok(SharedState::Ready));
@@ -294,7 +330,7 @@ fn update_book(sequence: u64, delta: Vec<u8>, book: &EditSession) -> RemoteUpdat
         binding: binding(),
         sequence,
         delta,
-        projection: write_xlsx(book.workbook()).unwrap(),
+        projection: bytes(book),
         order: Vec::new(),
     }
 }
@@ -579,15 +615,15 @@ fn a_document_with_a_gap_is_not_shown() {
     let next = peer.set("c:0:1", "900");
     assert!(me.0.import(&next).unwrap().pending);
     let w = window();
-    let document = document(me, Access::Editable);
-    let result = bind_shared_workbook(&w, book(&FIRST), document, Arc::new(NoClipboard));
+    let result = bind(&w, document(me, Access::Editable, &book(&FIRST)));
     assert_eq!(result.err(), Some(SharedError::Gap));
     assert!(w.get_sheet_name().is_empty());
 }
 
 #[test]
 fn named_views_of_a_person_are_never_shared() {
-    let edits: [(&str, fn(&mut EditSession)); 2] = [
+    type ViewEdit = fn(&mut EditSession);
+    let edits: [(&str, ViewEdit); 2] = [
         ("sheet", |s| {
             s.save_sheet_view(0, "Mine", None).unwrap();
         }),
@@ -604,8 +640,7 @@ fn named_views_of_a_person_are_never_shared() {
         for own in [made, opened] {
             let (me, _) = joined();
             let w = window();
-            let document = document(me, Access::Editable);
-            let result = bind_shared_workbook(&w, own, document, Arc::new(NoClipboard));
+            let result = bind(&w, document(me, Access::Editable, &own));
             assert_eq!(result.err(), Some(SharedError::Unsupported), "{name}");
             assert!(w.get_sheet_name().is_empty());
         }
@@ -702,6 +737,8 @@ fn a_full_workbook_still_takes_edits_that_add_no_cell() {
     // With the three other cells these are 100,000.
     let mut full = book(&FIRST);
     full.set_cell_input(0, 0, 2, "=SEQUENCE(99997)").unwrap();
+    // As a file has it.
+    let full = EditSession::open(&bytes(&full), Some("a.xlsx"), &Default::default()).unwrap();
     let sheet = &full.workbook().sheets[0];
     assert!(sheet.get_cell(99_996, 2).is_some());
     let formula = sheet.get_cell(0, 2).unwrap().formula.as_ref().unwrap();
@@ -730,6 +767,83 @@ fn a_full_workbook_still_takes_edits_that_add_no_cell() {
     let state = Ok(SharedState::Recovery(SharedError::Unsupported));
     assert_eq!(shared.state(), state);
     shared.flush(&mut store.db, 9).unwrap();
+    assert!(store.send().is_none());
+}
+
+#[test]
+fn exactly_the_cells_of_the_document_count_for_its_limit() {
+    const LIMIT: usize = 100_000;
+    // All but one have a number. Somebody left the last one without text, and it counts too.
+    let last = LIMIT as i32 - 1;
+    let mut wb = Workbook::new("Full", SourceFormat::Xlsx);
+    let mut page = Sheet::new("Sheet1");
+    for row in 0..last as u32 {
+        let value = CellValue::Number(f64::from(row));
+        let cell = Cell {
+            value,
+            ..Default::default()
+        };
+        page.set_cell(row, 0, cell);
+    }
+    wb.sheets.push(page);
+    let full = EditSession::from_workbook(wb);
+    let (mut me, mut peer) = joined_sheets(vec![(sheet(), "Sheet1", BTreeMap::new())]);
+    let attrs: Vec<_> = (0..=last)
+        .map(|row| Intent::SetAttr {
+            id: sheet(),
+            key: format!("c:{row}:0"),
+            value: Some(if row == last {
+                String::new()
+            } else {
+                row.to_string()
+            }),
+        })
+        .collect();
+    // One update takes only so many.
+    for some in attrs.chunks(4_000) {
+        me.take(&peer.edit(Intent::Compound(some.to_vec())));
+    }
+    assert_eq!(peer.cells().len(), LIMIT);
+
+    let (w, mut store) = (window(), Store::new());
+    let clipboard = Arc::new(MemoryClipboard::new());
+    let shared = share_with(&w, me, &full, clipboard.clone());
+    let mut now = 5;
+    let mut send = |name: &str, count: usize| {
+        assert_eq!(shared.state(), Ok(SharedState::Pending), "{name}");
+        shared.flush(&mut store.db, now).unwrap();
+        now += 1;
+        peer.take(&store.send().unwrap().delta);
+        assert!(store.send().is_none(), "{name}");
+        let cells = peer.cells();
+        assert_eq!(cells.len(), count, "{name}");
+        cells
+    };
+    assert!(enter(&w, 0, 0, "-5"), "{}", w.get_message());
+    assert_eq!(send("another value", LIMIT)["c:0:0"], "-5");
+    assert!(enter(&w, last, 0, "-6"), "{}", w.get_message());
+    let cells = send("a value where there was no text", LIMIT);
+    assert_eq!(cells[&format!("c:{last}:0")], "-6");
+    assert!(enter(&w, 1, 0, ""), "{}", w.get_message());
+    assert!(!send("an empty cell", LIMIT - 1).contains_key("c:1:0"));
+    assert!(enter(&w, 0, 1, "-7"), "{}", w.get_message());
+    assert_eq!(send("the last one that fits", LIMIT)["c:0:1"], "-7");
+
+    // One edit that takes a cell away and adds another.
+    go(&w, 2, 0);
+    clipboard.put(ClipboardContent {
+        text: Some("\tswap".into()),
+        ..Default::default()
+    });
+    assert!(w.invoke_action(A::Paste, 0), "{}", w.get_message());
+    let cells = send("one for another", LIMIT);
+    assert!(!cells.contains_key("c:2:0"));
+    assert_eq!(cells["c:2:1"], "swap");
+
+    assert!(enter(&w, 3, 1, "-8"), "{}", w.get_message());
+    let state = Ok(SharedState::Recovery(SharedError::Unsupported));
+    assert_eq!(shared.state(), state);
+    shared.flush(&mut store.db, 90).unwrap();
     assert!(store.send().is_none());
 }
 
@@ -765,7 +879,8 @@ fn an_update_whose_workbook_says_something_else_stops_the_window() {
 
 #[test]
 fn what_the_document_cannot_hold_is_never_told_as_shared() {
-    let edits: [(&str, fn(&JadawelEditor) -> bool); 3] = [
+    type WindowEdit = fn(&JadawelEditor) -> bool;
+    let edits: [(&str, WindowEdit); 3] = [
         ("row", |w| w.invoke_action(A::InsertRow, 0)),
         ("bold", |w| w.invoke_action(A::Bold, 0)),
         ("date", |w| enter(w, 5, 0, "2024-03-05")),
@@ -786,6 +901,340 @@ fn what_the_document_cannot_hold_is_never_told_as_shared() {
         assert!(store.send().is_none(), "{name}");
         assert!(!enter(&w, 6, 0, "more"), "{name}");
     }
+}
+
+/// The cells of [`FIRST`], and what somebody has in a file besides them.
+fn private_package() -> Package {
+    let mut own = book(&FIRST);
+    own.set_comment(0, 0, 0, Some("secret-comment")).unwrap();
+    let plan = Scenario {
+        name: "secret-plan".into(),
+        comment: String::new(),
+        inputs: vec![((0, 1), "5".into())],
+    };
+    own.save_scenario(0, None, plan).unwrap();
+    let query = format!(
+        r#"<connections xmlns="{}"><connection id="1" name="q" type="1" refreshedVersion="6"><dbPr connection="Data Source=C:\secret-folder\a.accdb" command="t"/></connection></connections>"#,
+        package::MAIN
+    );
+    Package::read_all(&bytes(&own))
+        .part("customXml/item9.xml", "application/xml", "<secret-xml/>")
+        .part("xl/connections.xml", "connections", query)
+}
+
+/// The parts of a file that have something from [`private_package`] or its place.
+fn secrets(file: &Package) -> Vec<(&str, &str)> {
+    let words = [
+        "secret-comment",
+        "secret-plan",
+        "secret-folder",
+        "secret-xml",
+        "secret-place",
+    ];
+    let parts = file.parts.iter();
+    parts
+        .flat_map(|(path, data)| {
+            let text = String::from_utf8_lossy(data).into_owned();
+            let found = words.into_iter().filter(move |word| text.contains(word));
+            found.map(move |word| (word, path.as_str()))
+        })
+        .collect()
+}
+
+#[test]
+fn nothing_of_another_workbook_with_the_same_cells_is_ever_shared() {
+    let own = private_package();
+    let mut found: Vec<_> = secrets(&own).into_iter().map(|(word, _)| word).collect();
+    found.sort_unstable();
+    found.dedup();
+    let all = [
+        "secret-comment",
+        "secret-folder",
+        "secret-plan",
+        "secret-xml",
+    ];
+    assert_eq!(found, all);
+
+    // It is open in the window that the shared one comes to.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("secret-place.xlsx");
+    let private = own.bytes();
+    std::fs::write(&file, &private).unwrap();
+    let w = window();
+    open_editor_file(&w, file.clone()).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    assert_eq!(shown(&w, 0, 0), "Rent");
+    let (me, mut peer) = joined();
+    let mut store = Store::new();
+    let shared = share(&w, me);
+    assert!(enter(&w, 0, 1, "1500"), "{}", w.get_message());
+    shared.flush(&mut store.db, 5).unwrap();
+    assert!(w.invoke_action(A::Undo, 0), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    for _ in 0..2 {
+        let batch = store.send().unwrap();
+        let projection = Package::read_all(&batch.projection);
+        let told = secrets(&projection);
+        assert!(told.is_empty(), "{told:?}");
+        peer.take(&batch.delta);
+    }
+    assert!(store.send().is_none());
+    assert_eq!(peer.cells()["c:0:1"], "1200");
+    assert_eq!(std::fs::read(&file).unwrap(), private);
+}
+
+#[test]
+fn what_the_approved_workbook_has_besides_its_cells_stays() {
+    let mut approved = book(&FIRST);
+    let note = "for everybody";
+    approved.set_comment(0, 0, 0, Some(note)).unwrap();
+    let (me, _) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share_book(&w, me, approved);
+    assert!(enter(&w, 1, 1, "=B1*3"), "{}", w.get_message());
+    shared.flush(&mut store.db, 5).unwrap();
+    let batch = store.send().unwrap();
+    let after = EditSession::open(&batch.projection, Some("a.xlsx"), &Default::default()).unwrap();
+    let page = &after.workbook().sheets[0];
+    assert!(page.comments[&(0, 0)].contains(note));
+    let result = &page.get_cell(1, 1).unwrap().value;
+    assert_eq!(result.to_plain_string(), "3600");
+}
+
+#[test]
+fn a_checkpoint_of_another_session_or_version_is_refused() {
+    type BindingEdit = fn(&mut Binding);
+    let edits: [(&str, BindingEdit); 4] = [
+        ("instance", |b| b.instance += 1),
+        ("epoch", |b| b.epoch += 1),
+        ("access", |b| b.acl += 1),
+        ("document", |b| b.doc = DocumentId(Uuid::from_u128(4))),
+    ];
+    for (name, edit) in edits {
+        let (me, _) = joined();
+        let w = window();
+        let mut document = document(me, Access::Editable, &book(&FIRST));
+        edit(&mut document.checkpoint.binding);
+        assert_eq!(bind(&w, document).err(), Some(SharedError::Stale), "{name}");
+        assert!(w.get_sheet_name().is_empty(), "{name}");
+    }
+
+    // The cells are the same again, but it is not the same version.
+    let (mut me, mut peer) = joined();
+    let before = me.0.stamp();
+    for value in ["Fees", "Rent"] {
+        me.take(&peer.set("c:0:0", value));
+    }
+    let w = window();
+    let mut document = document(me, Access::Editable, &book(&FIRST));
+    document.checkpoint.at = before;
+    assert_eq!(bind(&w, document).err(), Some(SharedError::Stale));
+    assert!(w.get_sheet_name().is_empty());
+}
+
+#[test]
+fn updates_that_the_checkpoint_has_already_are_not_taken_again() {
+    let (me, mut peer) = joined();
+    let w = window();
+    let mut document = document(me, Access::Editable, &book(&FIRST));
+    document.checkpoint.sequence = 7;
+    let shared = bind(&w, document).unwrap();
+    let delta = peer.set("c:0:0", "Fees");
+    let after = [(0, 0, "Fees"), FIRST[1], FIRST[2]];
+    let old = shared.apply_remote(update(7, delta.clone(), &after));
+    assert_eq!(old, Err(SharedError::Stale));
+    shared.apply_remote(update(8, delta, &after)).unwrap();
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+}
+
+#[test]
+fn a_session_from_the_store_only_takes_its_own_workbook() {
+    let (me, mut peer) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
+    shared.flush(&mut store.db, 5).unwrap();
+    let resume = |store: &Store| Session::resume(binding(), Access::Editable, &store.db, 1, 6);
+    let sessions = [(); 2].map(|()| resume(&store).unwrap());
+    let batch = store.send().unwrap();
+    peer.take(&batch.delta);
+
+    let cells = [FIRST[0], FIRST[1], FIRST[2], (2, 0, "Travel")];
+    let mut other = book(&cells);
+    other.set_comment(0, 0, 0, Some("secret")).unwrap();
+    let packages = [bytes(&other), batch.projection.clone()];
+    let results = [Err(SharedError::Mismatch), Ok(Ok(SharedState::Ready))];
+    for ((session, package), expected) in sessions.into_iter().zip(packages).zip(results) {
+        let mut document = document_from(peer.copy(ME), Access::Editable, package);
+        document.session = session;
+        let result = bind(&window(), document).map(|shared| shared.state());
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn a_package_that_a_save_cannot_keep_whole_is_refused() {
+    let plain = bytes(&book(&[(0, 0, "Fees"), FIRST[1], FIRST[2]]));
+    let with = |path: &str, kind: &str| Package::read_all(&plain).part(path, kind, "<x/>");
+    let macros = with("xl/vbaProject.bin", "application/vnd.ms-office.vbaProject").link(
+        "xl/workbook.xml",
+        "rId90",
+        "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+        "vbaProject.bin",
+    );
+    let signed = with("_xmlsignatures/sig1.xml", "application/xml");
+    let ods = EditSession::open(&plain, Some("a.xlsx"), &Default::default()).unwrap();
+    let ods = write_ods(ods.workbook()).unwrap();
+    let packages = [
+        ("macros", macros.bytes(), SharedError::Unsupported),
+        ("signature", signed.bytes(), SharedError::Unsupported),
+        ("another format", ods, SharedError::Unsupported),
+        ("half", plain[..40].to_vec(), SharedError::Corrupt),
+    ];
+    for (name, package, error) in packages {
+        // At the start, with the cells that the document has.
+        let (mut me, mut peer) = joined();
+        me.take(&peer.set("c:0:0", "Fees"));
+        let w = window();
+        let document = document_from(me, Access::Editable, package.clone());
+        assert_eq!(bind(&w, document).err(), Some(error), "{name}");
+        assert!(w.get_sheet_name().is_empty(), "{name}");
+
+        // And from somebody else. Nothing of it stays, and the right one still fits.
+        let (me, mut peer) = joined();
+        let delta = peer.set("c:0:0", "Fees");
+        let (w, mut store) = (window(), Store::new());
+        let shared = share(&w, me);
+        let update = |projection: Vec<u8>| RemoteUpdate {
+            binding: binding(),
+            sequence: 1,
+            delta: delta.clone(),
+            projection,
+            order: Vec::new(),
+        };
+        assert_eq!(shared.apply_remote(update(package)), Err(error), "{name}");
+        assert_eq!(shared.state(), Ok(SharedState::Ready), "{name}");
+        assert_eq!(shown(&w, 0, 0), "Rent", "{name}");
+        shared.flush(&mut store.db, 5).unwrap();
+        assert!(store.send().is_none(), "{name}");
+        shared.apply_remote(update(plain.clone())).unwrap();
+        assert_eq!(shown(&w, 0, 0), "Fees", "{name}");
+    }
+}
+
+#[test]
+fn a_window_with_something_half_typed_cannot_close() {
+    let (me, _) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    assert!(shared.can_close());
+    go(&w, 2, 0);
+    w.set_draft("half".into());
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    assert!(!shared.can_close());
+    assert!(w.invoke_action(A::Cancel, 0));
+    assert!(shared.can_close());
+
+    w.set_draft("whole".into());
+    assert!(!shared.can_close());
+    assert!(w.invoke_action(A::Commit, 0), "{}", w.get_message());
+    assert_eq!(shared.state(), Ok(SharedState::Pending));
+    assert!(!shared.can_close());
+    // The store takes the edit, and not what is typed since.
+    w.set_draft("more".into());
+    shared.flush(&mut store.db, 5).unwrap();
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    assert!(!shared.can_close());
+    assert!(w.invoke_action(A::Cancel, 0));
+    assert!(shared.can_close());
+
+    // What cannot be shared is not stored by a flush either.
+    assert!(w.invoke_action(A::InsertRow, 0), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    let state = Ok(SharedState::Recovery(SharedError::Unsupported));
+    assert_eq!(shared.state(), state);
+    assert!(!shared.can_close());
+}
+
+#[test]
+fn a_window_with_something_half_typed_for_a_chart_cannot_close() {
+    let mut approved = book(&FIRST);
+    let cells = MergedRange::clamped(0, 0, 1, 1);
+    approved.insert_chart(0, cells, ChartKind::Column).unwrap();
+    let (me, mut peer) = joined();
+    let w = window();
+    let shared = share_book(&w, me, approved);
+    w.invoke_run_command(120);
+    let form = w.global::<ChartForm>();
+    assert!(form.get_open() && shared.can_close());
+    // One that fits, and one that is no number.
+    for (field, typed, was) in [
+        ("type-title", "Harvest", form.get_title()),
+        ("type-min", "many", form.get_min()),
+    ] {
+        assert!(form.invoke_run(field.into(), 0, typed.into()));
+        assert_eq!(shared.state(), Ok(SharedState::Ready), "{field}");
+        assert!(!shared.can_close(), "{field}");
+        // An update would take it away.
+        let delta = peer.copy(7).set("c:0:0", "Fees");
+        let after = [(0, 0, "Fees"), FIRST[1], FIRST[2]];
+        let busy = shared.apply_remote(update(1, delta, &after));
+        assert_eq!(busy, Err(SharedError::Busy), "{field}");
+        // As it was.
+        assert!(form.invoke_run(field.into(), 0, was));
+        assert!(shared.can_close(), "{field}");
+    }
+}
+
+#[test]
+fn calculating_changes_nothing_while_the_edits_are_held() {
+    let calculate = |w: &JadawelEditor| {
+        for kind in ["book", "sheet"] {
+            assert!(!w.invoke_calculate(kind.into()), "{kind}");
+            let message = w.get_message();
+            assert!(message.contains("cannot be edited right now"), "{message}");
+        }
+        assert!(!w.invoke_update_link("1 C:/other.xlsx".into()));
+        let message = w.get_message();
+        assert!(message.contains("cannot be edited right now"), "{message}");
+        let (shift, f9): (SharedString, SharedString) = (Key::Shift.into(), Key::F9.into());
+        for keys in [vec![f9.clone()], vec![shift, f9]] {
+            for text in keys.iter().cloned() {
+                w.window().dispatch_event(WindowEvent::KeyPressed { text });
+            }
+            for text in keys.iter().rev().cloned() {
+                w.window().dispatch_event(WindowEvent::KeyReleased { text });
+            }
+        }
+    };
+
+    let (me, _) = joined();
+    let w = window();
+    let shared = bind(&w, document(me, Access::ReadOnly, &book(&FIRST))).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    calculate(&w);
+    assert_eq!(shared.state(), Ok(SharedState::ReadOnly));
+    assert!(!w.get_dirty() && !w.get_can_undo() && shared.can_close());
+
+    let (me, mut peer) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    assert!(enter(&w, 0, 1, "1500"), "{}", w.get_message());
+    calculate(&w);
+    assert_eq!(shared.state(), Ok(SharedState::Pending));
+    shared.flush(&mut store.db, 5).unwrap();
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    peer.take(&store.send().unwrap().delta);
+    assert!(store.send().is_none());
+    assert_eq!(peer.cells()["c:0:1"], "1500");
+    // The edit is still the only step.
+    assert!(w.invoke_action(A::Undo, 0), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    assert!(!w.get_can_undo());
+    peer.take(&store.send().unwrap().delta);
+    assert_eq!(peer.cells()["c:0:1"], "1200");
 }
 
 #[test]
@@ -843,8 +1292,7 @@ fn a_cell_keeps_its_name_when_others_move_its_row() {
 fn a_document_that_does_not_fit_leaves_the_window_alone() {
     let bind = |engine: Person, access: Access, cells: &[(u32, u32, &str)]| {
         let w = window();
-        let document = document(engine, access);
-        let result = bind_shared_workbook(&w, book(cells), document, Arc::new(NoClipboard));
+        let result = bind(&w, document(engine, access, &book(cells)));
         (result.map(|shared| shared.state()), w)
     };
     let (me, _) = joined();

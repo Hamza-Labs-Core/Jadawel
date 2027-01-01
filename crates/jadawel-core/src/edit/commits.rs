@@ -66,7 +66,7 @@ impl EditSession {
         commit
     }
 
-    /// Refuse every edit, undo and redo until this is taken back.
+    /// Refuse every edit, calculation, undo and redo until this is taken back.
     pub fn hold_edits(&mut self, hold: bool) {
         self.held = hold;
     }

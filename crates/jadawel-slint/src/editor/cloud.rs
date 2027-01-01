@@ -6,6 +6,18 @@
 //! Nothing here opens a connection, signs in, or looks at a file, and no local open or save
 //! gets here. The app has no caller for it yet.
 //!
+//! Every edit sends the whole workbook along, with everything in its file that no cell shows:
+//! comments, paths of queries, scenarios, and parts that Jadawel only keeps. So a workbook that
+//! somebody has open never becomes the shared one, not even if its cells say the same. The only
+//! source is the package that the host got with the joined document, an [`ApprovedCheckpoint`].
+//! It is read here, and has to be for the same session and the same version of the document.
+//!
+//! What this cannot do: nothing in a package proves where it came from. That the bytes are the
+//! ones the server approved for this account is for the host to check before it brings them, as
+//! are sign-in, access and transport. What an approved package has besides its cells is shared
+//! already, so it stays and goes along. A package is refused if a save as `.xlsx` would leave
+//! something of it out, such as macros or a signature, and if it has named views.
+//!
 //! An edit that was accepted becomes one batch of the session, and the next one waits until
 //! the batch is in the store. What the shared document cannot hold, such as a new row or a
 //! format, is never told as if it could: the window keeps the edit, takes no more, and says
@@ -13,13 +25,14 @@
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 use jadawel_core::edit::Commit;
+use jadawel_core::losses::losses_on_save;
 use jadawel_core::{parse_bytes, write_xlsx, Cell, SecurityLimits, Workbook};
 use maktab_collab::adapters::jadawel::{Cell as Anchor, Id, Location, Sheet as Axes};
 use maktab_collab::engine::CollabEngine;
 use maktab_collab::semantic::SemanticDoc;
 use maktab_desktop::pilot::{Access, Binding, CommittedEdit, Host, Session};
 use maktab_protocol::collab::{
-    ActionSource, CollabError, Cut, EntityId, Intent, LocalOrigin, PeerId, MAX_EXPANDED_OPS,
+    ActionSource, CollabError, Cut, EntityId, Intent, LocalOrigin, PeerId, Stamp, MAX_EXPANDED_OPS,
 };
 use maktab_protocol::{ActorId, DocumentRole};
 use maktab_sdk::mirror::{self, Mirror};
@@ -43,7 +56,8 @@ pub enum SharedError {
     Mismatch,
     /// An edit waits for the store, or something is being typed.
     Busy,
-    /// The update is for another session, or an older one than what is shown.
+    /// The update is for another session, or an older one than what is shown. Or the workbook
+    /// is not the one of this session and this version of the document.
     Stale,
     /// Updates before this one are missing. Nothing of it was taken over.
     Gap,
@@ -76,9 +90,26 @@ pub enum SharedState {
     Recovery(SharedError),
 }
 
+/// The whole workbook of a joined document, as the host got it from there.
+///
+/// The host vouches for it: it fills this in only with what came over its signed-in connection
+/// for this document, and never with a workbook or a file that somebody has open. Nothing here
+/// can tell the two apart if they claim the same session and version.
+pub struct ApprovedCheckpoint {
+    /// The session that the host got it for.
+    pub binding: Binding,
+    /// The last update that is in it. Only later ones are taken over.
+    pub sequence: u64,
+    /// The version of the replicated document that it shows.
+    pub at: Stamp,
+    /// The bytes of the `.xlsx` package, unchanged.
+    pub package: Vec<u8>,
+}
+
 /// What the host has checked and joined.
 pub struct SharedDocument {
     pub session: Session,
+    pub checkpoint: ApprovedCheckpoint,
     pub engine: Box<dyn CollabEngine>,
     pub actor: ActorId,
     pub role: DocumentRole,
@@ -99,7 +130,8 @@ pub struct RemoteUpdate {
     pub sequence: u64,
     /// The update of the replicated document. It may be empty if only the order changed.
     pub delta: Vec<u8>,
-    /// The whole workbook after the update.
+    /// The whole workbook after the update. The host vouches for it as it does for an
+    /// [`ApprovedCheckpoint`].
     pub projection: Vec<u8>,
     /// Sheets that are not here keep their order.
     pub order: Vec<AxisOrder>,
@@ -182,6 +214,45 @@ fn content(wb: &Workbook, cell: &Cell, is_plain: bool) -> Done<Option<String>> {
         CellValue::Text(text) => Ok(Some(text.to_string())),
         CellValue::RichText(_) | CellValue::Error(_) => Err(SharedError::Unsupported),
     }
+}
+
+/// Whether all of a workbook may go to everybody who has the document, and comes out of a save
+/// whole. This is asked before it is shown, and again before each edit is sent.
+fn eligible(wb: &Workbook) -> Done {
+    // Everybody would get the named views, which are only for the person who made them.
+    if wb.source_format != SourceFormat::Xlsx
+        || wb.has_named_views()
+        || populated(wb) > MAX_SHARED_CELLS
+    {
+        return Err(SharedError::Unsupported);
+    }
+    let losses = losses_on_save(wb);
+    if !losses.is_empty() {
+        let kinds: Vec<_> = losses.iter().map(|loss| loss.kind).collect();
+        tracing::warn!(?kinds, "a shared workbook would lose something when saved");
+        return Err(SharedError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Read a package that the host vouches for. This is the only way for a workbook to get here.
+fn read_package(package: &[u8]) -> Done<Workbook> {
+    let wb = parse_bytes(package, Some("shared.xlsx"), &SecurityLimits::desktop())
+        .map_err(|_| SharedError::Corrupt)?;
+    let is_whole = wb.truncation_warnings.is_empty()
+        && wb.sheets.iter().any(Sheet::is_visible)
+        && !wb.sheets.iter().any(|sheet| sheet.truncated);
+    if !is_whole {
+        return Err(SharedError::Corrupt);
+    }
+    eligible(&wb)?;
+    Ok(wb)
+}
+
+/// Whether both are the same version of the same replicated document. The frontier follows
+/// from the vector, and may be written in more than one way.
+fn is_same_version(a: &Stamp, b: &Stamp) -> bool {
+    (a.codec, a.schema, a.epoch) == (b.codec, b.schema, b.epoch) && a.vector == b.vector
 }
 
 /// How many cells have something in them, also those that the results of a formula fill.
@@ -267,10 +338,6 @@ fn agree(
     if doc.metadata.get("app").map(String::as_str) != Some("jadawel") {
         return Err(SharedError::Unsupported);
     }
-    // Everybody would get the named views, which are only for the person who made them.
-    if populated(wb) > MAX_SHARED_CELLS || wb.has_named_views() {
-        return Err(SharedError::Unsupported);
-    }
     let mut nodes: Vec<_> = doc.nodes.values().collect();
     nodes.sort_by_key(|node| node.order);
     if nodes.len() != wb.sheets.len() {
@@ -333,9 +400,11 @@ fn agree(
 }
 
 impl Shared {
-    fn join(document: SharedDocument, book: &EditSession) -> Done<Self> {
+    /// Take over the joined document, with the workbook of its checkpoint.
+    fn join(document: SharedDocument) -> Done<(Self, Workbook)> {
         let SharedDocument {
             session,
+            checkpoint,
             mut engine,
             actor,
             role,
@@ -352,12 +421,7 @@ impl Shared {
         if !session.can_close() || engine.is_poisoned() {
             return Err(SharedError::Recovery);
         }
-        let wb = book.workbook();
-        if manifest.is_empty()
-            || book.ensure_complete().is_err()
-            || wb.source_format != SourceFormat::Xlsx
-            || !wb.sheets.iter().any(Sheet::is_visible)
-        {
+        if manifest.is_empty() {
             return Err(SharedError::Unsupported);
         }
         // An edit must not build on a document that waits for a part of itself.
@@ -365,8 +429,16 @@ impl Shared {
         if whole.pending.is_some() || engine.has_pending_replay() {
             return Err(SharedError::Gap);
         }
+        if checkpoint.binding != binding || !is_same_version(&checkpoint.at, &whole.at) {
+            return Err(SharedError::Stale);
+        }
+        // A session that was resumed has the workbook from its store.
+        if (session.projection()).is_some_and(|own| own != checkpoint.package.as_slice()) {
+            return Err(SharedError::Mismatch);
+        }
+        let wb = read_package(&checkpoint.package)?;
         let doc = engine.project().map_err(|_| SharedError::Corrupt)?;
-        let grids = agree(&doc, wb, Vec::new(), &[])?;
+        let grids = agree(&doc, &wb, Vec::new(), &[])?;
         if is_editable {
             // Whether the document takes edits of this account, before somebody makes one.
             if !PeerId(binding.peer).is_valid_writer() {
@@ -391,12 +463,12 @@ impl Shared {
             manifest,
             grids: Vec::new(),
             axes: Map::new(),
-            sequence: 0,
+            sequence: checkpoint.sequence,
             actions: 0,
             blocked: None,
         };
         shared.put(grids)?;
-        Ok(shared)
+        Ok((shared, wb))
     }
 
     /// Use these sheets and orders from here on.
@@ -468,12 +540,10 @@ impl Shared {
                 _ => {}
             }
         }
-        if changes.len() >= MAX_EXPANDED_OPS
-            || count.max(populated(wb)) > MAX_SHARED_CELLS
-            || wb.has_named_views()
-        {
+        if changes.len() >= MAX_EXPANDED_OPS || count > MAX_SHARED_CELLS {
             return Err(SharedError::Unsupported);
         }
+        eligible(wb)?;
         let intent = Intent::Compound(
             (changes.iter())
                 .map(|(index, key, value)| Intent::SetAttr {
@@ -549,18 +619,7 @@ impl Shared {
         if !self.session.can_close() {
             return Err(SharedError::Busy);
         }
-        let limits = SecurityLimits::desktop();
-        let book = parse_bytes(&update.projection, Some("shared.xlsx"), &limits)
-            .map_err(|_| SharedError::Corrupt)?;
-        let is_whole = book.truncation_warnings.is_empty()
-            && book.sheets.iter().any(Sheet::is_visible)
-            && !book.sheets.iter().any(|sheet| sheet.truncated);
-        if !is_whole {
-            return Err(SharedError::Corrupt);
-        }
-        if book.has_named_views() {
-            return Err(SharedError::Unsupported);
-        }
+        let book = read_package(&update.projection)?;
         if !update.delta.is_empty() {
             self.import(&update.delta)?;
         }
@@ -613,6 +672,15 @@ fn bind_axes(axes: &mut Map<EntityId, Axes>, grid: &Grid) -> Done {
 }
 
 impl Editor {
+    /// Something is typed, chosen or dragged that is not in the workbook yet, also if it does
+    /// not fit as it is.
+    fn has_open_edit(&self, w: &Window) -> bool {
+        w.get_inline_edit()
+            || w.get_draft() != w.get_original()
+            || !w.get_dialog().is_empty()
+            || self.has_open_chart_edit()
+    }
+
     /// Hand what was just edited to the shared document, if the workbook is one.
     pub(super) fn capture_commit(&mut self) {
         if self.cloud.is_none() {
@@ -689,16 +757,16 @@ pub struct SharedEditor {
     window: slint::Weak<Window>,
 }
 
-/// Show a shared workbook in this window. `book` is the one of the document that the host
-/// joined. Nothing happens to the window if the two do not fit together. Undo starts here:
-/// what was edited before is not shared, and cannot come back.
+/// Show the workbook of a joined document in this window, as it is in its checkpoint. What the
+/// window had before is no part of it. Nothing happens to the window if the workbook and the
+/// document do not fit together. Undo starts here.
 pub fn bind_shared_workbook(
     win: &Window,
-    mut book: EditSession,
     document: SharedDocument,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Done<SharedEditor> {
-    let shared = Shared::join(document, &book)?;
+    let (shared, wb) = Shared::join(document)?;
+    let mut book = EditSession::from_workbook(wb);
     book.start_over();
     let (editor, _) = bind_editor_parts(
         win,
@@ -736,9 +804,15 @@ impl SharedEditor {
         self.with(|e, _| (e.cloud.as_ref()).map_or(Err(SharedError::Window), |s| Ok(s.state())))
     }
 
-    /// Whether nothing would be lost that the shared document does not have yet.
+    /// Whether nothing would be lost that the shared document does not have yet. That is also
+    /// what is still being typed, in a cell, a dialog or the pane of a chart. In
+    /// [`SharedState::Pending`] and [`SharedState::Recovery`] the answer is always no.
     pub fn can_close(&self) -> bool {
-        let can = self.with(|e, _| Ok(e.cloud.as_ref().is_some_and(Shared::can_close)));
+        let can = self.with(|e, w| {
+            e.capture_commit();
+            let is_stored = e.cloud.as_ref().is_some_and(Shared::can_close);
+            Ok(is_stored && !e.has_open_edit(w))
+        });
         can.unwrap_or(false)
     }
 
@@ -758,8 +832,7 @@ impl SharedEditor {
     pub fn apply_remote(&self, update: RemoteUpdate) -> Done {
         self.with(|e, w| {
             e.capture_commit();
-            let is_typing = w.get_inline_edit() || w.get_draft() != w.get_original();
-            let is_busy = is_typing || !w.get_dialog().is_empty() || e.chart_state() != 0;
+            let is_busy = e.has_open_edit(w);
             let sheet = e.sheet;
             let shared = e.cloud.as_mut().ok_or(SharedError::Window)?;
             if is_busy && shared.blocked.is_none() {
