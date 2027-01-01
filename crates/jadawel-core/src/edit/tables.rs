@@ -361,7 +361,7 @@ impl EditSession {
             .ok_or_else(not_found)
     }
 
-    /// Make a table of a range. Its id comes back.
+    /// Make a table of a range, whichever of its corners come first. Its id comes back.
     pub fn format_as_table(
         &mut self,
         sheet: usize,
@@ -370,7 +370,14 @@ impl EditSession {
     ) -> Result<u32> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
+        self.check_coords(sheet, range.start_row, range.start_col)?;
         self.check_coords(sheet, range.end_row, range.end_col)?;
+        let range = MergedRange {
+            start_row: range.start_row.min(range.end_row),
+            start_col: range.start_col.min(range.end_col),
+            end_row: range.start_row.max(range.end_row),
+            end_col: range.start_col.max(range.end_col),
+        };
         if setup.header_row && range.start_row == range.end_row {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }

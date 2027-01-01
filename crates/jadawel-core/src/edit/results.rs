@@ -1789,6 +1789,10 @@ mod tests {
     }
 
     fn format_with_header(s: &mut EditSession, name: &str) -> Result<()> {
+        format_range(s, area(name))
+    }
+
+    fn format_range(s: &mut EditSession, range: MergedRange) -> Result<()> {
         let setup = TableSetup {
             name: String::new(),
             header_row: true,
@@ -1800,7 +1804,104 @@ mod tests {
             style: None,
             total_label: "Total".into(),
         };
-        s.format_as_table(0, area(name), &setup).map(drop)
+        s.format_as_table(0, range, &setup).map(drop)
+    }
+
+    /// The same cells, selected from each of the four corners.
+    fn from_each_corner(name: &str) -> [MergedRange; 4] {
+        let at = area(name);
+        let ((top, bottom), (left, right)) =
+            ((at.start_row, at.end_row), (at.start_col, at.end_col));
+        let corners = [
+            (top, left, bottom, right),
+            (bottom, left, top, right),
+            (top, right, bottom, left),
+            (bottom, right, top, left),
+        ];
+        corners.map(|(start_row, start_col, end_row, end_col)| MergedRange {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+        })
+    }
+
+    #[test]
+    fn a_table_is_the_same_from_each_corner_of_a_selection() {
+        let book = |formula: &str, mode: Mode| {
+            let mut s = EditSession::new_blank(false);
+            let inputs = [
+                ("F3", "Size"),
+                ("F4", "1"),
+                ("F5", "2"),
+                ("E4", "7"),
+                ("E5", "=F5*10"),
+                ("H1", "=SUBTOTAL(2,F4:F5)"),
+                ("E1", formula),
+            ];
+            type_in(&mut s, &inputs);
+            let shown = ["1".to_string()].into_iter().collect();
+            s.filter_values(0, area("F3:F5"), 5, shown).unwrap();
+            type_in(&mut s, &[]);
+            s.wb.calculation.mode = mode;
+            s
+        };
+        for mode in [Mode::Manual, Mode::Automatic] {
+            for range in from_each_corner("E3:F5") {
+                let mut s = book("=SEQUENCE(H1)", mode);
+                let before = s.snapshot();
+                format_range(&mut s, range).unwrap();
+                let check = |s: &EditSession| {
+                    let sheet = &s.wb.sheets[0];
+                    assert_eq!(sheet.tables[0].range, area("E3:F5"), "{range:?}");
+                    assert!(sheet.auto_filter.is_none());
+                    assert!(!text_at(s, "E3").is_empty());
+                    assert_eq!(text_at(s, "F3"), "Size");
+                    let formula = sheet.get_cell(4, 4).unwrap().formula.as_deref();
+                    assert_eq!(formula, Some("F5*10"));
+                };
+                check(&s);
+                assert!(s.undo());
+                assert!(s.wb.sheets[0].cells == before.sheets[0].cells);
+                assert!(s.wb.sheets[0].auto_filter.is_some() && s.wb.sheets[0].tables.is_empty());
+                assert!(s.redo());
+                s.recalculate_with_date(None).unwrap();
+                check(&s);
+                assert_eq!(text_at(&s, "E5"), "20");
+                assert_eq!(results(&s)[..2], ["1", "2"]);
+
+                // The results that come back with the filtered row have no room.
+                let mut s = book("=SEQUENCE(1+H1)", mode);
+                table_refused(&mut s, |s| format_range(s, range));
+                assert!(s.can_undo() && s.can_redo());
+                let sheet = &s.wb.sheets[0];
+                assert!(sheet.auto_filter.is_some() && sheet.filtered_out(4));
+                s.recalculate_with_date(None).unwrap();
+                assert_eq!(results(&s), ["1", "2", "", ""]);
+            }
+
+            // Either corner can be outside, and the filter stays as well.
+            let inside = (2, 4);
+            for outside in [(MAX_EXCEL_ROWS, 5), (4, MAX_EXCEL_COLS)] {
+                for (start, end) in [(inside, outside), (outside, inside)] {
+                    let range = MergedRange {
+                        start_row: start.0,
+                        start_col: start.1,
+                        end_row: end.0,
+                        end_col: end.1,
+                    };
+                    let mut s = book("=SEQUENCE(H1)", mode);
+                    refused(&mut s, "exceed Excel grid bounds", |s| {
+                        format_range(s, range)
+                    });
+                }
+            }
+            // A header alone is no table in any direction.
+            for range in from_each_corner("E3:F3") {
+                let mut s = book("=SEQUENCE(H1)", mode);
+                refused(&mut s, TABLE_ROWS_MESSAGE, |s| format_range(s, range));
+            }
+        }
     }
 
     #[test]
