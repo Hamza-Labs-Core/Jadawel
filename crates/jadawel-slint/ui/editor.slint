@@ -708,6 +708,10 @@ export component JadawelEditor inherits Window {
             if (part < 0) { return true; }
             if (part != FilterForm.part) { filters.show-part(part); }
             filters.apply();
+        } else if (kind == "calculation" && root.shared-book && root.calculation-changed) {
+            // The shared document cannot hold them, so they never go into it unasked.
+            root.calculation-waits = true;
+            return false;
         } else { return true; }
         if (root.dialog == kind) { return false; }
         root.brought-in = true;
@@ -1079,6 +1083,14 @@ export component JadawelEditor inherits Window {
     out property <bool> formula-has-focus: formula.has-focus;
     out property <bool> entry-has-focus: entry.has-focus;
     out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "" || root.menu != 0 || EntryPick.open || root.save-warning != "" || RecentFiles.missing != "";
+    /// The list of a cell or the menu of a header is open, and is for the sheet as it is now.
+    out property <bool> sheet-choice-open: root.menu != 0 || EntryPick.open;
+    /// Where the workbook is kept. A shared one has no file, and its edits may still be on their
+    /// way to others, so it does not say more than that none of them is unsaved here.
+    out property <string> save-status: root.dirty || root.pending || (!root.on-disk && !root.shared-book)
+        ? (root.ui-rtl ? "غير محفوظ" : "Not saved")
+        : root.shared-book ? (root.ui-rtl ? "مشترك · لا شيء غير محفوظ" : "Shared · nothing unsaved")
+        : (root.ui-rtl ? "محفوظ على جهازك" : "Saved on this device");
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -1088,6 +1100,7 @@ export component JadawelEditor inherits Window {
         : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
         : root.read-only ? (root.all-sheets-hidden
             ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
+            : root.shared-book ? (root.ui-rtl ? "لا يمكن تعديل هذا المصنف المشترك الآن." : "This shared workbook cannot be edited now.")
             : (root.ui-rtl ? "للقراءة فقط: هذا المصنف أكبر من أن يُحرَّر في جداول." : "Read only: this workbook is too large to edit in Jadawel."))
         : root.cell-note != "" ? root.cell-note
         : root.old-note != "" ? root.old-note
@@ -1652,6 +1665,16 @@ export component JadawelEditor inherits Window {
     in-out property <string> iteration-count;
     in-out property <string> iteration-delta;
     private property <bool> calculation-error;
+    /// The window was asked to close while options that were changed wait for their button.
+    private property <bool> calculation-waits;
+    /// The options as the dialog came up with them.
+    private property <int> first-mode;
+    private property <bool> first-iteration;
+    private property <bool> first-precision;
+    private property <string> first-count;
+    private property <string> first-delta;
+    private property <bool> calculation-changed: root.calculation-mode != root.first-mode || root.iteration != root.first-iteration
+        || root.precision-shown != root.first-precision || root.iteration-count != root.first-count || root.iteration-delta != root.first-delta;
     callback calculate(string) -> bool;
     function calculation-command(id: int) {
         if root.update-installing || PrintState.open || root.dialog != "" || (id == 162 && root.read-only) { return; }
@@ -1663,6 +1686,12 @@ export component JadawelEditor inherits Window {
         if !root.action(EditAction.commit,0) { return; }
         if id == 162 {
             root.calculation-error = false;
+            root.calculation-waits = false;
+            root.first-mode = root.calculation-mode;
+            root.first-iteration = root.iteration;
+            root.first-precision = root.precision-shown;
+            root.first-count = root.iteration-count;
+            root.first-delta = root.iteration-delta;
             root.dialog = "calculation";
             calc-mode.focus();
         } else {
@@ -3906,9 +3935,7 @@ export component JadawelEditor inherits Window {
                 Label {
                     x: root.ui-rtl ? 134px : parent.width - 294px; width: 160px; height: 100%;
                     color: Tokens.ink-body; font-size: 11.5px; horizontal-alignment: center;
-                    text: root.on-disk && !root.dirty && !root.pending
-                        ? (root.ui-rtl ? "محفوظ على جهازك" : "Saved on this device")
-                        : (root.ui-rtl ? "غير محفوظ" : "Not saved");
+                    text: root.save-status;
                 }
                 HorizontalLayout {
                 x: root.ui-rtl ? 14px : parent.width - 130px; y: 1px; width: 116px; height: 30px; spacing: 2px;
@@ -4002,6 +4029,7 @@ export component JadawelEditor inherits Window {
                 }
                 Label { x: 20px; y: 238px; width: 420px; height: 58px; wrap: word-wrap; accessible-live-region: polite;
                     text: root.calculation-error ? (root.ui-rtl ? "أدخل عددًا صحيحًا موجبًا وتغييرًا غير سالب." : "Enter a positive whole count and a nonnegative change.")
+                        : root.calculation-waits && root.calculation-changed ? (root.ui-rtl ? "غيّرت هذه الخيارات. اختر «تطبيق» أو «إلغاء» قبل إغلاق النافذة." : "You changed these options. Choose Apply or Cancel before you close the window.")
                         : root.precision-shown ? (root.ui-rtl ? "سيؤدي التقريب إلى حذف الأرقام غير المعروضة." : "Rounding permanently removes undisplayed digits.") : ""; }
                 calc-apply := DialogButton { x: root.ui-rtl ? 20px : 320px; y: 306px; width: 120px; label: root.ui-rtl ? "تطبيق" : "Apply";
                     clicked => { if root.calculate("settings") { root.dismiss(); } else { root.calculation-error = true; } }

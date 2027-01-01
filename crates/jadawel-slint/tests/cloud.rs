@@ -14,15 +14,16 @@ use std::time::Duration;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::model::{ChartKind, MergedRange};
+use jadawel_core::validation::{EntryRule, EntryTest, ListSource};
 use jadawel_core::what_if::Scenario;
 use jadawel_core::{
     write_ods, write_xlsx, Cell, CellValue, EditSession, Sheet, SourceFormat, Workbook,
 };
 use jadawel_slint::{
     bind_shared_workbook, open_editor_file, ApprovedCheckpoint, AxisOrder, CellFormat, ChartForm,
-    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, EntryForm, JadawelEditor,
-    MemoryClipboard, RemoteUpdate, RuleForm, SharedDocument, SharedEditor, SharedError,
-    SharedState, SheetTools,
+    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, EntryForm, EntryPick,
+    JadawelEditor, MemoryClipboard, RemoteUpdate, RuleForm, SharedDocument, SharedEditor,
+    SharedError, SharedState, SheetTools,
 };
 use maktab_collab::adapters::jadawel::Location;
 use maktab_collab::engine::{CollabEngine, EngineCapabilities, EngineConfig};
@@ -1340,9 +1341,195 @@ fn a_stored_edit_is_not_asked_about_and_one_that_waits_is() {
 
     shared.flush(&mut store.db, 5).unwrap();
     assert!(!w.get_dirty() && shared.can_close());
+    assert_eq!(w.get_save_status(), "Shared · nothing unsaved");
     w.window().dispatch_event(WindowEvent::CloseRequested);
     wait(1);
     assert!(!w.get_unsaved_open() && !w.window().is_visible());
+}
+
+/// Two sheets, and a list for A1 of the first one.
+fn listed_book() -> EditSession {
+    let mut s = sheets_book(&[("Jan", "1"), ("Feb", "2")]);
+    let rule = EntryRule {
+        test: EntryTest::List(ListSource::Items(vec!["1".into(), "5".into()])),
+        ..EntryRule::default()
+    };
+    let cells = [MergedRange::clamped(0, 0, 0, 0)];
+    s.add_entry_rule(0, &cells, &rule).unwrap();
+    s
+}
+
+#[test]
+fn an_item_of_an_open_list_never_goes_into_another_sheet() {
+    let id = |number: u128| EntityId(Uuid::from_u128(0x100 + number));
+    let cells = |value| map(&[("c:0:0", value)]);
+    let sheets = vec![(id(0), "Jan", cells("1")), (id(1), "Feb", cells("2"))];
+    let (me, mut peer) = joined_sheets(sheets);
+    let (w, mut store) = (window(), Store::new());
+    let shared = share_book(&w, me, listed_book());
+    let pick = w.global::<EntryPick>();
+    let left = sheets_book(&[("Feb", "2")]);
+
+    // Somebody deletes the sheet while the list of a cell in it is open.
+    go(&w, 0, 0);
+    assert!(w.invoke_open_list());
+    assert_eq!(pick.get_items().iter().collect::<Vec<_>>(), ["1", "5"]);
+    let gone = peer.copy(7).edit(Intent::DeleteNode { id: id(0) });
+    for _ in 0..2 {
+        let busy = shared.apply_remote(update_book(1, gone.clone(), &left));
+        assert_eq!(busy, Err(SharedError::Busy));
+        assert!(pick.get_open() && w.get_sheet_name() == "Jan");
+    }
+    // Storing is no reason to close it.
+    shared.flush(&mut store.db, 5).unwrap();
+    assert!(pick.get_open());
+    press(&w, &[Key::DownArrow.into()]);
+    press(&w, &[Key::Return.into()]);
+    assert!(!pick.get_open(), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    peer.take(&store.send().unwrap().delta);
+    assert_eq!(peer.cells_of(id(0))["c:0:0"], "5");
+    assert_eq!(peer.cells_of(id(1))["c:0:0"], "2");
+
+    // Once it is closed the update comes in, and nothing of the list is left.
+    assert!(w.invoke_open_list());
+    let gone = peer.edit(Intent::DeleteNode { id: id(0) });
+    let busy = shared.apply_remote(update_book(1, gone.clone(), &left));
+    assert_eq!(busy, Err(SharedError::Busy));
+    press(&w, &[Key::Escape.into()]);
+    assert!(!pick.get_open());
+    shared.apply_remote(update_book(1, gone, &left)).unwrap();
+    assert_eq!(w.get_sheet_name(), "Feb");
+    assert!(!pick.invoke_take(1));
+    assert_eq!(shown(&w, 0, 0), "2");
+    assert!(shared.can_close());
+    shared.flush(&mut store.db, 7).unwrap();
+    assert!(store.send().is_none());
+}
+
+#[test]
+fn an_update_waits_for_the_menu_of_a_header_and_ends_the_drag_of_a_sheet() {
+    let (me, mut peer) = joined();
+    let w = window();
+    let shared = share(&w, me);
+    let delta = peer.set("c:0:0", "Fees");
+    let after = [(0, 0, "Fees"), FIRST[1], FIRST[2]];
+    go(&w, 0, 0);
+    let position = LogicalPosition::new(w.get_grid_x() + w.get_cell_x() + 20., w.get_grid_y() + 4.);
+    let button = PointerEventButton::Right;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert!(w.get_sheet_choice_open(), "the menu is open");
+    let busy = shared.apply_remote(update(1, delta.clone(), &after));
+    assert_eq!(busy, Err(SharedError::Busy));
+    assert!(w.get_sheet_choice_open());
+    press(&w, &[Key::Escape.into()]);
+    assert!(!w.get_sheet_choice_open());
+
+    // The place in the list that was pressed can be another sheet after the update.
+    let tools = w.global::<SheetTools>();
+    tools.set_held(0);
+    tools.set_dragging(true);
+    shared.apply_remote(update(1, delta, &after)).unwrap();
+    assert!(tools.get_held() == -1 && !tools.get_dragging());
+}
+
+#[test]
+fn the_status_of_a_shared_workbook_names_no_disk() {
+    let (me, _) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    let (clean, unsaved) = ("Shared · nothing unsaved", "Not saved");
+    assert_eq!(w.get_save_status(), clean);
+    go(&w, 2, 0);
+    w.set_draft("Travel".into());
+    assert_eq!(w.get_save_status(), unsaved);
+    assert!(w.invoke_action(A::Commit, 0), "{}", w.get_message());
+    assert_eq!(w.get_save_status(), unsaved);
+    assert!(shared.flush(&mut store.db, END).is_err());
+    assert_eq!(w.get_save_status(), unsaved);
+    shared.flush(&mut store.db, 5).unwrap();
+    assert_eq!(w.get_save_status(), clean);
+    assert!(!w.get_on_disk() && w.get_workbook_path().is_empty());
+    w.set_ui_rtl(true);
+    assert_eq!(w.get_save_status(), "مشترك · لا شيء غير محفوظ");
+    w.set_ui_rtl(false);
+
+    // What the document cannot hold is not saved anywhere.
+    assert!(w.invoke_action(A::InsertRow, 0), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    assert_eq!(w.get_save_status(), unsaved);
+
+    // A local workbook says what it did before.
+    let clipboard = Arc::new(MemoryClipboard::new());
+    let local = EditSession::new_blank(false);
+    jadawel_slint::bind_editor_with_clipboard(&w, local, None, clipboard).unwrap();
+    assert_eq!(w.get_save_status(), unsaved);
+}
+
+#[test]
+fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
+    let (me, mut peer) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    let options = || {
+        (
+            w.get_calculation_mode(),
+            w.get_iteration(),
+            w.get_precision_shown(),
+            w.get_iteration_count().to_string(),
+            w.get_iteration_delta().to_string(),
+        )
+    };
+    // What is typed goes into the workbook as the dialog comes up, and waits for the store.
+    go(&w, 2, 0);
+    w.set_draft("Travel".into());
+    w.invoke_run_command(162);
+    assert_eq!(w.get_dialog(), "calculation");
+    assert_eq!(shared.state(), Ok(SharedState::Pending));
+    let first = options();
+    w.set_calculation_mode(2);
+    w.set_iteration(!first.1);
+    w.set_precision_shown(!first.2);
+    w.set_iteration_count("7x".into());
+    w.set_iteration_delta("0.".into());
+    let chosen = options();
+    let is_kept = || {
+        assert_eq!(options(), chosen);
+        assert_eq!(w.get_dialog(), "calculation");
+        assert!(!shared.can_close());
+    };
+    assert!(shared.flush(&mut store.db, END).is_err());
+    is_kept();
+    shared.flush(&mut store.db, 5).unwrap();
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    is_kept();
+    // There is nothing left to store.
+    shared.flush(&mut store.db, 6).unwrap();
+    is_kept();
+    peer.take(&store.send().unwrap().delta);
+    let delta = peer.set("c:0:0", "Fees");
+    let after = [(0, 0, "Fees"), FIRST[1], FIRST[2], (2, 0, "Travel")];
+    let busy = shared.apply_remote(update(1, delta.clone(), &after));
+    assert_eq!(busy, Err(SharedError::Busy));
+    is_kept();
+    // Neither does the window go away with them.
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    wait(1);
+    assert!(w.window().is_visible());
+    is_kept();
+
+    w.invoke_dismiss();
+    assert!(shared.can_close());
+    shared.apply_remote(update(1, delta, &after)).unwrap();
+    // Cancel took them back.
+    w.invoke_run_command(162);
+    assert_eq!(options(), first);
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    wait(1);
+    assert!(!w.window().is_visible(), "nothing is changed in the dialog");
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub enum SharedError {
     Unsupported,
     /// The workbook and the shared document do not say the same.
     Mismatch,
-    /// An edit waits for the store, or something is being typed.
+    /// An edit waits for the store, or something is being typed or chosen.
     Busy,
     /// The update is for another session, or an older one than what is shown. Or the workbook
     /// is not the one of this session and this version of the document.
@@ -765,6 +765,9 @@ impl Editor {
         self.held = None;
         self.brush = None;
         self.names = None;
+        self.forget_list();
+        // A sheet that is dragged in the list may be at another place now.
+        w.global::<crate::SheetTools>().invoke_let_go();
         self.told_picture = None;
         self.selected_shape = None;
         self.charts = charts::State::default();
@@ -857,7 +860,8 @@ impl SharedEditor {
     pub fn apply_remote(&self, update: RemoteUpdate) -> Done {
         self.with(|e, w| {
             e.capture_commit();
-            let is_busy = e.has_open_edit(w);
+            // A list or a menu that is open is for a cell or a row of the sheet as it is.
+            let is_busy = e.has_open_edit(w) || w.get_sheet_choice_open();
             let sheet = e.sheet;
             let shared = e.cloud.as_mut().ok_or(SharedError::Window)?;
             if is_busy && shared.blocked.is_none() {

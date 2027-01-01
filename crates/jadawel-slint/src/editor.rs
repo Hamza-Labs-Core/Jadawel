@@ -507,6 +507,8 @@ fn bind_editor_parts(
     win.set_default_save_ods(state.default_save_ods);
     state.describe_file(win);
     state.sync(win);
+    // Also if the dialog was open for the workbook from before.
+    state.sync_calculation(win);
     if state.session.workbook().omitted_names {
         win.set_message(
             if win.get_ui_rtl() {
@@ -4392,12 +4394,10 @@ impl Editor {
         Ok(())
     }
 
-    fn sync_revision(&mut self, w: &Window) {
+    /// Show the calculation options that the workbook has.
+    fn sync_calculation(&self, w: &Window) {
         use jadawel_core::calculation::Mode;
-        #[cfg(feature = "cloud")]
-        self.capture_commit();
-        let wb = self.session.workbook();
-        let c = wb.calculation;
+        let c = self.session.workbook().calculation;
         w.set_calculation_mode(match c.mode {
             Mode::Automatic => 0,
             Mode::AutoNoTable => 1,
@@ -4407,6 +4407,18 @@ impl Editor {
         w.set_iteration_count(c.count.to_string().into());
         w.set_iteration_delta(c.delta.to_string().into());
         w.set_precision_shown(!c.full_precision);
+    }
+
+    fn sync_revision(&mut self, w: &Window) {
+        use jadawel_core::calculation::Mode;
+        #[cfg(feature = "cloud")]
+        self.capture_commit();
+        // In the open dialog they are what somebody chooses, until its button.
+        if w.get_dialog() != "calculation" {
+            self.sync_calculation(w);
+        }
+        let wb = self.session.workbook();
+        let c = wb.calculation;
         let ar = w.get_ui_rtl();
         let mut note = String::new();
         if wb.needs_calculation && c.mode == Mode::Manual {

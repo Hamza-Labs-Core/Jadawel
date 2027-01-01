@@ -248,6 +248,8 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     });
 
     let pick = win.global::<EntryPick>();
+    // A list that is still open is one of the workbook from before.
+    pick.set_open(false);
     let weak = win.as_weak();
     let model = editor.clone();
     pick.on_read(move |typed| {
@@ -533,6 +535,13 @@ impl Editor {
         pick.set_items(ModelRc::from(Rc::new(VecModel::from(items))));
         pick.set_note(note.into());
         self.entries.shown = shown;
+    }
+
+    /// The items belong to a cell of a workbook that is not here any more.
+    #[cfg(feature = "cloud")]
+    pub(super) fn forget_list(&mut self) {
+        self.entries.list = EntryList::default();
+        self.entries.shown.clear();
     }
 
     fn take_item(&mut self, w: &Window, index: usize) -> Result<()> {
