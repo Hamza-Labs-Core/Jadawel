@@ -322,7 +322,7 @@ fn a_formula_and_its_results_move_in_a_file_calculated_on_request() {
         let is_bold = |s: &EditSession| {
             let (wb, at) = (s.workbook(), at(to));
             let cell = wb.sheets[0].get_cell(at.start_row + 1, at.start_col);
-            wb.style(cell.unwrap().style_id).bold
+            wb.style(cell.unwrap().style_id).font.bold
         };
         assert!(is_bold(&s));
         // The file has the same results, and a calculation finds them again.
