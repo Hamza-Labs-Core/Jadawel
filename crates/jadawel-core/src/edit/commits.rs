@@ -84,11 +84,7 @@ impl EditSession {
             ..Default::default()
         };
         self.wb = CurrentBook(Arc::new(wb));
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.history_bytes = 0;
-        self.pending_range = None;
-        self.indic_seed = None;
+        self.end_history();
         self.shown_rules = None;
         self.filter_rules = KnownRules::default();
         self.shown_entries = None;
@@ -99,6 +95,25 @@ impl EditSession {
         if self.watch.is_some() {
             self.watch_commits();
         }
+    }
+
+    /// Nobody goes back behind the workbook as it is now, and nothing in it is unsaved. A host
+    /// calls this before it shares the workbook: undo of an older edit would share what was
+    /// there before.
+    pub fn start_over(&mut self) {
+        self.end_history();
+        self.mark_saved();
+        if self.watch.is_some() {
+            self.watch_commits();
+        }
+    }
+
+    fn end_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.history_bytes = 0;
+        self.pending_range = None;
+        self.indic_seed = None;
     }
 
     /// The number of the next state. `cells` if the edit only typed in cells, as far as its

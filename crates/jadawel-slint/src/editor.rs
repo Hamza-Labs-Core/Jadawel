@@ -386,6 +386,9 @@ pub(crate) fn bind_editor_inner(
     Ok(updater)
 }
 
+/// An editor and what installs its updates.
+type EditorParts = (Rc<RefCell<Editor>>, Option<Rc<UpdateHandle>>);
+
 /// The same, and the editor itself for a host that goes on with it.
 fn bind_editor_parts(
     win: &Window,
@@ -395,7 +398,7 @@ fn bind_editor_parts(
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
     desktop: crate::print::Desktop,
-) -> Result<(Rc<RefCell<Editor>>, Option<Rc<UpdateHandle>>)> {
+) -> Result<EditorParts> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
     let mut session = if all_hidden {

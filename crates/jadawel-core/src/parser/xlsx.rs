@@ -263,6 +263,7 @@ pub fn parse_xlsx_from_zip(
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
             "customWorkbookView" => {
+                wb.had_views = true;
                 let is_known = |guid: &str| wb.custom_views.iter().any(|v| v.guid == guid);
                 let view = crate::custom_view::CustomView::read(node)
                     .filter(|_| wb.custom_views.len() < crate::custom_view::MAX_CUSTOM_VIEWS)
@@ -1580,6 +1581,7 @@ fn read_named_views(
         .values()
         .filter(|rel| !rel.external && rel.rel_type.ends_with("/namedSheetView"));
     for rel in own {
+        sheet.had_views = true;
         let part = resolve_ooxml_target(dir, &rel.target).ok();
         let xml = part.and_then(|part| zip.read_utf8(&part).ok()?);
         let doc = xml
@@ -2267,6 +2269,7 @@ fn parse_worksheet(
             }
             "customSheetViews" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.had_views |= section.children().any(|view| view.is_element());
                 sheet.views.read(section);
             }
             "scenarios" => {

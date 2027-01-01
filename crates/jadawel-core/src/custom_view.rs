@@ -706,6 +706,17 @@ impl Workbook {
         &self.custom_views
     }
 
+    /// Whether a saved file can have named views, of the workbook or of one sheet. They show
+    /// how somebody looks at the cells. Those that the opened file had count until it is
+    /// opened again, because what could not be read of them stays in it.
+    pub fn has_named_views(&self) -> bool {
+        self.had_views
+            || !self.custom_views.is_empty()
+            || (self.sheets.iter()).any(|sheet| {
+                sheet.had_views || !sheet.named_views.is_empty() || !sheet.views.states.is_empty()
+            })
+    }
+
     /// Whether a save writes the views of a sheet again, instead of those in the file.
     pub(crate) fn rewrites_views(&self, sheet: &Sheet) -> bool {
         let known = |guid: &String| self.custom_views.iter().any(|view| view.guid == *guid);

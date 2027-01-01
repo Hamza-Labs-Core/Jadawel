@@ -10,7 +10,7 @@
 //! the batch is in the store. What the shared document cannot hold, such as a new row or a
 //! format, is never told as if it could: the window keeps the edit, takes no more, and says
 //! [`SharedState::Recovery`].
-use std::collections::BTreeMap as Map;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 use jadawel_core::edit::Commit;
 use jadawel_core::{parse_bytes, write_xlsx, Cell, SecurityLimits, Workbook};
@@ -19,7 +19,7 @@ use maktab_collab::engine::CollabEngine;
 use maktab_collab::semantic::SemanticDoc;
 use maktab_desktop::pilot::{Access, Binding, CommittedEdit, Host, Session};
 use maktab_protocol::collab::{
-    ActionSource, CollabError, EntityId, Intent, LocalOrigin, PeerId, MAX_EXPANDED_OPS,
+    ActionSource, CollabError, Cut, EntityId, Intent, LocalOrigin, PeerId, MAX_EXPANDED_OPS,
 };
 use maktab_protocol::{ActorId, DocumentRole};
 use maktab_sdk::mirror::{self, Mirror};
@@ -45,7 +45,7 @@ pub enum SharedError {
     Busy,
     /// The update is for another session, or an older one than what is shown.
     Stale,
-    /// Updates before this one are missing.
+    /// Updates before this one are missing. Nothing of it was taken over.
     Gap,
     /// The update cannot be read.
     Corrupt,
@@ -113,6 +113,8 @@ struct Grid {
     /// Every row and column is still where it was first, so its name is its place.
     is_plain: bool,
     cells: Map<String, String>,
+    /// Cells that others left without text. The document still counts them.
+    blank: Set<String>,
 }
 
 pub(super) struct Shared {
@@ -180,6 +182,14 @@ fn content(wb: &Workbook, cell: &Cell, is_plain: bool) -> Done<Option<String>> {
         CellValue::Text(text) => Ok(Some(text.to_string())),
         CellValue::RichText(_) | CellValue::Error(_) => Err(SharedError::Unsupported),
     }
+}
+
+/// How many cells have something in them, also those that the results of a formula fill.
+fn populated(wb: &Workbook) -> usize {
+    let cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
+    cells
+        .filter(|cell| cell.formula.is_some() || cell.value != CellValue::Empty)
+        .count()
 }
 
 /// Whether the cell only shows a result of a formula in another one.
@@ -257,13 +267,8 @@ fn agree(
     if doc.metadata.get("app").map(String::as_str) != Some("jadawel") {
         return Err(SharedError::Unsupported);
     }
-    if wb
-        .sheets
-        .iter()
-        .map(|sheet| sheet.cells.len())
-        .sum::<usize>()
-        > MAX_SHARED_CELLS
-    {
+    // Everybody would get the named views, which are only for the person who made them.
+    if populated(wb) > MAX_SHARED_CELLS || wb.has_named_views() {
         return Err(SharedError::Unsupported);
     }
     let mut nodes: Vec<_> = doc.nodes.values().collect();
@@ -294,12 +299,15 @@ fn agree(
             rows,
             cols,
             cells: Map::new(),
+            blank: Set::new(),
         };
         let mut last = (0, 0);
         for (name, text) in &node.attrs {
             if let Some((row, col)) = place(name) {
                 last = (last.0.max(row), last.1.max(col));
-                if !text.is_empty() {
+                if text.is_empty() {
+                    grid.blank.insert(name.clone());
+                } else {
                     grid.cells.insert(name.clone(), text.clone());
                 }
             } else if !matches!(name.as_str(), "name" | "dir" | "ref") {
@@ -351,6 +359,11 @@ impl Shared {
             || !wb.sheets.iter().any(Sheet::is_visible)
         {
             return Err(SharedError::Unsupported);
+        }
+        // An edit must not build on a document that waits for a part of itself.
+        let whole = (engine.checkpoint(Cut::Full)).map_err(|_| SharedError::Corrupt)?;
+        if whole.pending.is_some() || engine.has_pending_replay() {
+            return Err(SharedError::Gap);
         }
         let doc = engine.project().map_err(|_| SharedError::Corrupt)?;
         let grids = agree(&doc, wb, Vec::new(), &[])?;
@@ -440,8 +453,25 @@ impl Shared {
         if changes.is_empty() {
             return Ok(());
         }
-        let count: usize = self.grids.iter().map(|grid| grid.cells.len()).sum();
-        if changes.len() >= MAX_EXPANDED_OPS || count + changes.len() > MAX_SHARED_CELLS {
+        // What is there after the edit counts: another value in a cell is no new cell.
+        let mut count: usize = (self.grids.iter())
+            .map(|grid| grid.cells.len() + grid.blank.len())
+            .sum();
+        for (index, key, own) in &changes {
+            let grid = &self.grids[*index];
+            match (
+                grid.cells.contains_key(key) || grid.blank.contains(key),
+                own,
+            ) {
+                (false, Some(_)) => count += 1,
+                (true, None) => count -= 1,
+                _ => {}
+            }
+        }
+        if changes.len() >= MAX_EXPANDED_OPS
+            || count.max(populated(wb)) > MAX_SHARED_CELLS
+            || wb.has_named_views()
+        {
             return Err(SharedError::Unsupported);
         }
         let intent = Intent::Compound(
@@ -470,13 +500,41 @@ impl Shared {
         // The session has the edit from here on, and keeps it for the store.
         (self.engine.commit_prepared(prepared)).map_err(|_| SharedError::Recovery)?;
         for (index, key, value) in changes {
-            let cells = &mut self.grids[index].cells;
+            let grid = &mut self.grids[index];
+            grid.blank.remove(&key);
             match value {
-                Some(value) => cells.insert(key, value),
-                None => cells.remove(&key),
+                Some(value) => grid.cells.insert(key, value),
+                None => grid.cells.remove(&key),
             };
         }
         Ok(())
+    }
+
+    /// Put an update in the document, all of it or nothing. The engine keeps what it cannot
+    /// use yet, and may have applied a part of it: an edit that is made then would build on
+    /// something that the window does not show. So the document goes back to what it was.
+    fn import(&mut self, delta: &[u8]) -> Done {
+        let before = (self.engine.checkpoint(Cut::Full)).map_err(|_| SharedError::Recovery)?;
+        let dropped = self.engine.dropped_waiting_changes();
+        let mut applied = self.engine.import(delta);
+        while applied.is_ok() && self.engine.has_pending_replay() {
+            applied = self.engine.replay_step();
+        }
+        let error = match applied {
+            Ok(applied) if !applied.pending && self.engine.dropped_waiting_changes() == dropped => {
+                return Ok(())
+            }
+            Ok(_) => SharedError::Gap,
+            Err(_) => SharedError::Corrupt,
+        };
+        let is_back = self.engine.restore(&before).is_ok()
+            && !self.engine.is_poisoned()
+            && self.engine.stamp().vector == before.at.vector;
+        if !is_back {
+            self.blocked = Some(SharedError::Recovery);
+            return Err(SharedError::Recovery);
+        }
+        Err(error)
     }
 
     /// Take over an update. After an error that is not [`SharedState::Recovery`] everything
@@ -500,11 +558,11 @@ impl Shared {
         if !is_whole {
             return Err(SharedError::Corrupt);
         }
+        if book.has_named_views() {
+            return Err(SharedError::Unsupported);
+        }
         if !update.delta.is_empty() {
-            let applied = (self.engine.import(&update.delta)).map_err(|_| SharedError::Corrupt)?;
-            if applied.pending {
-                return Err(SharedError::Gap);
-            }
+            self.import(&update.delta)?;
         }
         // The document has the update now, so a failure cannot be taken back.
         let taken = (self.engine.project())
@@ -584,15 +642,29 @@ impl Editor {
         w.set_read_only(self.viewport.selection.is_none() || is_held);
     }
 
-    /// Show the workbook of an update in place of this one.
-    fn show_update(&mut self, w: &Window, book: Workbook, shown: Option<EntityId>) {
+    /// Show the workbook of an update in place of this one. `shown` is the open sheet and
+    /// `grouped` are those that are typed in together. Others may have moved or deleted them.
+    fn show_update(
+        &mut self,
+        w: &Window,
+        book: Workbook,
+        shown: Option<EntityId>,
+        grouped: &[EntityId],
+    ) {
         self.session.adopt(book);
         let sheets = &self.session.workbook().sheets;
-        let grids = self.cloud.iter().flat_map(|shared| &shared.grids);
-        let same = (grids.map(|grid| Some(grid.sheet)))
-            .position(|sheet| sheet == shown)
-            .filter(|&index| sheets.get(index).is_some_and(Sheet::is_visible));
+        let grids = || self.cloud.iter().flat_map(|shared| &shared.grids);
+        let place = |sheet: EntityId| {
+            let index = grids().position(|grid| grid.sheet == sheet);
+            index.filter(|&index| sheets.get(index).is_some_and(Sheet::is_visible))
+        };
+        let same = shown.and_then(place);
         let first = sheets.iter().position(Sheet::is_visible);
+        self.group = match same {
+            Some(_) => grouped.iter().filter_map(|&sheet| place(sheet)).collect(),
+            // Another sheet is open now, which nobody chose to type in.
+            None => Vec::new(),
+        };
         self.sheet = same.or(first).unwrap_or_default();
         // These belong to places or states of the workbook from before.
         self.places.clear();
@@ -603,6 +675,7 @@ impl Editor {
         self.brush = None;
         self.names = None;
         self.told_picture = None;
+        self.selected_shape = None;
         self.charts = charts::State::default();
         self.lay_out();
         self.sync(w);
@@ -617,14 +690,16 @@ pub struct SharedEditor {
 }
 
 /// Show a shared workbook in this window. `book` is the one of the document that the host
-/// joined. Nothing happens to the window if the two do not fit together.
+/// joined. Nothing happens to the window if the two do not fit together. Undo starts here:
+/// what was edited before is not shared, and cannot come back.
 pub fn bind_shared_workbook(
     win: &Window,
-    book: EditSession,
+    mut book: EditSession,
     document: SharedDocument,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Done<SharedEditor> {
     let shared = Shared::join(document, &book)?;
+    book.start_over();
     let (editor, _) = bind_editor_parts(
         win,
         book,
@@ -690,10 +765,14 @@ impl SharedEditor {
             if is_busy && shared.blocked.is_none() {
                 return Err(SharedError::Busy);
             }
-            let shown = shared.grids.get(sheet).map(|grid| grid.sheet);
+            let identity = |index: usize| shared.grids.get(index).map(|grid| grid.sheet);
+            let shown = identity(sheet);
+            let grouped: Vec<_> = (e.group.iter())
+                .filter_map(|&index| identity(index))
+                .collect();
             match shared.receive(update) {
                 Ok(book) => {
-                    e.show_update(w, book, shown);
+                    e.show_update(w, book, shown, &grouped);
                     Ok(())
                 }
                 Err(error) => {

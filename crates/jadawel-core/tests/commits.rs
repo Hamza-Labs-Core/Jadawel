@@ -160,6 +160,25 @@ fn an_adopted_workbook_is_no_commit_and_ends_the_history() {
 }
 
 #[test]
+fn nobody_goes_back_behind_a_new_start() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "private").unwrap();
+    s.set_cell_input(0, 0, 0, "1").unwrap();
+    s.set_cell_input(0, 1, 0, "private too").unwrap();
+    assert!(s.undo() && s.can_redo() && s.is_dirty());
+    s.start_over();
+    s.watch_commits();
+    assert!(!s.can_undo() && !s.can_redo() && !s.is_dirty());
+    assert!(!s.undo() && !s.redo());
+    assert_eq!(s.take_commit(), Commit::None);
+    s.set_cell_input(0, 0, 0, "2").unwrap();
+    assert!(s.undo() && !s.undo());
+    assert!(!s.is_dirty());
+    let value = &s.workbook().sheets[0].get_cell(0, 0).unwrap().value;
+    assert_eq!(*value, CellValue::Number(1.));
+}
+
+#[test]
 fn a_session_that_nobody_watches_cannot_tell() {
     let mut s = EditSession::new_blank(false);
     s.set_cell_input(0, 0, 0, "1").unwrap();
