@@ -15,6 +15,7 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+mod inputs;
 pub(crate) mod names;
 pub use names::{Headings, ManagedName};
 pub mod automation;
@@ -94,6 +95,7 @@ pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
 };
+pub use inputs::{CellInput, INPUT_HEADER_MESSAGE, INPUT_HISTORY_MESSAGE, INPUT_TWICE_MESSAGE};
 pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
@@ -133,6 +135,9 @@ pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
 /// Prefix shown when a structural edit would collide with a preserved unreadable or overlapping table.
 pub const OPAQUE_TABLE_COLLISION_PREFIX: &str =
     "Cannot modify this sheet because it contains an unreadable or overlapping table";
+/// Shown when an edit would change some of the cells of an array formula.
+const PART_OF_ARRAY_MESSAGE: &str =
+    "Cannot change part of an array formula. Select the entire array.";
 /// Maximum tables permitted per sheet during editing.
 pub const MAX_TABLES_PER_SHEET: usize = 4_096;
 /// Maximum columns permitted in a single table during editing.
@@ -289,12 +294,29 @@ enum UndoState {
     Cells(Box<cell_change::CellChange>),
 }
 
+impl UndoState {
+    /// The workbook that a step keeps, with its cells or without them.
+    fn book(&self) -> Option<&Workbook> {
+        match self {
+            Self::Full(wb) => Some(wb.as_ref()),
+            Self::Cells(change) => Some(&change.shell),
+            Self::Rows(_) | Self::AppendPivot(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UndoEntry {
     state: UndoState,
     recalc: RecalcReport,
     revision: u64,
     approx_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a test had its workbooks worked out.
+    static CALCULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Cloning the workbook for recovery belongs on the writer thread. Keep the
@@ -640,6 +662,8 @@ impl EditSession {
     }
 
     fn calculate_values(&mut self) -> Result<RecalcReport> {
+        #[cfg(test)]
+        CALCULATIONS.with(|count| count.set(count.get() + 1));
         if let Some((revision, ..)) = &mut self.shown_rules {
             // The values may change without a new state.
             *revision = u64::MAX;
@@ -971,12 +995,7 @@ impl EditSession {
     /// Drawing parts and columns held only by the history, each counted once.
     fn history_shared_bytes(&self) -> usize {
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
-        let workbooks = steps.filter_map(|entry| match &entry.state {
-            UndoState::Full(wb) => Some(wb.as_ref()),
-            UndoState::Cells(change) => Some(&change.shell),
-            UndoState::Rows(_) | UndoState::AppendPivot(_) => None,
-        });
-        self.retained_parts(workbooks)
+        self.retained_parts(steps.filter_map(|entry| entry.state.book()))
     }
 
     fn retained_parts<'a>(&self, workbooks: impl Iterator<Item = &'a Workbook>) -> usize {
@@ -1294,9 +1313,7 @@ impl EditSession {
             let near = targets.iter().filter(|t| ranges_intersect(**t, array));
             let near: Vec<MergedRange> = near.copied().collect();
             if !near.is_empty() && !crate::keep::all_without(&[array], &near).is_empty() {
-                return Err(JadawelError::MalformedContent(
-                    "Cannot change part of an array formula. Select the entire array.".into(),
-                ));
+                return Err(JadawelError::MalformedContent(PART_OF_ARRAY_MESSAGE.into()));
             }
         }
         Ok(())
@@ -1453,26 +1470,7 @@ impl EditSession {
             ));
         }
         let existing_style = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
-        // A cell for text keeps what is typed, unless it has a formula already.
-        let formula = raw.strip_prefix('=').map(str::trim).filter(|formula| {
-            !formula.is_empty()
-                && (self.wb.format_code_for(existing_style) != Some("@")
-                    || self.wb.sheets[sheet_idx]
-                        .get_cell(row, col)
-                        .is_some_and(|cell| cell.formula.is_some()))
-        });
-        let formula = formula
-            .map(|formula| self.wb.region.typed_formula(formula))
-            .transpose()?;
-        let formula = formula.as_deref().map(|formula| {
-            crate::formula::sheet_range::with_quotes(formula, |name| {
-                format_sheet_qualifier(name).starts_with('\'')
-            })
-        });
-        let formula = formula.as_deref();
-        if let Some(formula) = formula {
-            check_formula_length(formula)?;
-        }
+        let formula = self.formula_in((sheet_idx, row, col), existing_style, raw)?;
         // Without a cell, the style of the row or column would show again.
         let inherits = self.wb.sheets[sheet_idx].empty_style(row, col).is_some();
         let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
@@ -1508,14 +1506,9 @@ impl EditSession {
         }
 
         // The first cell of a new row in a table is read like the ones above it.
-        let sheet = &self.wb.sheets[sheet_idx];
         let style_above = (grows_table && existing_style == 0 && !raw.is_empty())
-            .then(|| table_to_extend(sheet, row, col))
-            .flatten()
-            .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
-            .and_then(|_| sheet.get_cell(row - 1, col))
-            .map(|cell| cell.style_id)
-            .filter(|&id| id < self.wb.styles.len());
+            .then(|| table_to_extend(&self.wb.sheets[sheet_idx], row, col))
+            .and_then(|table| inputs::style_above(&self.wb, (sheet_idx, row, col), table));
         let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction(
             ArrayBudgetProjection::SetCell {
@@ -1526,65 +1519,15 @@ impl EditSession {
                 adds_cell,
             },
             |wb| {
-                let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
-                    let mut next = wb.style(existing_style).clone();
-                    next.quote_prefix = want_quote_prefix;
-                    intern_style_in(wb, next)
-                } else {
-                    existing_style
+                let input = inputs::Typed {
+                    raw,
+                    formula: formula.as_deref(),
+                    style: existing_style,
+                    inherits,
                 };
-                if raw.is_empty() {
-                    if target_style == 0 && !inherits {
-                        wb.sheets[sheet_idx].cells.remove(&(row, col));
-                        recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
-                    } else {
-                        wb.sheets[sheet_idx].set_cell(
-                            row,
-                            col,
-                            Cell {
-                                style_id: target_style,
-                                ..Cell::default()
-                            },
-                        );
-                    }
-                } else if let Some(quoted_text) = raw.strip_prefix('\'') {
-                    // Excel leading-apostrophe text prefix: force literal text, set OOXML
-                    // `quotePrefix="1"` on the cell style, and hide the leading `'` in display.
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(quoted_text),
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                } else if let Some(formula) = formula {
-                    let spills = gives_block(wb, (sheet_idx, row, col), formula);
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::Empty,
-                            formula: Some(Arc::from(formula)),
-                            spill: spills.then(Arc::default),
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                } else {
-                    let (val, target_style) = typed_value(wb, target_style, raw);
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: val,
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
+                let at = (sheet_idx, row, col);
+                if inputs::write(wb, at, &input, &mut Default::default()) {
+                    recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                 }
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
@@ -4300,6 +4243,16 @@ fn rewrite_workbook_structured_refs(
 
 /// The table that gets this row when something is typed in the cell.
 fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    table_to_extend_unless(sheet, row, col, |range| touches_array(sheet, range))
+}
+
+/// The same for a caller that knows where array formulas are in the way.
+fn table_to_extend_unless(
+    sheet: &Sheet,
+    row: u32,
+    col: u32,
+    touches_array: impl Fn(MergedRange) -> bool,
+) -> Option<usize> {
     let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
@@ -4321,7 +4274,7 @@ fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(candidate);
     is_free.then_some(t_idx)
 }
 
@@ -4984,13 +4937,6 @@ fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
     cell.map_or_else(String::new, |cell| {
         wb.format_cell_value(&cell.value, cell.style_id)
     })
-}
-
-/// The value of what is typed in a cell with this style, and the style that it gets.
-fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
-    let (value, format) = crate::typing::typed(wb, style_id, raw);
-    let style = format.map(|format| with_format(wb, style_id, &format));
-    (value, style.unwrap_or(style_id))
 }
 
 /// This style with another format for numbers.
