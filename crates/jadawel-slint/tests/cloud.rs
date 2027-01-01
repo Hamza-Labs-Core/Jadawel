@@ -999,17 +999,43 @@ fn nothing_of_another_workbook_with_the_same_cells_is_ever_shared() {
 #[test]
 fn what_the_approved_workbook_has_besides_its_cells_stays() {
     let mut approved = book(&FIRST);
-    let note = "for everybody";
-    approved.set_comment(0, 0, 0, Some(note)).unwrap();
+    let notes = [(0, 0, "A1", "for everybody"), (1, 1, "B2", "total")];
+    for (row, col, _, note) in notes {
+        approved.set_comment(0, row, col, Some(note)).unwrap();
+    }
+    let plan = Scenario {
+        name: "Lower rent".into(),
+        comment: "Next year".into(),
+        inputs: vec![((0, 1), "1000".into())],
+    };
+    approved.save_scenario(0, None, plan.clone()).unwrap();
     let (me, _) = joined();
     let (w, mut store) = (window(), Store::new());
     let shared = share_book(&w, me, approved);
     assert!(enter(&w, 1, 1, "=B1*3"), "{}", w.get_message());
+    assert_eq!(shared.state(), Ok(SharedState::Pending));
     shared.flush(&mut store.db, 5).unwrap();
-    let batch = store.send().unwrap();
+    let batch = store.send().expect("the store should have the B2 edit");
     let after = EditSession::open(&batch.projection, Some("a.xlsx"), &Default::default()).unwrap();
-    let page = &after.workbook().sheets[0];
-    assert!(page.comments[&(0, 0)].contains(note));
+    let wb = after.workbook();
+    // On reopen the original notes live in the XLSX parts. Sheet::comments holds overrides.
+    for (row, col, address, note) in notes {
+        let text = wb.cell_comment(0, row, col).unwrap_or_else(|| {
+            panic!("missing Sheet1!{address} comment after reopening the batch")
+        });
+        assert!(text.contains(note), "Sheet1!{address} showed {text:?}");
+        assert_eq!(
+            wb.comment_body(0, row, col).as_deref(),
+            Some(note),
+            "Sheet1!{address} comment body after reopening the batch"
+        );
+    }
+    let page = &wb.sheets[0];
+    assert_eq!(
+        page.scenarios,
+        [plan],
+        "Sheet1 scenarios after reopening the batch"
+    );
     let result = &page.get_cell(1, 1).unwrap().value;
     assert_eq!(result.to_plain_string(), "3600");
 }
