@@ -685,16 +685,22 @@ impl Editor {
             || !w.global::<crate::CellFormat>().get_waiting_kind().is_empty()
     }
 
-    /// Calculating by command is a step of its own that the shared document cannot hold, so it
-    /// is refused before it changes anything. The formulas still follow every edit.
-    pub(super) fn refuse_calculation(&mut self, w: &Window) -> JadawelError {
-        if let Err(held) = self.tell_held() {
-            return held;
+    /// Calculating by command, or changing its options, is a step of its own that the shared
+    /// document cannot hold, so it is refused before it changes anything. The formulas still
+    /// follow every edit.
+    pub(super) fn refuse_calculation(&mut self, w: &Window, kind: &str) -> JadawelError {
+        let is_options = kind == "settings";
+        // The options do not become available once the edit that waits is stored.
+        if !is_options {
+            if let Err(held) = self.tell_held() {
+                return held;
+            }
         }
-        let text = if w.get_ui_rtl() {
-            "أمر الحساب غير متاح في المصنف المشترك."
-        } else {
-            "Calculate is not available in a shared workbook."
+        let text = match (is_options, w.get_ui_rtl()) {
+            (true, true) => "خيارات الحساب غير متاحة في المصنف المشترك.",
+            (true, false) => "Calculation options are not available in a shared workbook.",
+            (false, true) => "أمر الحساب غير متاح في المصنف المشترك.",
+            (false, false) => "Calculate is not available in a shared workbook.",
         };
         self.told = Some(text.into());
         invalid(text)

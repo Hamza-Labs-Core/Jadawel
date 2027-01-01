@@ -709,7 +709,8 @@ export component JadawelEditor inherits Window {
             if (part != FilterForm.part) { filters.show-part(part); }
             filters.apply();
         } else if (kind == "calculation" && root.shared-book && root.calculation-changed) {
-            // The shared document cannot hold them, so they never go into it unasked.
+            // The dialog was open for the workbook from before. The shared document cannot hold
+            // what was chosen there, so it stays until Cancel.
             root.calculation-waits = true;
             return false;
         } else { return true; }
@@ -1665,7 +1666,7 @@ export component JadawelEditor inherits Window {
     in-out property <string> iteration-count;
     in-out property <string> iteration-delta;
     private property <bool> calculation-error;
-    /// The window was asked to close while options that were changed wait for their button.
+    /// The window was asked to close while options that were changed cannot be applied.
     private property <bool> calculation-waits;
     /// The options as the dialog came up with them.
     private property <int> first-mode;
@@ -1677,12 +1678,13 @@ export component JadawelEditor inherits Window {
         || root.precision-shown != root.first-precision || root.iteration-count != root.first-count || root.iteration-delta != root.first-delta;
     callback calculate(string) -> bool;
     function calculation-command(id: int) {
-        if root.update-installing || PrintState.open || root.dialog != "" || (id == 162 && root.read-only) { return; }
-        // A shared workbook refuses this, so what is typed does not go into it first.
-        if root.shared-book && id != 162 {
-            root.leave-command(root.calculate(id == 163 ? "book" : "sheet"));
+        if root.update-installing || PrintState.open || root.dialog != "" { return; }
+        // A shared workbook refuses these, so what is typed does not go into it first.
+        if root.shared-book {
+            root.leave-command(root.calculate(id == 162 ? "settings" : id == 163 ? "book" : "sheet"));
             return;
         }
+        if id == 162 && root.read-only { return; }
         if !root.action(EditAction.commit,0) { return; }
         if id == 162 {
             root.calculation-error = false;
@@ -2802,9 +2804,9 @@ export component JadawelEditor inherits Window {
                     if calc-iteration.has-focus { if back { calc-mode.focus(); } else { calc-count.focus(); } return accept; }
                     if calc-count.has-focus { if back { calc-iteration.focus(); } else { calc-delta.focus(); } return accept; }
                     if calc-delta.has-focus { if back { calc-count.focus(); } else { calc-precision.focus(); } return accept; }
-                    if calc-precision.has-focus { if back { calc-delta.focus(); } else { calc-apply.focus(); } return accept; }
+                    if calc-precision.has-focus { if back { calc-delta.focus(); } else if root.shared-book { calc-cancel.focus(); } else { calc-apply.focus(); } return accept; }
                     if calc-apply.has-focus { if back { calc-precision.focus(); } else { calc-cancel.focus(); } return accept; }
-                    if calc-cancel.has-focus { if back { calc-apply.focus(); } else { calc-mode.focus(); } return accept; }
+                    if calc-cancel.has-focus { if !back { calc-mode.focus(); } else if root.shared-book { calc-precision.focus(); } else { calc-apply.focus(); } return accept; }
                 }
                 return reject;
             }
@@ -4028,10 +4030,12 @@ export component JadawelEditor inherits Window {
                     clicked => { root.precision-shown = !root.precision-shown; }
                 }
                 Label { x: 20px; y: 238px; width: 420px; height: 58px; wrap: word-wrap; accessible-live-region: polite;
-                    text: root.calculation-error ? (root.ui-rtl ? "أدخل عددًا صحيحًا موجبًا وتغييرًا غير سالب." : "Enter a positive whole count and a nonnegative change.")
-                        : root.calculation-waits && root.calculation-changed ? (root.ui-rtl ? "غيّرت هذه الخيارات. اختر «تطبيق» أو «إلغاء» قبل إغلاق النافذة." : "You changed these options. Choose Apply or Cancel before you close the window.")
+                    text: root.shared-book ? (root.calculation-waits && root.calculation-changed
+                            ? (root.ui-rtl ? "خيارات الحساب غير متاحة في المصنف المشترك. اختر «إلغاء» قبل إغلاق النافذة." : "Calculation options are not available in a shared workbook. Choose Cancel before you close the window.")
+                            : (root.ui-rtl ? "خيارات الحساب غير متاحة في المصنف المشترك. اختر «إلغاء» للعودة." : "Calculation options are not available in a shared workbook. Choose Cancel to go back."))
+                        : root.calculation-error ? (root.ui-rtl ? "أدخل عددًا صحيحًا موجبًا وتغييرًا غير سالب." : "Enter a positive whole count and a nonnegative change.")
                         : root.precision-shown ? (root.ui-rtl ? "سيؤدي التقريب إلى حذف الأرقام غير المعروضة." : "Rounding permanently removes undisplayed digits.") : ""; }
-                calc-apply := DialogButton { x: root.ui-rtl ? 20px : 320px; y: 306px; width: 120px; label: root.ui-rtl ? "تطبيق" : "Apply";
+                calc-apply := DialogButton { x: root.ui-rtl ? 20px : 320px; y: 306px; width: 120px; label: root.ui-rtl ? "تطبيق" : "Apply"; available: !root.shared-book;
                     clicked => { if root.calculate("settings") { root.dismiss(); } else { root.calculation-error = true; } }
                 }
                 calc-cancel := DialogButton { x: root.ui-rtl ? 150px : 190px; y: 306px; width: 120px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }

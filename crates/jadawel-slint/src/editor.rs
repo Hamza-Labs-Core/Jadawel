@@ -1021,6 +1021,11 @@ fn bind_editor_parts(
         let mut e = model.borrow_mut();
         let sheet = e.sheet;
         let result = match kind.as_str() {
+            // Before the numbers are read, because they are not why it is refused.
+            #[cfg(feature = "cloud")]
+            "settings" | "sheet" | "book" if e.cloud.is_some() => {
+                Err(e.refuse_calculation(&w, kind.as_str()))
+            }
             "settings" => {
                 let Ok(count) = w.get_iteration_count().trim().parse::<u32>() else {
                     return false;
@@ -1043,8 +1048,6 @@ fn bind_editor_parts(
                     full_precision: !w.get_precision_shown(),
                 })
             }
-            #[cfg(feature = "cloud")]
-            "sheet" | "book" if e.cloud.is_some() => Err(e.refuse_calculation(&w)),
             "sheet" => e.session.calculate_sheet(sheet),
             "book" => e.session.recalculate_with_date(None).map(|_| ()),
             _ => return false,

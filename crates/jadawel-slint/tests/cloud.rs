@@ -1227,6 +1227,12 @@ fn click(w: &JadawelEditor, label: &str, role: AccessibleRole) {
     wait(1);
 }
 
+fn says(w: &JadawelEditor, text: &str) -> bool {
+    ElementHandle::find_by_accessible_label(w, text).count() > 0
+}
+
+const NO_OPTIONS: &str = "Calculation options are not available in a shared workbook.";
+
 const PANES: [&str; 4] = ["rule", "validation", "Font size", "Font name"];
 
 /// Change something in a pane beside the sheet that waits for its button or its Enter.
@@ -1483,11 +1489,9 @@ fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
             w.get_iteration_delta().to_string(),
         )
     };
-    // What is typed goes into the workbook as the dialog comes up, and waits for the store.
-    go(&w, 2, 0);
-    w.set_draft("Travel".into());
-    w.invoke_run_command(162);
-    assert_eq!(w.get_dialog(), "calculation");
+    // The command does not open the dialog here, but it can be open from before.
+    assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
+    w.set_dialog("calculation".into());
     assert_eq!(shared.state(), Ok(SharedState::Pending));
     let first = options();
     w.set_calculation_mode(2);
@@ -1501,11 +1505,18 @@ fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
         assert_eq!(w.get_dialog(), "calculation");
         assert!(!shared.can_close());
     };
+    let is_refused = |state| {
+        assert!(!w.invoke_calculate("settings".into()));
+        assert_eq!(w.get_message(), NO_OPTIONS);
+        assert_eq!(shared.state(), Ok(state));
+        assert!(says(&w, &format!("{NO_OPTIONS} Choose Cancel to go back.")));
+        is_kept();
+    };
+    is_refused(SharedState::Pending);
     assert!(shared.flush(&mut store.db, END).is_err());
     is_kept();
     shared.flush(&mut store.db, 5).unwrap();
-    assert_eq!(shared.state(), Ok(SharedState::Ready));
-    is_kept();
+    is_refused(SharedState::Ready);
     // There is nothing left to store.
     shared.flush(&mut store.db, 6).unwrap();
     is_kept();
@@ -1520,16 +1531,102 @@ fn the_calculation_options_that_somebody_chooses_stay_while_edits_are_stored() {
     wait(1);
     assert!(w.window().is_visible());
     is_kept();
+    let asked = format!("{NO_OPTIONS} Choose Cancel before you close the window.");
+    assert!(says(&w, &asked));
 
     w.invoke_dismiss();
     assert!(shared.can_close());
     shared.apply_remote(update(1, delta, &after)).unwrap();
     // Cancel took them back.
-    w.invoke_run_command(162);
     assert_eq!(options(), first);
     w.window().dispatch_event(WindowEvent::CloseRequested);
     wait(1);
-    assert!(!w.window().is_visible(), "nothing is changed in the dialog");
+    assert!(!w.window().is_visible());
+}
+
+#[test]
+fn calculation_options_are_refused_before_they_change_a_shared_workbook() {
+    let (me, mut peer) = joined();
+    let (w, mut store) = (window(), Store::new());
+    let shared = share(&w, me);
+    let is_refused = |state| {
+        assert_eq!(w.get_message(), NO_OPTIONS);
+        assert_eq!(w.get_dialog(), "");
+        assert_eq!(shared.state(), Ok(state));
+        w.set_message("".into());
+    };
+    // As they are, changed, and with numbers that no workbook takes.
+    for (mode, count) in [(0, "100"), (2, "7"), (0, "7x")] {
+        w.set_calculation_mode(mode);
+        w.set_iteration_count(count.into());
+        assert!(!w.invoke_calculate("settings".into()));
+        is_refused(SharedState::Ready);
+        assert!(!w.get_read_only() && !w.get_dirty() && !w.get_can_undo());
+        assert_eq!(w.get_calculation_mode(), 0);
+        assert_eq!(w.get_iteration_count(), "100");
+    }
+
+    // The command leaves what is typed where it is.
+    go(&w, 2, 0);
+    w.set_draft("Travel".into());
+    w.invoke_run_command(162);
+    is_refused(SharedState::Ready);
+    w.set_ui_rtl(true);
+    w.invoke_run_command(162);
+    let message = w.get_message();
+    assert_eq!(message, "خيارات الحساب غير متاحة في المصنف المشترك.");
+    w.set_ui_rtl(false);
+    assert_eq!(w.get_draft(), "Travel");
+    assert!(!w.get_can_undo());
+
+    // An edit that waits is not touched either.
+    assert!(w.invoke_action(A::Commit, 0), "{}", w.get_message());
+    for _ in 0..2 {
+        w.invoke_run_command(162);
+        is_refused(SharedState::Pending);
+        assert!(!w.invoke_calculate("settings".into()));
+        is_refused(SharedState::Pending);
+    }
+    shared.flush(&mut store.db, 5).unwrap();
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    peer.take(&store.send().unwrap().delta);
+    assert!(store.send().is_none());
+    assert_eq!(peer.cells()["c:2:0"], "Travel");
+
+    // And the workbook goes on.
+    assert!(enter(&w, 0, 1, "1500"), "{}", w.get_message());
+    shared.flush(&mut store.db, 6).unwrap();
+    peer.take(&store.send().unwrap().delta);
+    assert_eq!(peer.cells()["c:0:1"], "1500");
+    assert!(shared.can_close());
+}
+
+#[test]
+fn calculation_options_that_were_open_before_sharing_can_only_be_cancelled() {
+    let (me, _) = joined();
+    let w = window();
+    let clipboard = Arc::new(MemoryClipboard::new());
+    let local = EditSession::new_blank(false);
+    jadawel_slint::bind_editor_with_clipboard(&w, local, None, clipboard).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    w.invoke_run_command(162);
+    assert_eq!(w.get_dialog(), "calculation");
+    let shared = bind(&w, document(me, Access::Editable, &book(&FIRST))).unwrap();
+    assert_eq!(w.get_dialog(), "calculation");
+    w.set_calculation_mode(2);
+    wait(1);
+    assert!(says(&w, &format!("{NO_OPTIONS} Choose Cancel to go back.")));
+    // From the mode over the other options to Cancel: Apply is not on the way.
+    for _ in 0..5 {
+        press(&w, &[Key::Tab.into()]);
+    }
+    press(&w, &[Key::Return.into()]);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(shared.state(), Ok(SharedState::Ready));
+    assert!(!w.get_can_undo() && shared.can_close());
+    assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
+    assert_eq!(shared.state(), Ok(SharedState::Pending));
 }
 
 #[test]
@@ -1609,7 +1706,7 @@ fn calculating_by_command_is_refused_before_it_changes_a_shared_workbook() {
     let own = window();
     open_editor_file(&own, file).unwrap();
     assert!(!own.get_shared_book());
-    for kind in ["book", "sheet"] {
+    for kind in ["book", "sheet", "settings"] {
         assert!(own.invoke_calculate(kind.into()), "{}", own.get_message());
     }
 }
