@@ -5,11 +5,11 @@
 #![cfg(feature = "cloud")]
 #[path = "../../jadawel-core/tests/package/mod.rs"]
 mod package;
-#[path = "support/platform.rs"]
-mod test_platform;
+#[path = "support/shared_workbook.rs"]
+mod shared_workbook;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use i_slint_backend_testing::ElementHandle;
@@ -20,114 +20,35 @@ use jadawel_core::{
     write_ods, write_xlsx, Cell, CellValue, EditSession, Sheet, SourceFormat, Workbook,
 };
 use jadawel_slint::{
-    bind_shared_workbook, open_editor_file, ApprovedCheckpoint, AxisOrder, CellFormat, ChartForm,
-    ClipboardContent, ClipboardProvider, CustomViews, EditAction as A, EntryForm, EntryPick,
-    JadawelEditor, MemoryClipboard, RemoteUpdate, RuleForm, SharedDocument, SharedEditor,
-    SharedError, SharedState, SheetTools,
+    bind_shared_workbook, open_editor_file, AxisOrder, CellFormat, ChartForm, ClipboardContent,
+    CustomViews, EditAction as A, EntryForm, EntryPick, JadawelEditor, MemoryClipboard,
+    RemoteUpdate, RuleForm, SharedDocument, SharedEditor, SharedError, SharedState, SheetTools,
 };
 use maktab_collab::adapters::jadawel::Location;
-use maktab_collab::engine::{CollabEngine, EngineCapabilities, EngineConfig};
-use maktab_collab::open_engine;
-use maktab_desktop::pilot::{scope_key, Access, Binding, Host, Session};
-use maktab_protocol::collab::{
-    ActionSource, Codec, Digest, EntityId, Intent, LocalOrigin, PeerId, COLLAB_SCHEMA_VERSION,
-};
-use maktab_protocol::drive::ItemId;
-use maktab_protocol::{ActorId, DocumentId, DocumentRole, HomeRegion};
-use maktab_sdk::mirror::{self, Batch, Fence, Grant, Mirror, Scope, SyncState};
+use maktab_desktop::pilot::{Access, Binding, Session};
+use maktab_protocol::collab::{EntityId, Intent};
+use maktab_protocol::DocumentId;
+use maktab_sdk::mirror::{self, Batch, Fence, Grant, Mirror, SyncState};
 use package::Package;
+use shared_workbook::{
+    binding, book, bytes, doc, document, document_from, enter, go, joined, joined_sheets,
+    joined_with, map, scope, share, share_book, share_with, sheet, window, NoClipboard, Person,
+    FIRST, ME,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+use slint::{ComponentHandle, LogicalPosition, Model, SharedString};
 use uuid::Uuid;
 
-const ME: u64 = 9;
-const PEER: u64 = 8;
 /// The grant of the store ends here.
 const END: i64 = 50_000;
 
-struct NoClipboard;
-impl ClipboardProvider for NoClipboard {
-    fn set_text(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-fn doc() -> DocumentId {
-    DocumentId(Uuid::from_u128(3))
-}
-
-fn sheet() -> EntityId {
-    EntityId(Uuid::from_u128(0x77))
-}
-
-fn scope() -> Scope {
-    Scope {
-        environment: "test".into(),
-        domain: "shared".into(),
-        issuer: "issuer".into(),
-        account: Uuid::from_u128(1),
-        tenant: Uuid::nil(),
-        workspace: Uuid::from_u128(2),
-        region: HomeRegion::MeKsa,
-    }
-}
-
-fn binding() -> Binding {
-    Binding {
-        host: Host::Jadawel,
-        item: ItemId(Uuid::from_u128(5)),
-        scope: scope_key(&scope()),
-        region: HomeRegion::MeKsa,
-        account_gen: 1,
-        instance: 2,
-        doc: doc(),
-        epoch: 1,
-        acl: 1,
-        peer: ME,
-    }
-}
-
-/// One person's copy of the replicated document.
-struct Person(Box<dyn CollabEngine>, u64);
-
 impl Person {
-    fn new(peer: u64) -> Self {
-        let config = EngineConfig {
-            doc_id: doc(),
-            codec: Codec::LoroV1,
-            schema: COLLAB_SCHEMA_VERSION,
-            epoch: 1,
-            peer: PeerId(peer),
-            manifest: Digest([4; 32]),
-        };
-        Self(
-            open_engine(config, EngineCapabilities::default()).unwrap(),
-            peer,
-        )
-    }
-
-    fn edit(&mut self, intent: Intent) -> Vec<u8> {
-        let origin = LocalOrigin {
-            doc_id: doc(),
-            account_id: ActorId(Uuid::from_u128(u128::from(self.1))),
-            peer: PeerId(self.1),
-            action_group: Uuid::from_u128(1),
-            source: ActionSource::UserEdit,
-            role: DocumentRole::Editor,
-        };
-        self.0.transact(origin, intent).unwrap().raw
-    }
-
     fn set(&mut self, key: &str, value: &str) -> Vec<u8> {
         self.edit(Intent::SetAttr {
             id: sheet(),
             key: key.into(),
             value: Some(value.into()),
         })
-    }
-
-    fn take(&mut self, delta: &[u8]) {
-        assert!(!self.0.import(delta).unwrap().pending);
     }
 
     /// Somebody else who has the same document now.
@@ -152,20 +73,6 @@ impl Person {
     }
 }
 
-fn map(cells: &[(&str, &str)]) -> BTreeMap<String, String> {
-    let cells = cells.iter();
-    cells.map(|(k, v)| (k.to_string(), v.to_string())).collect()
-}
-
-/// A workbook with these cells, by row, column and what is typed.
-fn book(cells: &[(u32, u32, &str)]) -> EditSession {
-    let mut s = EditSession::new_blank(false);
-    for (row, col, raw) in cells {
-        s.set_cell_input(0, *row, *col, raw).unwrap();
-    }
-    s
-}
-
 /// A workbook with these sheets, by name and what is in A1.
 fn sheets_book(sheets: &[(&str, &str)]) -> EditSession {
     let mut s = EditSession::new_blank(false);
@@ -177,41 +84,6 @@ fn sheets_book(sheets: &[(&str, &str)]) -> EditSession {
         s.set_cell_input(at, 0, 0, value).unwrap();
     }
     s
-}
-
-const FIRST: [(u32, u32, &str); 3] = [(0, 0, "Rent"), (0, 1, "1200"), (1, 1, "=B1*2")];
-
-/// Two people with the same first document, and the workbook that it stands for.
-fn joined() -> (Person, Person) {
-    joined_with(&[])
-}
-
-/// The same with more cells.
-fn joined_with(more: &[(&str, &str)]) -> (Person, Person) {
-    let mut cells = map(&[("c:0:0", "Rent"), ("c:0:1", "1200"), ("c:1:1", "=B1*2")]);
-    cells.extend(map(more));
-    joined_sheets(vec![(sheet(), "Sheet1", cells)])
-}
-
-fn joined_sheets(sheets: Vec<(EntityId, &str, BTreeMap<String, String>)>) -> (Person, Person) {
-    let (mut me, mut peer) = (Person::new(ME), Person::new(PEER));
-    let mut intents = vec![Intent::SetMetadata {
-        key: "app".into(),
-        value: Some("jadawel".into()),
-    }];
-    for (index, (id, name, mut attrs)) in sheets.into_iter().enumerate() {
-        attrs.insert("name".into(), name.into());
-        intents.push(Intent::CreateNode {
-            id,
-            parent: None,
-            index: Some(index as u32),
-            node_kind: "sheet".into(),
-            attrs,
-        });
-    }
-    let first = peer.edit(Intent::Compound(intents));
-    me.take(&first);
-    (me, peer)
 }
 
 struct Store {
@@ -250,91 +122,13 @@ impl Store {
     }
 }
 
-fn window() -> JadawelEditor {
-    test_platform::init_platform(false);
-    let w = JadawelEditor::new().unwrap();
-    w.set_ui_rtl(false);
-    w.window().set_size(LogicalSize::new(1360., 840.));
-    w
-}
-
-fn bytes(book: &EditSession) -> Vec<u8> {
-    write_xlsx(book.workbook()).unwrap()
-}
-
-/// What a host brings that joined the document and got this workbook with it.
-fn document(engine: Person, access: Access, book: &EditSession) -> SharedDocument {
-    document_from(engine, access, bytes(book))
-}
-
-fn document_from(engine: Person, access: Access, package: Vec<u8>) -> SharedDocument {
-    SharedDocument {
-        session: Session::attach(binding(), access, 0),
-        checkpoint: ApprovedCheckpoint {
-            binding: binding(),
-            sequence: 0,
-            at: engine.0.stamp(),
-            package,
-        },
-        engine: engine.0,
-        actor: ActorId(Uuid::from_u128(u128::from(ME))),
-        role: DocumentRole::Editor,
-        manifest: b"manifest".to_vec(),
-    }
-}
-
-fn share(w: &JadawelEditor, me: Person) -> SharedEditor {
-    share_book(w, me, book(&FIRST))
-}
-
 fn bind(w: &JadawelEditor, document: SharedDocument) -> Result<SharedEditor, SharedError> {
     bind_shared_workbook(w, document, Arc::new(NoClipboard))
-}
-
-fn share_book(w: &JadawelEditor, me: Person, book: EditSession) -> SharedEditor {
-    share_with(w, me, &book, Arc::new(NoClipboard))
-}
-
-fn share_with(
-    w: &JadawelEditor,
-    me: Person,
-    book: &EditSession,
-    clipboard: Arc<dyn ClipboardProvider>,
-) -> SharedEditor {
-    let document = document(me, Access::Editable, book);
-    let shared = bind_shared_workbook(w, document, clipboard).unwrap();
-    w.show().unwrap();
-    w.invoke_focus_grid();
-    assert_eq!(shared.state(), Ok(SharedState::Ready));
-    shared
-}
-
-fn go(w: &JadawelEditor, row: i32, col: i32) {
-    let control: SharedString = Key::Control.into();
-    let home: SharedString = Key::Home.into();
-    let text = control.clone();
-    w.window().dispatch_event(WindowEvent::KeyPressed { text });
-    let text = home.clone();
-    w.window().dispatch_event(WindowEvent::KeyPressed { text });
-    w.window()
-        .dispatch_event(WindowEvent::KeyReleased { text: home });
-    let text = control;
-    w.window().dispatch_event(WindowEvent::KeyReleased { text });
-    assert_eq!(w.get_address(), "A1");
-    if (row, col) != (0, 0) {
-        assert!(w.invoke_navigate(row, col, false));
-    }
 }
 
 fn shown(w: &JadawelEditor, row: i32, col: i32) -> String {
     go(w, row, col);
     w.get_draft().into()
-}
-
-fn enter(w: &JadawelEditor, row: i32, col: i32, raw: &str) -> bool {
-    go(w, row, col);
-    w.set_draft(raw.into());
-    w.invoke_action(A::Commit, 0)
 }
 
 fn update(sequence: u64, delta: Vec<u8>, cells: &[(u32, u32, &str)]) -> RemoteUpdate {
@@ -1890,73 +1684,4 @@ fn a_document_that_does_not_fit_leaves_the_window_alone() {
     w.show().unwrap();
     w.invoke_focus_grid();
     assert!(!enter(&w, 0, 0, "no"));
-}
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Everything that is traced meanwhile, with the crate that traced it.
-fn traced(work: impl FnOnce()) -> String {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        work();
-    });
-    let bytes = log.0.lock().unwrap().clone();
-    String::from_utf8(bytes).unwrap()
-}
-
-#[test]
-fn a_local_workbook_starts_nothing_of_the_cloud() {
-    let cloud = ["maktab_sdk", "maktab_desktop", "maktab_collab"];
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("local.xlsx");
-    std::fs::write(&file, write_xlsx(book(&FIRST).workbook()).unwrap()).unwrap();
-    let copy = dir.path().join("copy.xlsx");
-    let log = traced(|| {
-        let w = window();
-        open_editor_file(&w, file.clone()).unwrap();
-        w.show().unwrap();
-        w.invoke_focus_grid();
-        assert!(enter(&w, 2, 0, "Travel"), "{}", w.get_message());
-        assert!(w.invoke_action(A::InsertRow, 0), "{}", w.get_message());
-        assert!(w.invoke_action(A::Undo, 0), "{}", w.get_message());
-        assert!(!w.get_read_only());
-        w.set_parameter(copy.to_string_lossy().as_ref().into());
-        assert!(w.invoke_action(A::Save, 0), "{}", w.get_message());
-        assert!(!w.get_dirty());
-    });
-    assert!(!log.is_empty());
-    for name in cloud {
-        assert!(!log.contains(name), "{name}: {log}");
-    }
-    // Only the two workbooks: no store, no key and no queue.
-    let mut files: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    files.sort();
-    assert_eq!(files, ["copy.xlsx", "local.xlsx"]);
-
-    // The same look finds a document that is shared on purpose.
-    let (me, _) = joined();
-    let log = traced(|| {
-        share(&window(), me);
-    });
-    assert!(log.contains("maktab_sdk"), "{log}");
 }
