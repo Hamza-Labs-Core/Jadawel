@@ -38,6 +38,11 @@ pub use editor::{
     bind_editor_with_update_backend, bind_opened, keep_last_copy, keep_unsaved_work_in,
     open_editor_file, OpenedFile,
 };
+#[cfg(feature = "cloud")]
+pub use editor::{
+    bind_shared_workbook, ApprovedCheckpoint, AxisOrder, RemoteUpdate, SharedDocument,
+    SharedEditor, SharedError, SharedState,
+};
 
 #[cfg(not(target_os = "macos"))]
 use std::sync::atomic::AtomicBool;

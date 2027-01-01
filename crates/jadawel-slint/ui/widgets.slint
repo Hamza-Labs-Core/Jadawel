@@ -50,6 +50,7 @@ export component Tool inherits Rectangle {
     callback clicked();
     accessible-role: button;
     accessible-label: description;
+    accessible-enabled: root.available;
     accessible-action-default => { if (root.available) { root.clicked(); } }
     width: rail ? 34px : 30px;
     height: rail ? 34px : segment ? 24px : 30px;

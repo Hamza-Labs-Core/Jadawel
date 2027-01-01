@@ -1064,6 +1064,8 @@ pub struct Sheet {
     pub(crate) made_filter: Option<MergedRange>,
     /// One could not be read, or could not follow its cells.
     pub(crate) lost_views: bool,
+    /// The opened file has named views for this sheet, also if none of them could be read.
+    pub(crate) had_views: bool,
     pub(crate) summaries: BTreeMap<(u32, u32), PivotSummary>,
     pub(crate) slicers: Vec<crate::slicer::Slicer>,
     /// The script of its query as somebody wrote it.
@@ -1378,6 +1380,7 @@ impl Sheet {
             named_views_changed: false,
             made_filter: None,
             lost_views: false,
+            had_views: false,
             summaries: BTreeMap::new(),
             slicers: Vec::new(),
             query_script: None,
@@ -1847,6 +1850,8 @@ pub struct Workbook {
     pub(crate) custom_views: Vec<crate::custom_view::CustomView>,
     /// Somebody made, changed or deleted a named view.
     pub(crate) views_changed: bool,
+    /// The opened file has named views, also if none of them could be read.
+    pub(crate) had_views: bool,
     /// The names of the slicers that the opened file has and this program knows, and whether
     /// each one is a timeline.
     pub(crate) read_slicers: Vec<(bool, String)>,
@@ -1997,6 +2002,7 @@ impl Workbook {
             names_changed: false,
             custom_views: Vec::new(),
             views_changed: false,
+            had_views: false,
             read_slicers: Vec::new(),
             unread_slicers: false,
             people: Arc::default(),

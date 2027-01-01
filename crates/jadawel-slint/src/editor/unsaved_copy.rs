@@ -187,7 +187,7 @@ impl Editor {
 
     /// Something would be lost if the window went away now.
     fn has_unsaved_work(&self, w: &Window) -> bool {
-        self.session.is_dirty() || w.get_draft() != w.get_original() || self.chart_state() != 0
+        self.has_changes() || w.get_draft() != w.get_original() || self.chart_state() != 0
     }
 
     pub(super) fn tell_refused(&mut self, is_refused: bool) {
@@ -546,6 +546,11 @@ impl Editor {
         found: Recovered,
         book: jadawel_core::Workbook,
     ) -> bool {
+        // Nothing local takes the place of a shared workbook.
+        #[cfg(feature = "cloud")]
+        if self.cloud.is_some() {
+            return false;
+        }
         let more = More::read(&found.about.more);
         let mut session = session_for(book, more.is_ods);
         let first = session.workbook().sheets.iter().position(Sheet::is_visible);

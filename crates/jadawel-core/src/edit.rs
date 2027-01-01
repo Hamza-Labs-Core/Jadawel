@@ -9,6 +9,8 @@ mod cells;
 pub use cells::ClearKind;
 mod cell_change;
 pub mod cleanup;
+mod commits;
+pub use commits::{Commit, HELD_MESSAGE};
 pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
@@ -344,6 +346,10 @@ pub struct EditSession {
     in_step: bool,
     trial: bool,
     pending_range: Option<Box<cell_change::Pending>>,
+    /// A host wants to know what the edits change.
+    watch: Option<commits::Watch>,
+    /// A host refuses edits for now.
+    held: bool,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -429,6 +435,8 @@ impl EditSession {
             in_step: false,
             trial: false,
             pending_range: None,
+            watch: None,
+            held: false,
         }
     }
 
@@ -495,6 +503,7 @@ impl EditSession {
 
     /// Refresh only from a workbook the caller explicitly supplied.
     pub fn update_link(&mut self, index: usize, source: &Workbook) -> Result<()> {
+        self.ensure_not_held()?;
         let link = self
             .wb
             .links
@@ -523,6 +532,7 @@ impl EditSession {
 
     /// Evaluate this sheet against the last saved values of the other sheets.
     pub fn calculate_sheet(&mut self, index: usize) -> Result<()> {
+        self.ensure_not_held()?;
         if index >= self.wb.sheets.len() {
             return Err(JadawelError::MalformedContent("Missing sheet".into()));
         }
@@ -662,6 +672,7 @@ impl EditSession {
     /// Explicitly recalculate the workbook using an optional journaled [`CivilDate`],
     /// recording an undo checkpoint atomically.
     pub fn recalculate_with_date(&mut self, date: Option<CivilDate>) -> Result<RecalcReport> {
+        self.ensure_not_held()?;
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.force_calculation = true;
@@ -677,6 +688,7 @@ impl EditSession {
         &mut self,
         date: Option<CivilDate>,
     ) -> Result<RecalcReport> {
+        self.ensure_not_held()?;
         let prev_date = self.civil_date;
         self.civil_date = date;
         self.note_inputs();
@@ -727,9 +739,24 @@ impl EditSession {
         res
     }
 
+    /// Whether an edit is possible: the workbook is complete, and no host holds its edits.
+    pub fn ensure_editable(&self) -> Result<()> {
+        self.ensure_complete()?;
+        self.ensure_not_held()
+    }
+
+    /// Fail while a host holds the edits. A workbook that is not complete can still be
+    /// calculated, so this is all that stands in the way of that.
+    fn ensure_not_held(&self) -> Result<()> {
+        if self.held {
+            return Err(JadawelError::SecurityLimit(HELD_MESSAGE.to_string()));
+        }
+        Ok(())
+    }
+
     /// Fail closed if the workbook or any sheet was truncated during bounded loading or exceeds
     /// the session cell budget.
-    pub fn ensure_editable(&self) -> Result<()> {
+    pub fn ensure_complete(&self) -> Result<()> {
         if !self.wb.truncation_warnings.is_empty() || self.wb.sheets.iter().any(|s| s.truncated) {
             return Err(JadawelError::SecurityLimit(
                 "cannot edit a truncated workbook (saving would lose omitted data)".to_string(),
@@ -859,6 +886,9 @@ impl EditSession {
     }
 
     fn step_history(&mut self, redo: bool) -> bool {
+        if self.held {
+            return false;
+        }
         let Some(mut entry) = (if redo {
             self.redo_stack.pop_back()
         } else {
@@ -935,9 +965,7 @@ impl EditSession {
     }
 
     fn alloc_revision(&mut self) -> u64 {
-        let rev = self.next_revision;
-        self.next_revision = self.next_revision.saturating_add(1);
-        rev
+        self.next_state(false)
     }
 
     /// Drawing parts and columns held only by the history, each counted once.
@@ -1048,6 +1076,7 @@ impl EditSession {
         if keeps_cells {
             return self.edit_cells(proj, mutate);
         }
+        let types_in_cells = matches!(proj, ArrayBudgetProjection::SetCell { .. });
         self.note_inputs();
         if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
             // Say no to a formula that fills too many cells before anything is worked out.
@@ -1087,7 +1116,7 @@ impl EditSession {
         };
         let recalc = std::mem::replace(&mut self.recalc, report.clone());
         self.remember(before, recalc, self.revision);
-        self.revision = self.alloc_revision();
+        self.revision = self.next_state(types_in_cells);
         Ok(report)
     }
 

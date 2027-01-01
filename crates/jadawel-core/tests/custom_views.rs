@@ -1036,3 +1036,32 @@ fn a_view_from_excel_stays_until_its_cells_move() {
     assert!(lost.iter().any(|loss| loss.kind == LossKind::CustomViews));
     assert!(loses_views(&e));
 }
+
+/// A host that shares a workbook leaves out those with views, which are for one person.
+#[test]
+fn a_workbook_says_whether_a_save_can_have_named_views() {
+    let has = |file: &Package| open(&file.bytes()).workbook().has_named_views();
+    assert!(!EditSession::new_blank(false).workbook().has_named_views());
+    assert!(!has(&Package::new()));
+    type ViewEdit = fn(&mut EditSession);
+    let edits: [(&str, ViewEdit); 2] = [
+        ("xl/namedSheetViews/namedSheetView1.xml", |e| {
+            e.save_sheet_view(0, "Mine", None).unwrap();
+        }),
+        (BOOK, |e| {
+            e.save_custom_view("Mine", 0, 100, true, true).unwrap();
+        }),
+    ];
+    for (part, edit) in edits {
+        let mut e = EditSession::new_blank(false);
+        edit(&mut e);
+        assert!(e.workbook().has_named_views(), "{part}");
+        let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+        assert!(has(&file), "{part}");
+        // One without a name cannot be read, but it stays in the file.
+        let file = file.replace(part, r#"name="Mine""#, r#"name="""#);
+        let e = open(&file.bytes());
+        assert!(names(&e).is_empty() && e.workbook().sheets[0].named_views().is_empty());
+        assert!(e.workbook().has_named_views(), "{part}");
+    }
+}

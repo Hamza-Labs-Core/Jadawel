@@ -9,6 +9,10 @@ repository.workspace = true
 publish.workspace = true
 description = "Standalone desktop spreadsheet viewer binary for Jadawel."
 
+[features]
+# Builds the parts for shared workbooks too. Without an account they do nothing.
+cloud = ["jadawel-slint/cloud"]
+
 [dependencies]
 jadawel-core = { workspace = true, features = ["complete-tables", "logging"] }
 jadawel-render.workspace = true

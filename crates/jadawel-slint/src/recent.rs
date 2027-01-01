@@ -398,7 +398,10 @@ fn open(win: &JadawelEditor, paths: &[PathBuf]) {
             return;
         }
     }
-    let unused = win.get_workbook_path().is_empty() && !win.get_dirty() && !win.get_pending_edit();
+    let unused = win.get_workbook_path().is_empty()
+        && !win.get_shared_book()
+        && !win.get_dirty()
+        && !win.get_pending_edit();
     if unused && !paths.is_empty() {
         win.invoke_discard();
     }
