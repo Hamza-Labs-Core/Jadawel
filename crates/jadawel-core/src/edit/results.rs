@@ -1009,9 +1009,12 @@ mod tests {
             s.set_cell_input(1, 5, 5, "one").unwrap();
             s.set_cell_input(1, 5, 5, "two").unwrap();
             assert!(s.undo());
-            // The first edit worked out the other formula, which needs its room again.
-            s.wb.limits = limits(2);
-            assert!(s.results_to_keep(0).iter().any(|(at, _)| *at == FORMULA));
+            // The first edit worked out the formula in A1. It takes all of the room again.
+            let first = s.wb.sheets[0].get_cell_mut(0, 0).unwrap();
+            first.array_range = Some(area("A1:A100"));
+            s.ensure_complete().unwrap();
+            let formula = (FORMULA, area("E1:E3"));
+            assert!(s.results_to_keep(0).contains(&formula));
             s.watch_commits();
             for (from, to) in [
                 ((0, "B2"), (0, "E2")),

@@ -6,6 +6,7 @@ use jadawel_core::{
         INPUT_SPILL_MESSAGE, MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_RESULTS_MESSAGE,
         MOVE_SPACE_MESSAGE, PASTE_MERGE_MESSAGE,
     },
+    formula::shown_formula,
     model::{ChartKind, MergedRange, Workbook},
     parse_bytes,
     table::TableCreateOptions,
@@ -318,7 +319,14 @@ fn a_formula_and_its_results_move_in_a_file_calculated_on_request() {
         let mut s = on_request(&made);
         cut(&mut s, "C1:C3", to);
         assert_eq!(column(&s, name), wanted);
-        assert_eq!(formula(&s, 0, "G1"), format!("SUM({to}#)"));
+        // A file has another name for `E1#`, and a formula from one keeps it.
+        let follows = |s: &EditSession| {
+            let stored = formula(s, 0, "G1");
+            assert_eq!(stored, format!("SUM(_xlfn.ANCHORARRAY({to}))"));
+            assert_eq!(shown_formula(&stored), format!("SUM({to}#)"));
+            assert_eq!(shown(s, 0, "G1"), "6");
+        };
+        follows(&s);
         let is_bold = |s: &EditSession| {
             let (wb, at) = (s.workbook(), at(to));
             let cell = wb.sheets[0].get_cell(at.start_row + 1, at.start_col);
@@ -329,9 +337,10 @@ fn a_formula_and_its_results_move_in_a_file_calculated_on_request() {
         let mut again = EditSession::from_workbook(reopened(s.workbook()));
         for s in [&mut s, &mut again] {
             assert_eq!(column(s, name), wanted);
+            follows(s);
             s.recalculate_with_date(None).unwrap();
             assert_eq!(column(s, name), wanted);
-            assert_eq!(shown(s, 0, "G1"), "6");
+            follows(s);
             assert!(is_bold(s));
         }
     }
