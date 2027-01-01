@@ -399,6 +399,8 @@ impl EditSession {
         {
             return Err(bad());
         }
+        let places = || planned.iter().map(|&(y, x, ..)| (y, x)).collect();
+        let old_results = self.check_results(index, places)?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::FillRange {
                 sheet: index,
@@ -409,6 +411,7 @@ impl EditSession {
                 net_added: added,
             },
             move |wb| {
+                old_results.take_away(wb);
                 let native = native.map(|((r, c), style, code)| {
                     let id = with_format(wb, style, &code);
                     if let Some(seed) = wb.sheets[index].get_cell_mut(r, c) {

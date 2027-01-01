@@ -85,8 +85,14 @@ impl EditSession {
                 }
             }
         }
+        let old_results = if kind == All {
+            self.results_of_cleared(index, areas)?
+        } else {
+            Default::default()
+        };
         self.edit_cells(ArrayBudgetProjection::None, |wb| {
             if kind == All {
+                old_results.take_away(wb);
                 clear_cells(wb, index, areas);
             }
             for (family, xml) in rules {

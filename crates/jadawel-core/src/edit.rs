@@ -30,6 +30,8 @@ pub use pivot::{
 mod protection;
 pub mod queries;
 mod replace;
+mod results;
+pub use results::RESULTS_UNCLEAR_MESSAGE;
 mod rules;
 pub mod series;
 mod sheet_ranges;
@@ -1399,7 +1401,7 @@ impl EditSession {
         self.check_coords(sheet_idx, row, col)?;
         self.check_content_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
-        self.check_result_cell(sheet_idx, row, col)?;
+        let old_results = self.check_results(sheet_idx, || HashSet::from([(row, col)]))?;
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
             .tables
@@ -1443,7 +1445,10 @@ impl EditSession {
                     removes_cell,
                     adds_cell,
                 },
-                |wb| rename_table_header(wb, sheet_idx, t_idx, row, col, raw),
+                |wb| {
+                    old_results.take_away(wb);
+                    rename_table_header(wb, sheet_idx, t_idx, row, col, raw)
+                },
             );
         }
 
@@ -1466,6 +1471,7 @@ impl EditSession {
                 adds_cell,
             },
             |wb| {
+                old_results.take_away(wb);
                 let input = inputs::Typed {
                     raw,
                     formula: formula.as_deref(),
@@ -1702,6 +1708,8 @@ impl EditSession {
             ));
         }
 
+        let places = || planned.iter().map(|(at, _)| *at).collect();
+        let old_results = self.check_results(sheet_idx, places)?;
         let (rules, entries, landing) = merges.rules(&self.wb, sheet_idx);
         let rules = self.plan_rules(sheet_idx, &rules, &landing);
         let entries = self.plan_entries(sheet_idx, &entries, &landing);
@@ -1724,6 +1732,7 @@ impl EditSession {
         };
         if touches_table_header {
             let mut report = self.run_recalc_transaction(proj, move |wb| {
+                old_results.take_away(wb);
                 let sheet = &mut wb.sheets[sheet_idx];
                 merges.apply(&mut sheet.merged_cells);
                 let mut written = Vec::with_capacity(planned.len());
@@ -1749,6 +1758,7 @@ impl EditSession {
         }
 
         let mut report = self.run_recalc_transaction(proj, |wb| {
+            old_results.take_away(wb);
             let sheet = &mut wb.sheets[sheet_idx];
             merges.apply(&mut sheet.merged_cells);
             for ((r, c), next_cell) in planned {
@@ -1781,7 +1791,9 @@ impl EditSession {
             self.check_coords(sheet_idx, area.end_row, area.end_col)?;
         }
         self.check_content_edits(sheet_idx, areas)?;
+        let old_results = self.results_of_cleared(sheet_idx, areas)?;
         self.edit_cells(ArrayBudgetProjection::None, |wb| {
+            old_results.take_away(wb);
             clear_cells(wb, sheet_idx, areas)
         })
         .map(drop)
@@ -1811,7 +1823,11 @@ impl EditSession {
             c_hi,
         };
         let area = MergedRange::clamped(r_lo, c_lo, r_hi, c_hi);
-        self.run_recalc_transaction(proj, |wb| clear_cells(wb, sheet_idx, &[area]))
+        let old_results = self.results_of_cleared(sheet_idx, &[area])?;
+        self.run_recalc_transaction(proj, |wb| {
+            old_results.take_away(wb);
+            clear_cells(wb, sheet_idx, &[area])
+        })
     }
 
     /// Insert checkboxes on empty or boolean cells, or remove just their formatting.
@@ -4870,21 +4886,25 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     range
 }
 
-/// Clear the values and formulas of these cells. Those that a filter hides stay.
-fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
-    let sheet = &mut wb.sheets[sheet_idx];
-    let before: &Sheet = sheet;
+/// The cells in these areas that clearing them empties. Those that a filter hides stay.
+fn cleared(sheet: &Sheet, areas: &[MergedRange]) -> BTreeSet<(u32, u32)> {
     // Each cell once, also if it is in two areas.
-    let keys: BTreeSet<(u32, u32)> = areas
+    areas
         .iter()
         .flat_map(|area| {
-            let cells = before
+            let cells = sheet
                 .cells
                 .scan_range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
             let keys = cells.map(|(&key, _)| key);
-            keys.filter(move |&(r, c)| area.contains(r, c) && !before.filtered_out(r))
+            keys.filter(move |&(r, c)| area.contains(r, c) && !sheet.filtered_out(r))
         })
-        .collect();
+        .collect()
+}
+
+/// Clear the values and formulas of these cells. Those that a filter hides stay.
+fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
+    let sheet = &mut wb.sheets[sheet_idx];
+    let keys = cleared(sheet, areas);
     let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> = Vec::new();
     for key in keys {
         if let Some(t_idx) = sheet

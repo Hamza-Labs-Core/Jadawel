@@ -613,9 +613,12 @@ impl EditSession {
         }
         // All other plans write what a cell has in it, also if that looks the same now. Cells
         // that are skipped are not in them.
-        if mode != PasteMode::Formats {
-            self.check_results(sheet_idx, &planned)?;
-        }
+        let old_results = if mode == PasteMode::Formats {
+            Default::default()
+        } else {
+            let places = || planned.iter().map(|(at, _)| *at).collect();
+            self.check_results(sheet_idx, places)?
+        };
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
         if self.total_cells().saturating_add_signed(net_added) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
@@ -668,6 +671,7 @@ impl EditSession {
         };
         let mut numbers = Vec::new();
         self.run_recalc_transaction(projection, |wb| {
+            old_results.take_away(wb);
             wb.styles = all_styles;
             if notes {
                 let sheet = &mut wb.sheets[sheet_idx];
@@ -758,24 +762,6 @@ impl EditSession {
             entries_left,
             rules_kept,
         })
-    }
-
-    /// A paste over results that stay in their cells would be lost in the next calculation,
-    /// unless their formula goes too.
-    fn check_results(&self, sheet_idx: usize, planned: &[Planned]) -> Result<()> {
-        let results = self.results_to_keep(sheet_idx);
-        if results.is_empty() {
-            return Ok(());
-        }
-        let places: HashSet<(u32, u32)> = planned.iter().map(|(at, _)| *at).collect();
-        let (formulas, areas): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-        let found = inputs::count_in(&places, &areas);
-        let mut results = formulas.iter().zip(found);
-        if results.any(|(at, filled)| filled > 0 && !places.contains(at)) {
-            tracing::debug!("refused a paste over results that stay");
-            return refuse(INPUT_SPILL_MESSAGE);
-        }
-        Ok(())
     }
 
     /// Whether a formula from elsewhere means the same in this workbook. One that needs

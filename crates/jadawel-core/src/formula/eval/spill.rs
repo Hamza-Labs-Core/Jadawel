@@ -121,7 +121,7 @@ pub(crate) fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
         .collect()
 }
 
-fn size_of(range: MergedRange) -> usize {
+pub(crate) fn size_of(range: MergedRange) -> usize {
     let rows = range.end_row - range.start_row + 1;
     let cols = range.end_col - range.start_col + 1;
     (rows as usize).saturating_mul(cols as usize)

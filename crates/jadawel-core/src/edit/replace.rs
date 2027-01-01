@@ -47,6 +47,18 @@ struct Kept {
 
 type Planned = ((usize, u32, u32), Change);
 
+/// The cells of all formulas that fill more than their own.
+fn result_areas(sheet: &Sheet) -> size::Merges {
+    let cells = sheet.cells.busy();
+    let fixed = cells.filter(|(_, cell)| cell.formula.is_some());
+    let fixed = fixed.filter_map(|(_, cell)| cell.fixed_array());
+    let claims = spill::claims(sheet).into_iter().map(|(_, area)| area);
+    let areas = fixed.chain(claims);
+    let is_one =
+        |area: &MergedRange| (area.start_row, area.start_col) == (area.end_row, area.end_col);
+    size::Merges::new(areas.filter(|area| !is_one(area)).collect())
+}
+
 /// Whether the new text can be one of a cell. This is asked before it is built.
 fn check_size(text: &str, found: &[Range<usize>], with: &str) -> Result<()> {
     let removed: usize = found.iter().map(|r| r.len()).sum();
@@ -141,6 +153,7 @@ impl EditSession {
         let mut matcher = FindMatcher::with(query, options);
         let mut report = ReplaceReport::default();
         let mut plan: Vec<Planned> = Vec::new();
+        let mut old_results = Vec::new();
         let mut written = 0;
         let sheets = match place {
             ReplaceIn::Cell(sheet, row, col) => {
@@ -162,16 +175,9 @@ impl EditSession {
                 ReplaceIn::Cell(_, row, col) => sheet.cells.scan_range((row, col)..=(row, col)),
                 _ => sheet.cells.scan(),
             };
-            let arrays = sheet
-                .cells
-                .busy()
-                .filter(|(_, cell)| cell.formula.is_some())
-                .filter_map(|(_, cell)| cell.array_range)
-                .filter(|range| {
-                    (range.start_row, range.start_col) != (range.end_row, range.end_col)
-                })
-                .collect();
-            let arrays = size::Merges::new(arrays);
+            let arrays = result_areas(sheet);
+            let claims = spill::claims(sheet);
+            let first = plan.len();
             for (&(row, col), cell) in cells {
                 if sheet.filtered_out(row)
                     || !matcher.matches_visible(
@@ -193,6 +199,14 @@ impl EditSession {
                 } else {
                     self.replace_in(&cell, &matcher, with, options)?
                 };
+                // Typed content in place of a formula among the results of another one could
+                // be lost with them.
+                let change = change.filter(|(new, _)| {
+                    let mut others = claims.iter().filter(|(at, _)| *at != (row, col));
+                    new.formula.is_some()
+                        || arrays.at(row, col).is_none()
+                        || !others.any(|(_, area)| area.contains(row, col))
+                });
                 let Some((mut change, format)) = change else {
                     report.left += 1;
                     continue;
@@ -232,6 +246,11 @@ impl EditSession {
                 report.cells += 1;
                 plan.push(((index, row, col), change));
             }
+            let places = || {
+                let own = plan[first..].iter();
+                own.map(|&((_, row, col), _)| (row, col)).collect()
+            };
+            old_results.push(self.results_of_changed(index, places)?);
         }
         let Some(&((sheet, row, col), _)) = plan.first() else {
             return Ok(report);
@@ -245,7 +264,7 @@ impl EditSession {
                 removes_cell: false,
                 adds_cell: false,
             },
-            |_| {},
+            |wb| old_results.iter().for_each(|old| old.take_away(wb)),
         )?;
         Ok(report)
     }

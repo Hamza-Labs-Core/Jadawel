@@ -16,14 +16,7 @@ impl EditSession {
         let Some(sheet) = self.wb.sheets.get(index) else {
             return Vec::new();
         };
-        let arrays = size::Merges::new(
-            sheet
-                .cells
-                .busy()
-                .filter(|(_, c)| c.formula.is_some())
-                .filter_map(|(_, c)| c.array_range)
-                .collect(),
-        );
+        let arrays = result_areas(sheet);
         let mut out = Vec::new();
         for (&(r, c), cell) in sheet.cells.scan() {
             if cell.formula.is_none()
