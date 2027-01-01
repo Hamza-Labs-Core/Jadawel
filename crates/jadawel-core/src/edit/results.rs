@@ -112,19 +112,26 @@ impl Coverage {
     }
 }
 
-/// The formulas that have no room for their results. A sum has the same error if one of them
-/// is among its numbers, but it needs no room.
-pub(super) fn blocked(sheet: &Sheet) -> Vec<(u32, u32)> {
-    let cells = sheet.cells.busy();
-    let cells = cells.filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some());
-    cells
-        .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
-        .map(|(&at, _)| at)
+/// The cells of each formula that fills several of them, also of the older arrays. Anything
+/// else in there goes away when the formula is worked out.
+pub(super) fn filled_areas(sheet: &Sheet) -> Vec<MergedRange> {
+    let claims = spill::claims(sheet).into_iter().map(|(_, area)| area);
+    claims
+        .chain(arrays(sheet))
+        .filter(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col))
         .collect()
+}
+
+/// The cells of the older array formulas, which somebody chose.
+fn arrays(sheet: &Sheet) -> impl Iterator<Item = MergedRange> + '_ {
+    let cells = sheet.cells.busy();
+    let cells = cells.filter(|(_, cell)| cell.formula.is_some());
+    cells.filter_map(|(_, cell)| cell.fixed_array())
 }
 
 /// A total row cannot have results of a formula in it: the table would say that they are totals
 /// of its own, and take some of them away with the row. `goes` tells which formulas go away.
+/// An older array formula can be in the row as a whole.
 pub(super) fn check_no_results(
     sheet: &Sheet,
     line: MergedRange,
@@ -133,11 +140,19 @@ pub(super) fn check_no_results(
     let is_there = |(at, area): ((u32, u32), MergedRange)| {
         spill::size_of(area) > 1 && ranges_intersect(area, line) && !goes(at)
     };
-    if spill::claims(sheet).into_iter().any(is_there) {
+    let is_torn = |area| ranges_intersect(area, line) && !cut::holds(line, area);
+    if spill::claims(sheet).into_iter().any(is_there) || arrays(sheet).any(is_torn) {
         tracing::debug!("refused a row of a table over results");
         return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
     }
     Ok(())
+}
+
+/// The formulas on a sheet that a calculation had no room for.
+fn blocked_on(report: &RecalcReport, index: usize) -> Vec<(u32, u32)> {
+    let blocked = report.blocked_coords.iter();
+    let blocked = blocked.filter(|&&(sheet, ..)| sheet == index);
+    blocked.map(|&(_, row, col)| (row, col)).collect()
 }
 
 /// The cells in these areas with content that is no formula.
@@ -208,38 +223,38 @@ fn unclear() -> JadawelError {
 }
 
 impl EditSession {
-    /// After an edit, an error if a formula on this sheet has no room for its results and had
-    /// it `before`. They are compared one by one, because another one can have room again.
-    /// `moved` tells where a formula is now.
+    /// After an edit with this `report`, an error if a formula on this sheet has no room for its
+    /// results and had it `before`. They are compared one by one, because another one can have
+    /// room again. `moved` tells where a formula is now, and `others` may lose their room.
     ///
-    /// On request only, the cells do not show that yet. A copy is calculated then, within the
-    /// limits of any calculation, and nothing of it is kept. What it has no time for passes,
-    /// as it does when each edit is calculated.
+    /// On request only, nobody knows that yet. A copy is calculated then, within the limits of
+    /// any calculation, and nothing of it is kept. What it has no time for passes, as it does
+    /// when each edit is calculated.
     pub(super) fn check_room(
         &self,
         index: usize,
         before: &Workbook,
+        report: &RecalcReport,
+        others: &HashSet<(u32, u32)>,
         moved: impl Fn((u32, u32)) -> (u32, u32),
     ) -> Result<()> {
-        let sheet = &self.wb.sheets[index];
-        let deferred = self.deferred();
-        let now = if !deferred {
-            blocked(sheet)
-        } else if sheet.cells.busy().any(|(_, cell)| cell.spill.is_some()) {
-            self.blocked_later(&self.wb, index, true)
-        } else {
+        let mut cells = self.wb.sheets[index].cells.busy();
+        if !cells.any(|(_, cell)| cell.formula.is_some() && cell.spill.is_some()) {
             return Ok(());
+        }
+        let now = if self.deferred() {
+            self.blocked_in(&self.wb, index)
+        } else {
+            blocked_on(report, index)
         };
         if now.is_empty() {
             return Ok(());
         }
-        // What was typed since the last calculation is not the fault of this edit.
-        let known = if deferred {
-            self.blocked_later(before, index, false)
-        } else {
-            blocked(&before.sheets[index])
-        };
-        let known: HashSet<(u32, u32)> = known.into_iter().map(moved).collect();
+        // What had no room before is not the fault of this edit. The cells do not tell: what
+        // they show can be out of date, or the error of another formula.
+        let known = self.blocked_in(before, index);
+        let known = known.into_iter().chain(others.iter().copied());
+        let known: HashSet<(u32, u32)> = known.map(moved).collect();
         if now.iter().any(|at| !known.contains(at)) {
             tracing::debug!("refused an edit that leaves no room for results");
             return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
@@ -247,22 +262,15 @@ impl EditSession {
         Ok(())
     }
 
-    /// The formulas that the next calculation has no room for. With `reached`, only those that
-    /// it has the time to work out.
-    fn blocked_later(&self, wb: &Workbook, index: usize, reached: bool) -> Vec<(u32, u32)> {
-        let mut trial = self.simulation_of(wb);
-        let report = match trial.calculate_now(None) {
-            Ok(report) => report,
+    /// The formulas on a sheet that a calculation of this workbook finds no room for.
+    fn blocked_in(&self, wb: &Workbook, index: usize) -> Vec<(u32, u32)> {
+        match self.simulation_of(wb).calculate_now(None) {
+            Ok(report) => blocked_on(&report, index),
             Err(error) => {
                 tracing::debug!(%error, "no calculation to look for results without room");
-                return Vec::new();
+                Vec::new()
             }
-        };
-        let mut found = blocked(&trial.wb.sheets[index]);
-        found.retain(|&(row, col)| {
-            !(reached && report.timed_out_coords.contains(&(index, row, col)))
-        });
-        found
+        }
     }
 
     /// The results on a sheet that stay in their cells during an edit, and that a later
@@ -441,6 +449,16 @@ mod tests {
     use crate::model::{FindOptions, RichTextRun};
 
     const FORMULA: (u32, u32) = (0, 4);
+
+    /// The formulas that can fill several cells and show that they have no room.
+    fn blocked(sheet: &Sheet) -> Vec<(u32, u32)> {
+        let cells = sheet.cells.busy();
+        let cells = cells.filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some());
+        cells
+            .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
+            .map(|(&at, _)| at)
+            .collect()
+    }
 
     fn cell(value: f64) -> Cell {
         Cell {
@@ -1767,6 +1785,167 @@ mod tests {
             assert_eq!(results(&s)[..3], ["1", second, name.as_str()]);
             s.recalculate_with_date(None).unwrap();
             assert_eq!(results(&s)[..3], ["1", "2", name.as_str()]);
+        }
+    }
+
+    #[test]
+    fn a_header_of_a_selected_range_leaves_formulas_their_room() {
+        let header = |on| TableOptionsPatch {
+            header_row: Some(on),
+            ..Default::default()
+        };
+        let inputs = [("F4", "5"), ("F5", "5"), ("E1", "=SEQUENCE(2+COUNTA(F3))")];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = EditSession::new_blank(false);
+            type_in(&mut s, &inputs);
+            s.wb.calculation.mode = mode;
+            table_refused(&mut s, |s| create_with(s, "E3:F5", true, false));
+            let setup = TableSetup {
+                name: String::new(),
+                header_row: true,
+                total_row: false,
+                banded_rows: true,
+                banded_columns: false,
+                first_column: false,
+                last_column: false,
+                style: None,
+                total_label: "Total".into(),
+            };
+            table_refused(&mut s, |s| {
+                s.format_as_table(0, area("E3:F5"), &setup).map(drop)
+            });
+            assert!(s.can_undo() && s.can_redo());
+            // Without a header, nothing is written in F3.
+            create_with(&mut s, "E3:F5", false, false).unwrap();
+            type_in(&mut s, &[]);
+            let id = s.wb.sheets[0].tables[0].id;
+            table_refused(&mut s, |s| s.update_table_options(0, id, &header(true)));
+            assert!(s.can_undo() && s.can_redo());
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+
+            // One less, and the header has its place.
+            s.set_cell_input(0, 0, 4, "=SEQUENCE(1+COUNTA(F3))")
+                .unwrap();
+            s.update_table_options(0, id, &header(true)).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s)[..2], ["1", "2"]);
+            assert!(!text_at(&s, "E3").is_empty());
+
+            // A total row makes the table longer, which a formula can count.
+            let mut s = EditSession::new_blank(false);
+            type_in(&mut s, &[("F3", "5"), ("F4", "5")]);
+            create_with(&mut s, "E3:F4", false, false).unwrap();
+            let (id, name) = {
+                let table = &s.wb.sheets[0].tables[0];
+                (table.id, table.display_name.clone())
+            };
+            let formula = format!("=SEQUENCE(ROWS({name}[#All]))");
+            type_in(&mut s, &[("E1", formula.as_str())]);
+            assert_eq!(results(&s)[..2], ["1", "2"]);
+            s.wb.calculation.mode = mode;
+            let total = TableOptionsPatch {
+                total_row: Some(true),
+                ..Default::default()
+            };
+            table_refused(&mut s, |s| s.update_table_options(0, id, &total));
+            assert!(s.can_undo() && s.can_redo());
+        }
+    }
+
+    #[test]
+    fn an_error_among_results_hides_no_formula_that_loses_its_room() {
+        // H1 has no room, and its error is the first result of E1 or the only one of J1.
+        let others = [("H1", "=SEQUENCE(2)"), ("H2", "x"), ("H3", "7")];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let formula = "=FILTER(H1:H3,(ROW(H1:H3)<3)+(F3<>\"\"))";
+            let mut s = near_table("E1", formula, Mode::Automatic);
+            type_in(&mut s, &others);
+            s.wb.calculation.mode = mode;
+            let before = ["#SPILL!", "x", "", ""];
+            assert_eq!(results(&s), before);
+            table_refused(&mut s, |s| set_table(s, true, false));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), before);
+
+            let formula = "=FILTER(H1:H3,ROW(H1:H3)=3-2*(F3<>\"\"))";
+            let mut s = near_table("J1", formula, Mode::Automatic);
+            type_in(&mut s, &others);
+            s.wb.calculation.mode = mode;
+            assert_eq!(text_at(&s, "J1"), "7");
+            set_table(&mut s, true, false).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(text_at(&s, "J1"), "#SPILL!");
+            assert_eq!(s.wb.sheets[0].tables[0].range, area("E3:F5"));
+        }
+    }
+
+    /// `{=A5:A7*2}` or another older array formula in these cells, which show 2, 4 and 6.
+    fn with_array(formula: &str, name: &str, mode: Mode) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        type_in(
+            &mut s,
+            &[("A5", "1"), ("A6", "2"), ("A7", "3"), ("F4", "5")],
+        );
+        let range = area(name);
+        let places = (range.start_row..=range.end_row)
+            .flat_map(|row| (range.start_col..=range.end_col).map(move |col| (row, col)));
+        for (n, (row, col)) in places.enumerate() {
+            s.wb.sheets[0].set_cell(row, col, cell(2. * (n + 1) as f64));
+        }
+        let first = s.wb.sheets[0].get_cell_mut(range.start_row, range.start_col);
+        let first = first.unwrap();
+        first.formula = Some(formula.into());
+        first.array_range = Some(range);
+        s.wb.calculation.mode = mode;
+        s
+    }
+
+    #[test]
+    fn a_total_row_takes_no_part_of_an_array_formula() {
+        let array = |s: &EditSession, name: &str| {
+            let at = area(name);
+            let cell = s.wb.sheets[0].get_cell(at.start_row, at.start_col);
+            cell.and_then(|cell| cell.fixed_array())
+        };
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = with_array("A5:A7*2", "E5:E7", mode);
+            table_refused(&mut s, |s| create_with(s, "E3:F5", true, true));
+
+            // The total gets a row of its own above it.
+            create_with(&mut s, "E3:F4", true, false).unwrap();
+            let id = s.wb.sheets[0].tables[0].id;
+            let total = TableOptionsPatch {
+                total_row: Some(true),
+                ..Default::default()
+            };
+            table_refused(&mut s, |s| s.update_table_options(0, id, &total));
+            set_table(&mut s, true, true).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["E5", "E6", "E7", "E8"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["Total", "2", "4", "6"]);
+            assert_eq!(array(&s, "E6"), Some(area("E6:E8")));
+
+            // A file can have a total row like that already. It does not go in parts.
+            let mut s = with_array("A5:A7*2", "E5:E7", mode);
+            create_with(&mut s, "E3:F4", true, false).unwrap();
+            type_in(&mut s, &[]);
+            let table = &mut s.wb.sheets[0].tables[0];
+            table.range = area("E3:F5");
+            table.total_row = true;
+            let (before, steps) = (s.snapshot(), history(&s));
+            let error = set_table(&mut s, true, false).unwrap_err().to_string();
+            assert!(error.contains(PART_OF_ARRAY_MESSAGE), "{error}");
+            let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+            assert!(old.cells == new.cells && old.tables == new.tables);
+            assert_eq!(history(&s), steps);
+
+            // One that is in the row as a whole comes and goes with it.
+            let mut s = with_array("A5:B5*2", "E5:F5", mode);
+            create_with(&mut s, "E3:F5", true, true).unwrap();
+            assert_eq!(array(&s, "E5"), Some(area("E5:F5")));
+            set_table(&mut s, true, false).unwrap();
+            assert_eq!(["E5", "F5"].map(|name| text_at(&s, name)), ["", ""]);
         }
     }
 

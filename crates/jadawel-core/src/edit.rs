@@ -1100,6 +1100,17 @@ impl EditSession {
         if keeps_cells {
             return self.edit_cells(proj, mutate);
         }
+        self.run_checked_transaction(proj, mutate, |_, _, _| Ok(()))
+    }
+
+    /// The same, and `check` can still refuse the edit when everything is worked out. It gets
+    /// the workbook from before.
+    fn run_checked_transaction(
+        &mut self,
+        proj: ArrayBudgetProjection,
+        mutate: impl FnOnce(&mut Workbook),
+        check: impl FnOnce(&Self, &Workbook, &RecalcReport) -> Result<()>,
+    ) -> Result<RecalcReport> {
         let types_in_cells = matches!(proj, ArrayBudgetProjection::SetCell { .. });
         self.note_inputs();
         if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
@@ -1138,6 +1149,10 @@ impl EditSession {
                 return Err(error);
             }
         };
+        if let Err(error) = check(self, &before, &report) {
+            *self.wb = before;
+            return Err(error);
+        }
         let recalc = std::mem::replace(&mut self.recalc, report.clone());
         self.remember(before, recalc, self.revision);
         self.revision = self.next_state(types_in_cells);
@@ -3778,7 +3793,11 @@ impl EditSession {
         } else {
             results::OldResults::default()
         };
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+        // Somebody who selects results makes a table of them, and the formula says so.
+        let mut selected = spill::claims(&self.wb.sheets[sheet_idx]);
+        selected.retain(|(_, area)| ranges_intersect(*area, range));
+        let selected: HashSet<(u32, u32)> = selected.into_iter().map(|(at, _)| at).collect();
+        let change = |wb: &mut Workbook| {
             if !old_results.is_empty() {
                 old_results.take_away(wb);
             }
@@ -3801,7 +3820,11 @@ impl EditSession {
                 }
             }
             wb.sheets[sheet_idx].tables.push(table);
-        })?;
+        };
+        let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {
+            edit.check_room(sheet_idx, before, report, &selected, |at| at)
+        };
+        self.run_checked_transaction(ArrayBudgetProjection::None, change, check)?;
         Ok(table_id)
     }
 
@@ -3857,11 +3880,23 @@ impl EditSession {
     }
 
     /// Update table display options (header/total row, banding, first/last column, style).
+    /// A new header or total row is refused if it leaves no room for the results of a formula.
     pub fn update_table_options(
         &mut self,
         sheet_idx: usize,
         table_id: u32,
         patch: &TableOptionsPatch,
+    ) -> Result<()> {
+        self.set_table_options(sheet_idx, table_id, patch, true)
+    }
+
+    /// With `checks` off, the caller looks at the room for results when its step is done.
+    fn set_table_options(
+        &mut self,
+        sheet_idx: usize,
+        table_id: u32,
+        patch: &TableOptionsPatch,
+        checks: bool,
     ) -> Result<()> {
         self.require_unprotected(sheet_idx)?;
         self.ensure_editable()?;
@@ -3877,6 +3912,7 @@ impl EditSession {
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
 
         let mut next = self.wb.sheets[sheet_idx].tables[pos].clone();
+        let had_total = next.total_row;
         if let Some(b) = patch.banded_rows {
             next.banded_rows = b;
         }
@@ -4018,7 +4054,7 @@ impl EditSession {
             let old_results =
                 self.check_results(sheet_idx, || cols.map(|col| (header, col)).collect())?;
             let pass = self.filter_pass(Pass::AFTER_EDIT);
-            self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let change = |wb: &mut Workbook| {
                 if !old_results.is_empty() {
                     old_results.take_away(wb);
                 }
@@ -4048,18 +4084,36 @@ impl EditSession {
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
                 sort_filter::refresh_visibility(wb, sheet_idx, pass);
-            })?;
-        } else {
-            self.note_inputs();
-            self.push_undo_checkpoint();
-            let totals = totals::Totals::of(&self.wb);
-            self.wb.sheets[sheet_idx].tables[pos] = next;
-            totals.follow(&mut self.wb);
-            let pass = self.filter_pass(Pass::AFTER_EDIT);
-            sort_filter::refresh_visibility(&mut self.wb, sheet_idx, pass);
-            self.recalc = self.recalculate()?;
+            };
+            let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {
+                if !checks {
+                    return Ok(());
+                }
+                edit.check_room(sheet_idx, before, report, &HashSet::new(), |at| at)
+            };
+            self.run_checked_transaction(ArrayBudgetProjection::None, change, check)?;
+            return Ok(());
         }
-        Ok(())
+        let checks = checks && next.total_row && !had_total;
+        let change = |edit: &mut Self| -> Result<()> {
+            edit.note_inputs();
+            edit.push_undo_checkpoint();
+            let totals = totals::Totals::of(&edit.wb);
+            edit.wb.sheets[sheet_idx].tables[pos] = next;
+            totals.follow(&mut edit.wb);
+            let pass = edit.filter_pass(Pass::AFTER_EDIT);
+            sort_filter::refresh_visibility(&mut edit.wb, sheet_idx, pass);
+            edit.recalc = edit.recalculate()?;
+            Ok(())
+        };
+        if !checks {
+            return change(self);
+        }
+        let before = self.snapshot();
+        self.as_one_step(|edit| {
+            change(edit)?;
+            edit.check_room(sheet_idx, &before, &edit.recalc, &HashSet::new(), |at| at)
+        })
     }
 
     /// Rename a worksheet table with Excel name validation and workbook-wide uniqueness check,

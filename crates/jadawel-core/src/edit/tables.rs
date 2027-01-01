@@ -501,6 +501,26 @@ impl EditSession {
         results::check_no_results(&self.wb.sheets[sheet], line, |_| false)
     }
 
+    /// Before a header or a total goes away with its cells. An array formula goes as a whole or
+    /// not at all. The results of another formula in the row, which stay during an edit, go
+    /// together with it.
+    fn results_of_line(
+        &self,
+        sheet: usize,
+        row: u32,
+        table: &Table,
+    ) -> Result<results::OldResults> {
+        let line = MergedRange {
+            start_row: row,
+            end_row: row,
+            ..table.range
+        };
+        self.check_content_edit(sheet, line)?;
+        let cols = line.start_col..=line.end_col;
+        let cells: HashSet<(u32, u32)> = cols.map(|col| (row, col)).collect();
+        self.old_results(sheet, &self.results_to_keep(sheet), &cells)
+    }
+
     /// Whether a row above or under a table has room for a header or a total. Results of a
     /// formula take their room also where somebody cleared them.
     fn is_free(&self, index: usize, row: u32, table: &Table) -> bool {
@@ -526,9 +546,9 @@ impl EditSession {
                 .any(|m| ranges_intersect(*m, line))
             && !sheet.filtered_out(row)
             && !sheet.is_row_hidden(row)
-            && !spill::claims(sheet)
+            && !results::filled_areas(sheet)
                 .iter()
-                .any(|(_, area)| ranges_intersect(*area, line))
+                .any(|area| ranges_intersect(*area, line))
     }
 
     /// After a header or a total is there, with a new row at `row` if that was `inserted` (see
@@ -542,7 +562,7 @@ impl EditSession {
         table: &Table,
     ) -> Result<()> {
         let cols = table.range.start_col..=table.range.end_col;
-        self.check_room(sheet, before, |(r, c)| {
+        self.check_room(sheet, before, &self.recalc, &HashSet::new(), |(r, c)| {
             let goes = inserted.is_some_and(|alone| r >= row && (!alone || cols.contains(&c)));
             (r + u32::from(goes), c)
         })
@@ -559,8 +579,8 @@ impl EditSession {
                 && area.start_col <= table.range.end_col
                 && area.end_col >= table.range.start_col
         };
-        let results = spill::claims(&self.wb.sheets[sheet]);
-        if results.iter().any(|(_, area)| crosses(*area)) {
+        let results = results::filled_areas(&self.wb.sheets[sheet]);
+        if results.into_iter().any(crosses) {
             return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
         }
         let page = &self.wb.sheets[sheet];
@@ -605,8 +625,16 @@ impl EditSession {
         } else if table.data_row_bounds().is_none() {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
+        let old_results = if on {
+            results::OldResults::default()
+        } else {
+            self.results_of_line(sheet, table.range.start_row, &table)?
+        };
         let pass = self.filter_pass(Pass::AFTER_EDIT);
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            if !old_results.is_empty() {
+                old_results.take_away(wb);
+            }
             let page = &mut wb.sheets[sheet];
             let Some(at) = page.tables.iter().position(|t| t.id == id) else {
                 return;
@@ -671,6 +699,7 @@ impl EditSession {
         let table = self.table(sheet, id)?.clone();
         let before = self.snapshot();
         let mut inserted = None;
+        let mut old_results = results::OldResults::default();
         let row = if on {
             let row = table.range.end_row + 1;
             if row >= MAX_EXCEL_ROWS {
@@ -682,18 +711,19 @@ impl EditSession {
             self.check_line(sheet, row, &table)?;
             row
         } else {
+            old_results = self.results_of_line(sheet, table.range.end_row, &table)?;
             table.range.end_row
         };
-        self.update_table_options(
-            sheet,
-            id,
-            &TableOptionsPatch {
-                total_row: Some(on),
-                ..Default::default()
-            },
-        )?;
+        let total = TableOptionsPatch {
+            total_row: Some(on),
+            ..Default::default()
+        };
+        self.set_table_options(sheet, id, &total, false)?;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             if !on {
+                if !old_results.is_empty() {
+                    old_results.take_away(wb);
+                }
                 let page = &mut wb.sheets[sheet];
                 for col in table.range.start_col..=table.range.end_col {
                     page.cells.remove(&(row, col));
