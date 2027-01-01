@@ -965,7 +965,8 @@ fn nothing_of_another_workbook_with_the_same_cells_is_ever_shared() {
         "secret-plan",
         "secret-xml",
     ];
-    assert_eq!(found, all);
+    // Use static messages so failures never print workbook contents.
+    assert!(found == all, "unexpected markers in the private workbook");
 
     // It is open in the window that the shared one comes to.
     let dir = tempfile::tempdir().unwrap();
@@ -973,27 +974,36 @@ fn nothing_of_another_workbook_with_the_same_cells_is_ever_shared() {
     let private = own.bytes();
     std::fs::write(&file, &private).unwrap();
     let w = window();
-    open_editor_file(&w, file.clone()).unwrap();
+    assert!(
+        open_editor_file(&w, file.clone()).is_ok(),
+        "could not open the private workbook"
+    );
     w.show().unwrap();
     w.invoke_focus_grid();
-    assert_eq!(shown(&w, 0, 0), "Rent");
+    assert!(
+        shown(&w, 0, 0) == "Rent",
+        "unexpected value in private cell A1"
+    );
     let (me, mut peer) = joined();
     let mut store = Store::new();
     let shared = share(&w, me);
-    assert!(enter(&w, 0, 1, "1500"), "{}", w.get_message());
+    assert!(enter(&w, 0, 1, "1500"), "could not edit shared cell B1");
     shared.flush(&mut store.db, 5).unwrap();
-    assert!(w.invoke_action(A::Undo, 0), "{}", w.get_message());
+    assert!(w.invoke_action(A::Undo, 0), "could not undo the edit");
     shared.flush(&mut store.db, 6).unwrap();
     for _ in 0..2 {
         let batch = store.send().unwrap();
         let projection = Package::read_all(&batch.projection);
         let told = secrets(&projection);
-        assert!(told.is_empty(), "{told:?}");
+        assert!(told.is_empty(), "shared projection contains private data");
         peer.take(&batch.delta);
     }
     assert!(store.send().is_none());
-    assert_eq!(peer.cells()["c:0:1"], "1200");
-    assert_eq!(std::fs::read(&file).unwrap(), private);
+    assert!(peer.cells()["c:0:1"] == "1200", "undo did not restore B1");
+    assert!(
+        std::fs::read(&file).unwrap() == private,
+        "the private workbook changed on disk"
+    );
 }
 
 #[test]
