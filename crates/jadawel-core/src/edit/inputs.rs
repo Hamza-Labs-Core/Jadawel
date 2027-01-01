@@ -2,9 +2,14 @@
 //! What somebody types in cells: one at a time, or many places at once as one edit.
 use super::cell_change::CellChange;
 use super::*;
+use crate::table_looks::Painted;
 
 /// Shown when two of the inputs are for the same cell.
 pub const INPUT_TWICE_MESSAGE: &str = "Each cell can only be filled once at a time.";
+/// Shown when an input is for a cell that shows a result of a formula in another one, or for
+/// that formula, while the results are only worked out on request.
+pub const INPUT_SPILL_MESSAGE: &str =
+    "These cells show results of one formula. Calculate the workbook before changing them.";
 /// Shown when column names of a table would not stay as they are typed.
 pub const INPUT_HEADER_MESSAGE: &str =
     "Each column of a table needs a name of its own. Nothing was changed.";
@@ -98,32 +103,84 @@ pub(super) fn write(
     false
 }
 
-/// The array formulas and results of several cells on a sheet. No table grows over them.
-struct Blocks(Vec<((u32, u32), MergedRange)>);
+#[cfg(test)]
+thread_local! {
+    /// How often a test had everything around a table looked at.
+    static LOOKS_AROUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-impl Blocks {
-    fn of(sheet: &Sheet) -> Self {
-        let blocks = sheet.cells.busy().filter_map(|(&at, cell)| {
-            let area = cell.array_range?;
+/// The tables of a sheet that grow while inputs go in. What is around a table is only looked
+/// at once, however many rows it gets.
+struct Growth {
+    /// The tables by the row right below them and their first column.
+    below: BTreeMap<(u32, u32), usize>,
+    /// The first row that a table cannot have.
+    ends: HashMap<usize, u32>,
+    /// Array formulas and pivot tables. No table grows over them.
+    blocks: Vec<MergedRange>,
+    /// The tables whose filter has to be written again.
+    filters: BTreeSet<usize>,
+    styles: Painted,
+}
+
+impl Growth {
+    /// `replaced` are the cells that get an input. An array formula among them goes away.
+    fn of(wb: &Workbook, sheet: &Sheet, replaced: &HashSet<(u32, u32)>) -> Self {
+        let tables = sheet.tables.iter().enumerate();
+        let below = tables
+            .filter(|(_, table)| !table.total_row)
+            .map(|(i, table)| ((table.range.end_row + 1, table.range.start_col), i));
+        let arrays = sheet.cells.busy().filter_map(|(at, cell)| {
+            let area = cell.array_range.filter(|_| !replaced.contains(at))?;
             let is_one = (area.start_row, area.start_col) == (area.end_row, area.end_col);
-            (!is_one).then_some((at, area))
+            (!is_one).then_some(area)
         });
-        Self(blocks.collect())
+        Self {
+            below: below.collect(),
+            ends: HashMap::new(),
+            blocks: arrays.chain(wb.pivot_ranges(sheet)).collect(),
+            filters: BTreeSet::new(),
+            styles: Painted::new(),
+        }
     }
 
-    /// Whether one of them, as it was then, is in the range.
-    fn touched(&self, range: MergedRange) -> bool {
-        self.0
-            .iter()
-            .any(|(_, area)| ranges_intersect(*area, range))
+    /// The table that gets this row when something is typed in the cell.
+    fn table_for(&mut self, sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+        let (&(next, _), &table) = self.below.range(..=(row, col)).next_back()?;
+        if next != row || col > sheet.tables[table].range.end_col {
+            return None;
+        }
+        let blocks = &self.blocks;
+        let end = self.ends.entry(table).or_insert_with(|| {
+            #[cfg(test)]
+            LOOKS_AROUND.with(|count| count.set(count.get() + 1));
+            let own = sheet.tables[table].range;
+            let others = sheet.tables.iter().enumerate();
+            let others = others.filter(|(i, _)| *i != table).map(|(_, t)| t.range);
+            others
+                .chain(sheet.merged_cells.iter().copied())
+                .chain(blocks.iter().copied())
+                .filter(|area| {
+                    area.end_row > own.end_row
+                        && area.start_col <= own.end_col
+                        && area.end_col >= own.start_col
+                })
+                .map(|area| area.start_row.max(own.end_row + 1))
+                .min()
+                .unwrap_or(MAX_EXCEL_ROWS)
+        });
+        (row < *end).then_some(table)
     }
 
-    /// The same for those that are still on the sheet.
-    fn touch(&self, sheet: &Sheet, range: MergedRange) -> bool {
-        self.0.iter().any(|&((row, col), area)| {
-            let now = || sheet.get_cell(row, col).and_then(|cell| cell.array_range);
-            ranges_intersect(area, range) && now() == Some(area)
-        })
+    fn grow(&mut self, wb: &mut Workbook, sheet: usize, table: usize, row: u32) {
+        let own = &mut wb.sheets[sheet].tables[table];
+        if stretch_table(own, row) {
+            self.filters.insert(table);
+        }
+        let first_col = own.range.start_col;
+        self.below.remove(&(row, first_col));
+        self.below.insert((row + 1, first_col), table);
+        tables::dress_row(wb, sheet, table, row, &mut self.styles);
     }
 }
 
@@ -185,16 +242,20 @@ impl EditSession {
     /// Each input is read as [`Self::set_cell_input`] reads it, in the order given: numbers,
     /// dates and formulas, text after an apostrophe, and nothing for an empty cell. Exactly
     /// the cells that are named change, also in rows that a filter hides, and a table grows
-    /// over what is typed right below it. A host that does not trust a text starts it with an
-    /// apostrophe.
+    /// over what is typed right below it. The new row then looks like the one above, but no
+    /// table grows over a pivot table or a locked cell of a protected sheet. A host that does
+    /// not trust a text starts it with an apostrophe.
     ///
     /// Everything stays as it was after an error: the cells and their results, the revision,
-    /// the last report, undo and redo. There is nothing to confirm either, and an edit that
-    /// waited for [`Self::confirm_range_edit`] is dropped. Besides what one input alone is
-    /// refused for, such as a locked cell or a pivot table, this refuses
+    /// the last report, undo and redo. Nothing of it waits for [`Self::confirm_range_edit`].
+    /// An older edit that does still waits, as it does without any inputs, so a host only
+    /// confirms after [`UNDO_WARNING`]. Besides what one input alone is refused for, such as a
+    /// locked cell or a pivot table, this refuses
     /// - more than [`MAX_RANGE_EDIT_CELLS`] inputs, or two for the same cell,
     /// - a cell that a merged one covers, as [`PASTE_MERGE_MESSAGE`],
     /// - a part of an array formula. All of its cells together can be replaced,
+    /// - the same for results that a formula filled in, as [`INPUT_SPILL_MESSAGE`], if they are
+    ///   not taken back for this edit because the workbook is only calculated on request,
     /// - table headers that would get another name than the typed one, because it is empty or
     ///   another column has it. Columns can swap their names. New formulas in the same call
     ///   see the new names,
@@ -209,18 +270,17 @@ impl EditSession {
         inputs: &[CellInput<'_>],
         date: CivilDate,
     ) -> Result<RecalcReport> {
-        // A host must not confirm an older edit when this one is refused.
-        self.pending_range = None;
-        self.check_inputs(sheet_idx, inputs)?;
+        let places = self.check_inputs(sheet_idx, inputs)?;
         let Some(last) = inputs.last() else {
             return Ok(self.recalc.clone());
         };
         let before = self.snapshot();
         let prev_date = self.civil_date.replace(date);
-        let result = self.enter_inputs(sheet_idx, inputs);
+        let result = self.enter_inputs(sheet_idx, inputs, &places);
         self.civil_date = prev_date;
         match &result {
             Ok(_) => {
+                self.pending_range = None;
                 self.indic_seed = last
                     .raw
                     .contains(['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'])
@@ -234,8 +294,13 @@ impl EditSession {
         result
     }
 
-    /// Whether the cells may change at all. Nothing is read or changed yet.
-    fn check_inputs(&self, sheet_idx: usize, inputs: &[CellInput<'_>]) -> Result<()> {
+    /// Whether the cells may change at all. Nothing is read or changed yet. Their places come
+    /// back.
+    fn check_inputs(
+        &self,
+        sheet_idx: usize,
+        inputs: &[CellInput<'_>],
+    ) -> Result<HashSet<(u32, u32)>> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, 0)?;
         if inputs.len() > MAX_RANGE_EDIT_CELLS {
@@ -266,11 +331,17 @@ impl EditSession {
             return Err(history_full());
         }
         for (_, cell) in sheet.cells.busy() {
-            let Some(array) = cell.fixed_array().filter(|_| cell.formula.is_some()) else {
+            let Some(array) = cell.array_range.filter(|_| cell.formula.is_some()) else {
                 continue;
             };
             let rows = u64::from(array.end_row - array.start_row) + 1;
             let size = rows * (u64::from(array.end_col - array.start_col) + 1);
+            let is_result = cell.spill.is_some();
+            // Other results are taken back before the inputs go in. Here nobody could tell an
+            // input from a result later.
+            if is_result && !self.deferred() && size <= MAX_RANGE_EDIT_CELLS as u64 {
+                continue;
+            }
             let filled = if size <= places.len() as u64 {
                 let cells = (array.start_row..=array.end_row)
                     .flat_map(|row| (array.start_col..=array.end_col).map(move |col| (row, col)));
@@ -280,25 +351,33 @@ impl EditSession {
                 inputs.filter(|at| array.contains(at.row, at.col)).count()
             };
             if filled > 0 && (filled as u64) < size {
-                return Err(JadawelError::MalformedContent(PART_OF_ARRAY_MESSAGE.into()));
+                let message = match is_result {
+                    true => INPUT_SPILL_MESSAGE,
+                    false => PART_OF_ARRAY_MESSAGE,
+                };
+                return Err(JadawelError::MalformedContent(message.into()));
             }
         }
-        Ok(())
+        Ok(places)
     }
 
     /// The edit itself. The caller puts the workbook back after an error, and nothing else
     /// has changed then.
-    fn enter_inputs(&mut self, sheet_idx: usize, inputs: &[CellInput<'_>]) -> Result<RecalcReport> {
+    fn enter_inputs(
+        &mut self,
+        sheet_idx: usize,
+        inputs: &[CellInput<'_>],
+        places: &HashSet<(u32, u32)>,
+    ) -> Result<RecalcReport> {
         let formats = self.wb.styles.len();
         self.note_inputs();
         // The copy shares all cells but those of the pages that this edit changes.
         let old = self.wb.clone();
         let totals = totals::Totals::of(&self.wb);
-        let shown_blocks = Blocks::of(&self.wb.sheets[sheet_idx]);
         if !self.deferred() {
             spill::retract(&mut self.wb);
         }
-        let blocks = Blocks::of(&self.wb.sheets[sheet_idx]);
+        let mut growth = Growth::of(&self.wb, &self.wb.sheets[sheet_idx], places);
 
         let headers = self.enter_headers(sheet_idx, inputs, &old)?;
         let in_cells = || inputs.iter().filter(|i| !headers.contains(&(i.row, i.col)));
@@ -312,9 +391,14 @@ impl EditSession {
             let book: &Workbook = if is_known { &self.wb } else { &old };
             let style = format::base_style(book, &book.sheets[sheet_idx], row, col);
             let formula = self.formula_in(at, style, raw)?;
-            let above = (style == 0 && !raw.is_empty())
-                .then(|| table_to_extend_unless(sheet, row, col, |r| shown_blocks.touched(r)))
-                .and_then(|table| style_above(&self.wb, at, table));
+            // The same answer for how the input is read and for whether the table grows.
+            let table = (!raw.is_empty())
+                .then(|| growth.table_for(sheet, row, col))
+                .flatten()
+                .filter(|&table| self.may_get_row(sheet, table, row));
+            let above = (style == 0)
+                .then(|| style_above(&self.wb, at, table))
+                .flatten();
             let input = Typed {
                 raw,
                 formula: formula.as_deref(),
@@ -322,17 +406,14 @@ impl EditSession {
                 inherits: sheet.empty_style(row, col).is_some(),
             };
             is_shorter |= write(&mut self.wb, at, &input, &mut styles);
-            if raw.is_empty() {
-                continue;
-            }
-            let sheet = &mut self.wb.sheets[sheet_idx];
-            let grows = table_to_extend_unless(sheet, row, col, |r| blocks.touch(sheet, r));
-            if let Some(table) = grows {
-                extend_table(&mut sheet.tables[table], row);
-                tables::dress_row(&mut self.wb, sheet_idx, row);
+            if let Some(table) = table {
+                growth.grow(&mut self.wb, sheet_idx, table, row);
                 // Each new row can have many more cells than were typed.
                 self.check_cell_count()?;
             }
+        }
+        for &table in &growth.filters {
+            write_filter_range(&mut self.wb.sheets[sheet_idx].tables[table]);
         }
         if is_shorter {
             recompute_sheet_extents(&mut self.wb.sheets[sheet_idx]);
@@ -391,6 +472,16 @@ impl EditSession {
         Ok(report)
     }
 
+    /// Whether a table may take this row in. That also changes cells that nobody typed in.
+    fn may_get_row(&self, sheet: &Sheet, table: usize, row: u32) -> bool {
+        let area = MergedRange {
+            start_row: row,
+            end_row: row,
+            ..sheet.tables[table].range
+        };
+        !sheet.protected || self.check_unlocked(sheet, area).is_ok()
+    }
+
     /// Put the inputs for table headers in place, all of them at once, and name the columns
     /// after them. Their places come back.
     fn enter_headers(
@@ -400,16 +491,19 @@ impl EditSession {
         old: &Workbook,
     ) -> Result<HashSet<(u32, u32)>> {
         let tables = self.wb.sheets[sheet_idx].tables.iter();
-        let rows: Vec<MergedRange> = tables
+        // By their first cell. No two tables share one.
+        let rows: BTreeMap<(u32, u32), u32> = tables
             .filter(|table| table.header_row)
-            .map(|table| MergedRange {
-                end_row: table.range.start_row,
-                ..table.range
-            })
+            .map(|table| table.range)
+            .map(|area| ((area.start_row, area.start_col), area.end_col))
             .collect();
-        let inputs = inputs.iter();
+        let is_header = |row: u32, col: u32| {
+            let before = rows.range(..=(row, col)).next_back();
+            before.is_some_and(|(at, &last)| at.0 == row && col <= last)
+        };
         let typed: BTreeMap<(u32, u32), &str> = inputs
-            .filter(|i| rows.iter().any(|header| header.contains(i.row, i.col)))
+            .iter()
+            .filter(|i| is_header(i.row, i.col))
             .map(|i| ((i.row, i.col), i.raw.strip_prefix('\'').unwrap_or(i.raw)))
             .collect();
         let refused = || JadawelError::MalformedContent(INPUT_HEADER_MESSAGE.into());
@@ -684,6 +778,166 @@ mod tests {
         assert_eq!(cell.value, CellValue::Number(1.));
         assert!(s.redo() && s.redo() && s.redo() && !s.redo());
         assert!(s.wb.sheets[0].get_cell(99, 0).is_some());
+    }
+
+    /// Two columns with one row, and a filter that came from a file.
+    fn imported_table() -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        for (row, col, raw) in [(0, 0, "a"), (0, 1, "b"), (1, 0, "1"), (1, 1, "10%")] {
+            s.set_cell_input(0, row, col, raw).unwrap();
+        }
+        s.create_table(0, 0, 0, 1, 1, TableCreateOptions::default())
+            .unwrap();
+        let table = &mut s.wb.sheets[0].tables[0];
+        table.style_id = Some("Jadawel Teal Columns".into());
+        let mut filter = TableAutoFilter::simple(table.range);
+        filter.raw_element_xml = Some(r#"<autoFilter ref="A1:B2"/>"#.into());
+        table.autofilter = Some(filter);
+        s
+    }
+
+    fn end(s: &EditSession) -> u32 {
+        s.wb.sheets[0].tables[0].range.end_row
+    }
+
+    #[test]
+    fn a_long_table_looks_around_and_writes_its_filter_once() {
+        let mut s = imported_table();
+        for row in 0..2000 {
+            let merge = MergedRange::clamped(row, 10, row, 11);
+            s.wb.sheets[0].merged_cells.push(merge);
+        }
+        let texts: Vec<String> = (0..3000).map(|n| n.to_string()).collect();
+        let inputs: Vec<_> = (2..)
+            .zip(&texts)
+            .map(|(row, raw)| CellInput { row, col: 0, raw })
+            .collect();
+        LOOKS_AROUND.with(|count| count.set(0));
+        crate::table_xml::REMAPS.with(|count| count.set(0));
+        let count = calculations(|| {
+            s.set_cell_inputs_on(0, &inputs, day()).unwrap();
+        });
+        assert_eq!(count, 1);
+        assert_eq!(LOOKS_AROUND.with(|count| count.get()), 1);
+        assert_eq!(crate::table_xml::REMAPS.with(|count| count.get()), 1);
+        assert_eq!(end(&s), 3001);
+        let filter = s.wb.sheets[0].tables[0].autofilter.as_ref().unwrap();
+        assert_eq!(filter.range.end_row, 3001);
+        let xml = filter.raw_element_xml.as_deref();
+        assert_eq!(xml, Some(r#"<autoFilter ref="A1:B3002"/>"#));
+        // The cells beside them look like the first row, and have the colour of their column.
+        let cell = s.wb.sheets[0].get_cell(3001, 1).unwrap();
+        let style = s.wb.style(cell.style_id);
+        assert!(cell.value.is_empty() && style.fill.background.is_some());
+        assert_eq!(s.wb.format_code_for(cell.style_id), Some("0%"));
+        assert!(s.undo());
+        assert_eq!(end(&s), 1);
+        assert!(s.redo());
+        assert_eq!(end(&s), 3001);
+    }
+
+    #[test]
+    fn a_table_stops_above_a_pivot_table() {
+        let mut s = imported_table();
+        let source = MergedRange::clamped(0, 0, 1, 1);
+        let report = s
+            .create_pivot(0, source, "rows=1 values=2:sum", false)
+            .unwrap();
+        // The same report, but below the table and under its second column only.
+        let mut summary = s.wb.sheets[report]
+            .summaries
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        summary.output = MergedRange::clamped(4, 1, 6, 2);
+        // It came from a file and was changed since. Others are ordinary cells.
+        summary.origin = Some(crate::model::PivotOrigin {
+            table: String::new(),
+            cache: String::new(),
+            name: String::new(),
+            protected: summary.output,
+            timelines: Vec::new(),
+            dirty: true,
+        });
+        s.wb.sheets[0].summaries.insert((4, 1), summary);
+        assert!(s.set_cell_input(0, 4, 1, "1").is_err());
+        let texts = ["1", "2", "3", "4"].map(str::to_owned);
+        let inputs: Vec<_> = (2..)
+            .zip(&texts)
+            .map(|(row, raw)| CellInput { row, col: 0, raw })
+            .collect();
+        s.set_cell_inputs_on(0, &inputs, day()).unwrap();
+        assert_eq!(end(&s), 3);
+        let sheet = &s.wb.sheets[0];
+        assert!(sheet.get_cell(3, 1).is_some() && sheet.get_cell(4, 1).is_none());
+        assert_eq!(sheet.get_cell(5, 0).unwrap().value, CellValue::Number(4.));
+    }
+
+    #[test]
+    fn what_a_file_said_about_a_table_counts_in_the_history() {
+        let mut s = imported_table();
+        s.start_over();
+        // Each step has its own copy, and two of them fit.
+        let part = crate::table::TableRawPart {
+            xml: String::new(),
+            part_path: None,
+            rel_id: None,
+            rel_target: None,
+            rels_xml: None,
+            related_parts: vec![("part".into(), vec![0; 6 * 1024 * 1024])],
+            related_content_types: Vec::new(),
+        };
+        s.wb.sheets[0].tables[0].raw_part = Some(part);
+        let texts = ["1".to_owned(), "2".to_owned()];
+        for _ in 0..3 {
+            s.set_cell_inputs_on(0, &column(&texts, 5), day()).unwrap();
+            assert!(s.history_bytes + s.history_shared_bytes() <= MAX_HISTORY_BYTES);
+        }
+        assert_eq!(s.undo_stack.len(), 2);
+        assert!(s.undo() && s.can_redo() && s.redo());
+    }
+
+    #[test]
+    fn an_edit_that_waits_for_an_answer_outlives_what_changes_nothing() {
+        let staged = || {
+            let mut s = EditSession::new_blank(false);
+            let cell = Cell {
+                value: CellValue::text("x".repeat(MAX_HISTORY_BYTES + 1)),
+                ..Cell::default()
+            };
+            s.wb.sheets[0].set_cell(0, 0, cell);
+            let clip = crate::clipboard::Clip::from_text("new").unwrap();
+            let area = MergedRange::clamped(0, 0, 0, 0);
+            let result = s.paste(0, area, &clip, PasteMode::Values);
+            assert!(matches!(result, Err(JadawelError::SecurityLimit(why)) if why == UNDO_WARNING));
+            assert!(s.pending_range.is_some());
+            s
+        };
+        let input = CellInput {
+            row: 5,
+            col: 5,
+            raw: "1",
+        };
+        let no_day = CivilDate {
+            year: 2026,
+            month: 13,
+            day: 1,
+        };
+        let mut s = staged();
+        s.set_cell_inputs_on(0, &[], day()).unwrap();
+        // Before anything changes, and when it was worked out.
+        assert!(s.set_cell_inputs_on(0, &[input, input], day()).is_err());
+        assert!(s.set_cell_inputs_on(0, &[input], no_day).is_err());
+        assert!(s.confirm_range_edit(true).unwrap());
+        let sheet = &s.wb.sheets[0];
+        assert_eq!(sheet.get_cell(0, 0).unwrap().value, CellValue::text("new"));
+        assert!(sheet.get_cell(5, 5).is_none());
+        // It was made for a workbook without this.
+        let mut s = staged();
+        s.set_cell_inputs_on(0, &[input], day()).unwrap();
+        assert!(!s.confirm_range_edit(true).unwrap());
+        assert!(s.wb.sheets[0].get_cell(5, 5).is_some());
     }
 
     #[test]

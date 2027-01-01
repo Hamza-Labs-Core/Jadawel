@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use jadawel_core::edit::{
-    INPUT_HEADER_MESSAGE, INPUT_TWICE_MESSAGE, PASTE_MERGE_MESSAGE, PIVOT_MESSAGE,
+    INPUT_HEADER_MESSAGE, INPUT_SPILL_MESSAGE, INPUT_TWICE_MESSAGE, PASTE_MERGE_MESSAGE,
 };
 use jadawel_core::model::MergedRange;
 use jadawel_core::typing::{DateStyle, Region};
@@ -216,6 +216,131 @@ fn a_table_grows_with_each_new_row() {
     assert_eq!(value(&s, 4, 1), CellValue::Number(0.4));
 }
 
+/// The cell below a share is one too, also if a result of a formula was there until now.
+#[test]
+fn a_share_below_a_table_is_read_like_the_ones_above_it() {
+    let new = || {
+        let mut s = book();
+        put(&mut s, &[(0, 1, "Share"), (1, 1, "5%"), (2, 1, "20%")]);
+        s.create_table(0, 0, 1, 2, 1, TableCreateOptions::default())
+            .unwrap();
+        put(&mut s, &[(3, 0, "=SEQUENCE(1,2)")]);
+        assert_eq!(value(&s, 3, 1), CellValue::Number(2.));
+        s
+    };
+    let s = same_as_one_by_one(new, &[at(3, 0, ""), at(3, 1, "10")]);
+    assert_eq!(value(&s, 3, 1), CellValue::Number(0.1));
+    // The table grows here too, so the number has to fit its format.
+    let mut s = new();
+    s.set_cell_inputs_on(0, &[at(3, 1, "10")], day()).unwrap();
+    assert_eq!(value(&s, 3, 1), CellValue::Number(0.1));
+    assert_eq!(s.workbook().sheets[0].tables[0].range.end_row, 3);
+}
+
+#[test]
+fn a_table_that_grows_leaves_the_one_beside_it_alone() {
+    let mut s = book();
+    put(
+        &mut s,
+        &[
+            (0, 3, "c"),
+            (0, 4, "d"),
+            (1, 4, "10%"),
+            (2, 4, "20%"),
+            (3, 3, "x"),
+            (0, 0, "a"),
+            (0, 1, "b"),
+            (1, 1, "10%"),
+            (2, 0, "1"),
+            (2, 1, "20%"),
+        ],
+    );
+    // The longer one comes first.
+    let options = TableCreateOptions::default;
+    s.create_table(0, 0, 3, 3, 4, options()).unwrap();
+    s.create_table(0, 0, 0, 2, 1, options()).unwrap();
+    assert!(s.workbook().sheets[0].get_cell(3, 4).is_none());
+    s.set_cell_inputs_on(0, &[at(3, 0, "7")], day()).unwrap();
+    let sheet = &s.workbook().sheets[0];
+    assert_eq!(sheet.tables[1].range.end_row, 3);
+    assert!(sheet.get_cell(3, 4).is_none());
+    let style = sheet.get_cell(3, 1).unwrap().style_id;
+    assert_eq!(s.workbook().format_code_for(style), Some("0%"));
+}
+
+#[test]
+fn a_table_does_not_grow_over_locked_cells() {
+    let locked = |last_col: u32| {
+        let mut s = with_table();
+        let unlocked = StylePatch {
+            unlocked: Some(true),
+            ..Default::default()
+        };
+        s.set_range_style(0, 3, 0, 4, last_col, &unlocked).unwrap();
+        let mut wb = s.workbook().clone();
+        wb.sheets[0].protected = true;
+        EditSession::from_workbook(wb)
+    };
+    for (last_col, end) in [(0, 2), (1, 4)] {
+        let mut s = locked(last_col);
+        s.set_cell_inputs_on(0, &[at(3, 0, "3"), at(4, 0, "4")], day())
+            .unwrap();
+        assert_eq!(value(&s, 4, 0), CellValue::Number(4.));
+        let sheet = &s.workbook().sheets[0];
+        assert_eq!(sheet.tables[0].range.end_row, end);
+        assert_eq!(sheet.get_cell(3, 1).is_some(), last_col == 1);
+    }
+}
+
+#[test]
+fn results_that_are_not_taken_back_cannot_be_typed_over_in_part() {
+    let mut s = book();
+    put(&mut s, &[(0, 2, "=SEQUENCE(3)")]);
+    // As a file has it that is only calculated on request.
+    let mut wb = s.workbook().clone();
+    wb.calculation.mode = jadawel_core::calculation::Mode::Manual;
+    let mut s = EditSession::from_workbook(wb);
+    for input in [at(1, 2, "50"), at(0, 2, "50"), at(2, 2, "")] {
+        refused(&mut s, &[at(9, 9, "1"), input], INPUT_SPILL_MESSAGE);
+    }
+    let all = [at(0, 2, "7"), at(1, 2, "8"), at(2, 2, "9")];
+    s.set_cell_inputs_on(0, &all, day()).unwrap();
+    s.recalculate_with_date(Some(day())).unwrap();
+    for (row, number) in [(0, 7.), (1, 8.), (2, 9.)] {
+        assert_eq!(value(&s, row, 2), CellValue::Number(number));
+    }
+}
+
+#[test]
+fn a_swap_of_names_keeps_references_to_a_strange_one() {
+    let mut s = book();
+    let strange = "\u{E000}0";
+    put(
+        &mut s,
+        &[
+            (0, 0, "a"),
+            (0, 1, "b"),
+            (0, 2, strange),
+            (1, 0, "1"),
+            (1, 1, "2"),
+            (1, 2, "3"),
+        ],
+    );
+    let options = TableCreateOptions {
+        name: Some("Sales".into()),
+        ..Default::default()
+    };
+    s.create_table(0, 0, 0, 1, 2, options).unwrap();
+    let to_strange = format!("SUM(Sales[{strange}])");
+    put(&mut s, &[(0, 6, &format!("={to_strange}"))]);
+    put(&mut s, &[(1, 6, "=SUM(Sales[a])")]);
+    s.set_cell_inputs_on(0, &[at(0, 0, "b"), at(0, 1, "a")], day())
+        .unwrap();
+    assert_eq!(formula(&s, 0, 6), to_strange);
+    assert_eq!(formula(&s, 1, 6), "SUM(Sales[b])");
+    assert_eq!(value(&s, 0, 2), CellValue::text(strange));
+}
+
 #[test]
 fn rows_that_a_filter_hides_get_what_was_meant_for_them() {
     let mut s = book();
@@ -294,7 +419,7 @@ fn locked_cells_refuse_all_of_the_inputs() {
 }
 
 #[test]
-fn merged_cells_arrays_and_pivot_tables_are_not_torn() {
+fn merged_cells_and_arrays_are_not_torn_and_new_reports_are_ordinary_cells() {
     let mut s = book();
     s.merge_cells(0, 0, 0, 1, 1).unwrap();
     for raw in ["2", ""] {
@@ -336,12 +461,19 @@ fn merged_cells_arrays_and_pivot_tables_are_not_torn() {
     let sheet = s
         .create_pivot(0, source, "rows=1 values=2:sum", false)
         .unwrap();
-    let before = s.snapshot();
-    let error = s
-        .set_cell_inputs_on(sheet, &[at(50, 50, "1"), at(2, 0, "2")], day())
-        .unwrap_err();
-    assert!(error.to_string().contains(PIVOT_MESSAGE), "{error}");
-    assert!(Arc::ptr_eq(&before, &s.snapshot()));
+    // A new report is made of ordinary cells, for one input and for many. One that a file
+    // brought along is in `keep.rs`.
+    assert_eq!(
+        s.workbook()
+            .pivot_ranges(&s.workbook().sheets[sheet])
+            .count(),
+        0
+    );
+    s.set_cell_input_on(sheet, 2, 0, "1", day()).unwrap();
+    s.set_cell_inputs_on(sheet, &[at(50, 50, "1"), at(2, 0, "2")], day())
+        .unwrap();
+    let cell = s.workbook().sheets[sheet].get_cell(2, 0).unwrap();
+    assert_eq!(cell.value, CellValue::Number(2.));
 }
 
 #[test]

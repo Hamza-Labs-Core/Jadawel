@@ -979,6 +979,12 @@ fn parse_xml_fragment_with_ns(
     Some((prefix_len, wrapped))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a test had the XML of a filter read and written again.
+    pub(crate) static REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Remap `<autoFilter>` XML: updates its `ref` attribute, remaps `<filterColumn colId="..."/>`
 /// on column insert/delete (removing filters on deleted columns), and shifts any nested
 /// `<sortState>` element. Preserves namespaces, prefixes (`x:filterColumn`), `xr:uid`, etc.
@@ -987,6 +993,8 @@ pub fn remap_autofilter_xml(
     col_op: Option<FilterColOp>,
     row_shift: Option<(u32, i64)>,
 ) {
+    #[cfg(test)]
+    REMAPS.with(|count| count.set(count.get() + 1));
     let new_ref = format_range_a1(
         af.range.start_row,
         af.range.start_col,

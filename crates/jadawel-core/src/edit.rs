@@ -95,7 +95,10 @@ pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
 };
-pub use inputs::{CellInput, INPUT_HEADER_MESSAGE, INPUT_HISTORY_MESSAGE, INPUT_TWICE_MESSAGE};
+pub use inputs::{
+    CellInput, INPUT_HEADER_MESSAGE, INPUT_HISTORY_MESSAGE, INPUT_SPILL_MESSAGE,
+    INPUT_TWICE_MESSAGE,
+};
 pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
@@ -1531,12 +1534,10 @@ impl EditSession {
                 }
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
-                if header_table_idx.is_none()
-                    && grows_table
-                    && !raw.is_empty()
-                    && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
-                {
-                    tables::dress_row(wb, sheet_idx, row);
+                let grown = (header_table_idx.is_none() && grows_table && !raw.is_empty())
+                    .then(|| maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col));
+                if let Some(table) = grown.flatten() {
+                    tables::dress_row(wb, sheet_idx, table, row, &mut Default::default());
                 }
             },
         )?;
@@ -4207,6 +4208,10 @@ fn rewrite_workbook_structured_refs(
         }
         for (&(r, c), cell) in sheet.cells.busy_mut() {
             if let Some(ref f) = cell.formula {
+                // Only brackets name a column.
+                if matches!(action, StructuredRefRewrite::RenameColumn { .. }) && !f.contains('[') {
+                    continue;
+                }
                 let in_owner =
                     owning_table.is_some_and(|(os, rng)| os == s_idx && rng.contains(r, c));
                 let eff = if in_owner { action } else { &qualified_only };
@@ -4243,16 +4248,6 @@ fn rewrite_workbook_structured_refs(
 
 /// The table that gets this row when something is typed in the cell.
 fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
-    table_to_extend_unless(sheet, row, col, |range| touches_array(sheet, range))
-}
-
-/// The same for a caller that knows where array formulas are in the way.
-fn table_to_extend_unless(
-    sheet: &Sheet,
-    row: u32,
-    col: u32,
-    touches_array: impl Fn(MergedRange) -> bool,
-) -> Option<usize> {
     let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
@@ -4274,17 +4269,15 @@ fn table_to_extend_unless(
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(candidate);
+    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
     is_free.then_some(t_idx)
 }
 
-/// Whether the table got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
-    let Some(t_idx) = table_to_extend(sheet, row, col) else {
-        return false;
-    };
+/// The table that got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> Option<usize> {
+    let t_idx = table_to_extend(sheet, row, col)?;
     extend_table(&mut sheet.tables[t_idx], row);
-    true
+    Some(t_idx)
 }
 
 /// Whether an array formula of several cells is in a range. Excel refuses a file that has
@@ -4338,14 +4331,27 @@ fn check_length(cell: &Cell) -> Result<()> {
 
 /// Make a table and its filter end at `row`.
 fn extend_table(tbl: &mut Table, row: u32) {
-    let old_end = tbl.range.end_row;
-    tbl.range.end_row = row;
+    if stretch_table(tbl, row) {
+        write_filter_range(tbl);
+    }
+}
+
+/// The same without the XML of the filter. `true` if that has another range now, and needs
+/// [`write_filter_range`] once the table has its size.
+fn stretch_table(tbl: &mut Table, row: u32) -> bool {
+    let old_end = std::mem::replace(&mut tbl.range.end_row, row);
     tbl.dirty = true;
-    if let Some(ref mut af) = tbl.autofilter {
-        if af.range.end_row == old_end {
-            af.range.end_row = row;
-            remap_autofilter_xml(af, None, None);
-        }
+    let filter = tbl.autofilter.as_mut();
+    let Some(af) = filter.filter(|af| af.range.end_row == old_end) else {
+        return false;
+    };
+    af.range.end_row = row;
+    true
+}
+
+fn write_filter_range(tbl: &mut Table) {
+    if let Some(af) = &mut tbl.autofilter {
+        remap_autofilter_xml(af, None, None);
     }
 }
 
@@ -5179,8 +5185,28 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 }
             }
         }
-        for tbl in &s.tables {
+        for part in &s.opaque_tables {
             total = total
+                .saturating_add(part.raw_bytes.len())
+                .saturating_add(part.rels_xml.as_ref().map_or(0, String::len))
+                .saturating_add(part.related_parts.iter().map(|(_, b)| b.len()).sum());
+        }
+        for tbl in &s.tables {
+            // Every step has its own copy of what the file said about the table.
+            if let Some(part) = &tbl.raw_part {
+                total = total
+                    .saturating_add(part.xml.len())
+                    .saturating_add(part.rels_xml.as_ref().map_or(0, String::len))
+                    .saturating_add(part.related_parts.iter().map(|(_, b)| b.len()).sum());
+            }
+            let filter = tbl.autofilter.as_ref();
+            total = total
+                .saturating_add(tbl.sort_state_xml.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    filter
+                        .and_then(|a| a.raw_element_xml.as_ref())
+                        .map_or(0, String::len),
+                )
                 .saturating_add(160)
                 .saturating_add(tbl.name.len())
                 .saturating_add(tbl.display_name.len())

@@ -716,8 +716,11 @@ impl EditSession {
                 extend_tables(sheet, &rows, last, target);
                 let grown: Vec<_> = before.into_iter().zip(ends(sheet)).collect();
                 if !formatted {
-                    for row in grown.into_iter().flat_map(|(old, new)| old + 1..=new) {
-                        tables::dress_row(wb, sheet_idx, row);
+                    let mut known = Default::default();
+                    for (table, (old, new)) in grown.into_iter().enumerate() {
+                        for row in old + 1..=new {
+                            tables::dress_row(wb, sheet_idx, table, row, &mut known);
+                        }
                     }
                 }
             }
@@ -1257,6 +1260,36 @@ fn format_style(
     }
 }
 
+/// What no name of a column and no formula has in it. Nothing that starts with it can be
+/// meant by a reference that is there already.
+fn unused_mark<'a>(wb: &Workbook, gone: impl Iterator<Item = &'a str>) -> String {
+    const MARK: char = '\u{E000}';
+    let longest = |text: &str| {
+        let runs = text.split(|c: char| c != MARK);
+        runs.map(|run| run.chars().count()).max().unwrap_or(0)
+    };
+    let name = |name: &str| longest(&column_text(name));
+    let sheets = wb.sheets.iter();
+    let in_sheets = sheets.map(|sheet| {
+        let columns = sheet.tables.iter().flat_map(|table| &table.columns);
+        let columns = columns.map(|column| {
+            let formulas = [
+                &column.calculated_column_formula,
+                &column.totals_row_formula,
+            ];
+            let formulas = formulas.into_iter().flatten().map(|f| longest(f));
+            formulas.fold(name(&column.name), usize::max)
+        });
+        let cells = sheet.cells.busy();
+        let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref().map(longest));
+        let names = sheet.local_names.values().map(|f| longest(f));
+        columns.chain(cells).chain(names).max().unwrap_or(0)
+    });
+    let names = wb.defined_names.values().map(|f| longest(f));
+    let most = gone.map(name).chain(in_sheets).chain(names).max();
+    MARK.to_string().repeat(most.unwrap_or(0) + 1)
+}
+
 /// Header cells name the columns of their table: give each a text that no other column
 /// has, and carry new names over to the formulas that use them.
 pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
@@ -1314,6 +1347,11 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             sheet.cells.insert(at, cell);
         }
     }
+    // Columns that swap their names need a name in between that nobody has.
+    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
+    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
+    let mark = (renamed.iter().any(swaps))
+        .then(|| unused_mark(wb, renamed.iter().map(|r| r.before.as_str())));
     let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
         let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
             table_name,
@@ -1327,11 +1365,8 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
         }
     };
-    // Columns that swap their names need a name in between that nobody has.
-    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
-    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
-    let between = |i: usize| format!("\u{E000}{i}");
-    if renamed.iter().any(swaps) {
+    if let Some(mark) = mark {
+        let between = |i: usize| format!("{mark}{i}");
         for (i, r) in renamed.iter().enumerate() {
             rename(r, &r.before, &between(i));
         }
