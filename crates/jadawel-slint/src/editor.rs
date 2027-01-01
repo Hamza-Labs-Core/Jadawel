@@ -9,6 +9,8 @@ mod brush;
 mod cell_thread;
 mod charts;
 mod cleanup;
+#[cfg(feature = "cloud")]
+mod cloud;
 mod custom_sort;
 mod custom_views;
 mod cut_numbers;
@@ -44,6 +46,11 @@ mod views;
 mod what_if;
 
 use areas::Go;
+#[cfg(feature = "cloud")]
+pub use cloud::{
+    bind_shared_workbook, AxisOrder, RemoteUpdate, SharedDocument, SharedEditor, SharedError,
+    SharedState,
+};
 pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
 
 use std::cell::RefCell;
@@ -373,6 +380,22 @@ pub(crate) fn bind_editor_inner(
     clipboard: Arc<dyn ClipboardProvider>,
     desktop: crate::print::Desktop,
 ) -> Result<Option<Rc<UpdateHandle>>> {
+    let place = (document, password);
+    let (_, updater) =
+        bind_editor_parts(win, session, source, place, injected, clipboard, desktop)?;
+    Ok(updater)
+}
+
+/// The same, and the editor itself for a host that goes on with it.
+fn bind_editor_parts(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    (document, password): (crate::store::Document, Option<crate::password::Password>),
+    injected: Option<UpdateInjection>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
+) -> Result<(Rc<RefCell<Editor>>, Option<Rc<UpdateHandle>>)> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
     let mut session = if all_hidden {
@@ -464,6 +487,8 @@ pub(crate) fn bind_editor_inner(
         help: formula_help::State::default(),
         adds_up: false,
         charts: charts::State::default(),
+        #[cfg(feature = "cloud")]
+        cloud: None,
     };
     state.apply_opening_view();
     state.normalize_selection();
@@ -1334,7 +1359,7 @@ pub(crate) fn bind_editor_inner(
     }
     // Last: what an interrupted save left is asked about first.
     unsaved_copy::bind(win, &shared);
-    Ok(updater)
+    Ok((shared, updater))
 }
 
 /// What every session of a window needs.
@@ -1735,6 +1760,14 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
         }
     }
     if let SecurityLimit(reason) = err {
+        if reason == jadawel_core::edit::HELD_MESSAGE {
+            return if arabic {
+                "لا يمكن تعديل هذا المصنف المشترك الآن."
+            } else {
+                jadawel_core::edit::HELD_MESSAGE
+            }
+            .into();
+        }
         if reason.starts_with("refusing to save inside installation directory") {
             return if arabic {
                 "لا يمكن الحفظ داخل مجلد تثبيت التطبيق. اختر مجلدًا آخر (مثل المستندات)."
@@ -2142,6 +2175,9 @@ struct Editor {
     adds_up: bool,
     /// The selected chart, and the pane that changes it.
     charts: charts::State,
+    /// Only for a workbook that is shared on purpose.
+    #[cfg(feature = "cloud")]
+    cloud: Option<cloud::Shared>,
 }
 
 impl Editor {
@@ -2306,7 +2342,7 @@ impl Editor {
     }
 
     fn overwrite(&mut self, w: &Window, confirmed: bool) -> Result<()> {
-        self.session.ensure_editable()?;
+        self.session.ensure_complete()?;
         let format = self
             .source
             .as_deref()
@@ -2505,7 +2541,7 @@ impl Editor {
     }
 
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
-        self.session.ensure_editable()?;
+        self.session.ensure_complete()?;
         let name = w.get_parameter();
         let path = Path::new(name.as_str());
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
@@ -3098,6 +3134,7 @@ impl Editor {
             Zoom => self.viewport.zoom = (arg as f32 / 100.).clamp(0.5, 2.),
             Undo => {
                 if !self.session.undo() {
+                    self.tell_held()?;
                     return Err(invalid(if self.session.revision() == 0 {
                         "Nothing to undo"
                     } else {
@@ -3107,6 +3144,7 @@ impl Editor {
             }
             Redo => {
                 if !self.session.redo() {
+                    self.tell_held()?;
                     return Err(invalid("Nothing to redo"));
                 }
             }
@@ -4325,8 +4363,32 @@ impl Editor {
         v.scroll_y = offset(v.scroll_y, r_lo, r_hi, l.frozen_height(), height);
     }
 
-    fn sync_revision(&self, w: &Window) {
+    /// Whether the workbook has changes that are not in its file, or not yet where it is
+    /// shared.
+    fn has_changes(&self) -> bool {
+        #[cfg(feature = "cloud")]
+        if self
+            .cloud
+            .as_ref()
+            .is_some_and(|shared| !shared.can_close())
+        {
+            return true;
+        }
+        self.session.is_dirty()
+    }
+
+    /// An error if the edits are held, and only then.
+    fn tell_held(&self) -> Result<()> {
+        if self.session.ensure_complete().is_ok() {
+            self.session.ensure_editable()?;
+        }
+        Ok(())
+    }
+
+    fn sync_revision(&mut self, w: &Window) {
         use jadawel_core::calculation::Mode;
+        #[cfg(feature = "cloud")]
+        self.capture_commit();
         let wb = self.session.workbook();
         let c = wb.calculation;
         w.set_calculation_mode(match c.mode {
@@ -4371,7 +4433,7 @@ impl Editor {
         w.set_recalc_incomplete(report.incomplete());
         w.set_unsupported_formulas(report.unsupported_cells != 0);
         w.set_history_limited(self.session.revision() != 0 && !self.session.can_undo());
-        w.set_dirty(self.session.is_dirty());
+        w.set_dirty(self.has_changes());
         w.set_can_undo(self.session.can_undo());
         w.set_can_redo(self.session.can_redo());
     }

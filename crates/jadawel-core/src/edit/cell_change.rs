@@ -205,6 +205,7 @@ impl EditSession {
         {
             return Ok(false);
         }
+        self.ensure_editable()?;
         if pending.cells > self.wb.max_cells() {
             tracing::debug!(
                 cells = pending.cells,
@@ -338,7 +339,7 @@ impl EditSession {
             self.trim_history();
         }
         self.recalc = report.clone();
-        self.revision = self.alloc_revision();
+        self.revision = self.next_state(true);
         self.wb.pack_cells();
         Ok(report)
     }

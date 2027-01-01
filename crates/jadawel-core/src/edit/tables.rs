@@ -285,6 +285,7 @@ impl EditSession {
         let undo = std::mem::take(&mut self.undo_stack);
         let redo = std::mem::take(&mut self.redo_stack);
         let bytes = std::mem::take(&mut self.history_bytes);
+        let watch = self.watch.clone();
         let result = run(self);
         let (wb, recalc, revision) = before;
         if result.is_err() || self.revision == revision {
@@ -292,6 +293,7 @@ impl EditSession {
                 *self.wb = wb;
                 self.recalc = recalc;
                 self.revision = revision;
+                self.watch = watch;
             }
             self.undo_stack = undo;
             self.redo_stack = redo;
