@@ -107,18 +107,34 @@ pub(crate) fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
     let cells = sheet.cells.busy();
     cells
         .filter(|(_, cell)| cell.formula.is_some() && cell.spill.is_some())
-        .filter_map(|(&at, cell)| {
-            let range = cell.array_range?;
-            // A damaged file can say anything here.
-            let range = MergedRange {
-                start_row: at.0,
-                start_col: at.1,
-                end_row: range.end_row.max(at.0),
-                end_col: range.end_col.max(at.1),
-            };
-            Some((at, range))
-        })
+        .filter_map(|(&at, cell)| Some((at, claimed(at, cell.array_range?))))
         .collect()
+}
+
+/// The cells of a result, from its formula on. A damaged file can say anything in `range`.
+pub(crate) fn claimed(at: (u32, u32), range: MergedRange) -> MergedRange {
+    MergedRange {
+        start_row: at.0,
+        start_col: at.1,
+        end_row: range.end_row.max(at.0),
+        end_col: range.end_col.max(at.1),
+    }
+}
+
+/// Write the range of each result as it is read, before cells move. One that starts somewhere
+/// else would not follow its formula.
+pub(crate) fn mend_ranges(sheet: &mut Sheet) {
+    for (at, range) in claims(sheet) {
+        let Some(cell) = sheet.cells.get(&at) else {
+            continue;
+        };
+        if cell.array_range == Some(range) {
+            continue;
+        }
+        if let Some(cell) = sheet.cells.get_mut(&at) {
+            cell.array_range = Some(range);
+        }
+    }
 }
 
 pub(crate) fn size_of(range: MergedRange) -> usize {

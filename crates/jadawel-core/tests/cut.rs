@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Cutting and pasting: the cells move, and what refers to them follows.
 use jadawel_core::{
-    edit::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE, PASTE_MERGE_MESSAGE},
+    calculation::Mode,
+    edit::{
+        INPUT_SPILL_MESSAGE, MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_RESULTS_MESSAGE,
+        MOVE_SPACE_MESSAGE, PASTE_MERGE_MESSAGE,
+    },
+    formula::shown_formula,
     model::{ChartKind, MergedRange, Workbook},
     parse_bytes,
     table::TableCreateOptions,
@@ -269,6 +274,92 @@ fn array_formulas_and_merges_move_whole_or_not_at_all() {
     refused(&mut s, "A1:B1", "XFD1", MOVE_SPACE_MESSAGE);
     cut(&mut s, "A1:B1", "B1");
     assert_eq!(s.workbook().sheets[0].merged_cells, [at("B1:C1")]);
+}
+
+/// The workbook as a file has it that is only calculated on request.
+fn on_request(s: &EditSession) -> EditSession {
+    let mut wb = s.workbook().clone();
+    wb.calculation.mode = Mode::Manual;
+    let wb = reopened(&wb);
+    assert_eq!(wb.calculation.mode, Mode::Manual);
+    EditSession::from_workbook(wb)
+}
+
+fn column(s: &EditSession, name: &str) -> [String; 4] {
+    [1, 2, 3, 4].map(|row| shown(s, 0, &format!("{name}{row}")))
+}
+
+#[test]
+fn a_file_calculated_on_request_loses_nothing_to_its_results() {
+    let made = session(&[("A1", "50"), ("C1", "=SEQUENCE(3)")]);
+    let mut s = on_request(&made);
+    assert_eq!(column(&s, "C"), ["1", "2", "3", ""]);
+    refused(&mut s, "A1", "C2", INPUT_SPILL_MESSAGE);
+    refused(&mut s, "C1", "E1", MOVE_RESULTS_MESSAGE);
+    refused(&mut s, "C2:C3", "E1", MOVE_RESULTS_MESSAGE);
+    assert!(!s.can_undo() && !s.can_redo());
+    s.recalculate_with_date(None).unwrap();
+    assert_eq!(shown(&s, 0, "A1"), "50");
+    assert_eq!(column(&s, "C"), ["1", "2", "3", ""]);
+    assert_eq!(column(&s, "E"), ["", "", "", ""]);
+}
+
+#[test]
+fn a_formula_and_its_results_move_in_a_file_calculated_on_request() {
+    let mut made = session(&[("A1", "50"), ("C1", "=SEQUENCE(3)"), ("G1", "=SUM(C1#)")]);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    made.set_range_style(0, 1, 2, 1, 2, &bold).unwrap();
+    for (to, name, wanted) in [
+        ("E1", "E", ["1", "2", "3", ""]),
+        ("C2", "C", ["", "1", "2", "3"]),
+    ] {
+        let mut s = on_request(&made);
+        cut(&mut s, "C1:C3", to);
+        assert_eq!(column(&s, name), wanted);
+        // A file has another name for `E1#`, and a formula from one keeps it.
+        let follows = |s: &EditSession| {
+            let stored = formula(s, 0, "G1");
+            assert_eq!(stored, format!("SUM(_xlfn.ANCHORARRAY({to}))"));
+            assert_eq!(shown_formula(&stored), format!("SUM({to}#)"));
+            assert_eq!(shown(s, 0, "G1"), "6");
+        };
+        follows(&s);
+        let is_bold = |s: &EditSession| {
+            let (wb, at) = (s.workbook(), at(to));
+            let cell = wb.sheets[0].get_cell(at.start_row + 1, at.start_col);
+            wb.style(cell.unwrap().style_id).font.bold
+        };
+        assert!(is_bold(&s));
+        // The file has the same results, and a calculation finds them again.
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        for s in [&mut s, &mut again] {
+            assert_eq!(column(s, name), wanted);
+            follows(s);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(column(s, name), wanted);
+            follows(s);
+            assert!(is_bold(s));
+        }
+    }
+}
+
+#[test]
+fn results_do_not_move_into_a_table() {
+    let mut made = session(&[
+        ("A1", "Price"),
+        ("A2", "4"),
+        ("A4", "5"),
+        ("F1", "=SEQUENCE(2)"),
+    ]);
+    made.create_table(0, 0, 0, 3, 1, TableCreateOptions::default())
+        .unwrap();
+    let mut s = on_request(&made);
+    refused(&mut s, "F1:F2", "B2", "table");
+    cut(&mut s, "F1:F2", "H1");
+    assert_eq!(column(&s, "H"), ["1", "2", "", ""]);
 }
 
 #[test]

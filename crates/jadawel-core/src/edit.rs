@@ -31,7 +31,7 @@ mod protection;
 pub mod queries;
 mod replace;
 mod results;
-pub use results::RESULTS_UNCLEAR_MESSAGE;
+pub use results::{MOVE_RESULTS_MESSAGE, RESULTS_UNCLEAR_MESSAGE};
 mod rules;
 pub mod series;
 mod sheet_ranges;
@@ -2116,6 +2116,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, false);
                     sheet.shift_comments(at_row, count, true, false);
                     sheet.shift_scenarios(at_row, count, true, false);
+                    spill::mend_ranges(sheet);
                     let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
@@ -2311,6 +2312,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, true);
                     sheet.shift_comments(at_row, count, true, true);
                     sheet.shift_scenarios(at_row, count, true, true);
+                    spill::mend_ranges(sheet);
                     let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
@@ -2510,6 +2512,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, false);
                     sheet.shift_comments(at_col, count, false, false);
                     sheet.shift_scenarios(at_col, count, false, false);
+                    spill::mend_ranges(sheet);
                     let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
@@ -2700,6 +2703,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, true);
                     sheet.shift_comments(at_col, count, false, true);
                     sheet.shift_scenarios(at_col, count, false, true);
+                    spill::mend_ranges(sheet);
                     let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {

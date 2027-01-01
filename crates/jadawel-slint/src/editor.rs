@@ -1918,6 +1918,9 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::MOVE_HEADER_MESSAGE => {
                 "لا يمكن نقل عناوين جدول أو تصفية أو صف الإجمالي، ولا لصق خلايا مكانها."
             }
+            jadawel_core::edit::MOVE_RESULTS_MESSAGE => {
+                "تعرض بعض هذه الخلايا نتائج صيغة واحدة. حدّد الصيغة وكل نتائجها لنقلها."
+            }
             jadawel_core::edit::MOVE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المقصوصة.",
             jadawel_core::edit::PASTE_MERGE_MESSAGE => "لا يمكن تنفيذ ذلك على خلية مدمجة.",
             jadawel_core::edit::PASTE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المنسوخة.",

@@ -309,7 +309,9 @@ impl EditSession {
     /// becomes `#REF!`.
     ///
     /// Nothing changes at all if that would split a merged cell or an array formula,
-    /// touch rows that a filter hides, or move the headers of a table or filter.
+    /// touch rows that a filter hides, or move the headers of a table or filter. Results
+    /// that stay in their cells during an edit, because the workbook is only calculated on
+    /// request or they are too many, move or go away only together with their formula.
     pub fn move_range(
         &mut self,
         from: usize,
@@ -371,6 +373,7 @@ impl EditSession {
         let along = |range| from == to && holds(source, range);
         self.check_move(from, source, |_| false)?;
         self.check_move(to, target, along)?;
+        let moving = self.results_that_move((from, source), (to, target))?;
         let landing: Vec<MergedRange> = self.wb.sheets[from]
             .merged_cells
             .iter()
@@ -396,21 +399,30 @@ impl EditSession {
             return refuse(MERGE_IN_TABLE_MESSAGE);
         }
 
+        let blocks = moving.iter().filter(|(_, area)| spill::size_of(*area) > 1);
         let arrays: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
             .filter(|(_, cell)| cell.formula.is_some())
             .filter_map(|(_, cell)| Some(mv.shifted(cell.fixed_array()?)))
+            .chain(blocks.map(|(_, area)| mv.shifted(*area)))
             .collect();
         paste::check_arrays_in_tables(&self.wb.sheets[to], &arrays)?;
 
-        // They come out of their formulas again at the new place.
-        let results: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
-            .filter(|(_, cell)| cell.spill.is_some())
-            .filter_map(|(_, cell)| cell.array_range)
+        let moving: HashMap<(u32, u32), MergedRange> = moving.into_iter().collect();
+        // The others come out of their formulas again at the new place.
+        let taken_back: Vec<MergedRange> = spill::claims(&self.wb.sheets[from])
+            .into_iter()
+            .filter(|(at, _)| source.contains(at.0, at.1) && !moving.contains_key(at))
+            .map(|(_, area)| area)
             .collect();
+        let mut taken_back = results::Coverage::of(&taken_back);
         let mut cells = Vec::new();
         for (&(r, c), cell) in cells_in(&self.wb.sheets[from], source) {
-            let mut cell = cell.clone().alone();
-            if cell.formula.is_none() && results.iter().any(|range| range.contains(r, c)) {
+            let mut cell = cell.clone();
+            match moving.get(&(r, c)) {
+                Some(&area) => cell.array_range = Some(area),
+                None => cell = cell.alone(),
+            }
+            if cell.formula.is_none() && taken_back.has(r, c) {
                 cell.value = CellValue::Empty;
                 if cell == Cell::default() {
                     continue;
