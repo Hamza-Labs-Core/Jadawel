@@ -294,13 +294,16 @@ fn release(wb: &mut Workbook, home: usize, table: &Table) {
 }
 
 impl EditSession {
-    /// Run several edits as one step. Nothing changes when one of them fails.
+    /// Run several edits as one step. Nothing changes when one of them fails, and an edit that
+    /// waits for an answer still does.
     pub fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = (self.wb.clone(), self.recalc.clone(), self.revision);
         let undo = std::mem::take(&mut self.undo_stack);
         let redo = std::mem::take(&mut self.redo_stack);
         let bytes = std::mem::take(&mut self.history_bytes);
         let watch = self.watch.clone();
+        let pending = self.pending_range.take();
+        let pending = pending.filter(|pending| pending.is_current(self));
         let result = run(self);
         let (wb, recalc, revision) = before;
         if result.is_err() || self.revision == revision {
@@ -309,6 +312,14 @@ impl EditSession {
                 self.recalc = recalc;
                 self.revision = revision;
                 self.watch = watch;
+            }
+            // Otherwise the question is about one of these edits.
+            let asks = |error: &JadawelError| matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING);
+            if !result.as_ref().err().is_some_and(asks) {
+                self.pending_range = pending.map(|mut pending| {
+                    pending.follow(self);
+                    pending
+                });
             }
             self.undo_stack = undo;
             self.redo_stack = redo;
@@ -521,18 +532,27 @@ impl EditSession {
     }
 
     /// Make `row` free for a header or a total. Cells under the table move down alone when
-    /// there are others beside them. Nothing beside the table is split.
-    /// An error if a formula has no room for its results any more, because they got more.
+    /// there are others beside them. Nothing beside the table is split. An error
+    /// if a formula has no room for its results any more, because they got more.
     fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
-        let before = results::count_blocked(&self.wb.sheets[sheet]);
-        self.insert_line(sheet, row, table, under)?;
-        if results::count_blocked(&self.wb.sheets[sheet]) > before {
+        let before = results::blocked(&self.wb.sheets[sheet]);
+        let alone = self.insert_line(sheet, row, table, under)?;
+        // Another formula can have room again, so they are compared one by one.
+        let cols = table.range.start_col..=table.range.end_col;
+        let moved = |(r, c): (u32, u32)| {
+            let goes = r >= row && (!alone || cols.contains(&c));
+            (r + u32::from(goes), c)
+        };
+        let known: HashSet<(u32, u32)> = before.into_iter().map(moved).collect();
+        let now = results::blocked(&self.wb.sheets[sheet]);
+        if now.iter().any(|at| !known.contains(at)) {
             return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
         }
         Ok(())
     }
 
-    fn insert_line(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
+    /// `true` if only the cells of these columns went down.
+    fn insert_line(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<bool> {
         // A new row among the results of a formula is one of them.
         let crosses = |area: MergedRange| {
             area.start_row < row
@@ -561,13 +581,13 @@ impl EditSession {
             let below = || page.cells.scan_range((row, 0)..);
             let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(&cell));
             if others && self.insert_cells(sheet, row, cols).is_ok() {
-                return Ok(());
+                return Ok(true);
             }
         }
         if split {
             return Err(JadawelError::MalformedContent(TABLE_ROOM_MESSAGE.into()));
         }
-        self.insert_rows(sheet, row, 1).map(|_| ())
+        self.insert_rows(sheet, row, 1).map(|_| false)
     }
 
     /// Without its header a table keeps the names of its columns, so the header can come

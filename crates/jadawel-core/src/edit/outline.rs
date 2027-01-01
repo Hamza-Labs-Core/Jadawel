@@ -392,7 +392,12 @@ impl EditSession {
         if totals.iter().any(|&(_, end, _)| is_crossed(end + 1)) {
             return Err(among_results());
         }
-        let blocked = results::count_blocked(sh);
+        // Where the formulas without room are when the new rows are there, two at the end.
+        let moved = |(r, c): (u32, u32)| {
+            let above = totals.partition_point(|&(_, end, _)| end < r) as u32;
+            (r + above + u32::from(r > a.end_row), c)
+        };
+        let blocked: HashSet<(u32, u32)> = results::blocked(sh).into_iter().map(moved).collect();
         self.as_one_step(|e| {
             // Insert from bottom to top so all source coordinates stay valid.
             for &(_, end, _) in totals.iter().rev() {
@@ -449,7 +454,8 @@ impl EditSession {
                 sh.adjust(false, start, end, true)?;
             }
             e.recalc = e.recalculate()?;
-            if results::count_blocked(&e.wb.sheets[sheet]) > blocked {
+            let now = results::blocked(&e.wb.sheets[sheet]);
+            if now.iter().any(|at| !blocked.contains(at)) {
                 return Err(among_results());
             }
             Ok(())

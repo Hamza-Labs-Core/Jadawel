@@ -125,13 +125,14 @@ pub(super) fn filled_areas(sheet: &Sheet) -> Vec<MergedRange> {
         .collect()
 }
 
-/// How many formulas have no room for their results.
-pub(super) fn count_blocked(sheet: &Sheet) -> usize {
+/// The formulas that have no room for their results.
+pub(super) fn blocked(sheet: &Sheet) -> Vec<(u32, u32)> {
     let cells = sheet.cells.busy();
     let cells = cells.filter(|(_, cell)| cell.formula.is_some());
     cells
         .filter(|(_, cell)| cell.value == CellValue::Error(CellError::Spill))
-        .count()
+        .map(|(&at, _)| at)
+        .collect()
 }
 
 /// A total row cannot have results of a formula in it: the table would say that they are totals
@@ -1782,6 +1783,43 @@ mod tests {
     }
 
     #[test]
+    fn subtotals_look_at_each_formula_that_loses_its_room() {
+        let numbers = [("B2", "10"), ("B3", "20"), ("B4", "30")];
+        let keys = [
+            ("A2", "1"),
+            ("A3", "=SEQUENCE(IF(ROWS(B2:B4)>3,9,1))"),
+            ("A4", "2"),
+        ];
+        // H1 gets room when A3 loses it.
+        let others = [("H1", "=SEQUENCE(4)"), ("H4", "x")];
+        let mut s = typed(&[&numbers[..], &keys, &others].concat());
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7)]);
+        let mut other = EditSession::from_workbook(s.workbook().clone());
+        other.insert_rows(0, 3, 1).unwrap();
+        assert_eq!(blocked(&other.wb.sheets[0]), [(2, 0)]);
+        table_refused(&mut s, sums);
+        assert!(s.can_undo() && s.can_redo());
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7)]);
+
+        // Errors that were there stay or go down with their formulas.
+        let keys = [("A2", "1"), ("A3", "1"), ("A4", "2")];
+        let others = [
+            ("J2", "=SEQUENCE(2)"),
+            ("J3", "x"),
+            ("H4", "=SEQUENCE(1,2)"),
+            ("I4", "x"),
+            ("H6", "=SEQUENCE(2)"),
+            ("H7", "x"),
+        ];
+        let mut s = typed(&[&numbers[..], &keys, &others].concat());
+        assert_eq!(blocked(&s.wb.sheets[0]), [(1, 9), (3, 7), (5, 7)]);
+        sums(&mut s).unwrap();
+        assert_eq!(blocked(&s.wb.sheets[0]), [(1, 9), (4, 7), (8, 7)]);
+        assert_eq!(text_at(&s, "A7"), "Grand Total");
+    }
+
+    #[test]
     fn subtotals_under_and_beside_results_come_and_go() {
         let make = || {
             typed(&[
@@ -1880,6 +1918,106 @@ mod tests {
                 assert_eq!(["B3", "B4"].map(|name| text_at(&s, name)), ["10", "10"]);
             }
         }
+    }
+
+    /// More inputs, and again a step to undo and one to do again.
+    fn type_in(s: &mut EditSession, inputs: &[(&str, &str)]) {
+        for (name, raw) in inputs.iter().chain(&[("Z30", "x"), ("Z31", "y")]) {
+            let at = area(name);
+            s.set_cell_input(0, at.start_row, at.start_col, raw)
+                .unwrap();
+        }
+        assert!(s.undo());
+    }
+
+    #[test]
+    fn a_formula_that_gets_room_hides_no_other_that_loses_it() {
+        let mut s = above_table("=SEQUENCE(ROW(A4)*2-5)");
+        type_in(&mut s, &[("H1", "=SEQUENCE(4)"), ("H4", "x")]);
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7)]);
+        // The new row alone: H1 has room, E1 has none, and there is still one error.
+        let mut other = EditSession::from_workbook(s.workbook().clone());
+        other.insert_rows(0, 3, 1).unwrap();
+        assert_eq!(blocked(&other.wb.sheets[0]), [(0, 4)]);
+        assert_eq!(text_at(&other, "H4"), "4");
+
+        table_refused(&mut s, |s| set_table(s, true, false));
+        assert!(s.can_undo() && s.can_redo());
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+        assert_eq!(["H1", "H4"].map(|name| text_at(&s, name)), ["#SPILL!", "x"]);
+    }
+
+    #[test]
+    fn errors_that_were_there_move_with_their_formulas() {
+        // One error stays above the new row, and one goes down with it.
+        let mut s = above_table("=SEQUENCE(ROW(A3))");
+        let errors = [
+            ("H1", "=SEQUENCE(2)"),
+            ("H2", "x"),
+            ("H6", "=SEQUENCE(2)"),
+            ("H7", "x"),
+        ];
+        type_in(&mut s, &errors);
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7), (5, 7)]);
+        set_table(&mut s, true, false).unwrap();
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7), (6, 7)]);
+        assert_eq!(s.wb.sheets[0].tables[0].range, area("E4:F6"));
+        assert_eq!(results(&s)[..3], ["1", "2", "3"]);
+        assert!(s.undo());
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7), (5, 7)]);
+
+        // Only the cells under the table go down.
+        let mut s = above_table("=SEQUENCE(3)");
+        let errors = [
+            ("E7", "=SEQUENCE(2)"),
+            ("E8", "x"),
+            ("H6", "=SEQUENCE(2)"),
+            ("H7", "x"),
+        ];
+        type_in(&mut s, &errors);
+        // Right under the table, which would grow if somebody typed it.
+        s.wb.sheets[0].set_cell(5, 5, cell(9.));
+        assert_eq!(blocked(&s.wb.sheets[0]), [(5, 7), (6, 4)]);
+        set_table(&mut s, false, true).unwrap();
+        assert_eq!(["E6", "F7"].map(|name| text_at(&s, name)), ["Total", "9"]);
+        assert_eq!(blocked(&s.wb.sheets[0]), [(5, 7), (7, 4)]);
+    }
+
+    #[test]
+    fn a_refused_table_row_leaves_a_waiting_edit() {
+        let mut s = above_table("=SEQUENCE(ROW(A4)-1)");
+        for row in 0..600 {
+            let text = format!("{row}{}", "x".repeat(30_000));
+            let cell = Cell {
+                value: CellValue::text(text),
+                ..Cell::default()
+            };
+            s.wb.sheets[0].set_cell(row, 15, cell);
+        }
+        let error = s.clear_range(0, 0, 15, 599, 15).unwrap_err();
+        assert!(matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING));
+        assert!(s.pending_range.is_some());
+        table_refused(&mut s, |s| set_table(s, true, false));
+        assert!(s.wb.sheets[0].get_cell(599, 15).is_some());
+        // It can still be answered.
+        assert!(s.confirm_range_edit(true).unwrap());
+        assert!(s.wb.sheets[0].get_cell(599, 15).is_none());
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+        // Not after an edit that went through.
+        let mut s = above_table("=SEQUENCE(3)");
+        for row in 0..600 {
+            let text = CellValue::text("x".repeat(30_000));
+            let cell = Cell {
+                value: text,
+                ..Cell::default()
+            };
+            s.wb.sheets[0].set_cell(row, 15, cell);
+        }
+        s.clear_range(0, 0, 15, 599, 15).unwrap_err();
+        set_table(&mut s, true, false).unwrap();
+        assert!(!s.confirm_range_edit(true).unwrap());
+        assert!(s.wb.sheets[0].get_cell(600, 15).is_some());
     }
 
     #[test]
