@@ -30,6 +30,8 @@ pub use pivot::{
 mod protection;
 pub mod queries;
 mod replace;
+mod results;
+pub use results::RESULTS_UNCLEAR_MESSAGE;
 mod rules;
 pub mod series;
 mod sheet_ranges;
@@ -1399,7 +1401,7 @@ impl EditSession {
         self.check_coords(sheet_idx, row, col)?;
         self.check_content_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
-        self.check_result_cell(sheet_idx, row, col)?;
+        let old_results = self.check_results(sheet_idx, || HashSet::from([(row, col)]))?;
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
             .tables
@@ -1431,11 +1433,18 @@ impl EditSession {
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
+        // Old results can be much more than what is typed. Without room to undo that, nothing
+        // may change, and the steps before it stay.
+        let history = if old_results.is_empty() || self.trial {
+            None
+        } else {
+            self.keep_history()
+        };
         if let Some(t_idx) = header_table_idx {
             // Editing a table header cell renames the table column, keeps the header cell
             // as a matching unique non-empty text value (preserving spaces verbatim), and
             // rewrites all structured references across the entire workbook in one undo step.
-            return self.run_recalc_transaction(
+            let result = self.run_recalc_transaction(
                 ArrayBudgetProjection::SetCell {
                     sheet: sheet_idx,
                     row,
@@ -1443,8 +1452,17 @@ impl EditSession {
                     removes_cell,
                     adds_cell,
                 },
-                |wb| rename_table_header(wb, sheet_idx, t_idx, row, col, raw),
+                |wb| {
+                    old_results.take_away(wb);
+                    rename_table_header(wb, sheet_idx, t_idx, row, col, raw)
+                },
             );
+            if result.is_err() {
+                self.put_history_back(history);
+            } else {
+                self.add_to_history(history)?;
+            }
+            return result;
         }
 
         // Typing directly under a table (without a total row) extends the table and its
@@ -1457,7 +1475,7 @@ impl EditSession {
             .then_some(grown)
             .and_then(|table| inputs::style_above(&self.wb, (sheet_idx, row, col), table));
         let existing_style = style_above.unwrap_or(existing_style);
-        let report = self.run_recalc_transaction(
+        let result = self.run_recalc_transaction(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -1466,6 +1484,7 @@ impl EditSession {
                 adds_cell,
             },
             |wb| {
+                old_results.take_away(wb);
                 let input = inputs::Typed {
                     raw,
                     formula: formula.as_deref(),
@@ -1481,7 +1500,11 @@ impl EditSession {
                     tables::dress_row(wb, sheet_idx, table, row, &mut Default::default());
                 }
             },
-        )?;
+        );
+        if result.is_err() {
+            self.put_history_back(history);
+            return result;
+        }
         let sheet = &self.wb.sheets[sheet_idx];
         let wraps = sheet.get_cell(row, col).is_some_and(|cell| {
             let a = self.wb.style(cell.style_id).alignment;
@@ -1491,7 +1514,8 @@ impl EditSession {
             self.refit_rows(sheet_idx, row..=row);
         }
         self.widen_for_number(sheet_idx, row, col);
-        Ok(report)
+        self.add_to_history(history)?;
+        result
     }
 
     /// Fill an inclusive rectangular range down (`Ctrl+D`) or right (`Ctrl+R`) matching Excel
@@ -1702,6 +1726,8 @@ impl EditSession {
             ));
         }
 
+        let places = || planned.iter().map(|(at, _)| *at).collect();
+        let old_results = self.check_results(sheet_idx, places)?;
         let (rules, entries, landing) = merges.rules(&self.wb, sheet_idx);
         let rules = self.plan_rules(sheet_idx, &rules, &landing);
         let entries = self.plan_entries(sheet_idx, &entries, &landing);
@@ -1724,6 +1750,7 @@ impl EditSession {
         };
         if touches_table_header {
             let mut report = self.run_recalc_transaction(proj, move |wb| {
+                old_results.take_away(wb);
                 let sheet = &mut wb.sheets[sheet_idx];
                 merges.apply(&mut sheet.merged_cells);
                 let mut written = Vec::with_capacity(planned.len());
@@ -1749,6 +1776,7 @@ impl EditSession {
         }
 
         let mut report = self.run_recalc_transaction(proj, |wb| {
+            old_results.take_away(wb);
             let sheet = &mut wb.sheets[sheet_idx];
             merges.apply(&mut sheet.merged_cells);
             for ((r, c), next_cell) in planned {
@@ -1781,7 +1809,9 @@ impl EditSession {
             self.check_coords(sheet_idx, area.end_row, area.end_col)?;
         }
         self.check_content_edits(sheet_idx, areas)?;
+        let old_results = self.results_of_cleared(sheet_idx, areas)?;
         self.edit_cells(ArrayBudgetProjection::None, |wb| {
+            old_results.take_away(wb);
             clear_cells(wb, sheet_idx, areas)
         })
         .map(drop)
@@ -1811,7 +1841,11 @@ impl EditSession {
             c_hi,
         };
         let area = MergedRange::clamped(r_lo, c_lo, r_hi, c_hi);
-        self.run_recalc_transaction(proj, |wb| clear_cells(wb, sheet_idx, &[area]))
+        let old_results = self.results_of_cleared(sheet_idx, &[area])?;
+        self.run_recalc_transaction(proj, |wb| {
+            old_results.take_away(wb);
+            clear_cells(wb, sheet_idx, &[area])
+        })
     }
 
     /// Insert checkboxes on empty or boolean cells, or remove just their formatting.
@@ -2082,6 +2116,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, false);
                     sheet.shift_comments(at_row, count, true, false);
                     sheet.shift_scenarios(at_row, count, true, false);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2098,6 +2133,9 @@ impl EditSession {
                         sheet.cells.insert((nr, c), cell);
                     }
                     sheet.max_row = new_max_row;
+                    let moved = |n: u32| if n >= at_row { n + count } else { n };
+                    let known = known.into_iter().map(|(r, c)| (moved(r), c));
+                    results::keep_known_results(sheet, known);
 
                     let old_rows = std::mem::take(&mut sheet.rows);
                     for (r, spec) in old_rows {
@@ -2273,6 +2311,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_row, count, true, true);
                     sheet.shift_comments(at_row, count, true, true);
                     sheet.shift_scenarios(at_row, count, true, true);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -2286,6 +2325,11 @@ impl EditSession {
                         sheet.cells.insert((nr, c), cell);
                     }
                     recompute_sheet_extents(sheet);
+                    let moved = |n: u32| if n >= del_end { n - count } else { n };
+                    let mut known = known;
+                    known.retain(|(r, _)| !(at_row..del_end).contains(r));
+                    let known = known.into_iter().map(|(r, c)| (moved(r), c));
+                    results::keep_known_results(sheet, known);
 
                     let old_rows = std::mem::take(&mut sheet.rows);
                     for (r, spec) in old_rows {
@@ -2466,6 +2510,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, false);
                     sheet.shift_comments(at_col, count, false, false);
                     sheet.shift_scenarios(at_col, count, false, false);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2482,6 +2527,9 @@ impl EditSession {
                         sheet.cells.insert((r, nc), cell);
                     }
                     sheet.max_col = new_max_col;
+                    let moved = |n: u32| if n >= at_col { n + count } else { n };
+                    let known = known.into_iter().map(|(r, c)| (r, moved(c)));
+                    results::keep_known_results(sheet, known);
 
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
@@ -2652,6 +2700,7 @@ impl EditSession {
                     sheet.page_parts.shift(at_col, count, false, true);
                     sheet.shift_comments(at_col, count, false, true);
                     sheet.shift_scenarios(at_col, count, false, true);
+                    let known = results::known_results(sheet);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -2665,6 +2714,11 @@ impl EditSession {
                         sheet.cells.insert((r, nc), cell);
                     }
                     recompute_sheet_extents(sheet);
+                    let moved = |n: u32| if n >= del_end { n - count } else { n };
+                    let mut known = known;
+                    known.retain(|(_, c)| !(at_col..del_end).contains(c));
+                    let known = known.into_iter().map(|(r, c)| (r, moved(c)));
+                    results::keep_known_results(sheet, known);
 
                     let last_col = sheet.columns.get(&(MAX_EXCEL_COLS - 1)).cloned();
                     let old_cols = std::mem::take(&mut sheet.columns);
@@ -4870,21 +4924,25 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     range
 }
 
-/// Clear the values and formulas of these cells. Those that a filter hides stay.
-fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
-    let sheet = &mut wb.sheets[sheet_idx];
-    let before: &Sheet = sheet;
+/// The cells in these areas that clearing them empties. Those that a filter hides stay.
+fn cleared(sheet: &Sheet, areas: &[MergedRange]) -> BTreeSet<(u32, u32)> {
     // Each cell once, also if it is in two areas.
-    let keys: BTreeSet<(u32, u32)> = areas
+    areas
         .iter()
         .flat_map(|area| {
-            let cells = before
+            let cells = sheet
                 .cells
                 .scan_range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
             let keys = cells.map(|(&key, _)| key);
-            keys.filter(move |&(r, c)| area.contains(r, c) && !before.filtered_out(r))
+            keys.filter(move |&(r, c)| area.contains(r, c) && !sheet.filtered_out(r))
         })
-        .collect();
+        .collect()
+}
+
+/// Clear the values and formulas of these cells. Those that a filter hides stay.
+fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
+    let sheet = &mut wb.sheets[sheet_idx];
+    let keys = cleared(sheet, areas);
     let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> = Vec::new();
     for key in keys {
         if let Some(t_idx) = sheet

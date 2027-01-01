@@ -1,0 +1,1131 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Results of a formula that stay in their cells during an edit, because the workbook is only
+//! calculated on request or they are too many to work out again. Other results are taken back
+//! before each edit, and none of this applies to them.
+use super::*;
+
+/// Shown when a formula would change, but other content could be among its old results.
+pub const RESULTS_UNCLEAR_MESSAGE: &str =
+    "It is not clear which cells show results of this formula. Nothing was changed.";
+
+/// The old results of formulas that an edit replaces. They go away together with them.
+#[derive(Default)]
+pub(super) struct OldResults {
+    sheet: usize,
+    places: Vec<(u32, u32)>,
+    /// Formulas that stay without some of their results, and how many those are.
+    cleared: Vec<((u32, u32), usize)>,
+}
+
+impl OldResults {
+    pub(super) fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Empty the cells. What else is known about them stays, such as their formats.
+    pub(super) fn take_away(&self, wb: &mut Workbook) {
+        let sheet = &mut wb.sheets[self.sheet];
+        for &(at, cleared) in &self.cleared {
+            if let Some(cell) = sheet.cells.get_mut(&at) {
+                cell.spill = Some(Arc::new(Spill {
+                    cleared,
+                    ..Spill::default()
+                }));
+            }
+        }
+        if self.places.is_empty() {
+            return;
+        }
+        for at in &self.places {
+            // Without a cell, the style of the row or column would show again.
+            let stays = sheet.empty_style(at.0, at.1).is_some() || sheet.comments.contains_key(at);
+            let Some(cell) = sheet.cells.get_mut(at) else {
+                continue;
+            };
+            cell.value = CellValue::Empty;
+            if *cell == Cell::default() && !stays {
+                sheet.cells.remove(at);
+            }
+        }
+        recompute_sheet_extents(sheet);
+    }
+}
+
+/// Tells how many of many areas a cell is in, for cells from the top down. The areas can
+/// overlap and be of any size. None of them is looked at more than once.
+pub(super) struct Coverage {
+    /// Where the number of areas changes: a row, a column and by how much.
+    edges: std::iter::Peekable<std::vec::IntoIter<(u32, u32, isize)>>,
+    cols: Vec<u32>,
+    /// A Fenwick tree with the changes in each column so far.
+    sums: Vec<isize>,
+}
+
+impl Coverage {
+    pub(super) fn of(areas: &[MergedRange]) -> Self {
+        let mut edges = Vec::with_capacity(areas.len() * 4);
+        for area in areas {
+            let (below, after) = (
+                area.end_row.saturating_add(1),
+                area.end_col.saturating_add(1),
+            );
+            edges.push((area.start_row, area.start_col, 1));
+            edges.push((area.start_row, after, -1));
+            edges.push((below, area.start_col, -1));
+            edges.push((below, after, 1));
+        }
+        edges.sort_unstable();
+        let mut cols: Vec<u32> = edges.iter().map(|edge| edge.1).collect();
+        cols.sort_unstable();
+        cols.dedup();
+        Self {
+            edges: edges.into_iter().peekable(),
+            sums: vec![0; cols.len()],
+            cols,
+        }
+    }
+
+    /// Each call is for the same row as the last one, or for one below it.
+    pub(super) fn count(&mut self, row: u32, col: u32) -> usize {
+        while let Some((_, col, change)) = self.edges.next_if(|edge| edge.0 <= row) {
+            let mut at = self.cols.partition_point(|&other| other < col);
+            while let Some(sum) = self.sums.get_mut(at) {
+                *sum += change;
+                at |= at + 1;
+            }
+        }
+        let mut at = self.cols.partition_point(|&other| other <= col);
+        let mut sum = 0isize;
+        while at > 0 {
+            sum += self.sums[at - 1];
+            at &= at - 1;
+        }
+        sum.unsigned_abs()
+    }
+
+    pub(super) fn has(&mut self, row: u32, col: u32) -> bool {
+        self.count(row, col) > 0
+    }
+}
+
+/// The cells in these areas with content that is no formula.
+fn filled(sheet: &Sheet, areas: &[MergedRange]) -> Vec<(u32, u32)> {
+    let first = areas.iter().map(|area| area.start_row).min();
+    let last = areas.iter().map(|area| area.end_row).max();
+    let Some((first, last)) = first.zip(last) else {
+        return Vec::new();
+    };
+    let mut covered = Coverage::of(areas);
+    let cells = sheet.cells.scan_range((first, 0)..=(last, u32::MAX));
+    let cells = cells.filter(|(_, cell)| cell.formula.is_none() && !cell.value.is_empty());
+    let places = cells.map(|(&at, _)| at);
+    places.filter(|at| covered.has(at.0, at.1)).collect()
+}
+
+/// Whether all that is among the results of a formula is known to be a result. They have no
+/// gaps, because a blank one is 0, other than what somebody cleared. A damaged file can claim
+/// cells with anything in them, or a whole sheet.
+fn is_whole(sheet: &Sheet, (at, area): ((u32, u32), MergedRange), filled: usize) -> bool {
+    let spill = sheet.get_cell(at.0, at.1).and_then(|c| c.spill.as_ref());
+    let cleared = spill.map_or(0, |spill| spill.cleared);
+    let results = spill::size_of(area) - 1;
+    filled == results || filled + cleared == results
+}
+
+/// The formulas whose results are all known, before rows or columns go in or out.
+pub(super) fn known_results(sheet: &Sheet) -> Vec<(u32, u32)> {
+    let claims = spill::claims(sheet);
+    let counts = count_filled(sheet, &claims);
+    let known = claims.into_iter().zip(counts);
+    let known = known.filter(|&(claim, filled)| is_whole(sheet, claim, filled));
+    known.map(|((at, _), _)| at).collect()
+}
+
+/// The same formulas are at these places afterwards. Their gaps are new, or somebody cleared
+/// what was there. Nobody knows that about the gaps of the others.
+pub(super) fn keep_known_results(sheet: &mut Sheet, known: impl Iterator<Item = (u32, u32)>) {
+    let claims = spill::claims(sheet);
+    if claims.is_empty() {
+        return;
+    }
+    let known: HashSet<(u32, u32)> = known.collect();
+    let counts = count_filled(sheet, &claims);
+    for ((at, area), filled) in claims.into_iter().zip(counts) {
+        let gaps = (spill::size_of(area) - 1).saturating_sub(filled);
+        let cleared = if known.contains(&at) { gaps } else { 0 };
+        let Some(cell) = sheet.cells.get_mut(&at) else {
+            continue;
+        };
+        if cell.spill.as_ref().is_some_and(|s| s.cleared != cleared) {
+            cell.spill = Some(Arc::new(Spill {
+                cleared,
+                ..Spill::default()
+            }));
+        }
+    }
+}
+
+fn count_filled(sheet: &Sheet, claims: &[((u32, u32), MergedRange)]) -> Vec<usize> {
+    let areas: Vec<MergedRange> = claims.iter().map(|(_, area)| *area).collect();
+    inputs::count_in(&filled(sheet, &areas).into_iter().collect(), &areas)
+}
+
+fn unclear() -> JadawelError {
+    tracing::debug!("refused to change a formula with unclear results");
+    JadawelError::MalformedContent(RESULTS_UNCLEAR_MESSAGE.into())
+}
+
+impl EditSession {
+    /// The results on a sheet that stay in their cells during an edit, and that a later
+    /// calculation may still take away with everything that was put over them.
+    pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
+        spill::staying(&self.wb, sheet, self.deferred())
+    }
+
+    /// Before new content goes in these cells, also if it is the same as now. It cannot go
+    /// over a result that stays, unless it replaces the formula, too. The other results of
+    /// that formula come back, for the edit to take away.
+    pub(super) fn check_results(
+        &self,
+        sheet: usize,
+        written: impl FnOnce() -> HashSet<(u32, u32)>,
+    ) -> Result<OldResults> {
+        let results = self.results_to_keep(sheet);
+        if results.is_empty() {
+            return Ok(OldResults::default());
+        }
+        let written = written();
+        let areas: Vec<MergedRange> = results.iter().map(|(_, area)| *area).collect();
+        let found = inputs::count_in(&written, &areas);
+        let mut results_of = results.iter().zip(found);
+        if results_of.any(|((at, _), filled)| filled > 0 && !written.contains(at)) {
+            tracing::debug!("refused an edit over results that stay");
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
+        self.old_results(sheet, &results, &written)
+    }
+
+    /// The same for cells that are cleared. A result alone can be cleared, too: nothing that
+    /// somebody typed is lost when it comes back. The formula remembers that it is not there.
+    pub(super) fn results_of_cleared(
+        &self,
+        index: usize,
+        areas: &[MergedRange],
+    ) -> Result<OldResults> {
+        let results = self.results_to_keep(index);
+        if results.is_empty() {
+            return Ok(OldResults::default());
+        }
+        let sheet = &self.wb.sheets[index];
+        let written: HashSet<(u32, u32)> = cleared(sheet, areas).into_iter().collect();
+        let mut old = self.old_results(index, &results, &written)?;
+        let all: Vec<MergedRange> = results.iter().map(|(_, area)| *area).collect();
+        let mut found = inputs::count_in(&written, &all).into_iter();
+        let mut torn = results;
+        torn.retain(|(at, _)| found.next().is_some_and(|n| n > 0) && !written.contains(at));
+        let torn_areas: Vec<MergedRange> = torn.iter().map(|(_, area)| *area).collect();
+        let places: HashSet<_> = filled(sheet, &torn_areas).into_iter().collect();
+        let gone: HashSet<_> = places.intersection(&written).copied().collect();
+        let counts = inputs::count_in(&places, &torn_areas).into_iter();
+        let counts = counts.zip(inputs::count_in(&gone, &torn_areas));
+        for (claim, (filled, gone)) in torn.into_iter().zip(counts) {
+            if gone > 0 && is_whole(sheet, claim, filled) {
+                let missing = spill::size_of(claim.1) - 1 - filled;
+                old.cleared.push((claim.0, missing + gone));
+            }
+        }
+        old.sheet = index;
+        Ok(old)
+    }
+
+    /// What is left of the results whose formulas are among the written cells. This is an
+    /// error if other content may be among them, or if some of them are locked.
+    pub(super) fn old_results(
+        &self,
+        index: usize,
+        results: &[((u32, u32), MergedRange)],
+        written: &HashSet<(u32, u32)>,
+    ) -> Result<OldResults> {
+        let sheet = &self.wb.sheets[index];
+        let mut replaced = results.to_vec();
+        replaced.retain(|(at, _)| written.contains(at));
+        let areas: Vec<MergedRange> = replaced.iter().map(|(_, area)| *area).collect();
+        let mut places = filled(sheet, &areas);
+        let now: HashSet<(u32, u32)> = places.iter().copied().collect();
+        places.retain(|at| !written.contains(at));
+        if places.is_empty() {
+            return Ok(OldResults::default());
+        }
+        let counts = inputs::count_in(&now, &areas);
+        let mut claims = replaced.into_iter().zip(counts);
+        if !claims.all(|(claim, filled)| is_whole(sheet, claim, filled)) {
+            return Err(unclear());
+        }
+        let is_guarded = sheet.protected || self.wb.pivot_ranges(sheet).next().is_some();
+        for &(row, col) in &places {
+            let cell = sheet.get_cell(row, col);
+            // No formula has a result with several fonts, or with a picture of its own.
+            let is_typed = |cell: &Cell| {
+                matches!(cell.value, CellValue::RichText(_)) || cell.picture().is_some()
+            };
+            if cell.is_some_and(is_typed) {
+                return Err(unclear());
+            }
+            if is_guarded {
+                self.check_unlocked(sheet, MergedRange::clamped(row, col, row, col))?;
+            }
+        }
+        let left: HashSet<(u32, u32)> = places.iter().copied().collect();
+        // Results are never in these, and nobody knows whose the ones in two claims are.
+        let arrays = sheet.cells.busy();
+        let arrays = arrays.filter(|(_, cell)| cell.formula.is_some());
+        let arrays = arrays.filter_map(|(_, cell)| cell.fixed_array());
+        let claims = spill::claims(sheet).into_iter();
+        let claims = claims.filter(|(at, _)| !written.contains(at));
+        let others: Vec<MergedRange> = (sheet.merged_cells.iter().copied())
+            .chain(sheet.tables.iter().map(|table| table.range))
+            .chain(arrays)
+            .chain(claims.map(|(_, area)| area))
+            .collect();
+        if inputs::count_in(&left, &others).iter().any(|&n| n > 0) {
+            return Err(unclear());
+        }
+        Ok(OldResults {
+            sheet: index,
+            places,
+            cleared: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::series::{Mode as Kind, Series};
+    use super::*;
+    use crate::calculation::Mode;
+    use crate::clipboard::Clip;
+    use crate::model::{FindOptions, RichTextRun};
+
+    const FORMULA: (u32, u32) = (0, 4);
+
+    fn cell(value: f64) -> Cell {
+        Cell {
+            value: CellValue::Number(value),
+            ..Cell::default()
+        }
+    }
+
+    fn limits(max_materialized_cells: usize) -> Arc<SecurityLimits> {
+        Arc::new(SecurityLimits {
+            max_materialized_cells,
+            ..SecurityLimits::default()
+        })
+    }
+
+    /// `=SEQUENCE(3)` in E1 with its results, that stay there during an edit: on request
+    /// only, or because the claim in A1 takes the room. D1:D3 has 42, 50 and 60, and B2 50.
+    fn book(mode: Mode) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        let claim = |last, col| Cell {
+            formula: Some("SEQUENCE(3)".into()),
+            spill: Some(Arc::default()),
+            array_range: Some(MergedRange::clamped(0, col, last, col)),
+            ..cell(1.)
+        };
+        let sheet = &mut s.wb.sheets[0];
+        sheet.set_cell(0, 0, claim(99, 0));
+        sheet.set_cell(0, 4, claim(2, 4));
+        for (row, col, value) in [
+            (1, 4, 2.),
+            (2, 4, 3.),
+            (0, 3, 42.),
+            (1, 3, 50.),
+            (2, 3, 60.),
+            (1, 1, 50.),
+        ] {
+            sheet.set_cell(row, col, cell(value));
+        }
+        s.wb.limits = limits(102);
+        s.wb.calculation.mode = mode;
+        assert!(s.results_to_keep(0).iter().any(|(at, _)| *at == FORMULA));
+        s
+    }
+
+    fn books() -> [EditSession; 2] {
+        [Mode::Manual, Mode::Automatic].map(book)
+    }
+
+    fn results(s: &EditSession) -> [String; 4] {
+        [0, 1, 2, 3].map(|row| {
+            let cell = s.wb.sheets[0].get_cell(row, 4);
+            cell.map_or(String::new(), |cell| cell.value.to_plain_string())
+        })
+    }
+
+    /// Calculate with room for everything.
+    fn work_out(s: &mut EditSession) {
+        s.set_workbook_limits(&limits(10_000));
+        s.recalculate_with_date(None).unwrap();
+    }
+
+    fn history(s: &EditSession) -> (u64, usize, usize, usize, bool) {
+        let pending = s.pending_range.is_some();
+        let (undo, redo) = (s.undo_stack.len(), s.redo_stack.len());
+        (s.revision, undo, redo, s.history_bytes, pending)
+    }
+
+    /// The edit changes nothing at all.
+    fn refused(s: &mut EditSession, why: &str, edit: impl FnOnce(&mut EditSession) -> Result<()>) {
+        let (before, steps) = (s.snapshot(), history(s));
+        let error = edit(s).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot()));
+        assert_eq!(history(s), steps);
+    }
+
+    type Edit = fn(&mut EditSession) -> Result<()>;
+
+    fn across(s: &mut EditSession, area: MergedRange, spec: Series<'_>) -> Result<()> {
+        s.fill_series(0, area, &spec).map(drop)
+    }
+
+    fn by_one() -> Series<'static> {
+        Series {
+            rows: true,
+            mode: Kind::Linear,
+            step: 1.,
+            stop: None,
+            friday_weekend: false,
+            lists: "",
+            seeds: None,
+        }
+    }
+
+    fn paste(s: &mut EditSession, last: u32, text: &str) -> Result<()> {
+        let clip = Clip::from_text(text).unwrap();
+        let area = MergedRange::clamped(0, 4, last, 4);
+        s.paste(0, area, &clip, PasteMode::Values).map(drop)
+    }
+
+    #[test]
+    fn fills_do_not_go_over_results_that_stay() {
+        use FillDirection::{Down, Right};
+        let edits: [Edit; 6] = [
+            |s| s.fill_range(0, 1, 4, 1, 4, Right).map(drop),
+            |s| s.fill_range(0, 1, 3, 2, 4, Right).map(drop),
+            // From the formula, which is not written itself.
+            |s| s.fill_range(0, 0, 4, 3, 4, Down).map(drop),
+            |s| s.fill_range(0, 2, 4, 2, 4, Down).map(drop),
+            |s| {
+                let day = CivilDate::new(2026, 6, 15).unwrap();
+                s.fill_range_on(0, 1, 4, 1, 4, Right, day).map(drop)
+            },
+            |s| across(s, MergedRange::clamped(1, 1, 1, 5), by_one()),
+        ];
+        for mut s in books() {
+            for edit in edits {
+                refused(&mut s, INPUT_SPILL_MESSAGE, edit);
+            }
+            // The same value is new content, too.
+            s.wb.sheets[0].set_cell(1, 3, cell(2.));
+            refused(&mut s, INPUT_SPILL_MESSAGE, edits[0]);
+        }
+    }
+
+    #[test]
+    fn cells_that_a_fill_leaves_alone_are_in_nobodys_way() {
+        for mut s in books() {
+            // It stops right before the result.
+            let spec = Series {
+                stop: Some(52.),
+                ..by_one()
+            };
+            across(&mut s, MergedRange::clamped(1, 1, 1, 5), spec).unwrap();
+            // What is there already is where it starts, and nothing is written there.
+            across(&mut s, MergedRange::clamped(1, 4, 1, 6), by_one()).unwrap();
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
+            let value = |col| s.wb.sheets[0].get_cell(1, col).unwrap().value.clone();
+            assert_eq!(
+                [2, 3, 5, 6].map(value),
+                [51., 52., 3., 4.].map(CellValue::Number)
+            );
+        }
+        // A hidden row.
+        let mut s = book(Mode::Manual);
+        s.wb.sheets[0].filter_hidden_rows.insert(1);
+        let right = FillDirection::Right;
+        s.fill_range(0, 1, 4, 1, 4, right).unwrap();
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+    }
+
+    #[test]
+    fn all_of_the_results_can_be_filled() {
+        let down = || Series {
+            rows: false,
+            seeds: Some(1),
+            ..by_one()
+        };
+        let edits: [(Edit, [&str; 4]); 2] = [
+            (
+                |s| {
+                    let right = FillDirection::Right;
+                    s.fill_range(0, 0, 4, 2, 4, right).map(drop)
+                },
+                ["42", "50", "60", ""],
+            ),
+            (
+                |s| {
+                    let area = MergedRange::clamped(0, 3, 2, 4);
+                    across(s, area, by_one())
+                },
+                ["43", "51", "61", ""],
+            ),
+        ];
+        for (edit, wanted) in edits {
+            for mut s in books() {
+                edit(&mut s).unwrap();
+                assert_eq!(results(&s), wanted);
+                work_out(&mut s);
+                assert_eq!(results(&s), wanted);
+            }
+        }
+        // But not by going on from the formula.
+        for mut s in books() {
+            let area = MergedRange::clamped(0, 4, 3, 4);
+            refused(&mut s, INPUT_SPILL_MESSAGE, |s| across(s, area, down()));
+        }
+    }
+
+    #[test]
+    fn old_results_go_away_with_their_formula() {
+        let edits: [(Edit, [&str; 4]); 9] = [
+            (
+                |s| s.set_cell_input(0, 0, 4, "=SEQUENCE(2)").map(drop),
+                ["1", "2", "", ""],
+            ),
+            (
+                |s| s.set_cell_input(0, 0, 4, "42").map(drop),
+                ["42", "", "", ""],
+            ),
+            (
+                |s| s.set_cell_input(0, 0, 4, "").map(drop),
+                ["", "", "", ""],
+            ),
+            (|s| paste(s, 0, "42"), ["42", "", "", ""]),
+            (|s| paste(s, 1, "42\n50"), ["42", "50", "", ""]),
+            (
+                |s| {
+                    let right = FillDirection::Right;
+                    s.fill_range(0, 0, 4, 0, 4, right).map(drop)
+                },
+                ["42", "", "", ""],
+            ),
+            (
+                |s| across(s, MergedRange::clamped(0, 3, 0, 4), by_one()),
+                ["43", "", "", ""],
+            ),
+            (|s| s.clear_range(0, 0, 4, 0, 4).map(drop), ["", "", "", ""]),
+            (
+                |s| {
+                    let areas = [(0, 4), (2, 4)];
+                    let areas = areas.map(|(r, c)| MergedRange::clamped(r, c, r, c));
+                    s.clear_areas(0, &areas)
+                },
+                ["", "", "", ""],
+            ),
+        ];
+        for (n, (edit, wanted)) in edits.into_iter().enumerate() {
+            for mut s in books() {
+                edit(&mut s).unwrap();
+                // Nothing old is there, also before the next calculation.
+                let now = results(&s);
+                for (now, wanted) in now.iter().zip(wanted).skip(1) {
+                    assert!(now.is_empty() || now == wanted, "{n}: {now}");
+                }
+                assert!(s.undo());
+                assert_eq!(results(&s), ["1", "2", "3", ""], "{n}");
+                assert!(s.redo());
+                assert_eq!(results(&s), now, "{n}");
+                work_out(&mut s);
+                assert_eq!(results(&s), wanted, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_formula_takes_its_old_results_along() {
+        let options = FindOptions {
+            formulas: true,
+            ..Default::default()
+        };
+        let place = ReplaceIn::Cell(0, 0, 4);
+        for mut s in books() {
+            let report = s.replace("(3)", "(2)", options, place).unwrap();
+            assert_eq!((report.cells, report.left), (1, 0));
+            work_out(&mut s);
+            assert_eq!(results(&s), ["1", "2", "", ""]);
+        }
+    }
+
+    #[test]
+    fn a_damaged_range_has_the_same_results_for_every_command() {
+        let mut s = book(Mode::Manual);
+        let sheet = &mut s.wb.sheets[0];
+        let text = |text: &str| Cell {
+            value: CellValue::text(text),
+            ..Cell::default()
+        };
+        sheet.set_cell(1, 4, text("wrod"));
+        sheet.set_cell(1, 6, text("wrod"));
+        // It starts after the formula, and ends before that.
+        sheet.get_cell_mut(0, 4).unwrap().array_range = Some(MergedRange {
+            start_row: 9,
+            start_col: 9,
+            end_row: 2,
+            end_col: 4,
+        });
+        let texts = s.spelling_text(0);
+        assert_eq!(texts, [(TextPlace::Cell(1, 6), "wrod".to_owned())]);
+        let sheet = ReplaceIn::Sheet(0);
+        let report = s.replace("wrod", "word", FindOptions::default(), sheet);
+        let report = report.unwrap();
+        assert_eq!((report.cells, report.left), (1, 1));
+        assert_eq!(results(&s), ["1", "wrod", "3", ""]);
+        let right = FillDirection::Right;
+        refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+            s.fill_range(0, 2, 4, 2, 4, right).map(drop)
+        });
+        s.set_cell_input(0, 0, 4, "42").unwrap();
+        assert_eq!(results(&s), ["42", "", "", ""]);
+    }
+
+    #[test]
+    fn nothing_goes_away_that_may_not_be_a_result() {
+        let changes: [fn(&mut Sheet); 3] = [
+            |sheet| sheet.merged_cells.push(MergedRange::clamped(1, 4, 1, 5)),
+            |sheet| {
+                let run = RichTextRun {
+                    text: "typed".into(),
+                    font: None,
+                };
+                let cell = Cell {
+                    value: CellValue::RichText(vec![run].into()),
+                    ..Cell::default()
+                };
+                sheet.set_cell(1, 4, cell);
+            },
+            // The claim of another formula.
+            |sheet| {
+                let other = Cell {
+                    formula: Some("SEQUENCE(1,2)".into()),
+                    spill: Some(Arc::default()),
+                    array_range: Some(MergedRange::clamped(1, 2, 1, 4)),
+                    ..cell(1.)
+                };
+                sheet.set_cell(1, 2, other);
+            },
+        ];
+        for change in changes {
+            let mut s = book(Mode::Manual);
+            change(&mut s.wb.sheets[0]);
+            refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+                s.set_cell_input(0, 0, 4, "42").map(drop)
+            });
+            refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+                s.clear_range(0, 0, 4, 0, 4).map(drop)
+            });
+        }
+        // A locked cell.
+        let mut s = book(Mode::Manual);
+        let style = CellStyle {
+            unlocked: true,
+            ..Default::default()
+        };
+        let style = s.wb.add_style(style);
+        let sheet = &mut s.wb.sheets[0];
+        sheet.get_cell_mut(0, 4).unwrap().style_id = style;
+        sheet.protected = true;
+        refused(&mut s, "locked", |s| {
+            s.set_cell_input(0, 0, 4, "42").map(drop)
+        });
+    }
+
+    #[test]
+    fn a_claim_on_very_many_cells_needs_all_of_them() {
+        let last = MAX_RANGE_EDIT_CELLS as u32;
+        for is_full in [false, true] {
+            let mut s = book(Mode::Manual);
+            s.wb.limits = limits(MAX_RANGE_EDIT_CELLS * 2);
+            let sheet = &mut s.wb.sheets[0];
+            let area = MergedRange::clamped(0, 4, last, 4);
+            sheet.get_cell_mut(0, 4).unwrap().array_range = Some(area);
+            if is_full {
+                for row in 3..=last {
+                    sheet.set_cell(row, 4, cell(1.));
+                }
+                s.set_cell_input(0, 0, 4, "42").unwrap();
+                assert_eq!(results(&s), ["42", "", "", ""]);
+                assert!(s.wb.sheets[0].get_cell(last, 4).is_none());
+            } else {
+                refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+                    s.set_cell_input(0, 0, 4, "42").map(drop)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_in_a_gap_of_the_results_stays() {
+        let edits: [Edit; 7] = [
+            |s| s.set_cell_input(0, 0, 4, "42").map(drop),
+            |s| paste(s, 0, "42"),
+            |s| paste(s, 1, "42\n50"),
+            |s| {
+                let right = FillDirection::Right;
+                s.fill_range(0, 0, 4, 0, 4, right).map(drop)
+            },
+            |s| across(s, MergedRange::clamped(0, 3, 0, 4), by_one()),
+            |s| s.clear_range(0, 0, 4, 0, 4).map(drop),
+            |s| {
+                let options = FindOptions {
+                    formulas: true,
+                    ..Default::default()
+                };
+                let place = ReplaceIn::Cell(0, 0, 4);
+                s.replace("(3)", "(2)", options, place).map(drop)
+            },
+        ];
+        let mut s = book(Mode::Manual);
+        let sheet = &mut s.wb.sheets[0];
+        let damaged = MergedRange::clamped(0, 4, 999, 4);
+        sheet.get_cell_mut(0, 4).unwrap().array_range = Some(damaged);
+        let note = Cell {
+            value: CellValue::text("note"),
+            ..Cell::default()
+        };
+        sheet.set_cell(499, 4, note);
+        for edit in edits {
+            refused(&mut s, RESULTS_UNCLEAR_MESSAGE, edit);
+        }
+        // To clear a result says nothing about the note.
+        s.clear_range(0, 1, 4, 1, 4).unwrap();
+        refused(&mut s, RESULTS_UNCLEAR_MESSAGE, edits[0]);
+        // All of it can go if somebody says so.
+        s.clear_range(0, 0, 4, 999, 4).unwrap();
+        assert!(s.wb.sheets[0].get_cell(499, 4).is_none());
+    }
+
+    #[test]
+    fn a_picture_among_the_results_stays() {
+        let mut s = book(Mode::Manual);
+        let picture = crate::picture::CellPicture {
+            index: 1,
+            picture: crate::picture::Picture::new(vec![1, 2, 3].into()),
+            description: None,
+        };
+        let cell = Cell {
+            value: CellValue::Error(CellError::Value),
+            picture: Some(Arc::new(picture)),
+            ..Cell::default()
+        };
+        s.wb.sheets[0].set_cell(1, 4, cell);
+        refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+            s.set_cell_input(0, 0, 4, "42").map(drop)
+        });
+        let cell = s.wb.sheets[0].get_cell(1, 4).unwrap();
+        assert!(cell.picture().is_some());
+    }
+
+    #[test]
+    fn a_formula_can_change_after_a_result_was_cleared() {
+        let mut s = book(Mode::Manual);
+        for row in [1, 2] {
+            s.clear_range(0, row, 4, row, 4).unwrap();
+            let mut s = EditSession::from_workbook(s.workbook().clone());
+            assert!(s.wb.sheets[0].get_cell(row, 4).is_none());
+            s.set_cell_input(0, 0, 4, "42").unwrap();
+            assert_eq!(results(&s), ["42", "", "", ""]);
+        }
+        assert!(s.undo());
+        assert_eq!(results(&s), ["1", "", "3", ""]);
+        // That says nothing about a range with more gaps than that.
+        let sheet = &mut s.wb.sheets[0];
+        let damaged = MergedRange::clamped(0, 4, 9, 4);
+        sheet.get_cell_mut(0, 4).unwrap().array_range = Some(damaged);
+        refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+            s.set_cell_input(0, 0, 4, "42").map(drop)
+        });
+        // The next calculation brings all of them back.
+        let mut s = book(Mode::Manual);
+        s.clear_range(0, 1, 4, 1, 4).unwrap();
+        work_out(&mut s);
+        assert_eq!(results(&s), ["1", "2", "3", ""]);
+    }
+
+    #[test]
+    fn a_calculation_that_ran_out_of_steps_keeps_what_was_cleared() {
+        let (mut restored, mut worked_out) = (0, 0);
+        for max_steps in (0..100).chain([100_000]) {
+            let mut s = book(Mode::Manual);
+            s.wb.limits = limits(10_000);
+            s.clear_range(0, 1, 4, 1, 4).unwrap();
+            s.set_eval_limits(EvalLimits {
+                max_steps,
+                ..EvalLimits::default()
+            });
+            let report = s.recalculate_with_date(None).unwrap();
+            let sheet = &s.wb.sheets[0];
+            let cleared = sheet
+                .get_cell(0, 4)
+                .unwrap()
+                .spill
+                .as_ref()
+                .unwrap()
+                .cleared;
+            match results(&s).each_ref().map(String::as_str) {
+                ["1", "", "3", ""] => {
+                    assert!(report.timed_out);
+                    assert_eq!(cleared, 1);
+                    restored += 1;
+                }
+                ["1", "2", "3", ""] => {
+                    assert_eq!(cleared, 0);
+                    worked_out += 1;
+                }
+                _ => continue,
+            }
+            let before = results(&s);
+            s.set_cell_input(0, 0, 4, "42").unwrap();
+            assert_eq!(results(&s), ["42", "", "", ""], "{max_steps}");
+            assert!(s.undo());
+            assert_eq!(results(&s), before);
+            assert!(s.redo());
+            assert_eq!(results(&s), ["42", "", "", ""]);
+        }
+        assert!(restored > 0 && worked_out > 0, "{restored} {worked_out}");
+    }
+
+    /// The results of a formula in A1, in rows or in columns, with a gap that nobody knows.
+    fn line(in_rows: bool, count: u32, gap: Option<u32>) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        s.wb.calculation.mode = Mode::Manual;
+        let place = |n| if in_rows { (n, 0) } else { (0, n) };
+        let sheet = &mut s.wb.sheets[0];
+        for n in (0..count).filter(|n| Some(*n) != gap) {
+            let (row, col) = place(n);
+            sheet.set_cell(row, col, cell(f64::from(n + 1)));
+        }
+        let (row, col) = place(count - 1);
+        let formula = sheet.get_cell_mut(0, 0).unwrap();
+        formula.formula = Some("SEQUENCE(3)".into());
+        formula.spill = Some(Arc::default());
+        formula.array_range = Some(MergedRange::clamped(0, 0, row, col));
+        s
+    }
+
+    fn shown(s: &EditSession, in_rows: bool) -> Vec<String> {
+        let places = (0..6).map(|n| if in_rows { (n, 0) } else { (0, n) });
+        let cells = places.map(|(row, col)| s.wb.sheets[0].get_cell(row, col));
+        let texts = cells.map(|c| c.map_or(String::new(), |c| c.value.to_plain_string()));
+        texts.collect()
+    }
+
+    #[test]
+    fn rows_and_columns_in_results_leave_them_known() {
+        type Step = (bool, u32, u32);
+        fn change(s: &mut EditSession, in_rows: bool, (adds, at, count): Step) {
+            let done = match (in_rows, adds) {
+                (true, true) => s.insert_rows(0, at, count),
+                (true, false) => s.delete_rows(0, at, count),
+                (false, true) => s.insert_cols(0, at, count),
+                (false, false) => s.delete_cols(0, at, count),
+            };
+            done.unwrap();
+        }
+        let clear = |s: &mut EditSession, in_rows: bool, n: u32| {
+            let (row, col) = if in_rows { (n, 0) } else { (0, n) };
+            s.clear_range(0, row, col, row, col).unwrap();
+        };
+        // What is cleared first, what goes in or out, and what is left.
+        let cases: [(Option<u32>, &[Step], [&str; 6]); 6] = [
+            (None, &[(true, 1, 1)], ["1", "", "2", "3", "", ""]),
+            (None, &[(true, 1, 2)], ["1", "", "", "2", "3", ""]),
+            (Some(1), &[(false, 1, 1)], ["1", "3", "", "", "", ""]),
+            (Some(1), &[(false, 2, 1)], ["1", "", "", "", "", ""]),
+            (Some(1), &[(true, 2, 1)], ["1", "", "", "3", "", ""]),
+            (
+                Some(1),
+                &[(true, 1, 1), (false, 2, 1)],
+                ["1", "", "3", "", "", ""],
+            ),
+        ];
+        for in_rows in [true, false] {
+            for (cleared, steps, wanted) in cases {
+                let mut s = line(in_rows, 3, None);
+                if let Some(n) = cleared {
+                    clear(&mut s, in_rows, n);
+                }
+                for &step in steps {
+                    change(&mut s, in_rows, step);
+                }
+                assert_eq!(shown(&s, in_rows), wanted);
+                let edit = |s: &mut EditSession| {
+                    s.set_cell_input(0, 0, 0, "42").unwrap();
+                    assert_eq!(shown(s, in_rows), ["42", "", "", "", "", ""]);
+                };
+                edit(&mut s);
+                assert!(s.undo());
+                assert_eq!(shown(&s, in_rows), wanted);
+                // The same after the change was undone, and done again.
+                assert!(s.undo());
+                edit(&mut s);
+                assert!(s.undo());
+                change(&mut s, in_rows, steps[steps.len() - 1]);
+                assert!(s.undo() && s.redo());
+                assert_eq!(shown(&s, in_rows), wanted);
+                edit(&mut s);
+            }
+            // A gap that nobody made stays one, also beside one that is known.
+            for step in [(true, 1, 1), (true, 4, 1), (false, 1, 1), (false, 4, 1)] {
+                let mut s = line(in_rows, 6, Some(2));
+                clear(&mut s, in_rows, 3);
+                change(&mut s, in_rows, step);
+                refused(&mut s, RESULTS_UNCLEAR_MESSAGE, |s| {
+                    s.set_cell_input(0, 0, 0, "42").map(drop)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_replacement_looks_at_the_results_of_each_sheet_once() {
+        let sheets = 60usize;
+        let options = FindOptions {
+            formulas: true,
+            ..Default::default()
+        };
+        for only_last in [false, true] {
+            let mut s = line(true, 3, None);
+            s.wb.calculation.mode = Mode::Automatic;
+            let first = s.wb.sheets[0].clone();
+            for n in 1..sheets {
+                let mut sheet = first.clone();
+                sheet.name = format!("Copy {n}");
+                s.wb.sheets.push(sheet);
+            }
+            if only_last {
+                let last = s.wb.sheets.last_mut().unwrap();
+                last.get_cell_mut(0, 0).unwrap().formula = Some("SEQUENCE(3,1)".into());
+            }
+            let found = if only_last { "3,1" } else { "(3)" };
+            let with = if only_last { "2,1" } else { "(2)" };
+            spill::SHEETS_SEEN.with(|seen| seen.set(0));
+            let report = s.replace(found, with, options, ReplaceIn::Workbook);
+            assert_eq!(report.unwrap().cells, if only_last { 1 } else { sheets });
+            let seen = spill::SHEETS_SEEN.with(|seen| seen.get());
+            assert_eq!(seen, sheets);
+        }
+    }
+
+    #[test]
+    fn a_hidden_sheet_uses_up_its_part_of_the_room() {
+        let mut s = book(Mode::Automatic);
+        let mut shown = s.wb.sheets[0].clone();
+        shown.name = "Shown".into();
+        shown.cells.remove(&(0, 0));
+        s.wb.sheets.push(shown);
+        let hidden = &mut s.wb.sheets[0];
+        hidden.visibility = Some("hidden".into());
+        for row in 0..3 {
+            hidden.cells.remove(&(row, 4));
+        }
+        let options = FindOptions {
+            formulas: true,
+            ..Default::default()
+        };
+        let report = s.replace("(3)", "(2)", options, ReplaceIn::Workbook);
+        assert_eq!(report.unwrap().cells, 1);
+        let text = |sheet: usize, row, col| {
+            let cell = s.wb.sheets[sheet].get_cell(row, col);
+            cell.map_or(String::new(), |cell| cell.value.to_plain_string())
+        };
+        assert_eq!([0, 1, 2].map(|row| text(1, row, 4)), ["1", "2", ""]);
+        assert_eq!(text(0, 2, 0), "3");
+    }
+
+    #[test]
+    fn formats_and_notes_of_old_results_stay() {
+        for mut s in books() {
+            let bold = s.wb.add_style(CellStyle {
+                quote_prefix: true,
+                ..Default::default()
+            });
+            let sheet = &mut s.wb.sheets[0];
+            sheet.columns.entry(4).or_default().default_style_id = Some(bold);
+            // E2 has no format on purpose, and E3 has the one of the column.
+            sheet.get_cell_mut(2, 4).unwrap().style_id = bold;
+            sheet.comments.insert((1, 4), "note".into());
+            s.set_cell_input(0, 0, 4, "42").unwrap();
+            let sheet = &s.wb.sheets[0];
+            let style = |row| format::base_style(&s.wb, sheet, row, 4);
+            assert_eq!((style(1), style(2)), (0, bold));
+            assert_eq!(&*sheet.comments[&(1, 4)], "note");
+            assert_eq!(results(&s), ["42", "", "", ""]);
+        }
+    }
+
+    #[test]
+    fn a_host_and_a_sum_learn_what_changed() {
+        for mut s in books() {
+            let sum = Cell {
+                formula: Some("SUM(E1:E3)".into()),
+                ..cell(6.)
+            };
+            let sheet = &mut s.wb.sheets[0];
+            sheet.set_cell(0, 6, sum);
+            let style = s.wb.add_style(CellStyle {
+                unlocked: true,
+                ..Default::default()
+            });
+            s.wb.sheets[0].get_cell_mut(1, 4).unwrap().style_id = style;
+            s.watch_commits();
+            s.set_cell_input(0, 0, 4, "42").unwrap();
+            assert_eq!(s.take_commit(), Commit::Cells(vec![(0, 0, 4)]));
+            refused(&mut s, "", |s| s.set_cell_input(9, 0, 4, "1").map(drop));
+            assert_eq!(s.take_commit(), Commit::None);
+            work_out(&mut s);
+            let sum = |s: &EditSession| s.wb.sheets[0].get_cell(0, 6).unwrap().value.clone();
+            assert_eq!(sum(&s), CellValue::Number(42.));
+        }
+    }
+
+    /// More text in the results than the history can have, with a step to undo and one to do
+    /// again.
+    fn too_large() -> EditSession {
+        let mut s = book(Mode::Manual);
+        s.wb.limits = limits(10_000);
+        let sheet = &mut s.wb.sheets[0];
+        let area = MergedRange::clamped(0, 4, 600, 4);
+        sheet.get_cell_mut(0, 4).unwrap().array_range = Some(area);
+        for row in 1..=600 {
+            let text = format!("{row}{}", "x".repeat(30_000));
+            let cell = Cell {
+                value: CellValue::text(text),
+                ..Cell::default()
+            };
+            sheet.set_cell(row, 4, cell);
+        }
+        s.set_cell_input(0, 0, 8, "one").unwrap();
+        s.set_cell_input(0, 0, 8, "two").unwrap();
+        assert!(s.undo());
+        assert_eq!((s.undo_stack.len(), s.redo_stack.len()), (1, 1));
+        s
+    }
+
+    #[test]
+    fn results_that_undo_could_not_keep_do_not_cost_the_history() {
+        let mut s = too_large();
+        s.watch_commits();
+        let why = "too large to undo";
+        let edit: Edit = |s| s.set_cell_input(0, 0, 4, "42").map(drop);
+        refused(&mut s, why, edit);
+        // An edit that waits for an answer.
+        let (before, steps) = (s.snapshot(), history(&s));
+        let error = s.clear_range(0, 0, 4, 0, 4).unwrap_err();
+        assert!(matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING));
+        assert!(s.pending_range.is_some());
+        let now = history(&s);
+        assert_eq!(
+            (now.0, now.1, now.2, now.3),
+            (steps.0, steps.1, steps.2, steps.3)
+        );
+        let text = |s: &EditSession| s.wb.sheets[0].get_cell(600, 4).is_some();
+        assert!(text(&s));
+        drop(before);
+        refused(&mut s, why, edit);
+        refused(&mut s, why, |s| {
+            let options = FindOptions {
+                formulas: true,
+                ..Default::default()
+            };
+            let place = ReplaceIn::Cell(0, 0, 4);
+            s.replace("(3)", "(2)", options, place).map(drop)
+        });
+        assert_eq!(s.take_commit(), Commit::None);
+        // It still waits for the same answer.
+        assert!(s.confirm_range_edit(true).unwrap());
+        assert!(!text(&s));
+        assert_eq!(results(&s), ["", "", "", ""]);
+        // Without an edit that waits, undo and redo still work.
+        let mut s = too_large();
+        refused(&mut s, why, edit);
+        let shown = |s: &EditSession| {
+            let cell = s.wb.sheets[0].get_cell(0, 8);
+            cell.map(|cell| cell.value.to_plain_string())
+        };
+        assert!(s.redo());
+        assert_eq!(shown(&s).as_deref(), Some("two"));
+        assert!(s.undo() && s.undo());
+        assert_eq!(shown(&s), None);
+        assert!(text(&s));
+    }
+
+    #[test]
+    fn many_formulas_are_replaced_at_once() {
+        let rows = 20_000;
+        let mut s = EditSession::new_blank(false);
+        s.wb.calculation.mode = Mode::Manual;
+        let sheet = &mut s.wb.sheets[0];
+        for row in 0..rows {
+            let formula = Cell {
+                formula: Some("SEQUENCE(2)".into()),
+                spill: Some(Arc::default()),
+                array_range: Some(MergedRange::clamped(row * 2, 0, row * 2 + 1, 0)),
+                ..cell(1.)
+            };
+            sheet.set_cell(row * 2, 0, formula);
+            sheet.set_cell(row * 2 + 1, 0, cell(2.));
+        }
+        // Another formula claims the last one, too.
+        let last = rows * 2 - 2;
+        let other = Cell {
+            formula: Some("SEQUENCE(1)".into()),
+            spill: Some(Arc::default()),
+            array_range: Some(MergedRange::clamped(last - 1, 0, last, 1)),
+            ..cell(1.)
+        };
+        sheet.set_cell(last - 1, 0, other);
+        // The one before it has lost its result to that.
+        sheet.cells.remove(&(last - 2, 0));
+        let options = FindOptions {
+            formulas: true,
+            ..Default::default()
+        };
+        let report = s.replace("=SEQUENCE(2)", "42", options, ReplaceIn::Sheet(0));
+        let report = report.unwrap();
+        assert_eq!((report.cells, report.left), (rows as usize - 2, 1));
+        let sheet = &s.wb.sheets[0];
+        assert_eq!(sheet.get_cell(0, 0).unwrap().value, CellValue::Number(42.));
+        assert!(sheet.get_cell(1, 0).is_none());
+        assert!(sheet.get_cell(last, 0).unwrap().formula.is_some());
+        assert!(sheet.get_cell(last + 1, 0).is_some());
+    }
+
+    #[test]
+    fn cells_are_found_in_areas_that_overlap() {
+        let mut areas = Vec::new();
+        for n in 0..25 {
+            let (row, col) = (n * 3 % 14, n * 7 % 12);
+            areas.push(MergedRange::clamped(row, col, row + n % 3, col + n % 4));
+        }
+        let mut covered = Coverage::of(&areas);
+        for row in 0..18 {
+            for col in 0..17 {
+                let wanted = areas.iter().filter(|area| area.contains(row, col));
+                assert_eq!(covered.count(row, col), wanted.count(), "{row} {col}");
+            }
+        }
+    }
+}

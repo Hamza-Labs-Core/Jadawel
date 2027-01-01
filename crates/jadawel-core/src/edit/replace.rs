@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Replace what a search finds: in one cell, a sheet or the whole workbook.
+use super::results::Coverage;
 use super::*;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
 use std::ops::Range;
@@ -36,16 +37,30 @@ pub(super) enum Change {
 }
 
 /// The state before a command, and the steps before it.
-struct Kept {
-    wb: Workbook,
+pub(super) struct Kept {
+    wb: Arc<Workbook>,
     recalc: RecalcReport,
     revision: u64,
+    next_revision: u64,
+    watch: Option<commits::Watch>,
     undo: VecDeque<UndoEntry>,
     redo: VecDeque<UndoEntry>,
     bytes: usize,
 }
 
 type Planned = ((usize, u32, u32), Change);
+
+/// The cells of all formulas that fill more than their own.
+fn result_areas(sheet: &Sheet) -> Vec<MergedRange> {
+    let cells = sheet.cells.busy();
+    let fixed = cells.filter(|(_, cell)| cell.formula.is_some());
+    let fixed = fixed.filter_map(|(_, cell)| cell.fixed_array());
+    let claims = spill::claims(sheet).into_iter().map(|(_, area)| area);
+    let areas = fixed.chain(claims);
+    let is_one =
+        |area: &MergedRange| (area.start_row, area.start_col) == (area.end_row, area.end_col);
+    areas.filter(|area| !is_one(area)).collect()
+}
 
 /// Whether the new text can be one of a cell. This is asked before it is built.
 fn check_size(text: &str, found: &[Range<usize>], with: &str) -> Result<()> {
@@ -141,6 +156,8 @@ impl EditSession {
         let mut matcher = FindMatcher::with(query, options);
         let mut report = ReplaceReport::default();
         let mut plan: Vec<Planned> = Vec::new();
+        let mut old_results = Vec::new();
+        let mut staying = spill::Staying::new(&self.wb, self.deferred());
         let mut written = 0;
         let sheets = match place {
             ReplaceIn::Cell(sheet, row, col) => {
@@ -162,16 +179,10 @@ impl EditSession {
                 ReplaceIn::Cell(_, row, col) => sheet.cells.scan_range((row, col)..=(row, col)),
                 _ => sheet.cells.scan(),
             };
-            let arrays = sheet
-                .cells
-                .busy()
-                .filter(|(_, cell)| cell.formula.is_some())
-                .filter_map(|(_, cell)| cell.array_range)
-                .filter(|range| {
-                    (range.start_row, range.start_col) != (range.end_row, range.end_col)
-                })
-                .collect();
-            let arrays = size::Merges::new(arrays);
+            let mut results = Coverage::of(&result_areas(sheet));
+            let claims: Vec<_> = spill::claims(sheet).into_iter().map(|c| c.1).collect();
+            let mut claims = Coverage::of(&claims);
+            let first = plan.len();
             for (&(row, col), cell) in cells {
                 if sheet.filtered_out(row)
                     || !matcher.matches_visible(
@@ -183,7 +194,7 @@ impl EditSession {
                     continue;
                 }
                 self.check_pivot(sheet, MergedRange::clamped(row, col, row, col))?;
-                let is_result = cell.formula.is_none() && arrays.at(row, col).is_some();
+                let is_result = cell.formula.is_none() && results.has(row, col);
                 let style = self.wb.style(cell.style_id);
                 let change = if is_result
                     || (sheet.protected && !style.unlocked)
@@ -193,6 +204,12 @@ impl EditSession {
                 } else {
                     self.replace_in(&cell, &matcher, with, options)?
                 };
+                // Typed content in place of a formula among the results of another one could
+                // be lost with them.
+                let has_own =
+                    cell.formula.is_some() && cell.spill.is_some() && cell.array_range.is_some();
+                let is_among = claims.count(row, col) > usize::from(has_own);
+                let change = change.filter(|(new, _)| new.formula.is_some() || !is_among);
                 let Some((mut change, format)) = change else {
                     report.left += 1;
                     continue;
@@ -232,6 +249,12 @@ impl EditSession {
                 report.cells += 1;
                 plan.push(((index, row, col), change));
             }
+            let own = plan[first..].iter();
+            let places: HashSet<_> = own.map(|&((_, row, col), _)| (row, col)).collect();
+            if !places.is_empty() {
+                let results = staying.on(&self.wb, index);
+                old_results.push(self.old_results(index, &results, &places)?);
+            }
         }
         let Some(&((sheet, row, col), _)) = plan.first() else {
             return Ok(report);
@@ -245,7 +268,7 @@ impl EditSession {
                 removes_cell: false,
                 adds_cell: false,
             },
-            |_| {},
+            |wb| old_results.iter().for_each(|old| old.take_away(wb)),
         )?;
         Ok(report)
     }
@@ -300,21 +323,23 @@ impl EditSession {
     }
 
     /// The history before a command, when the workbook is too large to be kept whole.
-    fn keep_history(&mut self) -> Option<Kept> {
+    pub(super) fn keep_history(&mut self) -> Option<Kept> {
         if approx_workbook_bytes(&self.wb) <= MAX_HISTORY_BYTES {
             return None;
         }
         Some(Kept {
-            wb: self.wb.clone(),
+            wb: self.snapshot(),
             recalc: self.recalc.clone(),
             revision: self.revision,
+            next_revision: self.next_revision,
+            watch: self.watch.clone(),
             undo: std::mem::take(&mut self.undo_stack),
             redo: std::mem::take(&mut self.redo_stack),
             bytes: std::mem::take(&mut self.history_bytes),
         })
     }
 
-    fn put_history_back(&mut self, kept: Option<Kept>) {
+    pub(super) fn put_history_back(&mut self, kept: Option<Kept>) {
         if let Some(kept) = kept {
             self.undo_stack = kept.undo;
             self.redo_stack = kept.redo;
@@ -323,17 +348,21 @@ impl EditSession {
     }
 
     /// Make the command one undo step, or take it back when that is not possible.
-    fn add_to_history(&mut self, kept: Option<Kept>) -> Result<()> {
+    pub(super) fn add_to_history(&mut self, kept: Option<Kept>) -> Result<()> {
         let Some(mut kept) = kept else {
             return Ok(());
         };
-        let old = std::mem::replace(&mut kept.wb, Workbook::new("", SourceFormat::Xlsx));
-        let mut change = cell_change::CellChange::between(old, &self.wb);
+        let old = Workbook::clone(&kept.wb);
+        let change = cell_change::CellChange::between(old, &self.wb);
         let approx_bytes = change.size();
-        if approx_bytes > MAX_HISTORY_BYTES {
-            change.swap(&mut self.wb);
+        let parts = self.retained_parts(std::iter::once(&change.shell));
+        if approx_bytes.saturating_add(parts) > MAX_HISTORY_BYTES {
+            // An edit that waits for an answer is still for the same state.
+            self.wb = CurrentBook(kept.wb.clone());
             self.recalc = kept.recalc.clone();
             self.revision = kept.revision;
+            self.next_revision = kept.next_revision;
+            self.watch = kept.watch.clone();
             self.put_history_back(Some(kept));
             return Err(JadawelError::MalformedContent(
                 "This operation is too large to undo.".into(),

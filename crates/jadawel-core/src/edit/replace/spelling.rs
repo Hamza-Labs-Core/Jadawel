@@ -16,20 +16,13 @@ impl EditSession {
         let Some(sheet) = self.wb.sheets.get(index) else {
             return Vec::new();
         };
-        let arrays = size::Merges::new(
-            sheet
-                .cells
-                .busy()
-                .filter(|(_, c)| c.formula.is_some())
-                .filter_map(|(_, c)| c.array_range)
-                .collect(),
-        );
+        let mut results = Coverage::of(&result_areas(sheet));
         let mut out = Vec::new();
         for (&(r, c), cell) in sheet.cells.scan() {
             if cell.formula.is_none()
                 && matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_))
                 && (!sheet.protected || self.wb.style(cell.style_id).unlocked)
-                && arrays.at(r, c).is_none()
+                && !results.has(r, c)
             {
                 out.push((TextPlace::Cell(r, c), cell.value.to_plain_string()));
             }

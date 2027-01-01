@@ -679,9 +679,19 @@ pub struct Spill {
     pub(crate) values: Vec<CellValue>,
     /// They were in the cells until an edit began.
     pub(crate) out: bool,
+    /// How many of the results somebody cleared while they are in the cells.
+    pub(crate) cleared: usize,
 }
 
 impl Spill {
+    /// What is left of this while the results are in the cells.
+    pub(crate) fn mark(&self) -> Self {
+        Self {
+            cleared: self.cleared,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn range(&self, (row, col): (u32, u32)) -> MergedRange {
         MergedRange::clamped(
             row,

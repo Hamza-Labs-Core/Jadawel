@@ -1865,6 +1865,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
             jadawel_core::edit::INPUT_SPILL_MESSAGE => "تعرض هذه الخلايا نتائج صيغة واحدة. غيّر تلك الصيغة أولًا.",
+            jadawel_core::edit::RESULTS_UNCLEAR_MESSAGE => "ليس واضحًا أي الخلايا تعرض نتائج هذه الصيغة. لم يتغيّر شيء.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
             "The shift would push cells past the edge of the sheet." => "ستدفع الإزاحة خلايا خارج حدود الورقة.",
             "The shift would split a merged cell." => "ستقسم الإزاحة خلية مدمجة. حدّد الخلية المدمجة بالكامل.",

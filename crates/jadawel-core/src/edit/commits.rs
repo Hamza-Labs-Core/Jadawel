@@ -205,6 +205,8 @@ fn typed_cells(old: &Workbook, new: &Workbook) -> Option<Vec<(usize, u32, u32)>>
             if before.is_none() && after.is_none() {
                 continue;
             }
+            // A result has the format and the link of its cell, also when it goes away.
+            let (old_cell, new_cell) = (old.cells.get(&at), new.cells.get(&at));
             let style = |sheet: &Sheet, cell: Option<&Cell>| match cell {
                 Some(cell) => cell.style_id,
                 None => sheet.empty_style(at.0, at.1).unwrap_or(0),
@@ -216,11 +218,17 @@ fn typed_cells(old: &Workbook, new: &Workbook) -> Option<Vec<(usize, u32, u32)>>
                 continue;
             }
             let formula = |cell: Option<&Cell>| cell.and_then(|cell| cell.formula.clone());
-            if style(old, before) != style(new, after)
-                || link(before) != link(after)
+            if style(old, old_cell) != style(new, new_cell)
+                || link(old_cell) != link(new_cell)
                 || picture(before) != picture(after)
             {
                 return None;
+            }
+            let is_blank = |cell: Option<&Cell>| {
+                cell.is_none_or(|cell| cell.value.is_empty() && cell.formula.is_none())
+            };
+            if is_blank(before) && is_blank(after) {
+                continue;
             }
             // The same formula with another result.
             if formula(before).is_some() && formula(before) == formula(after) {

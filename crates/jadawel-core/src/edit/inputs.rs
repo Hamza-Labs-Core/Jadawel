@@ -6,9 +6,9 @@ use crate::table_looks::Painted;
 
 /// Shown when two of the inputs are for the same cell.
 pub const INPUT_TWICE_MESSAGE: &str = "Each cell can only be filled once at a time.";
-/// Shown when something is typed or pasted over a result of a formula in another cell that
-/// stays there for now, because the workbook is only calculated on request or the results are
-/// too many to work out again. A later calculation could put the result back over it.
+/// Shown when something is typed, pasted or filled in over a result of a formula in another
+/// cell that stays there for now, because the workbook is only calculated on request or the
+/// results are too many to work out again. A later calculation could put the result back.
 pub const INPUT_SPILL_MESSAGE: &str =
     "These cells show results of one formula. Change that formula first.";
 /// Shown when column names of a table would not stay as they are typed.
@@ -258,24 +258,6 @@ fn history_full() -> JadawelError {
 }
 
 impl EditSession {
-    /// The results on a sheet that stay in their cells during an edit, and that a later
-    /// calculation may still take away with everything that was put over them.
-    pub(super) fn results_to_keep(&self, sheet: usize) -> Vec<((u32, u32), MergedRange)> {
-        spill::staying(&self.wb, sheet, self.deferred())
-    }
-
-    /// One input can replace the formula, but not one of its results that stays.
-    pub(super) fn check_result_cell(&self, sheet: usize, row: u32, col: u32) -> Result<()> {
-        let results = self.results_to_keep(sheet);
-        let is_result =
-            |(at, area): &((u32, u32), MergedRange)| *at != (row, col) && area.contains(row, col);
-        if results.iter().any(is_result) {
-            tracing::debug!("refused an input over a result that stays");
-            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
-        }
-        Ok(())
-    }
-
     /// The table that gets this row when something is typed in the cell. Results that are
     /// taken back first are not in the way, and neither is an array formula that the input
     /// replaces. Locked cells and pivot tables are, because all of the new row changes.
@@ -1053,6 +1035,9 @@ mod tests {
             let sheet = &s.wb.sheets[0];
             let beside = sheet.get_cell(1, 1).unwrap().value.clone();
             assert_eq!(beside, CellValue::Number(50.));
+            // This one was never there before.
+            let last = sheet.get_cell(2, 0).map(|cell| cell.value.clone());
+            assert_eq!(last, Some(CellValue::Number(3.)), "{mode:?}");
         }
     }
 

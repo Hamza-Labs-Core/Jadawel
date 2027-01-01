@@ -121,7 +121,7 @@ pub(crate) fn claims(sheet: &Sheet) -> Vec<((u32, u32), MergedRange)> {
         .collect()
 }
 
-fn size_of(range: MergedRange) -> usize {
+pub(crate) fn size_of(range: MergedRange) -> usize {
     let rows = range.end_row - range.start_row + 1;
     let cols = range.end_col - range.start_col + 1;
     (rows as usize).saturating_mul(cols as usize)
@@ -147,18 +147,51 @@ pub(crate) fn staying(
     index: usize,
     deferred: bool,
 ) -> Vec<((u32, u32), MergedRange)> {
-    let mut own = claims(&wb.sheets[index]);
-    if own.is_empty() || deferred {
-        return own;
-    }
-    let mut room = wb.max_cells();
-    for sheet in &wb.sheets[..index] {
-        for (_, range) in claims(sheet) {
-            goes(range, &mut room);
+    Staying::new(wb, deferred).on(wb, index)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many sheets [`Staying`] went through in a test.
+    pub(crate) static SHEETS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`staying`] for one sheet after the other. All of them share the room, also hidden ones and
+/// others that nobody asks about, and none is looked at twice.
+pub(crate) struct Staying {
+    deferred: bool,
+    room: usize,
+    /// The first sheet that did not get its room yet.
+    next: usize,
+}
+
+impl Staying {
+    pub(crate) fn new(wb: &Workbook, deferred: bool) -> Self {
+        Self {
+            deferred,
+            room: wb.max_cells(),
+            next: 0,
         }
     }
-    own.retain(|(_, range)| !goes(*range, &mut room));
-    own
+
+    /// The results on this sheet. It is further on than the one before.
+    pub(crate) fn on(&mut self, wb: &Workbook, index: usize) -> Vec<((u32, u32), MergedRange)> {
+        debug_assert!(index >= self.next);
+        let mut own = claims(&wb.sheets[index]);
+        if own.is_empty() || self.deferred {
+            return own;
+        }
+        for sheet in &wb.sheets[self.next..index] {
+            for (_, range) in claims(sheet) {
+                goes(range, &mut self.room);
+            }
+        }
+        #[cfg(test)]
+        SHEETS_SEEN.with(|seen| seen.set(seen.get() + index + 1 - self.next));
+        self.next = index + 1;
+        own.retain(|(_, range)| !goes(*range, &mut self.room));
+        own
+    }
 }
 
 /// Take all results back into their formulas.
@@ -174,11 +207,14 @@ pub(crate) fn retract(wb: &mut Workbook) {
             if !goes(range, &mut room) {
                 continue;
             }
+            let cell = sheet.cells.get(&at);
+            let cleared = cell.and_then(|cell| cell.spill.as_ref().map(|s| s.cleared));
             let spill = Spill {
                 rows: range.end_row - range.start_row + 1,
                 cols: range.end_col - range.start_col + 1,
                 values: take(sheet, at, range),
                 out: true,
+                cleared: cleared.unwrap_or(0),
             };
             if let Some(cell) = sheet.cells.get_mut(&at) {
                 cell.array_range = None;
@@ -202,7 +238,7 @@ pub(crate) fn put_back(wb: &mut Workbook) {
             put(sheet, at, range, &spill.values);
             if let Some(cell) = sheet.cells.get_mut(&at) {
                 cell.array_range = Some(range);
-                cell.spill = Some(Arc::default());
+                cell.spill = Some(Arc::new(spill.mark()));
             }
         }
     }
@@ -223,6 +259,8 @@ struct Held {
     forced: Option<CellError>,
     /// Whether `saved` is still needed after this.
     unseen: bool,
+    /// Whether `saved` is in the cells again, without those that somebody cleared.
+    restored: bool,
     /// The cells that it may fill in Excel, while nobody knows what comes out.
     in_doubt: Vec<MergedRange>,
     /// The ones that the other formulas were told before this one was worked out.
@@ -269,6 +307,7 @@ impl Spills {
                                 worked_out: cell.worked_out.0,
                                 forced: None,
                                 unseen: false,
+                                restored: false,
                                 in_doubt: Vec::new(),
                                 told: Vec::new(),
                                 most: (1, 1),
@@ -336,6 +375,7 @@ impl Spills {
             if only.is_some_and(|only| only != at) {
                 continue;
             }
+            held.restored = false;
             let Some((range, sheet)) = held.now.take().zip(wb.sheets.get_mut(at.0)) else {
                 continue;
             };
@@ -414,6 +454,8 @@ impl Spills {
                         out: false,
                         ..(*held.saved).clone()
                     })
+                } else if held.restored {
+                    Arc::new(held.saved.mark())
                 } else if held.most != (1, 1) {
                     // The next recalculation starts with this.
                     Arc::new(Spill {
@@ -559,9 +601,16 @@ impl Spills {
                 .is_none()
             {
                 self.fill(wb, at, (saved.rows, saved.cols), &saved.values);
+                self.restored(at);
             } else {
                 self.keep(at);
             }
+        }
+    }
+
+    fn restored(&mut self, at: CellCoord) {
+        if let Some(held) = self.held.get_mut(&at) {
+            held.restored = true;
         }
     }
 
@@ -972,6 +1021,9 @@ impl EvalCtx<'_, '_> {
         let first = grid.first();
         if grid.cells.len() > 1 {
             spills.fill(wb, at, size, &grid.cells);
+            if is_saved {
+                spills.restored(at);
+            }
             // Another formula may have been in doubt about them.
             if let Some(range) = spills.held.get(&at).and_then(|held| held.now) {
                 self.is_known(at, range);
