@@ -611,6 +611,11 @@ impl EditSession {
         if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
+        // All other plans write what a cell has in it, also if that looks the same now. Cells
+        // that are skipped are not in them.
+        if mode != PasteMode::Formats {
+            self.check_results(sheet_idx, &planned)?;
+        }
         let (styles, all_styles) = plan_styles(&self.wb, clip, &planned)?;
         if self.total_cells().saturating_add_signed(net_added) > self.wb.max_cells() {
             return Err(JadawelError::SecurityLimit(
@@ -707,17 +712,20 @@ impl EditSession {
                 sheet.merged_cells.extend(merges);
             }
             rename_table_headers(wb, sheet_idx, &written);
-            let sheet = &mut wb.sheets[sheet_idx];
             if let Some(last) = last_content {
                 let ends = |sheet: &Sheet| -> Vec<u32> {
                     sheet.tables.iter().map(|t| t.range.end_row).collect()
                 };
-                let before = ends(sheet);
-                extend_tables(sheet, &rows, last, target);
-                let grown: Vec<_> = before.into_iter().zip(ends(sheet)).collect();
+                let before = ends(&wb.sheets[sheet_idx]);
+                extend_tables(wb, sheet_idx, &rows, last, target);
+                let after = ends(&wb.sheets[sheet_idx]);
+                let grown: Vec<_> = before.into_iter().zip(after).collect();
                 if !formatted {
-                    for row in grown.into_iter().flat_map(|(old, new)| old + 1..=new) {
-                        tables::dress_row(wb, sheet_idx, row);
+                    let mut known = Default::default();
+                    for (table, (old, new)) in grown.into_iter().enumerate() {
+                        for row in old + 1..=new {
+                            tables::dress_row(wb, sheet_idx, table, row, &mut known);
+                        }
                     }
                 }
             }
@@ -750,6 +758,24 @@ impl EditSession {
             entries_left,
             rules_kept,
         })
+    }
+
+    /// A paste over results that stay in their cells would be lost in the next calculation,
+    /// unless their formula goes too.
+    fn check_results(&self, sheet_idx: usize, planned: &[Planned]) -> Result<()> {
+        let results = self.results_to_keep(sheet_idx);
+        if results.is_empty() {
+            return Ok(());
+        }
+        let places: HashSet<(u32, u32)> = planned.iter().map(|(at, _)| *at).collect();
+        let (formulas, areas): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+        let found = inputs::count_in(&places, &areas);
+        let mut results = formulas.iter().zip(found);
+        if results.any(|(at, filled)| filled > 0 && !places.contains(at)) {
+            tracing::debug!("refused a paste over results that stay");
+            return refuse(INPUT_SPILL_MESSAGE);
+        }
+        Ok(())
     }
 
     /// Whether a formula from elsewhere means the same in this workbook. One that needs
@@ -1257,6 +1283,57 @@ fn format_style(
     }
 }
 
+/// Some names that no column has and that no formula uses, in cells, names, charts or shapes.
+/// They are short, whatever is in the workbook, because each can go into many formulas.
+pub(super) fn unused_names<'a>(
+    wb: &Workbook,
+    gone: impl Iterator<Item = &'a str>,
+    count: usize,
+) -> Vec<String> {
+    const MARK: char = '\u{E000}';
+    // The numbers that are after a mark somewhere.
+    let used = std::cell::RefCell::new(HashSet::<u64>::new());
+    let see = |text: &str| {
+        // An apostrophe in a reference goes away when it is read, so it parts nothing here.
+        let mut rest = text.chars().filter(|&c| c != '\'').peekable();
+        while let Some(c) = rest.next() {
+            if c != MARK {
+                continue;
+            }
+            let mut number = Some(0u64);
+            while let Some(digit) = rest.peek().and_then(|c| c.to_digit(10)) {
+                let longer = |n: u64| n.checked_mul(10)?.checked_add(digit.into());
+                number = number.and_then(longer);
+                rest.next();
+            }
+            // None of the new names has a longer one.
+            used.borrow_mut().extend(number);
+        }
+    };
+    for name in gone {
+        see(&column_text(name));
+    }
+    for sheet in &wb.sheets {
+        for column in sheet.tables.iter().flat_map(|table| &table.columns) {
+            see(&column_text(&column.name));
+            let formulas = [
+                &column.calculated_column_formula,
+                &column.totals_row_formula,
+            ];
+            formulas.into_iter().flatten().for_each(|f| see(f));
+        }
+        let cells = sheet.cells.busy();
+        let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref());
+        cells.for_each(see);
+        sheet.local_names.values().for_each(|f| see(f));
+        crate::chart_parts::each_reference(sheet, see);
+    }
+    wb.defined_names.values().for_each(|f| see(f));
+    let used = used.into_inner();
+    let free = (0..).filter(|number| !used.contains(number));
+    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+}
+
 /// Header cells name the columns of their table: give each a text that no other column
 /// has, and carry new names over to the formulas that use them.
 pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
@@ -1314,6 +1391,13 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             sheet.cells.insert(at, cell);
         }
     }
+    // Columns that swap their names need a name in between that nobody has.
+    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
+    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
+    let between = (renamed.iter().any(swaps)).then(|| {
+        let gone = renamed.iter().map(|r| r.before.as_str());
+        unused_names(wb, gone, renamed.len())
+    });
     let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
         let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
             table_name,
@@ -1327,16 +1411,12 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
         }
     };
-    // Columns that swap their names need a name in between that nobody has.
-    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
-    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
-    let between = |i: usize| format!("\u{E000}{i}");
-    if renamed.iter().any(swaps) {
-        for (i, r) in renamed.iter().enumerate() {
-            rename(r, &r.before, &between(i));
+    if let Some(between) = between {
+        for (r, name) in renamed.iter().zip(&between) {
+            rename(r, &r.before, name);
         }
-        for (i, r) in renamed.iter().enumerate() {
-            rename(r, &between(i), &r.after);
+        for (r, name) in renamed.iter().zip(&between) {
+            rename(r, name, &r.after);
         }
     } else {
         for r in &renamed {
@@ -1346,8 +1426,15 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
 }
 
 /// A table grows over rows that are pasted right below it, as it does when typing there.
-fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange) {
-    for t in 0..sheet.tables.len() {
+fn extend_tables(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    rows: &[u32],
+    last: u32,
+    target: MergedRange,
+) {
+    for t in 0..wb.sheets[sheet_idx].tables.len() {
+        let sheet = &wb.sheets[sheet_idx];
         let table = &sheet.tables[t];
         let end = table.range.end_row;
         let starts = table.range.start_row..=end + 1;
@@ -1373,9 +1460,10 @@ fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange
             .filter(|(i, _)| *i != t)
             .any(|(_, other)| ranges_intersect(other.range, new))
             || sheet.merged_cells.iter().any(|&m| ranges_intersect(m, new))
-            || touches_array(sheet, new);
+            || touches_array(sheet, new)
+            || check_unlocked(wb, sheet, new).is_err();
         if !blocked {
-            extend_table(&mut sheet.tables[t], last);
+            extend_table(&mut wb.sheets[sheet_idx].tables[t], last);
         }
     }
 }

@@ -587,6 +587,14 @@ impl EditSession {
         }
     }
 
+    /// The same for rows that need not be next to each other.
+    pub(super) fn refit_each(&mut self, sheet_idx: usize, rows: BTreeSet<u32>) {
+        if self.measurer.is_some() && !rows.is_empty() {
+            let heights = self.heights_of(sheet_idx, rows, false);
+            self.apply_heights(sheet_idx, heights);
+        }
+    }
+
     /// Make room for a number, date or time that was typed, as a part of the edit. Without its
     /// first digits it would look like another one. A width that the user chose stays.
     pub(super) fn widen_for_number(&mut self, sheet_idx: usize, row: u32, col: u32) {
@@ -676,9 +684,18 @@ impl EditSession {
                 .scan_range((first, 0)..=(last, u32::MAX))
                 .map(|(&(row, _), _)| row),
         );
+        self.heights_of(sheet_idx, found, own)
+    }
+
+    fn heights_of(
+        &self,
+        sheet_idx: usize,
+        rows: BTreeSet<u32>,
+        own: bool,
+    ) -> Vec<(u32, Option<f32>)> {
         let fitter = self.fitter(sheet_idx);
-        found
-            .into_iter()
+        let sheet = fitter.sheet;
+        rows.into_iter()
             .filter(|&row| !sheet.is_row_hidden(row))
             .filter(|row| {
                 let spec = sheet.rows.get(row);

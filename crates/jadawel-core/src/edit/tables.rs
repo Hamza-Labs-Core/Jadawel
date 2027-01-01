@@ -6,7 +6,7 @@ use super::*;
 use crate::formula::parse_formula;
 use crate::formula::tables::{cells, let_names};
 use crate::model::col_index_to_name;
-use crate::table_looks::{install, paint, painted};
+use crate::table_looks::{install, paint, paint_again, painted, Painted};
 use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
     is_ident_start, scan_balanced_brackets,
@@ -81,21 +81,25 @@ fn total_formula(table: &Table, column: &str, code: u32) -> String {
     }
 }
 
-/// The cells of a row that has just become part of a table look like those above them.
-pub(super) fn dress_row(wb: &mut Workbook, sheet: usize, row: u32) {
-    let Some(table) = wb.sheets[sheet]
-        .tables
-        .iter()
-        .find(|t| {
-            t.data_row_bounds()
-                .is_some_and(|(top, last)| top < row && row <= last)
-        })
-        .cloned()
-    else {
+/// The cells of a row that has just become part of this table look like those above them.
+pub(super) fn dress_row(
+    wb: &mut Workbook,
+    sheet: usize,
+    table: usize,
+    row: u32,
+    known: &mut Painted,
+) {
+    let page = &mut wb.sheets[sheet];
+    let Some(own) = page.tables.get(table) else {
         return;
     };
-    let page = &mut wb.sheets[sheet];
-    for col in table.range.start_col..=table.range.end_col {
+    match own.data_row_bounds() {
+        Some((top, last)) if top < row && row <= last => {}
+        _ => return,
+    }
+    let cols = own.range.start_col..=own.range.end_col;
+    let look = painted(own);
+    for col in cols {
         let Some(above) = page.get_cell(row - 1, col).map(|cell| cell.style_id) else {
             continue;
         };
@@ -115,8 +119,19 @@ pub(super) fn dress_row(wb: &mut Workbook, sheet: usize, row: u32) {
             ),
         }
     }
-    if let Some(look) = painted(&table) {
-        paint(wb, sheet, &table, Some(look), row..=row, |_, _| true);
+    if look.is_some() {
+        // Painting only looks at cells. A copy of the table would take its file parts along.
+        let tables = std::mem::take(&mut page.tables);
+        paint_again(
+            wb,
+            sheet,
+            &tables[table],
+            look,
+            row..=row,
+            |_, _| true,
+            known,
+        );
+        wb.sheets[sheet].tables = tables;
     }
 }
 

@@ -5,14 +5,15 @@ mod package;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jadawel_core::edit::{BorderPatch, TableSetup};
+use jadawel_core::edit::{BorderPatch, TableSetup, PIVOT_MESSAGE};
 use jadawel_core::losses::{
     losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
 };
 use jadawel_core::model::{BorderEdge, BorderLineStyle, CellValue, Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look};
 use jadawel_core::{
-    write_excel, write_xlsx, Clip, EditSession, ExcelKind, PasteMode, StylePatch, Workbook,
+    write_excel, write_xlsx, CellInput, CivilDate, Clip, EditSession, ExcelKind, PasteMode,
+    StylePatch, Workbook,
 };
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
@@ -1657,6 +1658,84 @@ fn pivot_results_are_read_only_even_in_empty_cells_and_after_undo() {
     assert!(session.undo());
     assert!(session.set_cell_input(1, 0, 3, "4").is_err());
     session.set_cell_input(1, 4, 3, "4").unwrap();
+}
+
+#[test]
+fn many_inputs_stop_at_pivot_results_and_take_everything_back() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let at = |row, col, raw| CellInput { row, col, raw };
+    let mut session = open(&sliced(false));
+    session.set_cell_input(1, 20, 20, "one").unwrap();
+    session.set_cell_input(1, 20, 20, "two").unwrap();
+    assert!(session.undo());
+    // The results are in D1:E3, and they move with their rows.
+    for moved in [0, 4] {
+        if moved > 0 {
+            session.insert_rows(1, 0, moved).unwrap();
+        }
+        let area = MergedRange::clamped(moved, 3, moved + 2, 4);
+        let wb = session.workbook();
+        let found: Vec<_> = wb.pivot_ranges(&wb.sheets[1]).collect();
+        assert_eq!(found, [area]);
+        let state = |s: &EditSession| (s.revision(), s.can_undo(), s.can_redo());
+        let old = state(&session);
+        assert_eq!(old.2, moved == 0);
+        let before = session.snapshot();
+        for (row, col) in [(moved, 3), (moved + 1, 3), (moved + 2, 4)] {
+            for raw in ["2", ""] {
+                // The first two could go in.
+                let inputs = [at(50, 50, "1"), at(moved + 3, 3, "3"), at(row, col, raw)];
+                let error = session.set_cell_inputs_on(1, &inputs, day).unwrap_err();
+                assert!(error.to_string().contains(PIVOT_MESSAGE), "{error}");
+                assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot()));
+                assert_eq!(state(&session), old);
+            }
+        }
+    }
+    // Right beside the results is fine.
+    let inputs = [at(7, 3, "3"), at(4, 5, "4"), at(0, 3, "5")];
+    session.set_cell_inputs_on(1, &inputs, day).unwrap();
+    assert!(session.undo());
+}
+
+#[test]
+fn a_table_does_not_grow_over_pivot_results_that_moved() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = open(&sliced(false));
+    session.insert_rows(1, 0, 4).unwrap();
+    // The table is in C2:D4, and the results are in D5:E7.
+    for (row, col, raw) in [(1, 2, "a"), (1, 3, "b"), (3, 2, "1"), (3, 3, "20%")] {
+        session.set_cell_input(1, row, col, raw).unwrap();
+    }
+    let options = jadawel_core::TableCreateOptions::default();
+    session.create_table(1, 1, 2, 3, 3, options).unwrap();
+    let end = |s: &EditSession| s.workbook().sheets[1].tables[0].range.end_row;
+    let beside = |s: &EditSession| s.workbook().sheets[1].get_cell(4, 3).cloned();
+    let before = beside(&session);
+    assert_eq!(end(&session), 3);
+    for way in 0..3 {
+        match way {
+            0 => drop(session.set_cell_input(1, 4, 2, "7").unwrap()),
+            1 => {
+                let input = CellInput {
+                    row: 4,
+                    col: 2,
+                    raw: "7",
+                };
+                drop(session.set_cell_inputs_on(1, &[input], day).unwrap());
+            }
+            _ => {
+                let clip = Clip::from_text("7").unwrap();
+                let area = MergedRange::clamped(4, 2, 4, 2);
+                session.paste(1, area, &clip, PasteMode::All).unwrap();
+            }
+        }
+        let typed = session.workbook().sheets[1].get_cell(4, 2).unwrap();
+        assert_eq!(typed.value, CellValue::Number(7.), "{way}");
+        assert_eq!(end(&session), 3, "{way}");
+        assert_eq!(beside(&session), before, "{way}");
+        assert!(session.undo(), "{way}");
+    }
 }
 
 #[test]

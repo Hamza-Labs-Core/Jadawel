@@ -1092,6 +1092,37 @@ pub(crate) fn is_rewritten(drawing: &DrawingParts, path: &str) -> bool {
 /// A part before an edit, and its new text if that differs.
 type RewrittenPart = (Arc<[u8]>, Option<Arc<str>>);
 
+/// Show every text that a [`Rewriter`] would change on this sheet.
+pub(crate) fn each_reference(sheet: &Sheet, see: impl Fn(&str)) {
+    for series in sheet.charts.iter().flat_map(|c| &c.series) {
+        let formulas = [
+            &series.categories_formula,
+            &series.values_formula,
+            &series.size_formula,
+            &series.name_formula,
+        ];
+        for f in formulas.into_iter().flatten() {
+            see(f);
+        }
+    }
+    let same = |text: &str| {
+        see(text);
+        text.to_owned()
+    };
+    for raw in &sheet.chart_parts {
+        rewrite_xml(raw, false, &same);
+    }
+    if let Some(drawing) = &sheet.drawing_parts {
+        rewrite_xml(&drawing.xml, false, &same);
+        let files = drawing.files.iter();
+        for (_, bytes) in files.filter(|(path, _)| is_rewritten(drawing, path)) {
+            if let Ok(xml) = std::str::from_utf8(bytes) {
+                rewrite_xml(xml, false, &same);
+            }
+        }
+    }
+}
+
 /// Rewrites the drawing parts of all sheets for one edit. A part that sheets share
 /// is one part in the file too, so it is rewritten once and stays shared.
 #[derive(Default)]

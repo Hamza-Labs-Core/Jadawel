@@ -95,7 +95,7 @@ pub use accepted::AcceptedLosses;
 pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{
-    read_rule_areas, rule_areas_text, BorderPatch, CellLook, EditSession, FillDirection,
+    read_rule_areas, rule_areas_text, BorderPatch, CellInput, CellLook, EditSession, FillDirection,
     PaintReport, PasteMode, PasteOperation, PasteOptions, PasteReport, StylePatch,
 };
 pub use error::{JadawelError, Result};

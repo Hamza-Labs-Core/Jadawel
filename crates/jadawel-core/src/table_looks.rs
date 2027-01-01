@@ -281,6 +281,9 @@ fn is_paint(fill: Color) -> bool {
 /// A fill, and the colour of the text on it.
 type Paint = (Color, Option<Color>);
 
+/// The styles that painting gave others already. Looking for one goes through all of them.
+pub(crate) type Painted = HashMap<(usize, Option<Paint>), usize>;
+
 /// Put the colours of the columns on the cells in `rows`, or take them off. A cell with a
 /// fill of its own keeps it, and one that has none gets one only if it is `new`.
 pub(crate) fn paint(
@@ -291,7 +294,19 @@ pub(crate) fn paint(
     rows: std::ops::RangeInclusive<u32>,
     new: impl Fn(u32, u32) -> bool,
 ) {
-    let mut known: HashMap<(usize, Option<Paint>), usize> = HashMap::new();
+    paint_again(wb, sheet, table, look, rows, new, &mut Painted::new());
+}
+
+/// The same for a caller that paints row by row.
+pub(crate) fn paint_again(
+    wb: &mut Workbook,
+    sheet: usize,
+    table: &Table,
+    look: Option<Look>,
+    rows: std::ops::RangeInclusive<u32>,
+    new: impl Fn(u32, u32) -> bool,
+    known: &mut Painted,
+) {
     for row in rows {
         for col in table.range.start_col..=table.range.end_col {
             let old = wb.sheets[sheet]

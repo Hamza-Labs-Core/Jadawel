@@ -15,6 +15,7 @@ pub(crate) mod copy_rules;
 mod cut;
 pub(crate) mod entries;
 mod format;
+mod inputs;
 pub(crate) mod names;
 pub use names::{Headings, ManagedName};
 pub mod automation;
@@ -94,6 +95,10 @@ pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
 };
+pub use inputs::{
+    CellInput, INPUT_HEADER_MESSAGE, INPUT_HISTORY_MESSAGE, INPUT_SPILL_MESSAGE,
+    INPUT_TWICE_MESSAGE,
+};
 pub use paint::{
     CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
@@ -133,6 +138,9 @@ pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
 /// Prefix shown when a structural edit would collide with a preserved unreadable or overlapping table.
 pub const OPAQUE_TABLE_COLLISION_PREFIX: &str =
     "Cannot modify this sheet because it contains an unreadable or overlapping table";
+/// Shown when an edit would change some of the cells of an array formula.
+const PART_OF_ARRAY_MESSAGE: &str =
+    "Cannot change part of an array formula. Select the entire array.";
 /// Maximum tables permitted per sheet during editing.
 pub const MAX_TABLES_PER_SHEET: usize = 4_096;
 /// Maximum columns permitted in a single table during editing.
@@ -289,12 +297,29 @@ enum UndoState {
     Cells(Box<cell_change::CellChange>),
 }
 
+impl UndoState {
+    /// The workbook that a step keeps, with its cells or without them.
+    fn book(&self) -> Option<&Workbook> {
+        match self {
+            Self::Full(wb) => Some(wb.as_ref()),
+            Self::Cells(change) => Some(&change.shell),
+            Self::Rows(_) | Self::AppendPivot(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UndoEntry {
     state: UndoState,
     recalc: RecalcReport,
     revision: u64,
     approx_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a test had its workbooks worked out.
+    static CALCULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Cloning the workbook for recovery belongs on the writer thread. Keep the
@@ -640,6 +665,8 @@ impl EditSession {
     }
 
     fn calculate_values(&mut self) -> Result<RecalcReport> {
+        #[cfg(test)]
+        CALCULATIONS.with(|count| count.set(count.get() + 1));
         if let Some((revision, ..)) = &mut self.shown_rules {
             // The values may change without a new state.
             *revision = u64::MAX;
@@ -971,12 +998,7 @@ impl EditSession {
     /// Drawing parts and columns held only by the history, each counted once.
     fn history_shared_bytes(&self) -> usize {
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
-        let workbooks = steps.filter_map(|entry| match &entry.state {
-            UndoState::Full(wb) => Some(wb.as_ref()),
-            UndoState::Cells(change) => Some(&change.shell),
-            UndoState::Rows(_) | UndoState::AppendPivot(_) => None,
-        });
-        self.retained_parts(workbooks)
+        self.retained_parts(steps.filter_map(|entry| entry.state.book()))
     }
 
     fn retained_parts<'a>(&self, workbooks: impl Iterator<Item = &'a Workbook>) -> usize {
@@ -1204,73 +1226,11 @@ impl EditSession {
     }
 
     fn check_pivot(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
-        if self
-            .wb
-            .pivot_ranges(sheet)
-            .any(|pivot| ranges_intersect(pivot, area))
-        {
-            tracing::debug!("refused pivot table edit");
-            return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
-        }
-        Ok(())
+        check_pivot(&self.wb, sheet, area)
     }
 
     fn check_unlocked(&self, sheet: &Sheet, area: MergedRange) -> Result<()> {
-        self.check_pivot(sheet, area)?;
-        if !sheet.protected {
-            return Ok(());
-        }
-        let locked = |id| !self.wb.style(id).unlocked;
-        let cols = area.start_col..=area.end_col;
-        let rows = area.start_row..=area.end_row;
-        if cols.is_empty() || rows.is_empty() {
-            return Ok(());
-        }
-        // Count inherited locks by column and row, then account for explicit cells.
-        // A selection of whole columns must never visit every grid coordinate.
-        let width = u64::from(area.end_col - area.start_col + 1);
-        let mut inherited_rows = u64::from(area.end_row - area.start_row + 1);
-        let mut count = 0;
-        for (_, spec) in sheet.rows.range(rows) {
-            if let Some(id) = spec.default_style_id {
-                inherited_rows -= 1;
-                if locked(id) {
-                    count += width;
-                }
-            }
-        }
-        for col in cols {
-            if locked(
-                sheet
-                    .columns
-                    .get(&col)
-                    .and_then(|spec| spec.default_style_id)
-                    .unwrap_or(0),
-            ) {
-                count += inherited_rows;
-            }
-        }
-        let start = (area.start_row, area.start_col);
-        let end = (area.end_row, area.end_col);
-        for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
-            if !area.contains(row, col) {
-                continue;
-            }
-            if locked(cell.style_id) {
-                count += 1;
-                break;
-            }
-            if locked(sheet.empty_style(row, col).unwrap_or(0)) {
-                count -= 1;
-            }
-        }
-        if count > 0 {
-            tracing::debug!("refused locked cell edit");
-            return Err(JadawelError::MalformedContent(
-                "This cell is locked on a protected sheet.".into(),
-            ));
-        }
-        Ok(())
+        check_unlocked(&self.wb, sheet, area)
     }
 
     // All content edits, including paste and fill, must pass both checks before mutation.
@@ -1294,9 +1254,7 @@ impl EditSession {
             let near = targets.iter().filter(|t| ranges_intersect(**t, array));
             let near: Vec<MergedRange> = near.copied().collect();
             if !near.is_empty() && !crate::keep::all_without(&[array], &near).is_empty() {
-                return Err(JadawelError::MalformedContent(
-                    "Cannot change part of an array formula. Select the entire array.".into(),
-                ));
+                return Err(JadawelError::MalformedContent(PART_OF_ARRAY_MESSAGE.into()));
             }
         }
         Ok(())
@@ -1441,6 +1399,7 @@ impl EditSession {
         self.check_coords(sheet_idx, row, col)?;
         self.check_content_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
+        self.check_result_cell(sheet_idx, row, col)?;
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
             .tables
@@ -1453,26 +1412,7 @@ impl EditSession {
             ));
         }
         let existing_style = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
-        // A cell for text keeps what is typed, unless it has a formula already.
-        let formula = raw.strip_prefix('=').map(str::trim).filter(|formula| {
-            !formula.is_empty()
-                && (self.wb.format_code_for(existing_style) != Some("@")
-                    || self.wb.sheets[sheet_idx]
-                        .get_cell(row, col)
-                        .is_some_and(|cell| cell.formula.is_some()))
-        });
-        let formula = formula
-            .map(|formula| self.wb.region.typed_formula(formula))
-            .transpose()?;
-        let formula = formula.as_deref().map(|formula| {
-            crate::formula::sheet_range::with_quotes(formula, |name| {
-                format_sheet_qualifier(name).starts_with('\'')
-            })
-        });
-        let formula = formula.as_deref();
-        if let Some(formula) = formula {
-            check_formula_length(formula)?;
-        }
+        let formula = self.formula_in((sheet_idx, row, col), existing_style, raw)?;
         // Without a cell, the style of the row or column would show again.
         let inherits = self.wb.sheets[sheet_idx].empty_style(row, col).is_some();
         let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
@@ -1507,15 +1447,15 @@ impl EditSession {
             );
         }
 
+        // Typing directly under a table (without a total row) extends the table and its
+        // autofilter, unless something is in the way of the new row.
+        let grown = (grows_table && !raw.is_empty())
+            .then(|| self.table_for_input(sheet_idx, row, col))
+            .flatten();
         // The first cell of a new row in a table is read like the ones above it.
-        let sheet = &self.wb.sheets[sheet_idx];
-        let style_above = (grows_table && existing_style == 0 && !raw.is_empty())
-            .then(|| table_to_extend(sheet, row, col))
-            .flatten()
-            .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
-            .and_then(|_| sheet.get_cell(row - 1, col))
-            .map(|cell| cell.style_id)
-            .filter(|&id| id < self.wb.styles.len());
+        let style_above = (existing_style == 0)
+            .then_some(grown)
+            .and_then(|table| inputs::style_above(&self.wb, (sheet_idx, row, col), table));
         let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction(
             ArrayBudgetProjection::SetCell {
@@ -1526,74 +1466,19 @@ impl EditSession {
                 adds_cell,
             },
             |wb| {
-                let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
-                    let mut next = wb.style(existing_style).clone();
-                    next.quote_prefix = want_quote_prefix;
-                    intern_style_in(wb, next)
-                } else {
-                    existing_style
+                let input = inputs::Typed {
+                    raw,
+                    formula: formula.as_deref(),
+                    style: existing_style,
+                    inherits,
                 };
-                if raw.is_empty() {
-                    if target_style == 0 && !inherits {
-                        wb.sheets[sheet_idx].cells.remove(&(row, col));
-                        recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
-                    } else {
-                        wb.sheets[sheet_idx].set_cell(
-                            row,
-                            col,
-                            Cell {
-                                style_id: target_style,
-                                ..Cell::default()
-                            },
-                        );
-                    }
-                } else if let Some(quoted_text) = raw.strip_prefix('\'') {
-                    // Excel leading-apostrophe text prefix: force literal text, set OOXML
-                    // `quotePrefix="1"` on the cell style, and hide the leading `'` in display.
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(quoted_text),
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                } else if let Some(formula) = formula {
-                    let spills = gives_block(wb, (sheet_idx, row, col), formula);
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::Empty,
-                            formula: Some(Arc::from(formula)),
-                            spill: spills.then(Arc::default),
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                } else {
-                    let (val, target_style) = typed_value(wb, target_style, raw);
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: val,
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
+                let at = (sheet_idx, row, col);
+                if inputs::write(wb, at, &input, &mut Default::default()) {
+                    recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                 }
-                // Typing directly under a table (without a total row) extends the table
-                // and its autofilter, unless the new row would overlap another table or a merge.
-                if header_table_idx.is_none()
-                    && grows_table
-                    && !raw.is_empty()
-                    && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
-                {
-                    tables::dress_row(wb, sheet_idx, row);
+                if let Some(table) = grown {
+                    extend_table(&mut wb.sheets[sheet_idx].tables[table], row);
+                    tables::dress_row(wb, sheet_idx, table, row, &mut Default::default());
                 }
             },
         )?;
@@ -4264,6 +4149,10 @@ fn rewrite_workbook_structured_refs(
         }
         for (&(r, c), cell) in sheet.cells.busy_mut() {
             if let Some(ref f) = cell.formula {
+                // Only brackets name a column.
+                if matches!(action, StructuredRefRewrite::RenameColumn { .. }) && !f.contains('[') {
+                    continue;
+                }
                 let in_owner =
                     owning_table.is_some_and(|(os, rng)| os == s_idx && rng.contains(r, c));
                 let eff = if in_owner { action } else { &qualified_only };
@@ -4298,8 +4187,88 @@ fn rewrite_workbook_structured_refs(
     drawings.finish(wb);
 }
 
+fn check_pivot(wb: &Workbook, sheet: &Sheet, area: MergedRange) -> Result<()> {
+    if wb
+        .pivot_ranges(sheet)
+        .any(|pivot| ranges_intersect(pivot, area))
+    {
+        tracing::debug!("refused pivot table edit");
+        return Err(JadawelError::MalformedContent(PIVOT_MESSAGE.into()));
+    }
+    Ok(())
+}
+
+/// Whether all of an area may change, also by an edit that only reaches it indirectly.
+fn check_unlocked(wb: &Workbook, sheet: &Sheet, area: MergedRange) -> Result<()> {
+    check_pivot(wb, sheet, area)?;
+    if !sheet.protected {
+        return Ok(());
+    }
+    let locked = |id| !wb.style(id).unlocked;
+    let cols = area.start_col..=area.end_col;
+    let rows = area.start_row..=area.end_row;
+    if cols.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    // Count inherited locks by column and row, then account for explicit cells.
+    // A selection of whole columns must never visit every grid coordinate.
+    let width = u64::from(area.end_col - area.start_col + 1);
+    let mut inherited_rows = u64::from(area.end_row - area.start_row + 1);
+    let mut count = 0;
+    for (_, spec) in sheet.rows.range(rows) {
+        if let Some(id) = spec.default_style_id {
+            inherited_rows -= 1;
+            if locked(id) {
+                count += width;
+            }
+        }
+    }
+    for col in cols {
+        if locked(
+            sheet
+                .columns
+                .get(&col)
+                .and_then(|spec| spec.default_style_id)
+                .unwrap_or(0),
+        ) {
+            count += inherited_rows;
+        }
+    }
+    let start = (area.start_row, area.start_col);
+    let end = (area.end_row, area.end_col);
+    for (&(row, col), cell) in sheet.cells.scan_range(start..=end) {
+        if !area.contains(row, col) {
+            continue;
+        }
+        if locked(cell.style_id) {
+            count += 1;
+            break;
+        }
+        if locked(sheet.empty_style(row, col).unwrap_or(0)) {
+            count -= 1;
+        }
+    }
+    if count > 0 {
+        tracing::debug!("refused locked cell edit");
+        return Err(JadawelError::MalformedContent(
+            "This cell is locked on a protected sheet.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The table that gets this row when something is typed in the cell.
 fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    table_to_extend_unless(sheet, row, col, |area| touches_array(sheet, area))
+}
+
+/// The same for a caller that knows what else is in the way of a new row.
+fn table_to_extend_unless(
+    sheet: &Sheet,
+    row: u32,
+    col: u32,
+    is_blocked: impl Fn(MergedRange) -> bool,
+) -> Option<usize> {
     let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
@@ -4321,17 +4290,8 @@ fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    let is_free = !overlaps_other_table && !overlaps_merge && !is_blocked(candidate);
     is_free.then_some(t_idx)
-}
-
-/// Whether the table got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
-    let Some(t_idx) = table_to_extend(sheet, row, col) else {
-        return false;
-    };
-    extend_table(&mut sheet.tables[t_idx], row);
-    true
 }
 
 /// Whether an array formula of several cells is in a range. Excel refuses a file that has
@@ -4385,14 +4345,27 @@ fn check_length(cell: &Cell) -> Result<()> {
 
 /// Make a table and its filter end at `row`.
 fn extend_table(tbl: &mut Table, row: u32) {
-    let old_end = tbl.range.end_row;
-    tbl.range.end_row = row;
+    if stretch_table(tbl, row) {
+        write_filter_range(tbl);
+    }
+}
+
+/// The same without the XML of the filter. `true` if that has another range now, and needs
+/// [`write_filter_range`] once the table has its size.
+fn stretch_table(tbl: &mut Table, row: u32) -> bool {
+    let old_end = std::mem::replace(&mut tbl.range.end_row, row);
     tbl.dirty = true;
-    if let Some(ref mut af) = tbl.autofilter {
-        if af.range.end_row == old_end {
-            af.range.end_row = row;
-            remap_autofilter_xml(af, None, None);
-        }
+    let filter = tbl.autofilter.as_mut();
+    let Some(af) = filter.filter(|af| af.range.end_row == old_end) else {
+        return false;
+    };
+    af.range.end_row = row;
+    true
+}
+
+fn write_filter_range(tbl: &mut Table) {
+    if let Some(af) = &mut tbl.autofilter {
+        remap_autofilter_xml(af, None, None);
     }
 }
 
@@ -4986,13 +4959,6 @@ fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
     })
 }
 
-/// The value of what is typed in a cell with this style, and the style that it gets.
-fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
-    let (value, format) = crate::typing::typed(wb, style_id, raw);
-    let style = format.map(|format| with_format(wb, style_id, &format));
-    (value, style.unwrap_or(style_id))
-}
-
 /// This style with another format for numbers.
 pub(crate) fn with_format(wb: &mut Workbook, style_id: usize, format: &str) -> usize {
     let mut style = wb.style(style_id).clone();
@@ -5233,8 +5199,28 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 }
             }
         }
-        for tbl in &s.tables {
+        for part in &s.opaque_tables {
             total = total
+                .saturating_add(part.raw_bytes.len())
+                .saturating_add(part.rels_xml.as_ref().map_or(0, String::len))
+                .saturating_add(part.related_parts.iter().map(|(_, b)| b.len()).sum());
+        }
+        for tbl in &s.tables {
+            // Every step has its own copy of what the file said about the table.
+            if let Some(part) = &tbl.raw_part {
+                total = total
+                    .saturating_add(part.xml.len())
+                    .saturating_add(part.rels_xml.as_ref().map_or(0, String::len))
+                    .saturating_add(part.related_parts.iter().map(|(_, b)| b.len()).sum());
+            }
+            let filter = tbl.autofilter.as_ref();
+            total = total
+                .saturating_add(tbl.sort_state_xml.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    filter
+                        .and_then(|a| a.raw_element_xml.as_ref())
+                        .map_or(0, String::len),
+                )
                 .saturating_add(160)
                 .saturating_add(tbl.name.len())
                 .saturating_add(tbl.display_name.len())
