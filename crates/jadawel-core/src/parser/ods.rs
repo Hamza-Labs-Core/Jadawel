@@ -1977,13 +1977,13 @@ fn parse_ods_cell_value<'a>(
         // These have their value beside the text. One line is how it is shown.
         has_more |= text_parts.len() > 1;
     }
-    let has_text = !text_parts.is_empty();
     let mut display_text = text_parts.join("\n");
     // `office:string-value` is the cell's real value when present; the paragraphs are
     // only how it is shown (and are often missing altogether).
     if vtype == "string" {
         if let Some(explicit) = attr_local(cell_node, "string-value") {
-            has_more |= has_text && display_text != explicit;
+            // An empty text shows nothing that could get lost.
+            has_more |= !display_text.is_empty() && display_text != explicit;
             display_text = explicit.to_string();
         }
     }

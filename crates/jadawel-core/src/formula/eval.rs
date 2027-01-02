@@ -849,8 +849,10 @@ fn recalculate_once(
                         let placed =
                             ctx.placed(wb, (s, ar_r, ar_c), spills, cells_of(wb, (s, ar_r, ar_c)));
                         let base_expr = placed.as_ref().unwrap_or(base_expr);
-                        let whole =
-                            has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        // Also one that is a block only for some values, as INDEX is for a zero.
+                        let is_whole = has_blocks(base_expr)
+                            || arrays::may_give_block(wb, (s, ar_r, ar_c), base_expr);
+                        let whole = is_whole.then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
                         let whole_missing = (ctx.unsupported, ctx.limit_hit);
                         let whole_lack = ctx.lacks.clone_now();
                         for r in range.start_row..=range.end_row {

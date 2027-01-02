@@ -1187,6 +1187,16 @@ fn a_fixed_size_in_the_cell_of_a_mark_comes_first() {
                 put(&mut same, "A1", value);
                 put(&mut s, "A1", value);
                 assert_eq!(filled(&s), filled(&same), "{what} for {value}");
+                // A zero gives all of the list to the cells of the array.
+                let all = match (value, range) {
+                    ("0", "F1:F3") => Some("3|9|5"),
+                    ("2", "F1:F3") => Some("9|9|9"),
+                    _ => None,
+                };
+                if let Some(all) = all {
+                    assert_eq!(filled(&s), all, "{what} for {value}");
+                    assert_eq!(s.recalc_report().unsupported_cells, 0, "{what}");
+                }
                 assert_eq!(state(&s, "F1"), fixed, "{what} for {value}");
                 says_one(s.workbook(), true, &what);
                 s = again(s.workbook(), format);

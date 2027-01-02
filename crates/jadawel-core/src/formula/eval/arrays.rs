@@ -567,10 +567,13 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
 /// some values of the cells that it reads, as `INDEX(B2:B4,A1)` does for a zero. One in a file
 /// that does not say so keeps its one value.
 pub(crate) fn can_give_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
-    resolved(wb, at, formula).is_some_and(|expr| {
-        is_block(wb, at, &expr)
-            || (seen::may_fill(wb, at, &expr) && !has_whole_line(wb, at, &expr, 0))
-    })
+    resolved(wb, at, formula)
+        .is_some_and(|expr| is_block(wb, at, &expr) || may_give_block(wb, at, &expr))
+}
+
+/// Whether a part of a formula has several values for some values of the cells that it reads.
+pub(super) fn may_give_block(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    seen::may_fill(wb, at, expr) && !has_whole_line(wb, at, expr, 0)
 }
 
 /// Whether a formula that has the mark keeps its one value while a fallback in it is not used,
