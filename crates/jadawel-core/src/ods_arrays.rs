@@ -27,14 +27,20 @@ const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const ROWS: &str = "number-matrix-rows-spanned";
 const COLS: &str = "number-matrix-columns-spanned";
 const MARK: &str = "spill";
-/// The first part of the mark. One with another number says something else.
-const VERSION: &str = "1";
+/// The first part of the mark. One with another number says something else, and then the formula is
+/// an ordinary one and the values in the cells stay. No release wrote 1: in some of those files the
+/// rows of a list were columns, and a text looked like an error.
+const VERSION: &str = "2";
 /// No mark is longer.
 const MOST_BYTES: usize = 128;
 /// So many bytes of a text are as much work as one cell.
 const BYTES_PER_CELL: usize = 32;
 /// The format has dates and no serial numbers, and they are read as those of a book from 1900.
 const READ_FROM_1904: bool = false;
+
+/// What the hash has before a text and before an error, which can have the same letters.
+const TEXT: u8 = 3;
+const ERROR: u8 = 5;
 
 type At = (u32, u32);
 type Hash = [u8; 16];
@@ -154,22 +160,6 @@ fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<f64> {
     }
 }
 
-/// How long the text of a value is. Only those that are copied as a whole count.
-fn text_bytes(value: &CellValue) -> usize {
-    match value {
-        CellValue::Text(text) => text.len(),
-        CellValue::RichText(runs) => runs.iter().map(|run| run.text.len()).sum(),
-        _ => 0,
-    }
-}
-
-fn text_of(value: &CellValue) -> Cow<'_, str> {
-    match value {
-        CellValue::Text(text) => Cow::Borrowed(text),
-        _ => Cow::Owned(value.to_plain_string()),
-    }
-}
-
 fn size_of(range: MergedRange) -> (u32, u32) {
     (
         range.end_row - range.start_row + 1,
@@ -237,6 +227,43 @@ impl Arrays {
         let (paid, due) = (paid / BYTES_PER_CELL, bytes / BYTES_PER_CELL);
         self.room += paid.saturating_sub(due);
         self.spend(due.saturating_sub(paid))
+    }
+
+    /// The text of a value. Each part with a look of its own is as much work as a cell, also if it
+    /// is empty, and is paid for before anything goes through them. A file has one text for all of
+    /// them, so the one who reads it never pays more than the one who saved it.
+    fn text<'a>(&mut self, value: &'a CellValue) -> Option<Cow<'a, str>> {
+        match value {
+            CellValue::Text(text) => {
+                let text: &str = text;
+                self.spend_text(text.len()).then_some(Cow::Borrowed(text))
+            }
+            CellValue::RichText(runs) => {
+                if !self.spend(runs.len()) {
+                    return None;
+                }
+                let bytes: usize = runs.iter().map(|run| run.text.len()).sum();
+                self.spend_text(bytes)
+                    .then(|| Cow::Owned(value.to_plain_string()))
+            }
+            // These are short.
+            _ => Some(Cow::Owned(value.to_plain_string())),
+        }
+    }
+
+    /// The same as it comes back from a file.
+    fn saved_text<'a>(&mut self, value: &'a CellValue) -> Option<Cow<'a, str>> {
+        let text = self.text(value)?;
+        let paid = match value {
+            CellValue::Text(_) | CellValue::RichText(_) => text.len(),
+            _ => return Some(text),
+        };
+        let kept = match without_lost(&text) {
+            Cow::Borrowed(_) => return Some(text),
+            Cow::Owned(kept) => kept,
+        };
+        self.settle_text(paid, kept.len())
+            .then_some(Cow::Owned(kept))
     }
 
     fn take(&mut self, range: MergedRange) {
@@ -316,6 +343,8 @@ impl Arrays {
                     add(0, "");
                     continue;
                 };
+                // What the file has as the text of this cell, if the value is not read yet.
+                let mut text = None;
                 match &cell.value {
                     CellValue::Empty => add(0, ""),
                     CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
@@ -326,24 +355,18 @@ impl Arrays {
                         };
                         add(2, &crate::write::number(number));
                     }
-                    value => {
-                        let bytes = text_bytes(value);
-                        if !self.spend_text(bytes) {
-                            return None;
-                        }
-                        let text = text_of(value);
+                    value if saved.is_some() => {
+                        let text = text.insert(self.saved_text(value)?);
                         // An error is a text in the file, and a text like one is an error then.
-                        match CellError::from_code(&text) {
-                            Some(error) => add(3, error.as_str()),
-                            None => {
-                                let text = without_lost(&text);
-                                if !self.settle_text(bytes, text.len()) {
-                                    return None;
-                                }
-                                add(3, &text);
-                            }
+                        match CellError::from_code(text) {
+                            Some(error) => add(ERROR, error.as_str()),
+                            None => add(TEXT, text),
                         }
                     }
+                    // Here it is what it is. Another program can write a text that looks like an
+                    // error, and that is no result of the formula.
+                    CellValue::Error(error) => add(ERROR, error.as_str()),
+                    value => add(TEXT, &self.text(value)?),
                 }
                 if let Some(link) = &cell.hyperlink {
                     if saved.is_none() {
@@ -355,14 +378,16 @@ impl Arrays {
                         add(4, text);
                         continue;
                     }
-                    let bytes = link.target.len() + text_bytes(&cell.value);
+                    // A file has the value as the text of the link, and no other one.
+                    let text = match text {
+                        Some(text) => text,
+                        None => self.saved_text(&cell.value)?,
+                    };
+                    let bytes = link.target.len() + text.len();
                     if !self.spend_text(bytes) {
                         return None;
                     }
-                    // A file has the value as the text of the link, and no other one.
                     let target = link_target(&without_lost(&link_address(link)));
-                    let text = text_of(&cell.value);
-                    let text = without_lost(&text);
                     if !self.settle_text(bytes, target.len() + text.len()) {
                         return None;
                     }

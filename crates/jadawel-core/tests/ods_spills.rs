@@ -2,11 +2,13 @@
 //! Formulas with results in several cells, in OpenDocument files: those that fill the cells that
 //! they need, those with a fixed size, and files that another program changed or damaged.
 use jadawel_core::edit::StylePatch;
-use jadawel_core::model::{Cell, MergedRange, Workbook};
+use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, RichTextRun, Workbook};
 use jadawel_core::{parse_bytes, write_fods, write_ods, write_ots, EditSession, SecurityLimits};
 
 mod cells;
+mod package;
 use cells::*;
+use package::Package;
 
 const FORMATS: [&str; 3] = ["ods", "ots", "fods"];
 /// The mark of a formula that fills the cells that it needs, and the attributes of any array.
@@ -34,13 +36,31 @@ fn opened(bytes: &[u8], format: &str, limits: &SecurityLimits) -> EditSession {
     EditSession::from_workbook(parse_bytes(bytes, Some(&name), limits).unwrap())
 }
 
-fn again(wb: &Workbook, format: &str) -> EditSession {
+fn written(wb: &Workbook, format: &str) -> Vec<u8> {
     let bytes = match format {
         "ods" => write_ods(wb),
         "ots" => write_ots(wb),
         _ => write_fods(wb),
     };
-    opened(&bytes.unwrap(), format, &SecurityLimits::default())
+    bytes.unwrap()
+}
+
+fn again(wb: &Workbook, format: &str) -> EditSession {
+    opened(&written(wb, format), format, &SecurityLimits::default())
+}
+
+/// The same after another program changed the cells in the file.
+fn changed(wb: &Workbook, format: &str, change: impl Fn(&str) -> String) -> EditSession {
+    let bytes = written(wb, format);
+    let bytes = if format == "fods" {
+        change(std::str::from_utf8(&bytes).unwrap()).into_bytes()
+    } else {
+        let mut file = Package::read_all(&bytes);
+        let xml = change(file.text("content.xml"));
+        file.parts.insert("content.xml".into(), xml.into());
+        file.bytes()
+    };
+    opened(&bytes, format, &SecurityLimits::default())
 }
 
 /// A file that somebody can change here.
@@ -137,6 +157,13 @@ fn a_result_grows_and_shrinks_after_each_format() {
         ("=INDEX(B2:C4,A1,A1)", "90", "3,30|9,90|5,50"),
         ("=LET(r,B2:B4,i,A1+0,INDEX(r,i)*2)", "18", "6|18|10"),
         ("=IFERROR(INDEX(B2:B4,A1),\"none; [x]\")", "9", "3|9|5"),
+        // Errors that are results.
+        ("=INDEX({1;#N/A},A1)", "#N/A", "1|#N/A"),
+        (
+            "=INDEX({#DIV/0!;#VALUE!;#NUM!},A1)",
+            "#VALUE!",
+            "#DIV/0!|#VALUE!|#NUM!",
+        ),
     ]);
 }
 
@@ -437,6 +464,95 @@ fn a_changed_result_belongs_to_the_one_who_changed_it() {
     assert_eq!(filled(&s), "9||5");
 }
 
+/// Without a type a text is only a text, also if it has the letters of an error.
+#[test]
+fn a_text_like_an_error_belongs_to_the_one_who_wrote_it() {
+    const TARGET: &str = "https://example.org/";
+    for is_linked in [false, true] {
+        let mut s = book("0", "=INDEX({1;#N/A},A1)");
+        if is_linked {
+            s.set_hyperlink(0, 1, 5, Some(TARGET), "").unwrap();
+        }
+        let first = s;
+        // The cell with the error, which is the first one after the formula.
+        let replaced = |xml: &str, attributes: &str, text: &str| {
+            let text = if is_linked {
+                format!(r#"<text:a xlink:type="simple" xlink:href="{TARGET}">{text}</text:a>"#)
+            } else {
+                text.to_owned()
+            };
+            let row = attribute(xml, MARK).end;
+            let row = row + xml[row..].find("</table:table-row>").unwrap();
+            let error = row + xml[row..].find("#N/A").unwrap();
+            let start = xml[..error].rfind("<table:table-cell").unwrap();
+            let end = error + xml[error..].find("</table:table-cell>").unwrap();
+            format!(
+                "{}<table:table-cell{attributes}><text:p>{text}</text:p>{}",
+                &xml[..start],
+                &xml[end..]
+            )
+        };
+        for format in FORMATS {
+            for text in ["#N/A", "#n/a"] {
+                let what = format!("{text} in {format}, link {is_linked}");
+                let mut s = changed(first.workbook(), format, |xml| replaced(xml, "", text));
+                assert_eq!(value(&s, "F2"), CellValue::Text(text.into()), "{what}");
+                assert_eq!(state(&s, "F1"), (true, None), "{what}");
+                put(&mut s, "A1", "1");
+                assert_eq!(filled(&s), format!("1|{text}"), "{what}");
+                // It is still no result after another save. There it is an error, as any text like
+                // one is.
+                s = again(s.workbook(), format);
+                put(&mut s, "A1", "0");
+                assert_eq!(filled(&s), "#SPILL!|#N/A", "{what}");
+
+                // With its type it is the error that was there.
+                let typed = r#" office:value-type="string""#;
+                let mut s = changed(first.workbook(), format, |xml| replaced(xml, typed, text));
+                assert_eq!(value(&s, "F2"), CellValue::Error(CellError::Na), "{what}");
+                let is_same = !is_linked || text == "#N/A";
+                let range = is_same.then(|| at("F1:F2"));
+                assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                put(&mut s, "A1", "1");
+                let wanted = if is_same { "1" } else { "1|#N/A" };
+                assert_eq!(filled(&s), wanted, "{what}");
+            }
+        }
+    }
+}
+
+/// Files with the first kind of mark were only made before a release. Some have columns where the
+/// formula had rows, so nobody knows whose the cells are. They stay as they are.
+#[test]
+fn a_mark_from_before_a_release_takes_no_cells() {
+    for format in FORMATS {
+        for has_size in [false, true] {
+            for columns in [false, true] {
+                let s = book("0", "=INDEX({3;9;5},A1)");
+                let mut s = changed(s.workbook(), format, |xml| {
+                    let mark = &xml[attribute(xml, MARK)];
+                    let old = format!("1{}", mark.strip_prefix('2').unwrap());
+                    let mut xml = with(xml, MARK, &old);
+                    if has_size {
+                        xml = with_size(&xml, "3", "1");
+                    }
+                    if columns {
+                        xml = xml.replacen("{3|9|5}", "{3;9;5}", 1);
+                    }
+                    xml
+                });
+                let what = format!("{format}, size {has_size}, columns {columns}");
+                assert_eq!(state(&s, "F1"), (false, None), "{what}");
+                assert_eq!(filled(&s), "3|9|5", "{what}");
+                put(&mut s, "A1", "2");
+                assert_eq!(filled(&s), "9|9|5", "{what}");
+                let s = again(s.workbook(), format);
+                assert_eq!(filled(&s), "9|9|5", "{what}");
+            }
+        }
+    }
+}
+
 /// The formula is another one now, so its mark says nothing.
 #[test]
 fn a_changed_formula_is_an_ordinary_one() {
@@ -496,26 +612,26 @@ fn a_damaged_mark_takes_no_cells() {
     let mark = &xml[attribute(&xml, MARK)];
     let [version, rows, cols, formula, results] =
         mark.split(' ').collect::<Vec<_>>().try_into().unwrap();
-    assert_eq!([version, rows, cols], ["1", "3", "1"]);
+    assert_eq!([version, rows, cols], ["2", "3", "1"]);
     let long = "1".repeat(200);
     let marks = [
         String::new(),
-        "1".to_owned(),
+        "2".to_owned(),
         long.clone(),
-        format!("2 3 1 {formula} {results}"),
-        format!("1 0 1 {formula} {results}"),
-        format!("1 +3 1 {formula} {results}"),
-        format!("1 -3 1 {formula} {results}"),
-        format!("1 4294967299 1 {formula} {results}"),
-        format!("1 2 1 {formula} {results}"),
-        format!("1 3 1 {formula}"),
-        format!("1 3 1 {formula} -"),
-        format!("1 1 1 {formula} {results}"),
-        format!("1 3 1 {formula} {results} 1"),
-        format!("1  3 1 {formula} {results}"),
-        format!("1 3 1 {results} {formula}"),
-        format!("1 3 1 {} {results}", &formula[1..]),
-        format!("1 3 1 ع{} {results}", &formula[2..]),
+        format!("3 3 1 {formula} {results}"),
+        format!("2 0 1 {formula} {results}"),
+        format!("2 +3 1 {formula} {results}"),
+        format!("2 -3 1 {formula} {results}"),
+        format!("2 4294967299 1 {formula} {results}"),
+        format!("2 2 1 {formula} {results}"),
+        format!("2 3 1 {formula}"),
+        format!("2 3 1 {formula} -"),
+        format!("2 1 1 {formula} {results}"),
+        format!("2 3 1 {formula} {results} 1"),
+        format!("2  3 1 {formula} {results}"),
+        format!("2 3 1 {results} {formula}"),
+        format!("2 3 1 {} {results}", &formula[1..]),
+        format!("2 3 1 ع{} {results}", &formula[2..]),
         mark.to_uppercase() + "G",
     ];
     for mark in &marks {
@@ -526,7 +642,7 @@ fn a_damaged_mark_takes_no_cells() {
         assert_eq!(filled(&s), "9|9|5", "{mark}");
     }
     // The results are not the ones that it was made for.
-    let other = format!("1 3 1 {formula} {formula}");
+    let other = format!("2 3 1 {formula} {formula}");
     assert_eq!(
         state(&open_flat(&with(&xml, MARK, &other)), "F1"),
         (true, None)
@@ -715,6 +831,63 @@ fn repeated_long_results_without_room_leave_it_to_the_others() {
         for format in FORMATS {
             let mut s = again(small.workbook(), format);
             check(&mut s, &format!("{what}, saved as {format}"));
+        }
+    }
+}
+
+/// The parts of a text with several looks are work as well, also if they are empty. That is paid
+/// for each formula, and the one who reads has no such parts and never less room.
+#[test]
+fn repeated_results_with_many_empty_parts_have_a_limit() {
+    let run = |text: &str| RichTextRun {
+        text: text.into(),
+        font: None,
+    };
+    let parts: Vec<RichTextRun> = std::iter::once(run("x"))
+        .chain((1..1_000).map(|_| run("")))
+        .collect();
+    let few = SecurityLimits {
+        max_materialized_cells: 1_100,
+        ..SecurityLimits::default()
+    };
+    for is_linked in [false, true] {
+        let mut s = session(&[("A1", "0"), ("B2", "3"), ("B3", "x")]);
+        for cell in ["D1", "E1", "F1"] {
+            put(&mut s, cell, "=INDEX($B$2:$B$3,$A$1)");
+        }
+        put(&mut s, "H1", "=SEQUENCE(A1+2)");
+        for (limits, has_room) in [(&few, false), (&SecurityLimits::default(), true)] {
+            let mut s = opened(&saved(&s), "xlsx", limits);
+            if is_linked {
+                for cell in ["D2", "E2", "F2"] {
+                    let col = at(cell).start_col;
+                    s.set_hyperlink(0, 1, col, Some("https://example.org/"), "")
+                        .unwrap();
+                }
+            }
+            let mut wb = s.workbook().clone();
+            for cell in ["D2", "E2", "F2"] {
+                let rich = Cell {
+                    value: CellValue::RichText(parts.as_slice().into()),
+                    ..cell_of(&s, cell).clone()
+                };
+                wb.sheets[0].set_cell(1, at(cell).start_col, rich);
+            }
+            for format in FORMATS {
+                let what = format!("{format}, link {is_linked}, room {has_room}");
+                let mut s = opened(&written(&wb, format), format, &few);
+                assert_eq!(state(&s, "D1"), (true, Some(at("D1:D2"))), "{what}");
+                let range = |range: &str| has_room.then(|| at(range));
+                assert_eq!(state(&s, "E1"), (true, range("E1:E2")), "{what}");
+                assert_eq!(state(&s, "F1"), (true, range("F1:F2")), "{what}");
+                // This one is small, and the ones before it took nothing that they did not get.
+                assert_eq!(state(&s, "H1"), (true, Some(at("H1:H2"))), "{what}");
+                put(&mut s, "A1", "1");
+                assert_eq!(shown(&s, "D2"), "", "{what}");
+                let left = if has_room { "" } else { "x" };
+                assert_eq!(shown(&s, "E2"), left, "{what}");
+                assert_eq!(shown(&s, "F2"), left, "{what}");
+            }
         }
     }
 }
