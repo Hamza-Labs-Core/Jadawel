@@ -42,7 +42,7 @@ fn is_open(value: &CellValue) -> bool {
     *value == OPEN || unknown(value)
 }
 
-fn open() -> Grid {
+fn open_one() -> Grid {
     Grid::one(OPEN)
 }
 
@@ -69,7 +69,7 @@ fn moves(name: &str, index: usize) -> bool {
         "INDEX" | "TRANSPOSE" | "SORT" | "TAKE" | "DROP" | "CHOOSECOLS" | "CHOOSEROWS"
         | "TOCOL" | "TOROW" => index == 0,
         "SORTBY" => index == 0 || index % 2 == 1,
-        "FILTER" | "WRAPCOLS" | "WRAPROWS" => index == 0 || index == 2,
+        "WRAPCOLS" | "WRAPROWS" => index == 0 || index == 2,
         "EXPAND" => index == 0 || index == 3,
         _ => false,
     }
@@ -82,7 +82,7 @@ fn to_move(grid: Grid) -> Expr {
         return Expr::Array(Arc::new(grid));
     }
     let number = |value: CellValue| match value {
-        value if value == OPEN => CellValue::Number(f64::NAN),
+        value if value == OPEN => open::anything(),
         value => value,
     };
     Expr::Array(Arc::new(Grid {
@@ -271,8 +271,8 @@ impl EvalCtx<'_, '_> {
                 }
                 Some((**grid).clone())
             }
-            Expr::CellRef { .. } if self.goal == Goal::Extent => Some(open()),
-            Expr::CellRef { .. } => Some(self.value_of(wb, at, expr).unwrap_or_else(open)),
+            Expr::CellRef { .. } if self.goal == Goal::Extent => Some(open_one()),
+            Expr::CellRef { .. } => Some(self.value_of(wb, at, expr).unwrap_or_else(open_one)),
             Expr::RangeRef { .. } => self.known_cells(wb, at, expr),
             Expr::Name(name) => match lines::definition(wb, at, name) {
                 Some((scope, definition)) => self.known_of(wb, (scope, at.1, at.2), &definition),
@@ -309,7 +309,7 @@ impl EvalCtx<'_, '_> {
                     return None;
                 }
                 if self.goal == Goal::Extent && seen::is_always_one(wb, at, expr) {
-                    return Some(open());
+                    return Some(open_one());
                 }
                 if let Some(grid) = self.value_of(wb, at, expr) {
                     return Some(grid);
@@ -318,7 +318,7 @@ impl EvalCtx<'_, '_> {
                     return None;
                 }
                 if seen::is_always_one(wb, at, expr) {
-                    return Some(open());
+                    return Some(open_one());
                 }
                 self.known_of_call(wb, at, name, args)
             }
@@ -422,6 +422,10 @@ impl EvalCtx<'_, '_> {
                 };
                 let value = self.deciding(wb, at, value)?;
                 if !value.is_one() {
+                    // Then it is not looked at, which could be more than there is room for.
+                    if !value.cells.iter().any(is_caught) && seen::is_always_one(wb, at, fallback) {
+                        return Some(value);
+                    }
                     let fallback = self.known_of(wb, at, fallback)?;
                     return self.each_known(&[&value, &fallback], |_, values| {
                         values[usize::from(is_caught(&values[0]))].clone()
@@ -434,6 +438,9 @@ impl EvalCtx<'_, '_> {
                     _ => (!seen::can_fill(wb, at, fallback) || self.is_one_by_now(wb))
                         .then_some(value),
                 }
+            }
+            ("FILTER", [from, include, rest @ ..]) if rest.len() <= 1 => {
+                self.known_of_filter(wb, at, from, include, rest.first())
             }
             // These can leave out errors, and an open value can be one.
             ("TOCOL" | "TOROW", _) if !self.is_zero(wb, at, args, 1) => None,
@@ -543,6 +550,38 @@ impl EvalCtx<'_, '_> {
             ctx.unsupported |= has_gaps;
             ctx.eval_function(wb, at.0, at.1, at.2, name, &given)
         })
+    }
+
+    /// `FILTER` with open values in what it takes rows or columns from. What says which ones has to
+    /// be certain, and the last argument is only looked at if there are none.
+    fn known_of_filter(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        from: &Expr,
+        include: &Expr,
+        none: Option<&Expr>,
+    ) -> Option<Grid> {
+        let include = self.deciding(wb, at, include)?;
+        if include.cells.iter().any(is_open) {
+            return None;
+        }
+        let from = self.known_of(wb, at, from)?;
+        let has_none = include
+            .cells
+            .iter()
+            .all(|value| coerce_bool(value) == Ok(false));
+        // Without the last argument it still says whether the sizes go together.
+        let call = Expr::Call {
+            name: "FILTER".to_owned(),
+            args: vec![to_move(from), Expr::Array(Arc::new(include))],
+        };
+        let found = self.value_of(wb, at, &call)?;
+        let is_empty = has_none && found.cells == [CellValue::Error(CellError::Calc)];
+        match none {
+            Some(none) if is_empty && *none != Expr::Missing => self.known_of(wb, at, none),
+            _ => Some(moved(found)),
+        }
     }
 
     /// A function that takes values to other places. Its other arguments have to be certain.
