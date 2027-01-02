@@ -384,6 +384,50 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_of_a_table_gets_a_name_that_fits() {
+        let copy = |base: &str, used: &[String]| {
+            let used: HashSet<String> = used.iter().map(|name| name.to_lowercase()).collect();
+            let name = allocate_excel_table_copy_name(base, &used);
+            assert_eq!(validate_table_name(&name).unwrap(), name);
+            assert!(name.encode_utf16().count() <= 255 && !used.contains(&name.to_lowercase()));
+            name
+        };
+        let long = |letter: &str, count: usize| letter.repeat(count);
+        for (base, wanted) in [
+            ("Sales".to_string(), "Sales2".to_string()),
+            (long("x", 253), long("x", 253) + "2"),
+            (long("x", 254), long("x", 254) + "2"),
+            (long("x", 255), long("x", 254) + "2"),
+            (long("ن", 255), long("ن", 254) + "2"),
+            // Two units of UTF-16 each, which are not parted.
+            (long("𐐀", 127), long("𐐀", 127) + "2"),
+            (long("𐐀", 127) + "x", long("𐐀", 127) + "2"),
+            (long("𐐀", 128), long("𐐀", 127) + "2"),
+            // Cells, with a number.
+            ("AB".into(), "AB_2".into()),
+            (
+                format!("R{}x", long("1", 253)),
+                format!("R{}_2", long("1", 252)),
+            ),
+            // No names at all.
+            ("not a name".into(), "Table2".into()),
+            (String::new(), "Table2".into()),
+            (long("x", 256), "Table2".into()),
+        ] {
+            assert_eq!(copy(&base, &[]), wanted);
+        }
+        // A longer number takes one more letter. Upper case is no other name.
+        let base = long("x", 255);
+        let mut used = vec![base.to_uppercase()];
+        for n in 2..=100 {
+            let name = copy(&base, &used);
+            let end = n.to_string();
+            assert_eq!(name, long("x", 255 - end.len()) + &end);
+            used.push(name.to_uppercase());
+        }
+    }
+
+    #[test]
     fn a_tab_gets_a_color_and_loses_it() {
         let mut s = EditSession::new_blank(false);
         let red = Some(Color::rgb(200, 0, 0));
