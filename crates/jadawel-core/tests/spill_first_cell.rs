@@ -598,7 +598,9 @@ fn an_older_result_without_a_cell_is_not_read_as_an_empty_one() {
     let file = Package::read_all(&saved(&s));
     let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">1+1</f><v>2</v></c>";
     let file = file.replace(SALES, "<c r=\"D1\"><v>2</v></c>", array);
-    let without = file.replace(SALES, "<f>D2+1</f><v>1</v>", "<f>D2+1</f>");
+    let without = file
+        .clone()
+        .replace(SALES, "<f>D2+1</f><v>1</v>", "<f>D2+1</f>");
     for (file, has_result) in [(file, true), (without, false)] {
         for most in [5, 6] {
             let limits = SecurityLimits {
