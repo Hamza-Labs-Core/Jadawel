@@ -805,6 +805,54 @@ fn a_table_reads_an_old_one_only_while_it_tries_a_number() {
     }
 }
 
+/// A value in the place of a formula is the same for every number that a table tries, also if it is
+/// the one that the formula had.
+#[test]
+fn a_table_of_a_file_is_old_once_a_formula_that_it_needs_is_gone() {
+    for (source, between) in [("M1", "1"), ("N1", "=M1")] {
+        let mut e = book(&[
+            ("A1", "1"),
+            ("M1", "=A1"),
+            ("N1", between),
+            ("K9", "=A1"),
+            ("C1", &*format!("={source}*10")),
+            ("B2", "2"),
+        ]);
+        let area = parse_range_ref("B1:C2").unwrap();
+        e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+        e.set_cell_input(0, 0, 5, "=C2+1").unwrap();
+        let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+        let old = format!("<f>{source}*10</f>");
+        assert_eq!(file.text(SALES).matches(&*old).count(), 1);
+        let new = format!("<f>NOSUCHTHING({source})</f>");
+        let mut e = open(&file.replace(SALES, &old, &new).bytes(), "gone.xlsx");
+        let counts = |e: &EditSession, what: &str| {
+            for (at, wanted) in [("C2", 20.), ("F1", 21.)] {
+                assert_eq!(number(e, 0, at), wanted, "{at}: {source}, {what}");
+                assert!(!is_marked(e, at), "{at}: {source}, {what}");
+            }
+        };
+        edit_beside(&mut e, Mode::Automatic);
+        counts(&e, "untouched");
+        // The table does not read this one.
+        e.set_cell_input(0, 8, 10, "1").unwrap();
+        counts(&e, "another formula");
+        e.set_cell_input(0, 0, 12, "1").unwrap();
+        assert_eq!(number(&e, 0, "C1"), 10.);
+        do_not_count(&mut e, &["C2", "F1"], source);
+        assert!(e.undo());
+        counts(&e, "undone");
+        e.set_cell_input(0, 0, 12, "1").unwrap();
+        for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+            edit_beside(&mut e, mode);
+            do_not_count(&mut e, &["C2", "F1"], source);
+            let mut again = save_and_open(&e);
+            edit_beside(&mut again, mode);
+            do_not_count(&mut again, &["C2", "F1"], source);
+        }
+    }
+}
+
 /// A file can leave out a cell of a table. Then there is no result either, and none of the others
 /// is less known for it.
 #[test]

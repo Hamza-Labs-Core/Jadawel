@@ -619,8 +619,11 @@ impl PartialEq for WorkedOut {
 
 /// A number for what the formula read when the file was opened, or 0 if nobody took it down
 /// yet. Two cells that only differ in this are the same.
+///
+/// The second part is for what a data table can read: how many of these cells had their value from
+/// a formula, and one more. It is 0 if nobody counted them.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct InputsBefore(pub(crate) u64);
+pub struct InputsBefore(pub(crate) u64, pub(crate) u32);
 
 impl PartialEq for InputsBefore {
     fn eq(&self, _: &Self) -> bool {

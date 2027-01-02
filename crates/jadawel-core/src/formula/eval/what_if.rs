@@ -19,7 +19,7 @@ fn says_so(value: &CellValue) -> bool {
 }
 
 /// The tables of a workbook, each with the number of its sheet.
-fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
+pub(super) fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
     let sheets = wb.sheets.iter().enumerate();
     let found = sheets.flat_map(|(index, sheet)| {
         let cells = sheet.cells.busy();
