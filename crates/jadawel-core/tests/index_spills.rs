@@ -1370,6 +1370,79 @@ fn the_size_of_an_index_follows_its_place() {
     }
 }
 
+/// A formula in the cells of such an `INDEX` can read how many there are, as the number does not
+/// depend on it. What says which row it is does come first.
+#[test]
+fn a_cell_of_an_index_can_read_its_size() {
+    for (formula, steps) in [
+        ("=ROWS(INDEX(B2:B4,A1))", [("1", "1"), ("0", "3")]),
+        ("=ROWS(INDEX(B2:B4,A1+0))", [("1", "1"), ("0", "3")]),
+        ("=COLUMNS(INDEX(B2:D4,1,A1))", [("1", "1"), ("0", "3")]),
+        ("=COLUMNS(INDEX(B2:D4,A1,0))", [("1", "3"), ("0", "3")]),
+        (
+            "=ROWS(INDEX(INDEX(B2:D4,0,2),A1))",
+            [("1", "1"), ("0", "3")],
+        ),
+        ("=ROWS(INDEX(B2:B4,{1;2}))+A1*0", [("1", "2"), ("0", "2")]),
+        // The formula can be in one of them as well.
+        ("=ROWS(INDEX(E1:F3,A1,1))", [("1", "1"), ("0", "3")]),
+    ] {
+        let mut s = book("1", "", formula);
+        put(&mut s, "B2", "=F1");
+        put(&mut s, "C3", "=F1*2");
+        for (value, wanted) in steps.into_iter().chain(steps) {
+            put(&mut s, "A1", value);
+            let double = (wanted.parse::<u32>().unwrap() * 2).to_string();
+            let found = ["F1", "B2", "C3"].map(|cell| shown(&s, cell));
+            assert_eq!(found, [wanted, wanted, &double], "{formula} for {value}");
+            let report = s.recalc_report();
+            assert_eq!(report.circular_cells, 0, "{formula} for {value}");
+            assert_eq!(report.unsupported_cells, 0, "{formula} for {value}");
+        }
+    }
+    // The place is worked out before, also through other cells.
+    let mut s = book("1", "", "=ROWS(INDEX(B2:B4,Z9))");
+    put(&mut s, "B2", "=F1");
+    put(&mut s, "Z9", "=Y9-1");
+    put(&mut s, "Y9", "=A1");
+    assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["3", "3"]);
+    put(&mut s, "A1", "3");
+    assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["1", "1"]);
+    assert_eq!(s.recalc_report().circular_cells, 0);
+}
+
+/// Where the size does depend on these cells, or a value in them is read, the formulas still wait
+/// for each other.
+#[test]
+fn an_index_that_needs_its_own_size_is_circular() {
+    for formula in [
+        // The place is in the cells.
+        "=ROWS(INDEX(B2:B4,B2))",
+        "=ROWS(INDEX(B2:B4,F1))",
+        "=ROWS(INDEX(INDEX(B2:D4,B2,0),1))",
+        // The values are read.
+        "=SUM(INDEX(B2:B4,A1))",
+        "=ROWS(INDEX(B2:B4,A1))+INDEX(B2:B4,A1)",
+        "=ROWS(INDEX(FILTER(B2:B4,B2:B4>0),0))",
+        // A list as long as the number in a cell.
+        "=ROWS(INDEX(SEQUENCE(B2),0))",
+    ] {
+        let mut s = book("1", "", formula);
+        assert_eq!(s.recalc_report().circular_cells > 0, formula.contains("F1"));
+        put(&mut s, "B2", "=F1");
+        assert!(s.recalc_report().circular_cells > 0, "{formula}");
+        put(&mut s, "B2", "1");
+        let is_own = formula.contains("F1");
+        assert_eq!(s.recalc_report().circular_cells > 0, is_own, "{formula}");
+    }
+    // A cell with the size of a list changes the number.
+    let mut s = book("1", "2", "=ROWS(INDEX(SEQUENCE(Z9),0))");
+    put(&mut s, "Z9", "=A2+1");
+    assert_eq!(shown(&s, "F1"), "3");
+    put(&mut s, "A2", "4");
+    assert_eq!(shown(&s, "F1"), "5");
+}
+
 /// One value of a fallback can be certain although something else in it is not known, and it is open
 /// where it is made of that.
 #[test]
