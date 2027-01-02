@@ -1943,6 +1943,14 @@ impl Workbook {
             let why = match why {
                 // The cell that it reads can be on a sheet that is gone.
                 OldResult::Reads(read) => place(read).map_or(OldResult::Formula, OldResult::Reads),
+                // And so can the name that it does not find, as in `Secret!Rate` or in one of
+                // several sheets. Only a sheet that is left may be named.
+                OldResult::Name(name)
+                    if (name.rsplit_once('!'))
+                        .is_some_and(|(on, _)| self.sheet_index_by_name(on).is_none()) =>
+                {
+                    OldResult::Formula
+                }
                 why => why.clone(),
             };
             Some((place(at)?, why))
