@@ -192,6 +192,28 @@ impl Seen {
         self.number.is.filter(|_| !self.fills())
     }
 
+    /// The number, if it is the only value and the same one whatever is in the cells. It can be an
+    /// error all the same, as `i^0` is for a text, so it is not known.
+    fn fixed(self) -> Option<f64> {
+        self.number.fixed().filter(|_| !self.fills())
+    }
+
+    /// As a number that is written there, if it is a [`Self::fixed`] one. That has nothing of the
+    /// values in it, so nothing can be taken away from it that is in another number.
+    fn written(self) -> Self {
+        match self.fixed() {
+            Some(number) if self.number.is.is_none() => Self {
+                number: Number {
+                    is_told: self.number.is_told,
+                    is_answer: self.number.is_answer,
+                    ..Number::of(number)
+                },
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// Whether `SWITCH` takes this for the other one.
     fn is_same(self, other: Self) -> Option<bool> {
         self.known().zip(other.known())?;
@@ -299,6 +321,17 @@ impl Range {
     fn constant(self) -> Option<Line> {
         let is_one = self.least == self.most && self.least.is_finite();
         is_one.then(|| Line::fixed(self.least))
+    }
+
+    /// What `SUM` gives for these, which it adds in this order, if all of them count.
+    fn total(all: &[Seen]) -> Self {
+        all.iter().fold(Self::only(0.), |total, value| {
+            total.plus(if value.fills() {
+                Self::ANY
+            } else {
+                value.number.range()
+            })
+        })
     }
 
     /// All numbers of both.
@@ -1021,6 +1054,19 @@ impl Number {
             Some(_) => Range::NONE,
             None => self.range,
         }
+    }
+
+    /// The number, if it is the same one for every value. Its range says which one that is, and only
+    /// a line says that it is a number: TRUE has such a range as well.
+    fn fixed(self) -> Option<f64> {
+        let Range { least, most } = self.range();
+        if least != most || !least.is_finite() {
+            return None;
+        }
+        let is_it = |line: Line| line.is_constant() && line.one == least;
+        let is_number =
+            self.is.is_some() || self.line.is_some_and(is_it) || self.own.is_some_and(is_it);
+        is_number.then_some(least)
     }
 
     /// The same without its sign.
@@ -2400,6 +2446,32 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ..Number::of(is)
         };
     }
+    // A sum of numbers that are the same for every value is such a number, however much of one is in
+    // another one. It is added up as it will be, so what is rounded there is rounded here.
+    let total = (name == "SUM" && !seen.is_empty()).then(|| Range::total(seen));
+    let is_fixed = !is_unsure && seen.iter().all(|value| value.fixed().is_some());
+    let certain = total.filter(|_| is_fixed);
+    if let Some((range, line)) = certain.and_then(|range| Some((range, range.constant()?))) {
+        return Number {
+            line: Some(line),
+            own: Some(line),
+            traces: Traces::NONE,
+            ..found
+        }
+        .sized(false, range);
+    }
+    // It can also be certain that nothing is left where it is not certain that all of them count.
+    let is_nothing = total.is_some_and(Range::is_all_zero);
+    // Beside others, such a number is as one that is written there.
+    let written: Vec<Seen>;
+    let written_numbers: Vec<Number>;
+    let (seen, numbers) = if name == "SUM" {
+        written = seen.iter().map(|value| value.written()).collect();
+        written_numbers = written.iter().map(|value| value.number).collect();
+        (written.as_slice(), written_numbers.as_slice())
+    } else {
+        (seen, numbers)
+    };
     // `MAX` and `MIN` also have those that are not known, which may not count.
     let counted = || {
         let numbers = seen
@@ -2536,7 +2608,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         _ => None,
     };
     Number {
-        is_told: found.is_told || is_unsure,
+        is_told: found.is_told || is_unsure || is_nothing,
         is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
         is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
         is_rest: matches!((name, numbers), ("MOD", [_, by]) if by.is.is_some_and(is_divisor)),

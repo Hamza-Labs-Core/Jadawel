@@ -2524,6 +2524,95 @@ fn a_sum_with_a_large_number_can_be_that_number() {
     check_with_cell("2", &cases);
 }
 
+/// The power `i^0` is a one for every value, so a sum of such numbers is certain, whichever of them
+/// have the same value in them and in which order they are there.
+#[test]
+fn a_sum_of_numbers_that_are_the_same_for_every_value_is_certain() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let sums = [
+        // Nothing is left.
+        ("SUM(#,-1)", all, false),
+        ("SUM(-1,#)", all, false),
+        ("SUM(#,#,-2)", all, false),
+        ("SUM(#,-2,#)", all, false),
+        ("SUM(#,-(#))", all, false),
+        ("SUM(#-1)", all, false),
+        ("SUM(#)-1", all, false),
+        ("SUM(SUM(#,1),-2)", all, false),
+        ("SUM(#,-0.5)", all, false),
+        // One is left, or two.
+        ("SUM(#,#,-1)", first, true),
+        ("SUM(#,-1,#)", first, true),
+        ("SUM(-1,#,#)", first, true),
+        ("SUM(#+#,-1)", first, true),
+        ("SUM(#)", first, true),
+        ("SUM(#,-1,1)", first, true),
+        ("SUM(#,#)", second, true),
+        ("SUM(#,-1)+1", first, true),
+        // The one is lost in the first of these. In the other one nothing large is left by then.
+        ("SUM(#*2^53,#,-(2^53))", all, false),
+        ("SUM(#*2^53,-(2^53),#)", first, true),
+    ];
+    let mut cases = Vec::new();
+    let mut ways = Vec::new();
+    for one in ["i^0", "POWER(i,0)"] {
+        for (sum, wanted, is_one) in sums {
+            let sum = sum.replace('#', one);
+            cases.extend(captured(&sum, "j", wanted, is_one));
+            ways.extend(in_all_ways(&[(&sum, wanted, is_one, is_one)]));
+        }
+    }
+    check_with_cell("2", &ways);
+    // Which value it is makes no difference.
+    for cell in ["2", "0.5", "-3", "=2^53"] {
+        check_with_cell(cell, &cases);
+    }
+}
+
+/// Beside a number that is the same for every value, the others are no more certain than before.
+#[test]
+fn a_sum_with_such_a_number_and_another_one_is_as_certain_as_the_other_one() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    // Something is taken away from itself here, and the one can be lost before that.
+    let lost = ["SUM(i,#,-i)", "SUM(#,i,-i)", "SUM(-i,#,i)", "SUM(i,#)-i"];
+    for one in ["1", "i^0", "POWER(i,0)"] {
+        let mut large = Vec::new();
+        let mut small = Vec::new();
+        for sum in lost {
+            let sum = sum.replace('#', one);
+            // There is room for one less than 2^53, so nothing is lost where `-i` is first.
+            let wanted = if sum.starts_with("SUM(-i") {
+                first
+            } else {
+                all
+            };
+            large.extend(captured(&sum, "j", wanted, false));
+            large.extend(in_all_ways(&[(&sum, wanted, false, false)]));
+            small.extend(captured(&sum, "j", first, false));
+            small.extend(in_all_ways(&[(&sum, first, false, false)]));
+        }
+        for (sum, wanted, is_one) in [
+            // Each of these has something in it that is a one, which no line says.
+            ("SUM(i*i/i/i,#-2)", all, false),
+            ("SUM(#,-1,i*i/i/i,-1)", all, false),
+            ("SUM((i=i)*1,-1)", all, false),
+            ("SUM((i=i)*1,#,-2)", all, false),
+            // And these are as ordinary as the cell.
+            ("SUM(i,-1)", first, true),
+            ("SUM(i,-(#))", first, true),
+            ("SUM(#,-1,i)", second, true),
+            ("SUM(i,#,-1)", second, true),
+            ("SUM(#,i)-2", first, true),
+        ] {
+            small.extend(captured(&sum.replace('#', one), "j", wanted, is_one));
+        }
+        check_with_cell("=2^53", &large);
+        check_with_cell("2", &small);
+    }
+}
+
 /// The first power of a value is the value.
 #[test]
 fn a_first_power_that_is_taken_away_from_its_value_is_a_zero() {
