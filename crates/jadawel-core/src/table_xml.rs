@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
-use crate::formula::tables::column_named;
+use crate::formula::tables::{column_named, DeletedColumns};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{column_text, Table, TableAutoFilter, TableColumn};
 
@@ -33,11 +33,12 @@ pub enum StructuredRefRewrite<'a> {
         new: &'a [String],
         rewrite_unqualified: bool,
     },
-    /// Delete a column within `table_name`: replaces any structured reference mentioning
-    /// `deleted_col` (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`.
-    DeleteColumn {
+    /// Delete columns of `table_name`: replaces any structured reference that meant one of them
+    /// before (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`. Another
+    /// column with a name that is only alike keeps its references.
+    DeleteColumns {
         table_name: &'a str,
-        deleted_col: &'a str,
+        columns: &'a DeletedColumns,
         rewrite_unqualified: bool,
     },
     /// Delete a table (or its sheet): replaces any qualified `deleted_table[...]` with `#REF!`.
@@ -622,9 +623,9 @@ fn rewrite_one_sref(
             };
             format!("{}{new_bracket}", table_ident.unwrap_or_default())
         }
-        StructuredRefRewrite::DeleteColumn {
+        StructuredRefRewrite::DeleteColumns {
             table_name,
-            deleted_col,
+            columns,
             rewrite_unqualified,
         } => {
             let matches_table = match table_ident {
@@ -634,7 +635,7 @@ fn rewrite_one_sref(
             if !matches_table {
                 return original();
             }
-            if bracket_references_column(bracket_part, deleted_col) {
+            if bracket_references_column(bracket_part, columns) {
                 return "#REF!".to_string();
             }
             original()
@@ -644,13 +645,13 @@ fn rewrite_one_sref(
 
 /// Checks whether a structured-reference bracket expression (`[Cost]`, `['#Data]`,
 /// `[A'[B']]`, `[@Cost]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[[#Data],[Qty]:[Cost]]`,
-/// etc.) references a literal column named `col_name`.
-fn bracket_references_column(bracket_part: &str, col_name: &str) -> bool {
+/// etc.) references one of the deleted `columns`.
+fn bracket_references_column(bracket_part: &str, columns: &DeletedColumns) -> bool {
     let Some(items) = parse_sref_items(bracket_part) else {
         return false;
     };
     items.iter().any(|item| match item {
-        SrefItem::Column(c) => eq_case_insensitive(c, col_name),
+        SrefItem::Column(c) => columns.has(c),
         SrefItem::Special(_) => false,
     })
 }

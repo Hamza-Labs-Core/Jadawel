@@ -57,6 +57,7 @@ use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
 use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::filter::{KnownRules, Pass};
+use crate::formula::tables::DeletedColumns;
 use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
     CellCoord, EvalLimits, OldResult, RecalcReport,
@@ -2776,7 +2777,8 @@ impl EditSession {
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
                     let mut deleted_tables: Vec<(String, String)> = Vec::new();
-                    let mut deleted_cols: Vec<(String, String, MergedRange, String)> = Vec::new();
+                    let mut deleted_cols: Vec<(String, String, MergedRange, DeletedColumns)> =
+                        Vec::new();
                     sheet.tables.retain_mut(|tbl| {
                         if at_col > tbl.range.end_col {
                             return true;
@@ -2794,23 +2796,19 @@ impl EditSession {
                             let rel_start = at_col.saturating_sub(old_start_col);
                             let rel_end = (del_end - 1).min(old_end_col) - old_start_col;
                             col_op = Some(FilterColOp::Delete { rel_start, rel_end });
-                            let disp = tbl.display_name.clone();
-                            let internal = tbl.name.clone();
-                            let mut idx = 0u32;
-                            tbl.columns.retain(|tc| {
-                                let c = old_start_col.saturating_add(idx);
-                                idx = idx.saturating_add(1);
-                                if c >= at_col && c < del_end {
-                                    deleted_cols.push((
-                                        disp.clone(),
-                                        internal.clone(),
-                                        new_range,
-                                        tc.name.clone(),
-                                    ));
-                                    false
-                                } else {
-                                    true
-                                }
+                            let deleted = rel_start as usize..rel_end as usize + 1;
+                            let names = tbl.columns.iter().map(|tc| tc.name.as_str());
+                            deleted_cols.push((
+                                tbl.display_name.clone(),
+                                tbl.name.clone(),
+                                new_range,
+                                DeletedColumns::new(names, deleted.clone()),
+                            ));
+                            let mut index = 0;
+                            tbl.columns.retain(|_| {
+                                let stays = !deleted.contains(&index);
+                                index += 1;
+                                stays
                             });
                         }
                         tbl.range = new_range;
@@ -2871,13 +2869,13 @@ impl EditSession {
                         );
                     }
                 }
-                for (disp, internal, rng, col_name) in deleted_cols {
+                for (disp, internal, rng, columns) in deleted_cols {
                     rewrite_workbook_structured_refs(
                         wb,
                         Some((sheet_idx, rng)),
-                        &StructuredRefRewrite::DeleteColumn {
+                        &StructuredRefRewrite::DeleteColumns {
                             table_name: &disp,
-                            deleted_col: &col_name,
+                            columns: &columns,
                             rewrite_unqualified: true,
                         },
                     );
@@ -2885,9 +2883,9 @@ impl EditSession {
                         rewrite_workbook_structured_refs(
                             wb,
                             None,
-                            &StructuredRefRewrite::DeleteColumn {
+                            &StructuredRefRewrite::DeleteColumns {
                                 table_name: &internal,
-                                deleted_col: &col_name,
+                                columns: &columns,
                                 rewrite_unqualified: false,
                             },
                         );
@@ -4235,23 +4233,6 @@ fn rewrite_workbook_structured_refs(
     action: &StructuredRefRewrite<'_>,
 ) {
     wb.references.1 = new_reference_state();
-    // Formulas name a column by its text.
-    let old;
-    let action = &match action {
-        StructuredRefRewrite::DeleteColumn {
-            table_name,
-            deleted_col,
-            rewrite_unqualified,
-        } => {
-            old = column_text(deleted_col);
-            StructuredRefRewrite::DeleteColumn {
-                table_name,
-                deleted_col: &old,
-                rewrite_unqualified: *rewrite_unqualified,
-            }
-        }
-        other => other.clone(),
-    };
     let qualified_only = match action {
         StructuredRefRewrite::RenameColumns {
             table_name,
@@ -4264,13 +4245,13 @@ fn rewrite_workbook_structured_refs(
             new,
             rewrite_unqualified: false,
         },
-        StructuredRefRewrite::DeleteColumn {
+        StructuredRefRewrite::DeleteColumns {
             table_name,
-            deleted_col,
+            columns,
             ..
-        } => StructuredRefRewrite::DeleteColumn {
+        } => StructuredRefRewrite::DeleteColumns {
             table_name,
-            deleted_col,
+            columns,
             rewrite_unqualified: false,
         },
         other => other.clone(),
@@ -4313,8 +4294,12 @@ fn rewrite_workbook_structured_refs(
         for (&(r, c), cell) in sheet.cells.busy_mut() {
             if let Some(ref f) = cell.formula {
                 // Only brackets name a column.
-                if matches!(action, StructuredRefRewrite::RenameColumns { .. }) && !f.contains('[')
-                {
+                let is_by_column = matches!(
+                    action,
+                    StructuredRefRewrite::RenameColumns { .. }
+                        | StructuredRefRewrite::DeleteColumns { .. }
+                );
+                if is_by_column && !f.contains('[') {
                     continue;
                 }
                 let in_owner =

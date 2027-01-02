@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! References to tables (`Sales[Amount]`, `[@Price]`, `Sales`) as plain ranges. A formula
 //! keeps its text. Only what is worked out reads cells, so every function takes a table.
+use std::collections::HashMap;
+use std::ops::Range;
+
 use crate::formula::ast::{CellCoord, Expr};
 use crate::formula::over_sheets::{self, Allowance};
 use crate::model::Workbook;
@@ -19,6 +22,39 @@ pub(crate) fn column_named<'a>(
 ) -> Option<usize> {
     let find = |name: &str| columns.clone().position(|c| same(&column_text(c), name));
     find(name).or_else(|| find(&column_text(name)))
+}
+
+/// Which columns of a table go away, and what references found in it before.
+#[derive(Debug)]
+pub struct DeletedColumns {
+    /// The places and texts of all columns, by their text in small letters.
+    before: HashMap<String, Vec<(usize, String)>>,
+    deleted: Range<usize>,
+}
+
+impl DeletedColumns {
+    /// The `deleted` ones among all `columns`, which are in the order of the table.
+    pub(crate) fn new<'a>(columns: impl Iterator<Item = &'a str>, deleted: Range<usize>) -> Self {
+        let mut before: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for (index, name) in columns.enumerate() {
+            let text = column_text(name).into_owned();
+            let same_key = before.entry(text.to_lowercase()).or_default();
+            same_key.push((index, text));
+        }
+        Self { before, deleted }
+    }
+
+    /// Whether a reference with `name` meant one of them. It finds the same column as
+    /// [`column_named`], but does not look at each one for every reference.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        let find = |name: &str| {
+            let columns = self.before.get(&name.to_lowercase())?;
+            let found = columns.iter().find(|(_, text)| same(text, name));
+            found.map(|(index, _)| *index)
+        };
+        let found = find(name).or_else(|| find(&column_text(name)));
+        found.is_some_and(|index| self.deleted.contains(&index))
+    }
 }
 
 /// The first row and column, and the last ones, that `spec` (`[Amount]`) means in `table`
@@ -317,5 +353,53 @@ fn resolve_beside(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each reference breaks with its own column only, and finds it again if it stays.
+    #[test]
+    fn a_deleted_column_is_the_one_that_references_found() {
+        let names = [
+            "K",
+            "k",
+            "\u{212a}",
+            "_x212A_",
+            "_x212a_",
+            "_X212A_",
+            "_x004B_",
+            "_x004b_",
+            "_x005F_x004B_",
+            "_x005F_x212A_",
+            "K_X0041_",
+            "\u{212a}_x0041_",
+            "_x212A__X0041_",
+            "\u{212a}A",
+            "\u{3a3}\u{3a3}",
+            "\u{3c3}\u{3c2}",
+            "Two",
+        ];
+        for first in names {
+            for second in names {
+                let columns = [first, "Two", second];
+                for deleted in [0..1, 1..2, 2..3, 0..2, 1..3] {
+                    let gone = DeletedColumns::new(columns.into_iter(), deleted.clone());
+                    let left: Vec<usize> = (0..3).filter(|at| !deleted.contains(at)).collect();
+                    for name in names {
+                        let before = column_named(columns.into_iter(), name);
+                        let is_gone = before.is_some_and(|at| deleted.contains(&at));
+                        assert_eq!(gone.has(name), is_gone, "{name} in {columns:?}");
+                        if !is_gone {
+                            let after = column_named(left.iter().map(|&at| columns[at]), name);
+                            let after = after.map(|at| left[at]);
+                            assert_eq!(after, before, "{name} in {columns:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
