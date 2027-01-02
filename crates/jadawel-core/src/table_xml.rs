@@ -2,7 +2,7 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
-use crate::formula::excel_names::{optional_parameters, to_file, OwnFunctions};
+use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
 use crate::formula::tables::column_named;
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{column_text, Table, TableAutoFilter, TableColumn};
@@ -294,10 +294,10 @@ pub(crate) fn rewrite_references(
     is_table: impl Fn(&str) -> bool,
 ) -> String {
     let bytes = formula.as_bytes();
-    let parameters = std::cell::OnceCell::new();
+    let given = std::cell::OnceCell::new();
     let is_parameter = |at: usize| {
-        let parameters = parameters.get_or_init(|| optional_parameters(formula));
-        parameters.contains(&at)
+        let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
+        given.iter().any(|given| given.is_given_at(at))
     };
     let mut out = String::with_capacity(formula.len());
     let mut i = 0usize;
@@ -364,22 +364,27 @@ pub(crate) fn rewrite_references(
                 }
             }
             let ident = &formula[ident_start..j];
-            if bytes.get(j) == Some(&b'[') {
-                if let Some(end) = scan_balanced_brackets(formula, j) {
-                    let bracket_part = &formula[j..end];
-                    if let Some(action) = action {
-                        out.push_str(&rewrite_one_sref(Some(ident), bracket_part, action));
-                    } else {
-                        out.push_str(&formula[i..end]);
-                    }
-                    i = end;
-                    continue;
+            // There can be spaces before the brackets, unless they start another workbook.
+            let next = formula.len() - formula[j..].trim_start().len();
+            let end = scan_balanced_brackets(formula, next)
+                .filter(|&end| next == j || !is_external_workbook_ref(formula, end));
+            if let Some(end) = end {
+                let bracket_part = &formula[next..end];
+                let old = format!("{ident}{bracket_part}");
+                let new = action.map(|a| rewrite_one_sref(Some(ident), bracket_part, a));
+                match new.filter(|new| *new != old) {
+                    Some(new) => out.push_str(&new),
+                    None => out.push_str(&formula[i..end]),
                 }
-            } else {
+                i = end;
+                continue;
+            }
+            if bytes.get(j) != Some(&b'[') {
                 // Bare table name reference (e.g. `=SUM(Sales)` or `=INDEX(Sales,1,1)`),
                 // never touching function calls (`ident(`) or sheet prefixes (`ident!`).
                 let next_ch = formula[j..].chars().next();
-                let is_bare_ref = !matches!(next_ch, Some('(' | '!' | '.'));
+                let is_bare_ref =
+                    !matches!(next_ch, Some('!' | '.')) && bytes.get(next) != Some(&b'(');
                 if is_bare_ref && action.is_none() && is_table(ident) {
                     out.push_str(ident);
                     out.push_str("[]");
@@ -422,8 +427,9 @@ pub(crate) fn rewrite_references(
                     rest.chars().take(count).map(char::len_utf8).sum()
                 });
                 let end = end + more;
+                let before = formula[..i].trim_end().chars().next_back();
                 let is_kept =
-                    external.is_some() || prev_char.is_some_and(is_ident_char) || is_parameter(i);
+                    external.is_some() || before.is_some_and(is_ident_char) || is_parameter(i);
                 match action.filter(|_| !is_kept) {
                     Some(action) => out.push_str(&rewrite_one_sref(None, &formula[i..end], action)),
                     None => out.push_str(&formula[i..end]),

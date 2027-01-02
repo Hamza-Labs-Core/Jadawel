@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Functions that Excel saves with `_xlfn.`, in order. Taken from a workbook that Excel
@@ -252,17 +253,55 @@ fn piece(rest: &str) -> Option<(Piece<'_>, usize)> {
 enum Call {
     Let,
     Lambda,
-    /// Takes a function as an argument.
-    Higher,
     Other,
 }
 
-/// Where `LAMBDA` has parameters that may be left out, such as `[rate]`. They look like columns.
-pub(crate) fn optional_parameters(formula: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    // Whether each call around this part is one of `LAMBDA`.
-    let mut open = Vec::new();
-    let mut is_lambda = false;
+/// A name that `LET` or `LAMBDA` gives to a value. It goes before a table and a defined name.
+pub(crate) struct Given<'a> {
+    name: &'a str,
+    /// Where it is given.
+    at: usize,
+    /// The part of the formula that knows it.
+    known: Range<usize>,
+}
+
+impl Given<'_> {
+    /// Whether `name` is this one in that place of the formula.
+    pub(crate) fn is(&self, name: &str, at: usize) -> bool {
+        (self.at == at || self.known.contains(&at))
+            && self.name.to_lowercase() == name.to_lowercase()
+    }
+
+    /// Whether this one is given in that place, where `[rate]` is no column.
+    pub(crate) fn is_given_at(&self, at: usize) -> bool {
+        self.at == at
+    }
+}
+
+/// The names that `LET` and `LAMBDA` give in a formula, which are calculated in the same way:
+/// `LET` has one from the argument after its value on, `LAMBDA` from its next argument on. One in
+/// parentheses, `LET((x),1,x)`, is a name as well. `own` are no functions of Excel.
+pub(crate) fn given_names<'a>(formula: &'a str, own: &OwnFunctions) -> Vec<Given<'a>> {
+    struct Around {
+        call: Call,
+        /// What is before the parenthesis.
+        before: Option<char>,
+        argument: usize,
+        /// Where the names of this call are in the result.
+        given: Vec<usize>,
+        next: Option<usize>,
+    }
+    let starts = |c: Option<char>| matches!(c, Some('(' | ',' | ';'));
+    let mut found: Vec<Given<'_>> = Vec::new();
+    let has = |word: &str| {
+        let mut parts = formula.as_bytes().windows(word.len());
+        parts.any(|part| part.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    if !has("LET") && !has("LAMBDA") {
+        return found;
+    }
+    let mut open: Vec<Around> = Vec::new();
+    let mut last = Call::Other;
     let mut before = None;
     let mut i = 0;
     while let Some((piece, len)) = piece(&formula[i..]) {
@@ -271,33 +310,92 @@ pub(crate) fn optional_parameters(formula: &str) -> Vec<usize> {
             i = end;
             continue;
         }
-        let after = formula[end..].trim_start().chars().next();
+        let rest = formula[end..].trim_start();
+        let mut call = Call::Other;
+        let mut name = None;
         match piece {
-            Piece::Other('(') => open.push(is_lambda),
-            Piece::Other(')') => {
-                open.pop();
+            Piece::Name(word) if rest.starts_with('(') => {
+                let plain = plain_function(word);
+                call = match () {
+                    _ if plain == word && own.has(word) => Call::Other,
+                    _ if same(plain, "LET") => Call::Let,
+                    _ if same(plain, "LAMBDA") => Call::Lambda,
+                    _ => Call::Other,
+                };
             }
-            Piece::Closed(text) if text.starts_with('[') => {
-                let is_whole =
-                    matches!(before, Some('(' | ',' | ';')) && matches!(after, Some(',' | ';'));
-                if is_whole && open.last() == Some(&true) {
-                    found.push(i);
+            Piece::Name(word) => {
+                let plain = without(word, PARAMETER).or_else(|| without(word, OPTIONAL));
+                name = Some((plain.unwrap_or(word), false));
+            }
+            Piece::Closed(text) => {
+                let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+                name = inner.map(|inner| (inner, true));
+            }
+            Piece::Other('(') => open.push(Around {
+                call: last,
+                before,
+                argument: 0,
+                given: Vec::new(),
+                next: None,
+            }),
+            Piece::Other(')') => {
+                for index in open.pop().into_iter().flat_map(|around| around.given) {
+                    found[index].known.end = i;
                 }
             }
-            _ => {}
+            Piece::Other(',' | ';') => {
+                if let Some(around) = open.last_mut() {
+                    around.argument += 1;
+                    if around.argument.is_multiple_of(2) {
+                        if let Some(index) = around.next.take() {
+                            found[index].known.start = end;
+                        }
+                    }
+                }
+            }
+            Piece::Other(_) => {}
         }
-        is_lambda = matches!(piece, Piece::Name(name) if same(plain_function(name), "LAMBDA"));
+        if let Some((name, is_optional)) = name.filter(|_| starts(before)) {
+            // Go out of the parentheses that have only this name in them.
+            let mut depth = open.len();
+            let mut outside = before;
+            let mut rest = Some(rest);
+            while outside == Some('(') {
+                let Some(around) = depth.checked_sub(1).map(|at| &open[at]) else {
+                    break;
+                };
+                if !starts(around.before) {
+                    break;
+                }
+                outside = around.before;
+                depth -= 1;
+                rest = rest.and_then(|r| r.strip_prefix(')')).map(str::trim_start);
+            }
+            let is_whole = rest.is_some_and(|rest| rest.starts_with([',', ';']));
+            if let Some(around) = open[..depth].last_mut().filter(|_| is_whole) {
+                let start = match around.call {
+                    Call::Lambda => Some(end),
+                    Call::Let if !is_optional && around.argument.is_multiple_of(2) => {
+                        around.next = Some(found.len());
+                        Some(formula.len())
+                    }
+                    _ => None,
+                };
+                if let Some(start) = start {
+                    around.given.push(found.len());
+                    found.push(Given {
+                        name,
+                        at: i,
+                        known: start..formula.len(),
+                    });
+                }
+            }
+        }
+        last = call;
         before = formula[i..end].chars().next_back();
         i = end;
     }
     found
-}
-
-struct Open {
-    call: Call,
-    argument: usize,
-    /// How many names were known outside.
-    names: usize,
 }
 
 /// Functions of the macros in a workbook that have the name of a newer function of Excel,
@@ -509,78 +607,65 @@ fn prefixed<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
     if !formula.contains('(') {
         return formula.into();
     }
+    let given = given_names(formula, own);
     let mut out = String::new();
     // What is in `out`. Nothing is copied until something changes.
     let mut done = 0;
-    let mut open: Vec<Open> = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
-    let mut last = Call::Other;
+    // Whether each call around this part takes a function as an argument.
+    let mut open = Vec::new();
+    let mut is_higher = false;
     let mut before = None;
     let mut i = 0;
     while let Some((piece, len)) = piece(&formula[i..]) {
         let after = formula[i + len..].trim_start().chars().next();
-        let whole = |before| matches!(before, Some('(' | ',')) && matches!(after, Some(',' | ')'));
+        let is_given = |name: &str| given.iter().any(|given| given.is(name, i));
         let mut change: Option<(&str, &str)> = None;
-        let mut call = Call::Other;
-        match piece {
-            Piece::Name(name) => {
-                let called = formula[i + len..].starts_with('(');
-                let plain = plain_function(name);
-                if before == Some('!') || after == Some('!') {
-                    // A name of a sheet, or the sheet itself.
-                } else if names.iter().any(|n| same(n, name)) {
-                    change = Some((PARAMETER, name));
-                } else if called && plain == name && own.has(name) {
-                    // The function of the macros.
-                } else if called {
-                    call = match () {
-                        _ if same(plain, "LET") => Call::Let,
-                        _ if same(plain, "LAMBDA") => Call::Lambda,
-                        _ if HIGHER.iter().any(|f| same(plain, f)) => Call::Higher,
-                        _ => Call::Other,
-                    };
-                    if plain == name && is_prefixed(name) {
-                        let two = same(name, "FILTER") || same(name, "SORT");
-                        change = Some((if two { "_xlfn._xlws." } else { FUNCTION }, name));
-                    }
-                } else if let Some(open) = open.last().filter(|_| whole(before)) {
-                    let gives_name = after == Some(',')
-                        && (open.call == Call::Lambda
-                            || open.call == Call::Let && open.argument % 2 == 0);
-                    if gives_name && !name.starts_with("_xl") {
-                        names.push(name);
+        let text = &formula[i..i + len];
+        if !text.trim().is_empty() {
+            let was_higher = std::mem::take(&mut is_higher);
+            match piece {
+                Piece::Name(name) => {
+                    let called = after == Some('(');
+                    let plain = plain_function(name);
+                    let is_whole =
+                        matches!(before, Some('(' | ',')) && matches!(after, Some(',' | ')'));
+                    if before == Some('!') || matches!(after, Some('!' | '[')) {
+                        // A name of a sheet, the sheet itself or a table.
+                    } else if is_given(name) {
                         change = Some((PARAMETER, name));
-                    } else if open.call == Call::Higher && PLAIN.iter().any(|f| same(name, f)) {
+                    } else if called && plain == name && own.has(name) {
+                        // The function of the macros.
+                    } else if called {
+                        is_higher = HIGHER.iter().any(|f| same(plain, f));
+                        if plain == name && is_prefixed(name) {
+                            let two = same(name, "FILTER") || same(name, "SORT");
+                            change = Some((if two { "_xlfn._xlws." } else { FUNCTION }, name));
+                        }
+                    } else if is_whole
+                        && open.last() == Some(&true)
+                        && PLAIN.iter().any(|f| same(name, f))
+                    {
                         change = Some((HANDED_OVER, name));
                     }
                 }
-            }
-            Piece::Closed(text) => {
-                let lambda = open.last().is_some_and(|open| open.call == Call::Lambda);
-                let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
-                if let Some(name) = inner.filter(|_| lambda && whole(before)) {
-                    if !name.is_empty() && name.chars().all(in_name) {
-                        names.push(name);
-                        change = Some((OPTIONAL, name));
-                    }
+                Piece::Closed(text) => {
+                    let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+                    change = inner
+                        .filter(|name| !name.is_empty() && name.chars().all(in_name))
+                        .filter(|name| {
+                            given
+                                .iter()
+                                .any(|given| given.at == i && given.name == *name)
+                        })
+                        .map(|name| (OPTIONAL, name));
                 }
-            }
-            Piece::Other('(') => open.push(Open {
-                call: last,
-                argument: 0,
-                names: names.len(),
-            }),
-            Piece::Other(')') => {
-                if let Some(open) = open.pop() {
-                    names.truncate(open.names);
+                Piece::Other('(') => open.push(was_higher),
+                Piece::Other(')') => {
+                    open.pop();
                 }
+                Piece::Other(_) => {}
             }
-            Piece::Other(',' | ';') => {
-                if let Some(open) = open.last_mut() {
-                    open.argument += 1;
-                }
-            }
-            Piece::Other(_) => {}
+            before = text.chars().next_back();
         }
         if let Some((prefix, name)) = change {
             out.push_str(&formula[done..i]);
@@ -588,9 +673,6 @@ fn prefixed<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
             out.push_str(name);
             done = i + len;
         }
-        last = call;
-        let text = &formula[i..i + len];
-        before = text.trim_end().chars().next_back().or(before);
         i += len;
     }
     finish(formula, out, done)
@@ -729,10 +811,56 @@ mod tests {
             "LAMBDA([p],SUM([c],1)+LAMBDA([p],[c])(2))",
             "LAMBDA(SUM([c],2),x,[c]+1)&\"LAMBDA([c],1)\"",
             "'LAMBDA('!A1+([c])+T[c]",
+            "LAMBDA(([p]), ( ( [p] ) ) ,([c]))(([c]),[c])",
+            "LAMBDA(x,LAMBDA(([p]),([c]))([c]),[c])",
+            "LAMBDA(([c])+1,SUM(([c]),1),([c],1),-([c]),T [c],[c])",
         ] {
-            let found = optional_parameters(formula);
-            let wanted = formula.match_indices("[p]").map(|(at, _)| at);
-            assert_eq!(found, wanted.collect::<Vec<_>>(), "{formula}");
+            let given = given_names(formula, &OwnFunctions::default());
+            for (at, _) in formula.match_indices('[') {
+                let is_parameter = given.iter().any(|name| name.is_given_at(at));
+                assert_eq!(is_parameter, formula[at..].starts_with("[p]"), "{formula}");
+            }
+        }
+    }
+
+    /// Each `T` that is the table is marked, and no other one.
+    #[test]
+    fn names_are_known_where_they_are_calculated() {
+        for marked in [
+            "<T>+LET(a,<T>,T,<T>,T+a)+<T>",
+            "LET(T,1,b,T,T+b)&\"T,\"&<T>",
+            "_xlfn.LET ( _xlpm.T , <T> , SUM(T,{1,2;3,4}) )",
+            "LAMBDA(a,<T>+a)(<T>)+LAMBDA(T,a,T+a)(<T>,2)",
+            "LAMBDA([T],T)(<T>)+LAMBDA(a,_xlop.T,T)(<T>)",
+            "LET(f,LAMBDA(T,T*2),f(<T>)+<T>)",
+            "LET(a,LET(T,<T>,T),b,<T>,LET(T,a,T+b))",
+            "LET(t,1;T+1)+let(a,1,<T>)+lambda(t,T)(1)",
+            // Only a value, and not a name of its own.
+            "LET(a,<T>,<T>)+SUM(<T>,1)+LET(<T>+1,2,<T>)+LAMBDA(<T>)()",
+            "LET(T,<T>,'T,'!A1+T",
+            // In parentheses it is a name just the same.
+            "LET((T),<T>,(T))+(<T>)",
+            "LET( ( (T) ) ,1,a,<T [x]>,T)",
+            "LAMBDA(((T)),a,T)(<T>,1)+LAMBDA(a,([T]),T)(<T>)",
+            "LET((<T>)+1,2,<T>)+LET(a,(<T>),(<T>))+LET(((<T>)),1)",
+            "LET((<T>,1),2,<T>)+LAMBDA(a,(<T>))(1)+LET(SUM(<T>),1,<T>)",
+            "f((<T>),1)+(LET)((<T>),1,<T>)",
+        ] {
+            let formula = marked.replace(['<', '>'], "");
+            let given = given_names(&formula, &OwnFunctions::default());
+            let mut i = 0;
+            let mut out = String::new();
+            while let Some((piece, len)) = piece(&formula[i..]) {
+                let text = &formula[i..i + len];
+                let is_word = matches!(piece, Piece::Name(name) if same(name, "T"));
+                if is_word && !given.iter().any(|name| name.is(text, i)) {
+                    out.push_str(&format!("<{text}>"));
+                } else {
+                    out.push_str(text);
+                }
+                i += len;
+            }
+            assert_eq!(out, marked);
         }
     }
 
@@ -900,6 +1028,36 @@ mod tests {
             (
                 "LET(x,SEQUENCE(2),SUM(x,LAMBDA(x,x*2)(x)))",
                 "_xlfn.LET(_xlpm.x,_xlfn.SEQUENCE(2),SUM(_xlpm.x,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)(_xlpm.x)))",
+            ),
+            // A value does not know its own name. With brackets it is always a table.
+            (
+                "LET(T,SUM(T[]),x,T+SUM(T[a]),LET(x,x+1,x))",
+                "_xlfn.LET(_xlpm.T,SUM(T[]),_xlpm.x,_xlpm.T+SUM(T[a]),_xlfn.LET(_xlpm.x,_xlpm.x+1,_xlpm.x))",
+            ),
+            (
+                "LET(T,T+1,T)+LET(a,1,T,a,T)",
+                "_xlfn.LET(_xlpm.T,T+1,_xlpm.T)+_xlfn.LET(_xlpm.a,1,_xlpm.T,_xlpm.a,_xlpm.T)",
+            ),
+            (
+                "LET((x),1,y,((x)),x+y)",
+                "_xlfn.LET((_xlpm.x),1,_xlpm.y,((_xlpm.x)),_xlpm.x+_xlpm.y)",
+            ),
+            (
+                "LAMBDA((a),([b]),a+b)(1)",
+                "_xlfn.LAMBDA((_xlpm.a),(_xlop.b),_xlpm.a+_xlpm.b)(1)",
+            ),
+            // The last argument is the result, and not a parameter.
+            (
+                "SUM(LAMBDA(x,[x])(42))+SUM(LAMBDA(x,([x]))(42))",
+                "SUM(_xlfn.LAMBDA(_xlpm.x,[x])(42))+SUM(_xlfn.LAMBDA(_xlpm.x,([x]))(42))",
+            ),
+            (
+                "LAMBDA([a],LAMBDA( ( ([b]) ) ,[b])(a))(1)",
+                "_xlfn.LAMBDA(_xlop.a,_xlfn.LAMBDA( ( (_xlop.b) ) ,[b])(_xlpm.a))(1)",
+            ),
+            (
+                "LET (T,1,SUM(T [a])+T)",
+                "_xlfn.LET (_xlpm.T,1,SUM(T [a])+_xlpm.T)",
             ),
             ("BYROW(A1:B2,SUM)", "_xlfn.BYROW(A1:B2,_xleta.SUM)"),
             (

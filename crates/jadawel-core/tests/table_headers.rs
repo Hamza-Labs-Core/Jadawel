@@ -777,6 +777,15 @@ fn follows(
     for s in [&mut s, &mut again] {
         s.set_cell_input(0, 1, 0, "10").unwrap();
         check(s.workbook(), None, &new);
+        assert!(s.undo());
+        check(s.workbook(), None, &old);
+        assert!(s.redo());
+        check(s.workbook(), None, &new);
+        let mut file = EditSession::from_workbook(reopened(s.workbook()));
+        file.recalculate_with_date(None).unwrap();
+        check(file.workbook(), None, &new);
+        file.set_cell_input(0, 1, 0, "1").unwrap();
+        check(file.workbook(), None, &old);
     }
 }
 
@@ -797,6 +806,44 @@ fn a_parameter_is_no_column() {
             number(6.),
             number(15.),
         ),
+        // In parentheses it is a parameter as well.
+        (
+            "LAMBDA(x,([Column1]),x+Column1)(1,2)",
+            "LAMBDA(x,([Column1]),x+Column1)(1,2)",
+            number(3.),
+            number(3.),
+        ),
+        (
+            "LAMBDA(x, ( ( [Column1] ) ) ,SUM(([Column1]))+Column1)(1,2)",
+            "LAMBDA(x, ( ( [Column1] ) ) ,SUM(([x]))+Column1)(1,2)",
+            number(6.),
+            number(15.),
+        ),
+        (
+            "LAMBDA(x,LAMBDA(([Column1]),SUM([Column1])+Column1)(x))(2)",
+            "LAMBDA(x,LAMBDA(([Column1]),SUM([x])+Column1)(x))(2)",
+            number(6.),
+            number(15.),
+        ),
+        // The result of a function is a column, also when a parameter has its new name.
+        (
+            "SUM(LAMBDA(x,[[Column1]])(42))",
+            "SUM(LAMBDA(x,[x])(42))",
+            number(4.),
+            number(13.),
+        ),
+        (
+            "SUM(LAMBDA(x, ( [[Column1]] ) )(42))",
+            "SUM(LAMBDA(x, ( [x] ) )(42))",
+            number(4.),
+            number(13.),
+        ),
+        (
+            "SUM(LAMBDA(x,LAMBDA(([y]),[[Column1]])(x))(42))",
+            "SUM(LAMBDA(x,LAMBDA(([y]),[x])(x))(42))",
+            number(4.),
+            number(13.),
+        ),
         (
             "SUM([Column1],[Column1])&\"[Column1]\"",
             "SUM([x],[x])&\"[Column1]\"",
@@ -805,6 +852,36 @@ fn a_parameter_is_no_column() {
         ),
     ] {
         follows(("x", "Units"), (0, 1, 1), (formula, after), (old, new));
+    }
+}
+
+#[test]
+fn a_column_after_a_space_belongs_to_its_table() {
+    let number = CellValue::Number;
+    for (at, formula, after, old, new) in [
+        ((1, 5, 0), "SUM(Sales [Column1])", "SUM(Sales[x])", 4., 13.),
+        ((0, 1, 1), "SUM(Sales  [Column1])", "SUM(Sales[x])", 4., 13.),
+        (
+            (1, 5, 0),
+            "SUM(Sales [Column1] : Sales [Column2])",
+            "SUM(Sales[x] : Sales[Units])",
+            12.,
+            21.,
+        ),
+        (
+            (0, 1, 1),
+            "LAMBDA(x,Column1,SUM(Sales [Column1])+Column1)(1,2)",
+            "LAMBDA(x,Column1,SUM(Sales[x])+Column1)(1,2)",
+            6.,
+            15.,
+        ),
+    ] {
+        follows(
+            ("x", "Units"),
+            at,
+            (formula, after),
+            (number(old), number(new)),
+        );
     }
 }
 
@@ -881,6 +958,11 @@ fn only_references_to_the_table_get_new_names() {
         ),
         ("[a]:Sales[b]", "[b]:Sales[a]"),
         (
+            "Sales [a]:Sales\n[[#Data],[b]]+Other [a]",
+            "Sales[b]:Sales[[#Data],[a]]+Other [a]",
+        ),
+        ("Sales [a]Jan!A1+[a]", "Sales [a]Jan!A1+[b]"),
+        (
             "LAMBDA([a],[a])+_xlfn.LAMBDA(x,[b],1)",
             "LAMBDA([a],[b])+_xlfn.LAMBDA(x,[b],1)",
         ),
@@ -892,6 +974,8 @@ fn only_references_to_the_table_get_new_names() {
         "[1]Sheet1!A1+[a]Sheet1!A1+[a]Jan:Mar!A1",
         "[1]!Sales[a]+[Book.xlsx]!Sales[[#Data],[a b]:[a]]",
         "Book.xlsx!Sales[a]+'[a]Sheet1'!A1+'C:\\Book.xlsx'!Sales[a]",
+        "[1]!Sales [a]+Book.xlsx!Sales [a]+'C:\\Book.xlsx'!Sales [[#Data],[a]]",
+        "Other [a]+Other\t[[a]:[b]]+Sales [c]+\"Sales [a]\"",
     ] {
         assert_eq!(rewrite_structured_refs_in_formula(same, &action), same);
     }
