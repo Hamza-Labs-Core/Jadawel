@@ -1426,24 +1426,30 @@ impl NewHeaders {
                 continue;
             }
             // Only names that stay are in the way. The others give theirs up.
-            let mut used: HashSet<String> = (first..)
+            let used: HashSet<String> = (first..)
                 .zip(&table.columns)
                 .filter(|(col, _)| !written.contains_key(&(row, *col)))
                 .map(|(_, column)| column_key(&column.name))
                 .collect();
-            for (&at, cell) in own() {
+            let texts = own().map(|(_, cell)| {
                 let text = cell.value.to_plain_string();
-                let (name, value) = if text.trim().is_empty() {
-                    let name = unique_column_name_against(None, &used);
-                    let value = CellValue::text(column_text(&name));
-                    (name, value)
-                } else {
+                // A blank one has no name of its own.
+                if !text.trim().is_empty() {
                     tables::check_letters(&text)?;
-                    let name = tables::whole_name(&text, &used)?;
-                    let value = tables::named(Some(&cell.value), &text, &name)?;
-                    (name, value)
+                }
+                let column = to_column(&text).into_owned();
+                Ok((text, column))
+            });
+            let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
+            let wanted = texts.iter().map(|(_, column)| Wanted::Own(column));
+            let wanted: Vec<Wanted<'_>> = wanted.collect();
+            let names = tables::whole_names(used, &wanted)?;
+            for (((&at, cell), (text, _)), name) in own().zip(&texts).zip(names) {
+                let value = if text.trim().is_empty() {
+                    CellValue::text(column_text(&name))
+                } else {
+                    tables::named(Some(&cell.value), text, &name)?
                 };
-                used.insert(column_key(&name));
                 let from = match links {
                     Links::Kept => sheet.get_cell(at.0, at.1),
                     Links::Written => Some(cell),

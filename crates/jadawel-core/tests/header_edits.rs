@@ -1015,3 +1015,54 @@ fn a_name_that_only_its_own_column_had_stays_as_it_is_typed() {
     assert_eq!(formula(&s, "H2"), "SUM(Tbl[_x0041_])");
     assert_eq!(shown(&s, "H2"), "5");
 }
+
+#[test]
+fn headers_that_are_pasted_together_take_no_name_from_a_later_one() {
+    for (headers, after) in [
+        (
+            ["_x0041_", "_X0041_", "_X0041_2"],
+            ["_x0041_", "_X0041_3", "_X0041_2"],
+        ),
+        (["Qty", "qty", "QTY2"], ["Qty", "qty3", "QTY2"]),
+        (
+            ["", "Column1", "column2"],
+            ["Column3", "Column1", "column2"],
+        ),
+        // `_x0042_2` is B2 in the way of a file.
+        (["_x0042_", "_X0042_", "B2"], ["_x0042_", "_X0042_3", "B2"]),
+    ] {
+        let mut s = session(&[
+            ("A1", "One"),
+            ("B1", "Two"),
+            ("C1", "Three"),
+            ("A2", "3"),
+            ("B2", "5"),
+            ("C2", "7"),
+        ]);
+        let options = TableCreateOptions {
+            name: Some("Tbl".into()),
+            ..TableCreateOptions::default()
+        };
+        s.create_table(0, 0, 0, 1, 2, options).unwrap();
+        let cells = ["H1", "H2", "H3"];
+        for (cell, name) in cells.into_iter().zip(["One", "Two", "Three"]) {
+            put(&mut s, cell, &format!("=SUM(Tbl[{name}])"));
+        }
+        let clip = Clip::from_text(&headers.join("\t")).unwrap();
+        paste(&mut s, "A1", &clip);
+        let mut values = [3, 5, 7];
+        for round in 1..=3 {
+            s.recalculate_with_date(None).unwrap();
+            for (col, input) in [("B2", 1), ("C2", 2)] {
+                for (i, name) in after.into_iter().enumerate() {
+                    assert_eq!(shown(&s, ["A1", "B1", "C1"][i]), name);
+                    assert_eq!(formula(&s, cells[i]), format!("SUM(Tbl[{name}])"));
+                    assert_eq!(shown(&s, cells[i]), values[i].to_string(), "{name}");
+                }
+                values[input] += round * 10;
+                put(&mut s, col, &values[input].to_string());
+            }
+            s = EditSession::from_workbook(reopened(s.workbook()));
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! WCAG contrast helpers, and effective cell style resolution.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{JadawelError, Result};
@@ -379,7 +379,8 @@ impl Table {
             .filter(|&(i, _)| skip_idx != Some(i))
             .map(|(_, c)| column_key(&c.name))
             .collect();
-        unique_column_name_against(preferred, &used)
+        let mut names = column_names(used, &[Wanted::New(preferred)]);
+        names.pop().unwrap_or_default()
     }
 
     /// Drops any `*DxfId` fields referencing indices `>= dxf_count`.
@@ -472,46 +473,158 @@ fn column_name(text: &str, longest: usize) -> String {
 /// The name is written as Excel files have it: at most [`MAX_COLUMN_NAME`] characters, and
 /// a line break as `_x000a_`. [`column_text`] gives what its header cell shows.
 pub fn unique_column_name_against(preferred: Option<&str>, used: &HashSet<String>) -> String {
-    let base = preferred.filter(|s| !s.trim().is_empty());
-    if let Some(raw) = base {
-        let raw = column_name(raw, MAX_COLUMN_NAME);
-        if !used.contains(&column_key(&raw)) {
-            return raw;
-        }
-        let mut suffix = 2u32;
-        loop {
-            let end = suffix.to_string();
-            let candidate = column_name(&raw, MAX_COLUMN_NAME - end.len()) + &end;
-            if !used.contains(&column_key(&candidate)) {
-                return candidate;
-            }
-            suffix = suffix.saturating_add(1);
-        }
-    }
-    let mut n = 1u32;
-    loop {
-        let candidate = format!("Column{n}");
-        if !used.contains(&column_key(&candidate)) {
-            return candidate;
-        }
-        n = n.saturating_add(1);
-    }
+    let mut names = column_names(used.clone(), &[Wanted::New(preferred)]);
+    names.pop().unwrap_or_default()
 }
 
-/// The name that [`unique_column_name_against`] gives a column for `text`, if that leaves all of
-/// the text in it. `None` if it is too long, also with the number that it needs.
-pub(crate) fn whole_column_name(text: &str, used: &HashSet<String>) -> Option<String> {
-    let whole = column_name(text, usize::MAX);
-    let free = |name: &String| !used.contains(&column_key(name));
-    let room = MAX_COLUMN_NAME.checked_sub(column_text(&whole).encode_utf16().count())?;
-    if free(&whole) {
-        return Some(whole);
+/// What a column should be called.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Wanted<'a> {
+    /// Its name, or what its header says. Formulas may use it already.
+    Own(&'a str),
+    /// It has no name. This would be a good one.
+    New(Option<&'a str>),
+}
+
+/// Names for columns of one table, all worked out together. The first column that wants a name
+/// keeps it, and only then the others get numbers, so no number takes the name of a later column
+/// away. `used` has the [`column_key`] of each other column. Names that are too long are cut.
+pub(crate) fn column_names(used: HashSet<String>, wanted: &[Wanted<'_>]) -> Vec<String> {
+    // Without `whole` there is always a name.
+    assign(used, wanted, false).unwrap_or_default()
+}
+
+/// The same, but `None` if a name of a column would be cut, also to make room for its number.
+pub(crate) fn whole_column_names(
+    used: HashSet<String>,
+    wanted: &[Wanted<'_>],
+) -> Option<Vec<String>> {
+    assign(used, wanted, true)
+}
+
+/// How long a name is where it is shown.
+fn units(name: &str) -> usize {
+    column_text(name).encode_utf16().count()
+}
+
+fn assign(used: HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<Vec<String>> {
+    let mut names = Names {
+        used,
+        next: HashMap::new(),
+        next_blank: 1,
+    };
+    let filled = |text: &&str| !text.trim().is_empty();
+    let own = |wanted: &Wanted<'_>| match wanted {
+        Wanted::Own(text) => Some(*text)
+            .filter(filled)
+            .map(|text| column_name(text, usize::MAX)),
+        Wanted::New(_) => None,
+    };
+    let own: Vec<Option<String>> = wanted.iter().map(own).collect();
+    let mut out: Vec<Option<String>> = vec![None; wanted.len()];
+    for (out, name) in out.iter_mut().zip(&own) {
+        let Some(name) = name else {
+            continue;
+        };
+        if units(name) <= MAX_COLUMN_NAME {
+            *out = names.keep(name).then(|| name.clone());
+        } else if whole {
+            return None;
+        }
     }
-    (2u32..)
-        .map(|number| number.to_string())
-        .take_while(|end| end.len() <= room)
-        .map(|end| format!("{whole}{end}"))
-        .find(free)
+    for (out, wanted) in out.iter_mut().zip(wanted) {
+        if let Wanted::New(Some(text)) = wanted {
+            if filled(text) {
+                let name = column_name(text, MAX_COLUMN_NAME);
+                *out = names.keep(&name).then_some(name);
+            }
+        }
+    }
+    for ((out, own), wanted) in out.iter_mut().zip(&own).zip(wanted) {
+        if out.is_some() {
+            continue;
+        }
+        let text = match wanted {
+            Wanted::Own(_) => own.as_deref(),
+            Wanted::New(text) => text.filter(filled),
+        };
+        let Some(text) = text else {
+            *out = Some(names.blank());
+            continue;
+        };
+        let name = column_name(text, MAX_COLUMN_NAME);
+        *out = if names.keep(&name) {
+            Some(name)
+        } else if let Some(name) = names.numbered(&name, whole && own.is_some()) {
+            Some(name)
+        } else if whole && own.is_some() {
+            return None;
+        } else {
+            Some(names.blank())
+        };
+    }
+    out.into_iter().collect()
+}
+
+/// The names of a table while its columns get theirs.
+struct Names {
+    used: HashSet<String>,
+    /// The next number to try after a name with so many digits. The ones before it are taken, so
+    /// thousands of columns with one name do not each start again.
+    next: HashMap<(String, u32), u32>,
+    next_blank: u32,
+}
+
+impl Names {
+    /// Take this name. Returns whether it was free.
+    fn keep(&mut self, name: &str) -> bool {
+        self.used.insert(column_key(name))
+    }
+
+    /// Whether a reference with this text means no column yet. It can also have the name of one
+    /// in the way of a file, as `_x0042_2` has `B2`.
+    fn is_free(&self, name: &str) -> bool {
+        let key = column_key(name);
+        !self.used.contains(&key) && (!key.contains("_x") || !self.used.contains(&column_key(&key)))
+    }
+
+    /// Take a name with a number after it, which may cut the name unless it has to be `whole`.
+    fn numbered(&mut self, name: &str, whole: bool) -> Option<String> {
+        let length = units(name);
+        for digits in 1..=9 {
+            let room = MAX_COLUMN_NAME - digits as usize;
+            if whole && length > room {
+                return None;
+            }
+            let start = column_name(name, room);
+            let end = 10_u32.pow(digits);
+            let next = self.next.entry((column_key(&start), digits));
+            let mut number = *next.or_insert((end / 10).max(2));
+            let mut found = None;
+            while number < end && found.is_none() {
+                let name = format!("{start}{number}");
+                number += 1;
+                found = self.is_free(&name).then_some(name);
+            }
+            self.next.insert((column_key(&start), digits), number);
+            if let Some(name) = found {
+                self.keep(&name);
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    /// Take a name for a column that has none.
+    fn blank(&mut self) -> String {
+        loop {
+            let name = format!("Column{}", self.next_blank);
+            self.next_blank = self.next_blank.saturating_add(1);
+            if self.keep(&name) {
+                return name;
+            }
+        }
+    }
 }
 
 /// Options used when creating a new worksheet table via [`crate::EditSession::create_table`].
@@ -2253,5 +2366,37 @@ pub fn ods_table_loss_warning(wb: &Workbook, arabic: bool) -> String {
         "سيؤدي التصدير بصيغة \u{2066}ODS\u{2069} إلى فقدان أنماط الجداول ومراجعها المنظّمة (لا يدعم \u{2066}ODS\u{2069} سوى نطاقات قواعد البيانات وأنماط الخلايا المباشرة).".to_string()
     } else {
         "Exporting as ODS will lose table styles and structured table metadata (ODS only supports database ranges and direct cell styles).".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_columns_with_one_name_take_no_long_time() {
+        let start = std::time::Instant::now();
+        let long = "n".repeat(300);
+        for (text, last) in [
+            ("x", "x16384".to_owned()),
+            (&*long, format!("{}16384", "n".repeat(250))),
+            ("", "Column16384".to_owned()),
+        ] {
+            let names = column_names(HashSet::new(), &vec![Wanted::Own(text); 16_384]);
+            assert_eq!(names.last(), Some(&last));
+            let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
+            assert_eq!(keys.len(), names.len());
+            assert!(names.iter().all(|name| units(name) <= MAX_COLUMN_NAME));
+        }
+        assert!(start.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn a_name_that_is_cut_leaves_a_whole_one_alone() {
+        let (whole, long) = ("n".repeat(255), "n".repeat(256));
+        let wanted = [Wanted::Own(&long), Wanted::Own(&whole)];
+        let names = column_names(HashSet::new(), &wanted);
+        assert_eq!(names, [format!("{}2", "n".repeat(254)), whole.clone()]);
+        assert_eq!(whole_column_names(HashSet::new(), &wanted), None);
     }
 }

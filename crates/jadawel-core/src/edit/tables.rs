@@ -186,10 +186,9 @@ pub(super) fn check_letters(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The name of a column whose header says `text`: all of it, with a number if its [`column_key`]
-/// is in `used`. An error if there is no room for that.
-pub(super) fn whole_name(text: &str, used: &HashSet<String>) -> Result<String> {
-    whole_column_name(&to_column(text), used).ok_or_else(|| {
+/// [`whole_column_names`] for these columns, or the error that says why there are none.
+pub(super) fn whole_names(used: HashSet<String>, wanted: &[Wanted<'_>]) -> Result<Vec<String>> {
+    whole_column_names(used, wanted).ok_or_else(|| {
         tracing::debug!("refused a header that is too long");
         JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
     })
@@ -227,22 +226,29 @@ pub(super) fn header_cells<'a>(
     cols: std::ops::RangeInclusive<u32>,
     names: impl Fn(usize) -> Option<&'a str>,
 ) -> Result<Vec<(String, Cell)>> {
-    let mut used = HashSet::new();
-    let mut out = Vec::new();
-    for (index, col) in cols.enumerate() {
-        let old = wb.sheets[sheet].get_cell(row, col);
-        let text = header_text(wb, old)?;
-        let is_blank = text.trim().is_empty();
-        let name = if is_blank {
-            unique_column_name_against(names(index), &used)
+    let texts = cols.clone().map(|col| {
+        let text = header_text(wb, wb.sheets[sheet].get_cell(row, col))?;
+        let column = to_column(&text).into_owned();
+        Ok((text, column))
+    });
+    let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
+    let wanted = texts.iter().enumerate().map(|(index, (text, column))| {
+        if text.trim().is_empty() {
+            Wanted::New(names(index))
         } else {
-            whole_name(&text, &used)?
-        };
-        used.insert(column_key(&name));
+            Wanted::Own(column)
+        }
+    });
+    let wanted: Vec<Wanted<'_>> = wanted.collect();
+    let all = whole_names(HashSet::new(), &wanted)?;
+    let mut out = Vec::new();
+    for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
+        let old = wb.sheets[sheet].get_cell(row, col);
+        let is_blank = text.trim().is_empty();
         let value = if is_blank {
             CellValue::text(column_text(&name))
         } else {
-            named(old.map(|cell| &cell.value), &text, &name)?
+            named(old.map(|cell| &cell.value), text, &name)?
         };
         let cell = Cell {
             value,
