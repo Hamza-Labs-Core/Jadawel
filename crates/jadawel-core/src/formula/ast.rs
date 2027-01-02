@@ -698,16 +698,47 @@ fn is_only_located(
     args: &[Expr],
     index: usize,
 ) -> bool {
-    asks_where(function, args, index)
-        && match &args[index] {
-            Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
-            Expr::Name(name) => {
-                tables::definition(wb, at, name, NAME_PARSE_DEPTH).is_some_and(|(_, def)| {
-                    matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })
-                })
-            }
-            _ => false,
+    asks_where(function, args, index) && is_place(wb, at, &args[index])
+}
+
+/// Whether this is a cell or a range, or a name for one.
+fn is_place(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    match expr {
+        Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
+        Expr::Name(name) => tables::definition(wb, at, name, NAME_PARSE_DEPTH)
+            .is_some_and(|(_, def)| matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })),
+        _ => false,
+    }
+}
+
+/// What a function has to know of its arguments. Of `ROWS(INDEX(B2:B4,A1))` that is A1: no value in
+/// B2:B4 changes how many rows there are, so a formula in them can read this one.
+fn read_parts<'a>(wb: &Workbook, at: CellCoord, function: &str, args: &'a [Expr]) -> Vec<&'a Expr> {
+    if let ("ROWS" | "COLUMNS", [arg]) = (function, args) {
+        let mut places = Vec::new();
+        if only_told(wb, at, arg, &mut places) {
+            return places;
         }
+    }
+    let parts = args.iter().enumerate();
+    let parts = parts.filter(|&(index, _)| !is_only_located(wb, at, function, args, index));
+    parts.map(|(_, arg)| arg).collect()
+}
+
+/// Whether this is an `INDEX` of cells, or of another such one. Then `places` gets the rows and
+/// columns that it is told.
+fn only_told<'a>(wb: &Workbook, at: CellCoord, expr: &'a Expr, places: &mut Vec<&'a Expr>) -> bool {
+    let Expr::Call { name, args } = expr else {
+        return false;
+    };
+    let ([from, told @ ..], "INDEX") = (args.as_slice(), name.as_str()) else {
+        return false;
+    };
+    if !matches!(told.len(), 1 | 2) {
+        return false;
+    }
+    places.extend(told);
+    is_place(wb, at, from) || only_told(wb, at, from, places)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,10 +862,7 @@ fn collect_expr_deps_budgeted(
                 }
                 return false;
             }
-            for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, at, name, args, index) {
-                    continue;
-                }
+            for a in read_parts(wb, at, name, args) {
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -1002,10 +1030,7 @@ fn collect_expr_deps_with_deadline(
                 }
                 return Ok(false);
             }
-            for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, at, name, args, index) {
-                    continue;
-                }
+            for a in read_parts(wb, at, name, args) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
