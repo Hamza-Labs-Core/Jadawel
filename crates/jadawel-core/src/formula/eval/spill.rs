@@ -26,6 +26,7 @@ const ANY: &[&str] = &[
     "TEXTSPLIT",
     "WRAPCOLS",
     "WRAPROWS",
+    TOO_MUCH,
 ];
 /// From this pass on, a result that still changes its size is not shown.
 const SETTLED_AFTER: usize = 8;
