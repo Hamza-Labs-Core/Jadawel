@@ -1231,7 +1231,7 @@ pub(crate) fn evaluate_with_steps(
         settle_lines(wb, at, &mut expr, None);
     }
     let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
-    ctx.told(value)
+    ctx.result_of_no_cell(value)
 }
 
 /// Evaluate a single ad-hoc formula string with an explicit optional [`CivilDate`]
@@ -1301,7 +1301,7 @@ pub fn evaluate_formula_str_with_clock(
     if let Some(err) = ctx.deadline.clock_error() {
         return Err(err.into());
     }
-    Ok(ctx.told(value))
+    Ok(ctx.result_of_no_cell(value))
 }
 
 /// What a cell had before anything was worked out.
@@ -1436,7 +1436,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
     /// What a formula gives that no cell has. In a workbook with cells that are known to have
     /// no result it says so as a cell would.
-    fn told(&self, value: CellValue) -> CellValue {
+    fn result_of_no_cell(&self, value: CellValue) -> CellValue {
         if self.unsupported && !self.unknown_coords.is_empty() {
             return self.without_result(value);
         }
@@ -1629,7 +1629,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let before = self.audit.is_some() && std::mem::take(&mut self.unsupported);
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
         if self.audit.is_some() {
-            let told = self.told(val.clone());
+            let told = self.result_of_no_cell(val.clone());
             if let Some(log) = self.audit.as_deref_mut() {
                 super::audit::record(log, expr, &told);
             }
