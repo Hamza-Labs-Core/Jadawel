@@ -741,6 +741,105 @@ fn a_block_on_the_way_to_a_fallback_keeps_its_size() {
     check_fallbacks(&cases);
 }
 
+/// A parameter can choose between numbers that are no zeros, and then one is worked out from them.
+#[test]
+fn a_choice_on_the_way_to_a_fallback_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let chosen = "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x>0,1,2)-1)),@f(#))";
+    let either = "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x>0,1,2))),@f(#))";
+    let listed = "LET(f,LAMBDA(x,INDEX(B2:B4,INDEX({0;2},x))),@f(#))";
+    let counted = "LET(f,LAMBDA(x,INDEX(B2:B4,INDEX({1;2},x))),@f(#))";
+    let which = "LET(f,LAMBDA(x,INDEX(B2:B4,CHOOSE(x,1,2)-1)),@f(#))";
+    let tests = "LET(f,LAMBDA(x,INDEX(B2:B4,IFS(x>0,1,TRUE,2)-1)),@f(#))";
+    let switch = "LET(f,LAMBDA(x,INDEX(B2:B4,SWITCH(x,3,1,2)-1)),@f(#))";
+    let compared = "LET(f,LAMBDA(x,INDEX(B2:B4,x>0)),@f(#))";
+    let caught = "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(1+0*x,0))),@f(#))";
+    let cases = [
+        (chosen, "2", all, false),
+        (chosen, "B2", all, false),
+        (chosen, "-1", first, true),
+        (either, "2", first, true),
+        (either, "B2", first, true),
+        (either, "-B2", second, true),
+        (listed, "1", all, false),
+        // Which one of them it is, is not looked at.
+        (listed, "2", second, false),
+        (counted, "1", first, true),
+        (counted, "B2-1", second, true),
+        (which, "1", all, false),
+        (which, "B2-2", all, false),
+        (which, "2", first, true),
+        (tests, "2", all, false),
+        (tests, "B2", all, false),
+        (tests, "-1", first, true),
+        (switch, "3", all, false),
+        (switch, "B2", all, false),
+        (switch, "4", first, true),
+        (compared, "1", first, true),
+        (compared, "-1", all, false),
+        (compared, "-B2", all, false),
+        (caught, "2", first, true),
+        (caught, "B2/0", all, false),
+        // Nothing here depends on what the function is told.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,LEN(\"\"))),@f(#))",
+            "1",
+            all,
+            false,
+        ),
+        ("LET(f,LAMBDA(x,INDEX(B2:B4,LN(1))),@f(#))", "1", all, false),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A part that could have several cells can also have one, and not every argument of a function
+/// goes into one result.
+#[test]
+fn a_fallback_with_a_value_for_each_argument_is_a_block() {
+    let ones = ["1", "1", "1"];
+    let one = ["1", "", ""];
+    let row = ["3 30", "", ""];
+    let line = "LET(f,LAMBDA(n,XLOOKUP(3,TAKE(B2:B4,n),B2:C2)),@f(#))";
+    let found = "LET(f,LAMBDA(v,XLOOKUP(v,B2:B4,C2:C4)),@f(#))";
+    let sorted = "LET(f,LAMBDA(v,XLOOKUP(v,SORT(B2:B4),SORT(C2:C4))),@f(#))";
+    let rate = "LET(f,LAMBDA(r,MIRR({-100,200},r,0)),@f(#))";
+    let cases = [
+        ("@XLOOKUP(3,TAKE(B2:B4,1),B2:C2)", "", row, false),
+        ("@XLOOKUP(3,B2:B4,B2:C4)", "", row, false),
+        ("@XLOOKUP(3,B2:B4,C2:C4)", "", ["30", "", ""], true),
+        (line, "1", row, false),
+        (found, "9", ["90", "", ""], true),
+        (found, "B2:B4", ["30", "90", "50"], false),
+        (sorted, "9", ["90", "", ""], true),
+        ("@MIRR({-100,200},#,0)", "B2:B4", ones, false),
+        ("@MIRR({-100,200},0,#)", "B2:B4", ones, false),
+        ("@MIRR({-100,200},#,0)", "B2", one, true),
+        (rate, "B2:B4", ones, false),
+        (rate, "B2", one, true),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A comparison of two numbers is known, and the zero in it is not the result.
+#[test]
+fn a_known_comparison_in_a_fallback_is_no_zero() {
+    let all = ["3", "9", "5"];
+    let first = ["3", "", ""];
+    let plain = "@LET(t,B2:B4,INDEX(t,#))";
+    let called = "LET(f,LAMBDA(t,INDEX(t,#)),@f(B2:B4))";
+    let mut cases = Vec::new();
+    for formula in [plain, called] {
+        for test in ["1>0", "0<=0", "0<>1", "TRUE>5", "IF(0<1,1,0)", "COS(0)"] {
+            cases.push((formula, test, first, true));
+        }
+        for test in ["1<0", "0=1", "5>TRUE", "IF(0>1,1,0)", "(1>0)-1"] {
+            cases.push((formula, test, all, false));
+        }
+    }
+    check_fallbacks(&cases);
+}
+
 /// Each function calls the one before it twice.
 #[test]
 fn a_look_at_a_fallback_has_an_end() {
