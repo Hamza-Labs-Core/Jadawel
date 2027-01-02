@@ -305,6 +305,7 @@ pub(super) fn guess(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
+        limit_areas: BTreeMap::new(),
         unknown_coords: BTreeSet::new(),
         lacks: Default::default(),
         totals: Some(HashMap::new()),

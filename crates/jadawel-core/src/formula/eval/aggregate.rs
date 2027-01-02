@@ -473,6 +473,8 @@ impl EvalCtx<'_, '_> {
             let (limited, unknown) = (doubtful(&self.limit_coords), doubtful(&self.unknown_coords));
             self.limit_hit |= limited;
             self.unsupported |= unknown;
+            let area = (si, r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+            self.limit_hit |= self.is_in_limit_area(area);
             if let Some(e) = self.charge_work(seen) {
                 return Err(e);
             }
