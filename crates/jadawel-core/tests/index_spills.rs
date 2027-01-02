@@ -1167,7 +1167,7 @@ fn a_part_for_each_row_counts_only_beside_the_data() {
     ] {
         let new = session(&[("B2", "1"), ("B3", "9"), ("D1", formula)]);
         let again = EditSession::from_workbook(reopened(new.workbook()));
-        for (mut s, is_new) in [(new, true), (again, false)] {
+        for mut s in [new, again] {
             // What is beside the numbers changes, also after the file was opened.
             for (cell, value, part) in [
                 ("B2", "3", 4.5),
@@ -1184,17 +1184,14 @@ fn a_part_for_each_row_counts_only_beside_the_data() {
                         let wanted = wanted.parse::<f64>().unwrap() / 3.5 * part;
                         assert_eq!(shown, wanted.to_string(), "{formula}: {cell} is {value}");
                     }
-                    None if is_new => assert_eq!(shown, "#UNKNOWN!", "{formula}"),
-                    None => assert!(shown.parse::<f64>().is_err(), "{formula}: {shown}"),
+                    None => assert_eq!(shown, "#UNKNOWN!", "{formula}"),
                 }
                 let count = usize::from(wanted.is_none());
                 assert_eq!(s.recalc_report().unsupported_cells, count, "{formula}");
                 let mut next = EditSession::from_workbook(reopened(s.workbook()));
                 next.recalculate_with_date(None).unwrap();
                 assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
-                if wanted.is_some() {
-                    assert_eq!(self::shown(&next, "D1"), shown, "{formula} opened again");
-                }
+                assert_eq!(self::shown(&next, "D1"), shown, "{formula} opened again");
             }
             for _ in 0..2 {
                 if let Some(wanted) = wanted {
@@ -1308,16 +1305,14 @@ fn what_a_number_that_is_not_known_decides_is_certain_or_has_no_result() {
         let mut new = book("", "", &formula);
         put(&mut new, "B2", "2");
         let again = EditSession::from_workbook(reopened(new.workbook()));
-        for (mut s, is_new) in [(new, true), (again, false)] {
+        for mut s in [new, again] {
             for (value, wanted) in [("5000", open), ("2", known), ("5000", open)] {
                 put(&mut s, "B2", value);
                 for again in ["", " again"] {
                     let shown = filled(&s);
                     match wanted {
                         Some(wanted) => assert_eq!(shown, wanted, "{formula} for {value}{again}"),
-                        None if is_new => assert_eq!(shown, "#UNKNOWN!", "{formula}{again}"),
-                        // An opened file can still have what was saved in it.
-                        None => {}
+                        None => assert_eq!(shown, "#UNKNOWN!", "{formula}{again}"),
                     }
                     let count = usize::from(wanted.is_none());
                     assert_eq!(
@@ -1330,9 +1325,8 @@ fn what_a_number_that_is_not_known_decides_is_certain_or_has_no_result() {
             }
             let mut next = EditSession::from_workbook(reopened(s.workbook()));
             next.recalculate_with_date(None).unwrap();
-            if let Some(wanted) = open {
-                assert_eq!(filled(&next), wanted, "{formula} opened again");
-            }
+            let wanted = open.unwrap_or("#UNKNOWN!");
+            assert_eq!(filled(&next), wanted, "{formula} opened again");
             let count = usize::from(open.is_none());
             assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
         }
