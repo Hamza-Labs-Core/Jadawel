@@ -2846,6 +2846,99 @@ fn a_sum_leaves_out_a_text_in_a_cell_with_a_name() {
     check_with_cell("abc", &among);
 }
 
+/// `INDEX` and others give the cell itself, so a text in it is left out as well. `IFS` and `SWITCH`
+/// give its value, and then TRUE is a one, as if it was written there.
+#[test]
+fn a_text_from_a_function_is_left_out_if_it_is_still_the_cell() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let with = |from: &str, place: &str| {
+        format!("LET(i,{from},j,{place},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))")
+    };
+    let cells = [
+        "INDEX(D1:D2,1)",
+        "INDEX(C1:D1,2)",
+        "INDEX(C1:D2,1,2)",
+        "INDEX(D1,1)",
+        "IF(TRUE,D1)",
+        "CHOOSE(2,B2,D1)",
+        "IFERROR(D1,5)",
+        "IFNA(D1,5)",
+        "INDEX(IF(TRUE,D1:D2),1)",
+        "LET(k,D1:D3,INDEX(k,1))",
+    ];
+    let values = [
+        "IFS(TRUE,D1)",
+        "IFS(FALSE,B2,TRUE,D1)",
+        "SWITCH(1,1,D1)",
+        "SWITCH(1,2,B2,D1)",
+    ];
+    // What each of them gives without the cell, whether that is certain to be one, and what it gives
+    // for a 2 and for a one.
+    let places = [
+        ("SUM(i,1)-1", all, false, second, first),
+        ("AVERAGE(i,2)-2", all, false, all, all),
+        ("MAX(i,1)-1", all, false, first, all),
+        ("SUM(i,1)", first, true, ["5", "", ""], second),
+        ("MAX(i,1)", first, true, second, first),
+        ("MIN(i,1)", first, true, first, first),
+        ("MIN(i,3)-2", first, true, all, ["#VALUE!", "", ""]),
+    ];
+    let mut texts = Vec::new();
+    let mut numbers = Vec::new();
+    let mut ones = Vec::new();
+    for (place, of_text, is_one, of_number, of_one) in places {
+        for from in cells {
+            texts.push((with(from, place), of_text, is_one));
+        }
+        // Where a number gives a zero, that is as ordinary as `i-2`, and not looked at here.
+        for from in cells.iter().chain(&values) {
+            if of_number != all {
+                numbers.push((with(from, place), of_number, true));
+            }
+        }
+        for from in values {
+            if of_one != all {
+                ones.push((with(from, place), of_one, true));
+            }
+        }
+    }
+    for cell in ["abc", "TRUE", "=\"2\""] {
+        check_with_cell(cell, &texts);
+    }
+    check_with_cell("TRUE", &ones);
+    check_with_cell("2", &numbers);
+    // For these a zero is only there without the cell.
+    let least = |from: &str| with(from, "1-MIN(i,1)");
+    let of_text: Vec<_> = cells.iter().map(|from| (least(from), all, false)).collect();
+    let of_number: Vec<_> = cells
+        .iter()
+        .map(|from| (least(from), second, true))
+        .collect();
+    check_with_cell("abc", &of_text);
+    check_with_cell("-1", &of_number);
+    // It is the cell that `INDEX` gives that counts, and not another one beside it. C2 is a 30.
+    let beside = [
+        (with("INDEX(C2:D2,1)", "SUM(i,1)-30"), first, true),
+        (with("INDEX(C1:D2,2,1)", "SUM(i,1)-30"), first, true),
+        (with("INDEX(C1:D2,1,2)", "SUM(i,1)-1"), all, false),
+        // Which one it is depends on a cell, and none of them has a number.
+        (with("INDEX(D1:D3,B2-2)", "SUM(i,1)-1"), all, false),
+    ];
+    check_with_cell("abc", &beside);
+    // What a function is told is a block, where TRUE is left out, and a name in it has the value.
+    let told = [
+        (
+            "LAMBDA(v,INDEX(B2:B4,SUM(v,1)-1))(IFS(TRUE,D1))",
+            all,
+            false,
+        ),
+        ("LAMBDA(v,INDEX(B2:B4,SUM(v,1)-1))(D1)", all, false),
+    ];
+    let told = told.map(|(formula, wanted, is_one)| (formula.to_owned(), wanted, is_one));
+    check_with_cell("TRUE", &told);
+}
+
 /// What is in the cell now decides, each time that it changes.
 #[test]
 fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
