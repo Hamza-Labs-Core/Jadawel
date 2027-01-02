@@ -353,15 +353,41 @@ struct Line {
     of: u64,
     times: f64,
     plus: f64,
+    /// Nothing was rounded on the way, whatever the value is. Otherwise this is only what the
+    /// number would be without that, and a large value can make it a very different one.
+    is_exact: bool,
+    /// It is the value itself. What is worked out with TRUE or a text is a number, and that is not
+    /// equal to them.
+    is_itself: bool,
 }
 
 impl Line {
-    /// Numbers that are put together have small errors after the point.
-    const NEAR: f64 = 1e-9;
+    /// A value of which nothing is left, and perhaps something that came from rounding.
+    const NOTHING: Self = Self {
+        of: 0,
+        times: 0.,
+        plus: 0.,
+        is_exact: false,
+        is_itself: false,
+    };
 
-    /// The value as it is.
-    fn is_plain(self) -> bool {
-        self.times == 1. && self.plus == 0.
+    /// Whether both are certainly the same value.
+    fn is_same(self, other: Self) -> bool {
+        self.is_exact
+            && other.is_exact
+            && (self.of, self.times, self.plus) == (other.of, other.times, other.plus)
+            && self.times != 0.
+    }
+
+    /// What unary operators make of it.
+    fn scaled(self, by: f64) -> Self {
+        Self {
+            times: self.times * by,
+            plus: self.plus * by,
+            is_exact: self.is_exact && by.abs() == 1.,
+            is_itself: false,
+            ..self
+        }
     }
 
     /// What is worked out with both, if it is such a number as well.
@@ -375,20 +401,23 @@ impl Line {
         let sum = |sign: f64| {
             let times = self.times + sign * other.times;
             let most = self.times.abs().max(other.times.abs());
+            // Only what comes from rounding these is nothing. A small part of a large multiple is
+            // still a part of the value.
+            let is_nothing = times.abs() <= most * 4. * f64::EPSILON;
+            let is_simple = self.plus == 0. && other.plus == 0.;
+            let is_one = self.times == 0. || other.times == 0. || times == 0.;
             Self {
                 of,
-                times: if times.abs() <= most * Self::NEAR {
-                    0.
-                } else {
-                    times
-                },
+                times: if is_nothing { 0. } else { times },
                 plus: self.plus + sign * other.plus,
+                is_exact: self.is_exact && other.is_exact && is_simple && is_one,
+                is_itself: false,
             }
         };
         let scaled = |line: Self, by: f64| Self {
             of,
-            times: line.times * by,
-            plus: line.plus * by,
+            is_exact: self.is_exact && other.is_exact && by.abs() == 1.,
+            ..line.scaled(by)
         };
         match op {
             BinaryOp::Add => Some(sum(1.)),
@@ -412,6 +441,10 @@ struct Number {
     /// Which error it is, if [`Self::is_error`].
     fault: Fault,
     never_zero: bool,
+    /// It is what is left of a number that was divided by a whole one. That is not less than zero,
+    /// but for numbers that are too large to have all whole ones it can be -2 or less. So it is
+    /// never -1, and one more than it is never a zero.
+    is_rest: bool,
     /// What it can be, if it is not known. See [`Self::range`].
     range: Range,
     /// It comes from something that a function was told, known or not. Somebody who writes
@@ -440,6 +473,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
+            is_rest: false,
             range: Range::ANY,
             is_told: false,
             is_answer: false,
@@ -484,6 +518,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
+            is_rest: false,
             range: Range::ANY,
             is_told,
             is_answer: false,
@@ -518,7 +553,8 @@ impl Number {
     /// be a zero, as if a function was told it. With a cell it is as ordinary as the cell, but not
     /// if it was made smaller, or is certainly less than one.
     fn settled(self) -> Self {
-        let is_small = self.is_small || (self.range.least > -1. && self.range.most < 1.);
+        let is_in_one = self.range.least > -1. && self.range.most < 1.;
+        let is_small = self.is_small || is_in_one || self.is_nothing();
         let is_open = !self.is_of_cells() || (self.is.is_none() && is_small);
         Self {
             is_told: self.is_told || (self.is_answer && is_open),
@@ -535,8 +571,18 @@ impl Number {
     fn can_mean_all(self) -> bool {
         match self.is {
             Some(number) => number.trunc() == 0.,
-            None => self.range.is_all_zero() || (self.is_told && !self.is_never_zero()),
+            None => {
+                let can_be_zero = self.is_told || self.is_nothing();
+                self.range.is_all_zero() || (can_be_zero && !self.is_never_zero())
+            }
         }
+    }
+
+    /// Whether it is not known, but would be a zero for `INDEX` if nothing was rounded. Then it
+    /// can be one. That says nothing certain about what it is.
+    fn is_nothing(self) -> bool {
+        let is_nothing = |line: Line| line.times == 0. && line.plus.abs() < 1.;
+        self.is.is_none() && self.line.is_some_and(is_nothing)
     }
 
     fn is_never_zero(self) -> bool {
@@ -586,6 +632,8 @@ impl Number {
                 of: 0,
                 times: 0.,
                 plus: number,
+                is_exact: true,
+                is_itself: false,
             }),
             None => self.line,
         }
@@ -593,13 +641,18 @@ impl Number {
 
     /// What the value of a name and the same one give, if that is always the same and no error.
     fn with_itself(self, op: BinaryOp, other: Self) -> Option<f64> {
-        let is_same = self.line.is_some() && self.line == other.line;
-        if !is_same || !self.line.is_some_and(Line::is_plain) {
+        let (a, b) = self.line.zip(other.line)?;
+        if !a.is_same(b) {
             return None;
         }
+        // Both are numbers where something is worked out with them, but not where they are
+        // compared.
+        let is_equal = a.is_itself == b.is_itself;
         match op {
-            BinaryOp::Sub | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Gt => Some(0.),
-            BinaryOp::Div | BinaryOp::Eq | BinaryOp::Lte | BinaryOp::Gte => Some(1.),
+            BinaryOp::Sub => Some(0.),
+            BinaryOp::Div => Some(1.),
+            BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Gt if is_equal => Some(0.),
+            BinaryOp::Eq | BinaryOp::Lte | BinaryOp::Gte if is_equal => Some(1.),
             _ => None,
         }
     }
@@ -613,7 +666,9 @@ impl Number {
             BinaryOp::Add | BinaryOp::Sub => (
                 // A number that is added to nothing stays what it is.
                 (self.is_never_zero() && is_none(other))
-                    || (other.is_never_zero() && is_none(self)),
+                    || (other.is_never_zero() && is_none(self))
+                    || (op == BinaryOp::Add && self.is_rest && other.is == Some(1.))
+                    || (op == BinaryOp::Add && other.is_rest && self.is == Some(1.)),
                 a.plus(if op == BinaryOp::Sub { b.negated() } else { b }),
             ),
             BinaryOp::Mul => (
@@ -690,7 +745,10 @@ impl Number {
     fn from(all: &[Self]) -> Self {
         Self {
             is_answer: all.iter().any(|number| number.is_answer),
-            ..Self::unknown(all.iter().any(|number| number.is_told))
+            ..Self::unknown(
+                all.iter()
+                    .any(|number| number.is_told || number.is_nothing()),
+            )
         }
     }
 
@@ -741,17 +799,11 @@ impl Number {
             .and_then(|(a, b)| a.with(op, b));
         if let Some(number) = self.with_itself(op, other) {
             range = Range::only(number);
-        } else if let Some(Line { plus, .. }) = line.filter(|line| line.times == 0.) {
-            // Nothing is left of the value. What is added is only certain to be a zero for
-            // `INDEX`, and not to be none, as the numbers in between are not exact.
-            let near = Range {
-                least: plus - Line::NEAR,
-                most: plus + Line::NEAR,
-            };
-            if near.is_all_zero() && !range.is_all_zero() {
-                range = near;
-            }
+        } else if line.is_some_and(|line| line.is_exact && line.times == 0.) {
+            range = Range::only(0.);
         }
+        // What is made of nothing can be nothing as well. A line says that itself.
+        let is_told = is_told || (line.is_none() && (self.is_nothing() || other.is_nothing()));
         // A sum with a place is as ordinary as the place, but a part of one can be too small.
         let is_scaled = matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
         // With a place above it, it is no place any more, also where it can be no zero.
@@ -830,6 +882,8 @@ impl Look<'_> {
                     of: self.lines,
                     times: 1.,
                     plus: 0.,
+                    is_exact: true,
+                    is_itself: true,
                 });
             }
         }
@@ -1010,11 +1064,8 @@ impl Look<'_> {
                     UnaryOp::Pos => 1.,
                     UnaryOp::Percent => 0.01,
                 };
-                number.line = number.line.map(|line| Line {
-                    times: line.times * by,
-                    plus: line.plus * by,
-                    ..line
-                });
+                number.line = number.line.map(|line| line.scaled(by));
+                number.is_rest = false;
                 let range = number.range;
                 let never_zero = number.never_zero && *op != UnaryOp::Percent;
                 *number = number.sized(
@@ -1609,6 +1660,15 @@ fn is_truth(name: &str) -> bool {
     )
 }
 
+/// Up to here there is room for every whole number, also for a few times as many.
+const MOST_WHOLE: f64 = 1e15;
+
+/// Whether this is a whole number with which nothing is rounded to the next one when a number is
+/// divided by it. See [`Number::is_rest`].
+fn is_divisor(by: f64) -> bool {
+    (1. ..=MOST_WHOLE).contains(&by) && by.fract() == 0.
+}
+
 /// The number that a function gives, if its arguments say that.
 fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     if (name, seen.len()) == ("NA", 0) {
@@ -1784,16 +1844,20 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
                 ..Range::ANY
             },
         ),
-        // It is on the same side of zero as what it is divided by, and not further away.
-        ("MOD", [_, by]) => {
-            let Range { least, most } = by.range();
-            (
-                false,
-                Range {
-                    least: least.min(0.),
-                    most: most.max(0.),
+        // What is rounded on the way can put it on the other side of zero, and far away from it if
+        // the number is large. With a whole divisor and a number that is not too large it cannot, and
+        // then it is only less than zero if it is too small to be divided.
+        ("MOD", [number, by]) => {
+            let Range { least, most } = number.range();
+            let is_exact = least >= -MOST_WHOLE && most <= MOST_WHOLE;
+            let range = match by.is {
+                Some(by) if is_exact && is_divisor(by) => Range {
+                    least: -f64::MIN_POSITIVE,
+                    most: by,
                 },
-            )
+                _ => Range::ANY,
+            };
+            (false, range)
         }
         _ if is_truth(name) => (false, Range::TRUTH),
         _ if counts => (false, Range::over(1.)),
@@ -1803,6 +1867,12 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         is_told: found.is_told || is_unsure,
         is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
         is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
+        is_rest: matches!((name, numbers), ("MOD", [_, by]) if by.is.is_some_and(is_divisor)),
+        // What is left after a part of one is a zero for `INDEX`.
+        line: match (name, numbers) {
+            ("MOD", [_, by]) if by.range().is_all_zero() => Some(Line::NOTHING),
+            _ => None,
+        },
         ..found
     }
     .sized(never_zero, range)
