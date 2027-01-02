@@ -43,7 +43,8 @@ mod text_order;
 mod texts;
 mod what_if;
 use arrays::{
-    can_be_blank, can_be_error, has_blocks, is_error, known_gaps, literal, unknown, Goal,
+    can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal, unknown,
+    Goal,
 };
 pub(crate) use arrays::{can_give_block, gives_block, is_newer};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -2214,11 +2215,16 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "COUNT" => {
                 let mut count = 0usize;
                 for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
+                    let (values, from_block) =
+                        self.collect_arg_values_ex(wb, sheet_idx, cur_row, cur_col, arg, false);
+                    for v in values {
                         if self.limit_hit && v == CellValue::Error(CellError::Limit) {
                             return v;
                         }
-                        if matches!(v, CellValue::Number(_)) && !is_error(&v) {
+                        if is_open_truth(&v) {
+                            // In a block it is no number. Excel counts one that is there alone.
+                            self.unsupported |= !from_block;
+                        } else if matches!(v, CellValue::Number(_)) && !is_error(&v) {
                             // Nobody knows whether this one is a number.
                             self.unsupported |= can_be_error(&v);
                             count += 1;

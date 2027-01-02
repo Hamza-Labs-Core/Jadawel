@@ -58,7 +58,9 @@ impl EvalCtx<'_, '_> {
         let mut nonempty = 0usize;
         let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-        let mut add = |value: &CellValue| -> Attempt<()> {
+        // The last row of a whole column can stand for many. They are added at once, and a list has
+        // the number once, with how often it is there.
+        let mut add = |value: &CellValue, copies: usize| -> Attempt<()> {
             if let CellValue::Error(e) = value {
                 if skip_errors {
                     return Ok(());
@@ -68,20 +70,21 @@ impl EvalCtx<'_, '_> {
                 }
             }
             if !value.is_empty() {
-                nonempty += 1;
+                nonempty = nonempty.saturating_add(copies);
             }
             if let CellValue::Number(v) = *value {
-                n += 1;
+                n = n.saturating_add(copies);
                 if op >= 12 {
-                    list.push(v)
+                    list.push((v, copies))
                 } else {
-                    sum += v;
-                    product *= v;
+                    let times = copies as f64;
+                    sum += v * times;
+                    product *= if copies == 1 { v } else { v.powf(times) };
                     min = min.min(v);
                     max = max.max(v);
                     let delta = v - mean;
-                    mean += delta / n as f64;
-                    m2 += delta * (v - mean);
+                    mean += delta * times / n as f64;
+                    m2 += times * delta * (v - mean);
                 }
             }
             Ok(())
@@ -102,19 +105,28 @@ impl EvalCtx<'_, '_> {
                 if visited > self.limits.max_range_elements {
                     return Err(self.hit_limit());
                 }
-                for v in &grid.cells {
+                let (rows, cols) = (grid.rows, grid.cols);
+                for (index, v) in grid.cells.iter().enumerate() {
+                    let more = |is_last: bool, more: usize| if is_last { 1 + more } else { 1 };
+                    let copies = more(index / cols + 1 == rows, grid.more_rows)
+                        .saturating_mul(more(index % cols + 1 == cols, grid.more_cols));
                     if !unknown(v) {
-                        add(v)?;
+                        add(v, copies)?;
+                        continue;
+                    }
+                    if is_open_truth(v) {
+                        // It is there, but it is no number, whichever of the two it is.
+                        add(&CellValue::Bool(true), copies)?;
                         continue;
                     }
                     let counts = matches!(op, 2 | 3);
                     if is_error(v) {
                         // Which one it is only matters if it is the result.
                         self.unsupported |= !skip_errors && !counts;
-                        add(&CellValue::Error(CellError::Value))?;
+                        add(&CellValue::Error(CellError::Value), copies)?;
                     } else {
                         self.unsupported |= !counts || can_be_error(v);
-                        add(v)?;
+                        add(v, copies)?;
                     }
                 }
                 continue;
@@ -183,15 +195,16 @@ impl EvalCtx<'_, '_> {
                 if visited > self.limits.max_range_elements {
                     return Err(self.hit_limit());
                 }
-                add(&cell.value)?;
+                add(&cell.value, 1)?;
             }
         }
 
         if op >= 12 {
-            if let Some(e) = self.charge_work(n as u64 * u64::from(n.max(1).ilog2())) {
+            let len = list.len();
+            if let Some(e) = self.charge_work(len as u64 * u64::from(len.max(1).ilog2())) {
                 return Err(e);
             }
-            return math::number(order_statistic(op, list, k)?);
+            return math::number(order_statistic(op, list, n, k)?);
         }
         let value = match op {
             2 => n as f64,
@@ -218,9 +231,10 @@ impl EvalCtx<'_, '_> {
     }
 }
 
-fn order_statistic(op: u32, mut list: Vec<f64>, k: f64) -> Attempt<f64> {
+/// `list` has each number with how often it is there, which is `count` times for all of them.
+fn order_statistic(op: u32, mut list: Vec<(f64, usize)>, count: usize, k: f64) -> Attempt<f64> {
     if op == 13 {
-        let counts = statistics::tally(&list);
+        let counts = statistics::tally_of(list.into_iter());
         return counts
             .into_iter()
             .rev()
@@ -229,22 +243,28 @@ fn order_statistic(op: u32, mut list: Vec<f64>, k: f64) -> Attempt<f64> {
             .map(|(v, _)| v)
             .ok_or(CellError::Na);
     }
-    list.sort_unstable_by(f64::total_cmp);
+    list.sort_unstable_by(|(a, _), (b, _)| a.total_cmp(b));
+    // How many there are up to each of them.
+    let mut ends: Vec<usize> = Vec::with_capacity(list.len());
+    let mut end = 0_usize;
+    for (_, copies) in &list {
+        end = end.saturating_add(*copies);
+        ends.push(end);
+    }
+    let at = |index: usize| list[ends.partition_point(|&end| end <= index)].0;
+    let percentile =
+        |part: f64, is_exclusive: bool| statistics::percentile_of(count, at, part, is_exclusive);
     match op {
-        12 => statistics::percentile(&list, 0.5, false),
+        12 => percentile(0.5, false),
         14 | 15 => {
             let rank = k.ceil() as usize;
-            if rank == 0 || rank > list.len() {
+            if rank == 0 || rank > count {
                 return Err(CellError::Num);
             }
-            Ok(list[if op == 14 {
-                list.len() - rank
-            } else {
-                rank - 1
-            }])
+            Ok(at(if op == 14 { count - rank } else { rank - 1 }))
         }
-        16 | 18 => statistics::percentile(&list, k, op == 18),
-        17 | 19 => statistics::percentile(&list, k.trunc() / 4., op == 19),
+        16 | 18 => percentile(k, op == 18),
+        17 | 19 => percentile(k.trunc() / 4., op == 19),
         _ => Err(CellError::Value),
     }
 }
