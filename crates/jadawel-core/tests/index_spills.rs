@@ -4,11 +4,13 @@
 use jadawel_core::edit::ReplaceIn;
 use jadawel_core::losses::ods_gaps;
 use jadawel_core::model::{Cell, CellValue, FindOptions};
-use jadawel_core::{parse_bytes, write_ods, EditSession, SecurityLimits};
+use jadawel_core::{parse_bytes, write_ods, EditSession, OldResult, SecurityLimits};
 use std::io::Cursor;
 
 mod cells;
+mod package;
 use cells::*;
+use package::{Package, SALES};
 
 /// 3, 9 and 5 in B2:B4, with ten and a hundred times as much beside them.
 const NUMBERS: &[(&str, &str)] = &[
@@ -779,28 +781,24 @@ fn a_size_that_something_unknown_decides_makes_no_result() {
             );
             assert_eq!(new.recalc_report().unsupported_cells, 0, "{formula}");
             let again = EditSession::from_workbook(reopened(new.workbook()));
-            for (mut s, is_new) in [(new, true), (again, false)] {
+            for mut s in [new, again] {
                 put(&mut s, "B2", "5000");
                 for again in ["", " again"] {
                     let shown = filled(&s);
-                    assert!(!shown.starts_with("5000"), "{formula}{again}: {shown}");
-                    // The first time, an opened file still has what was saved in it.
-                    if is_new {
-                        assert!(shown.starts_with("#UNKNOWN!"), "{formula}{again}: {shown}");
-                    }
+                    assert!(shown.starts_with("#UNKNOWN!"), "{formula}{again}: {shown}");
                     assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}{again}");
                     s.recalculate_with_date(None).unwrap();
                 }
                 // It is no good result in the next file either.
                 let mut next = EditSession::from_workbook(reopened(s.workbook()));
                 next.recalculate_with_date(None).unwrap();
-                assert!(!filled(&next).starts_with("5000"), "{formula}");
+                assert!(filled(&next).starts_with("#UNKNOWN!"), "{formula}");
                 assert_eq!(next.recalc_report().unsupported_cells, 1, "{formula}");
                 for s in [&mut s, &mut next] {
                     put(s, "B2", "2");
                     assert_eq!(filled(s), first.replace('1', "2"), "{formula}");
                     assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
-                    // Now that it has another result, nothing from the file is left.
+                    // Nothing from the file is left.
                     put(s, "B2", "5000");
                     assert!(filled(s).starts_with("#UNKNOWN!"), "{formula}");
                     assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
@@ -889,8 +887,8 @@ fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
             assert_eq!(filled(&new), first, "{formula}");
             assert_eq!(new.recalc_report().unsupported_cells, 0, "{formula}");
             let again = EditSession::from_workbook(reopened(new.workbook()));
-            for (mut s, is_new) in [(new, true), (again, false)] {
-                let check = |s: &EditSession, is_first: bool| {
+            for mut s in [new, again] {
+                let check = |s: &EditSession| {
                     let shown = filled(s);
                     let count = s.recalc_report().unsupported_cells;
                     if is_known {
@@ -898,22 +896,18 @@ fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
                         return;
                     }
                     assert_eq!(count, 1, "{formula}");
-                    assert!(!shown.starts_with("5000"), "{formula}: {shown}");
-                    // An opened file has what was saved in it until there is another result.
-                    if is_new || !is_first {
-                        assert!(shown.starts_with("#UNKNOWN!"), "{formula}: {shown}");
-                    }
+                    assert!(shown.starts_with("#UNKNOWN!"), "{formula}: {shown}");
                 };
                 put(&mut s, "B2", "5000");
-                check(&s, true);
+                check(&s);
                 s.recalculate_with_date(None).unwrap();
-                check(&s, true);
+                check(&s);
                 let mut next = EditSession::from_workbook(reopened(s.workbook()));
                 next.recalculate_with_date(None).unwrap();
                 if is_known {
                     assert_eq!(filled(&next), wanted, "{formula} opened again");
                 } else {
-                    assert!(!filled(&next).starts_with("5000"), "{formula}");
+                    assert!(filled(&next).starts_with("#UNKNOWN!"), "{formula}");
                 }
                 let count = usize::from(!is_known);
                 assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
@@ -922,8 +916,144 @@ fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
                 assert_eq!(filled(&s), first.replace('1', "2"), "{formula}");
                 assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
                 put(&mut s, "B2", "5000");
-                check(&s, false);
+                check(&s);
             }
+        }
+    }
+}
+
+/// Each fills F1:F3 with B2:B4 for a 1 in A1. For the other two numbers nobody knows what comes out:
+/// one needs a function that is not there, the other a row far down in a column without an end.
+const OPEN_FOR: [(&str, &str, &str); 2] = [
+    ("=IF(A1>5,IFERROR(NOSUCHTHING(A1),0),B2:B4)", "6", "7"),
+    (
+        "=LET(v,MOD(ROW(A:A),999999),B2:B4+SUM(INDEX(v,A1))-1)",
+        "5000",
+        "5001",
+    ),
+];
+
+/// A result in F1, a sum of all of it in J1 and a reader of only its last cell in K1.
+fn with_readers(formula: &str) -> EditSession {
+    let mut s = book("1", "", formula);
+    put(&mut s, "J1", "=SUM(F1:F3)");
+    put(&mut s, "K1", "=F3+1");
+    assert_eq!(all(&s), ["3|9|5", "17", "6"], "{formula}");
+    assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+    s
+}
+
+/// What F1 fills, and both of its readers.
+fn all(s: &EditSession) -> [String; 3] {
+    [filled(s), shown(s, "J1"), shown(s, "K1")]
+}
+
+/// A cell with an old result, and the old one that it reads if it has no reason of its own.
+type Old = ((u32, u32), Option<(usize, u32, u32)>);
+
+fn old_ones(s: &EditSession) -> Vec<Old> {
+    let old = s.recalc_report().old_results.iter();
+    old.map(|(at, why)| {
+        let read = match why {
+            OldResult::Reads(read) => Some(*read),
+            _ => None,
+        };
+        ((at.1, at.2), read)
+    })
+    .collect()
+}
+
+/// A result that Jadawel worked out and saved goes with the numbers that it was worked out from, also
+/// after the file is opened again. Its other cells are empty then, and what reads any is not known.
+#[test]
+fn a_saved_result_of_our_own_goes_once_nobody_knows_it() {
+    const NONE: [&str; 3] = ["#UNKNOWN!", "#UNKNOWN!", "#UNKNOWN!"];
+    for (formula, open, other) in OPEN_FOR {
+        let new = with_readers(formula);
+        let once = EditSession::from_workbook(reopened(new.workbook()));
+        let twice = EditSession::from_workbook(reopened(once.workbook()));
+        for mut s in [new, once, twice] {
+            assert_eq!(all(&s), ["3|9|5", "17", "6"], "{formula}");
+            put(&mut s, "Z9", "1");
+            assert_eq!(all(&s), ["3|9|5", "17", "6"], "{formula}");
+            for input in [open, other] {
+                put(&mut s, "A1", input);
+                assert_eq!(all(&s), NONE, "{formula} {input}");
+                for cell in ["F2", "F3"] {
+                    assert_eq!(value(&s, cell), CellValue::Empty, "{formula} {cell}");
+                }
+                assert!(s.recalc_report().unsupported_cells > 0, "{formula}");
+                // Each of them says so itself.
+                assert!(old_ones(&s).is_empty(), "{formula}");
+            }
+            // Nor is there anything of it in the next file.
+            let mut next = EditSession::from_workbook(reopened(s.workbook()));
+            assert_eq!(all(&next), NONE, "{formula} opened again");
+            next.recalculate_with_date(None).unwrap();
+            assert_eq!(all(&next), NONE, "{formula} worked out again");
+            assert!(old_ones(&next).is_empty(), "{formula}");
+            for s in [&mut s, &mut next] {
+                put(s, "A1", "1");
+                assert_eq!(all(s), ["3|9|5", "17", "6"], "{formula}");
+                assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            }
+        }
+    }
+}
+
+/// The result of another program stays, as nobody here knows a better one. Once something that it
+/// reads is another number, it counts as old with all that reads it, until there is a new one.
+#[test]
+fn a_saved_result_of_another_program_stays_and_is_marked_as_old() {
+    const KEPT: [&str; 3] = ["3|9|5", "17", "6"];
+    for (formula, open, other) in OPEN_FOR {
+        // Another program put this number in A1, so the list of our own results does not count.
+        let mut file = Package::read_all(&saved(&with_readers(formula)));
+        let sheet = file.text(SALES);
+        let cell = sheet.find("<c r=\"A1\"").unwrap();
+        let number = cell + sheet[cell..].find("<v>1</v>").unwrap();
+        assert!(!sheet[cell..number].contains("</c>"), "{sheet}");
+        let (start, rest) = sheet.split_at(number);
+        let sheet = format!("{start}{}", rest.replacen("1", open, 1));
+        file.parts.insert(SALES.into(), sheet.into());
+        let wb = parse_bytes(&file.bytes(), Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+        let mut s = EditSession::from_workbook(wb);
+        assert_eq!(shown(&s, "A1"), open);
+
+        // Nothing that it reads.
+        put(&mut s, "Z9", "1");
+        assert_eq!(all(&s), KEPT, "{formula}");
+        assert!(old_ones(&s).is_empty(), "{formula}");
+
+        put(&mut s, "A1", other);
+        let from = (0, 0, 5);
+        let marks: Vec<Old> = vec![((0, 5), None), ((0, 9), Some(from)), ((0, 10), Some(from))];
+        assert_eq!(all(&s), KEPT, "{formula}");
+        assert_eq!(old_ones(&s), marks, "{formula}");
+        if formula.contains("NOSUCHTHING") {
+            let why = s.recalc_report().old_results.get(&from).cloned();
+            assert_eq!(why, Some(OldResult::Function("NOSUCHTHING".into())));
+        }
+        // A file that we save says so too, and the next calculation does not forget it.
+        let mut next = EditSession::from_workbook(reopened(s.workbook()));
+        assert_eq!(all(&next), KEPT, "{formula} opened again");
+        assert_eq!(old_ones(&next), marks, "{formula} opened again");
+        put(&mut next, "Z9", "2");
+        assert_eq!(all(&next), KEPT, "{formula} opened again");
+        assert_eq!(old_ones(&next), marks, "{formula} opened again");
+
+        for s in [&mut s, &mut next] {
+            for (cell, input) in [("B3", "7"), ("B4", "6"), ("A1", "1")] {
+                put(s, cell, input);
+            }
+            assert_eq!(all(s), ["3|7|6", "16", "7"], "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            assert!(old_ones(s).is_empty(), "{formula}");
+            // That one is ours, and goes as any other.
+            put(s, "A1", open);
+            assert_eq!(all(s), ["#UNKNOWN!"; 3], "{formula}");
+            assert_eq!(value(s, "F3"), CellValue::Empty, "{formula}");
+            assert!(old_ones(s).is_empty(), "{formula}");
         }
     }
 }
