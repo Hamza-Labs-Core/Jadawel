@@ -8,7 +8,9 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
-use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
+use crate::formula::ast::{
+    BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp, TOO_MUCH,
+};
 use crate::formula::cells::{FormulaCells, RangeKey};
 use crate::formula::over_sheets::{is_one_block, Allowance};
 use crate::formula::tables;
@@ -500,6 +502,19 @@ fn recalculate_once(
             "dependency graph exceeded budget; preserving cached values"
         );
         return Ok(report);
+    }
+    // Nobody knows what these have to wait for, or whether they wait for themselves. They have no
+    // new result, and neither has what reads them. All the others are worked out.
+    for &at in &graph.incomplete {
+        let expr = Expr::Call {
+            name: TOO_MUCH.into(),
+            args: Vec::new(),
+        };
+        spills.moving.replace(at, &expr);
+        if let Some(block) = blocks.get_mut(&at) {
+            *block = expr.clone();
+        }
+        parsed.insert(at, expr);
     }
 
     // Snapshot formula cells and sheet extents before any mutation so an invalid/regressing
@@ -3019,6 +3034,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 self.unsupported = true;
                 CellValue::Error(CellError::Value)
             }
+            TOO_MUCH => CellValue::Error(self.hit_limit()),
 
             // === Information ===
             name if info::FUNCTIONS.contains(&name) => {
