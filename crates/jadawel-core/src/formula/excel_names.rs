@@ -190,7 +190,7 @@ const OPTIONAL: &str = "_xlop.";
 /// A function that is handed over by its name, as in `BYROW(A1:C3,SUM)`.
 const HANDED_OVER: &str = "_xleta.";
 
-fn is_prefixed(name: &str) -> bool {
+pub(super) fn is_prefixed(name: &str) -> bool {
     PREFIXED
         .binary_search_by(|known| {
             known

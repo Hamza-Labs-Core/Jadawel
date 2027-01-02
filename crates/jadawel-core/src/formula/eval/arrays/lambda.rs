@@ -1,11 +1,84 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lexical parameters, callbacks and grouped arrays.
 use super::*;
+use crate::formula::ast::{without_mark, OUTSIDE};
+
+/// The parts that a function with a name of its own may have, with the functions in it.
+const MOST_PARTS: u64 = 5_000;
+/// A copy takes longer than a look.
+pub(super) const WORK_PER_COPY: u64 = 16;
+/// The work after which one `LET` or call makes no more copies of functions.
+pub(super) const MOST_COPIED: u64 = 20_000 * WORK_PER_COPY;
 
 pub(super) fn plain(name: &str) -> &str {
     name.strip_prefix("_xlpm.")
         .or_else(|| name.strip_prefix("_xlop."))
         .unwrap_or(name)
+}
+
+pub(super) fn is_lambda(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
+}
+
+/// How many parts a formula has.
+pub(super) fn parts(expr: &Expr) -> u64 {
+    1 + match expr {
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => parts(expr),
+        Expr::Binary { left, rest } => {
+            parts(left) + rest.iter().map(|(_, right)| parts(right)).sum::<u64>()
+        }
+        Expr::Call { args, .. } => args.iter().map(parts).sum(),
+        _ => 0,
+    }
+}
+
+/// Mark the names that a function does not give itself. Returns whether it is small enough.
+fn close(expr: &mut Expr, own: &mut Vec<String>, left: &mut u64, depth: usize) -> bool {
+    if *left == 0 || depth == 0 {
+        return false;
+    }
+    *left -= 1;
+    let depth = depth - 1;
+    match expr {
+        Expr::Name(name) => {
+            if !name.ends_with(OUTSIDE) && !own.iter().any(|own| same_name(own, plain(name))) {
+                name.push(OUTSIDE);
+            }
+            true
+        }
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => close(expr, own, left, depth),
+        Expr::Binary { left: first, rest } => {
+            close(first, own, left, depth)
+                && rest
+                    .iter_mut()
+                    .all(|(_, right)| close(right, own, left, depth))
+        }
+        Expr::Call { name, args } => {
+            let known = own.len();
+            let last = args.len().saturating_sub(1);
+            let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let mut next = None;
+            let is_small = args.iter_mut().enumerate().all(|(index, arg)| {
+                let gives = index < last && (is_lambda || is_let && index % 2 == 0);
+                if let (true, Expr::Name(name)) = (gives, &*arg) {
+                    let name = plain(name).to_owned();
+                    if is_lambda {
+                        own.push(name);
+                    } else {
+                        next = Some(name);
+                    }
+                    return true;
+                }
+                let is_small = close(arg, own, left, depth);
+                // A value does not know its own name.
+                own.extend(next.take());
+                is_small
+            });
+            own.truncate(known);
+            is_small
+        }
+        _ => true,
+    }
 }
 
 pub(in crate::formula::eval) fn named_lambda(
@@ -50,7 +123,14 @@ impl EvalCtx<'_, '_> {
         Some(match (name, args) {
             ("LAMBDA", _) => Err(CellError::Calc),
             ("ISOMITTED", [arg]) => Ok(Grid::one(CellValue::Bool(*arg == Expr::Missing))),
-            ("@APPLY", [function, values @ ..]) => self.invoke(wb, at, function, values),
+            ("@APPLY", [function, values @ ..]) if is_lambda(function) => {
+                self.invoke(wb, at, function, values)
+            }
+            // Excel may know a function here that this does not, such as the result of another.
+            ("@APPLY", _) => {
+                self.unsupported = true;
+                Err(CellError::Value)
+            }
             ("PERCENTOF", [part, whole]) => {
                 let mut sum =
                     |arg: &Expr| self.call(wb, at, "SUM", std::slice::from_ref(arg)).first();
@@ -67,6 +147,22 @@ impl EvalCtx<'_, '_> {
                 self.invoke(wb, at, &function, args)
             }
         })
+    }
+
+    /// A `LAMBDA` that can be put in another place of the formula and still means the same.
+    pub(super) fn closed(&mut self, function: &Expr) -> Attempt<Expr> {
+        let mut function = function.clone();
+        let mut left = MOST_PARTS;
+        if close(
+            &mut function,
+            &mut Vec::new(),
+            &mut left,
+            self.limits.max_depth,
+        ) {
+            Ok(function)
+        } else {
+            Err(self.hit_limit())
+        }
     }
 
     fn invoke(
@@ -102,6 +198,7 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
     ) -> Attempt<Grid> {
         if let Expr::Name(name) = function {
+            let name = without_mark(name);
             let name = name.strip_prefix("_xleta.").unwrap_or(name);
             if let Some((_, def)) = named_lambda(wb, at, name) {
                 return self.apply_lambda(wb, at, &def, args);
@@ -135,9 +232,13 @@ impl EvalCtx<'_, '_> {
                 None if !n.starts_with("_xlop.") => return Err(CellError::Value),
                 None | Some(Expr::Missing) => Expr::Missing,
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
+                Some(arg) if is_lambda(arg) => self.closed(arg)?,
                 Some(arg) => array(self.grid(wb, at, arg)),
             };
             substitute(&mut body, n, &value, &mut work);
+            if is_lambda(&value) && work > MOST_COPIED {
+                return Err(self.hit_limit());
+            }
         }
         if let Some(error) = self.charge_work(work) {
             return Err(error);
@@ -351,7 +452,10 @@ impl EvalCtx<'_, '_> {
         };
         let mut vertical = Groups::default();
         let mut horizontal = Groups::default();
-        let percent = matches!(function, Expr::Name(n) if n.eq_ignore_ascii_case("PERCENTOF") || n.eq_ignore_ascii_case("_xleta.PERCENTOF"));
+        let percent = matches!(function, Expr::Name(n)
+            if ["PERCENTOF", "_xleta.PERCENTOF"]
+                .iter()
+                .any(|name| without_mark(n).eq_ignore_ascii_case(name)));
         let mut buckets: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
         for i in start..rows.rows {
             if let Some(e) = self.tick() {

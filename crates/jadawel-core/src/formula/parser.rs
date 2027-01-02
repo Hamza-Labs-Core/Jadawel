@@ -12,6 +12,7 @@ pub fn parse_formula(input: &str, max_depth: usize) -> Result<Expr> {
         depth: 0,
         max_depth,
         percent_depth: 0,
+        given: Vec::new(),
     };
     let expr = parser.parse_comparison()?;
     if !matches!(parser.peek(), Token::Eof) {
@@ -62,6 +63,27 @@ struct Parser {
     depth: usize,
     max_depth: usize,
     percent_depth: usize,
+    /// The names that `LET` and `LAMBDA` around this part give, in small letters.
+    given: Vec<String>,
+}
+
+/// A name of `LET` or `LAMBDA` without what a file puts before it.
+fn plain_given(name: &str) -> &str {
+    let plain = name.get(.."_xlpm.".len()).filter(|start| {
+        start.eq_ignore_ascii_case("_xlpm.") || start.eq_ignore_ascii_case("_xlop.")
+    });
+    plain.map_or(name, |start| &name[start.len()..])
+}
+
+/// The name that an argument of `LET` or `LAMBDA` gives.
+fn given_by(arg: &Expr) -> Option<String> {
+    let name = match arg {
+        Expr::Name(name) => plain_given(name),
+        // A parameter that may be left out.
+        Expr::StructuredRef(raw) => raw.strip_prefix('[')?.strip_suffix(']')?,
+        _ => return None,
+    };
+    Some(name.to_lowercase())
 }
 
 // Keep one node per precedence level, including for mixed + / - chains.
@@ -257,7 +279,7 @@ impl Parser {
             && matches!(self.peek(), Token::LParen)
         {
             self.enter()?;
-            let mut args = self.arguments("LAMBDA")?;
+            let mut args = self.arguments("LAMBDA(...)")?;
             self.leave();
             args.insert(0, expr);
             expr = Expr::Call {
@@ -282,8 +304,25 @@ impl Parser {
         Ok(expr)
     }
 
+    /// Whether a call is one of a value that `LET` or `LAMBDA` gives this name. A function of
+    /// Excel is called by its name all the same.
+    fn calls_given(&self, ident: &str) -> bool {
+        if self.given.is_empty() || !matches!(self.peek(), Token::LParen) {
+            return false;
+        }
+        let name = plain_given(ident);
+        self.given.contains(&name.to_lowercase())
+            && !super::excel_names::is_prefixed(name)
+            && super::functions::function(name).is_none()
+    }
+
     fn arguments(&mut self, ident: &str) -> Result<Vec<Expr>> {
         self.advance(); // consume '('
+        let function = super::excel_names::plain_function(ident);
+        let is_let = function.eq_ignore_ascii_case("LET");
+        let is_lambda = function.eq_ignore_ascii_case("LAMBDA");
+        let outside = self.given.len();
+        let mut next = None;
         let mut args = Vec::new();
         if !matches!(self.peek(), Token::RParen) {
             loop {
@@ -292,6 +331,16 @@ impl Parser {
                 } else {
                     self.parse_comparison()?
                 });
+                // The last argument is the result. A value of `LET` does not know its own name.
+                let is_last = !matches!(self.peek(), Token::Comma);
+                let given = args.last().filter(|_| !is_last).and_then(given_by);
+                if is_lambda {
+                    self.given.extend(given);
+                } else if is_let && args.len() % 2 == 1 {
+                    next = given;
+                } else if is_let {
+                    self.given.extend(next.take());
+                }
                 if matches!(self.peek(), Token::Comma) {
                     self.advance();
                 } else {
@@ -304,6 +353,7 @@ impl Parser {
                 "expected ')' after arguments to {ident}"
             )));
         }
+        self.given.truncate(outside);
         Ok(args)
     }
 
@@ -362,6 +412,14 @@ impl Parser {
                 Ok(inner)
             }
             Token::SheetPrefix(sheet_name) => self.parse_ref_with_sheet(Some(sheet_name)),
+            Token::Ident(ident) if self.calls_given(&ident) => {
+                let mut args = self.arguments(&ident)?;
+                args.insert(0, Expr::Name(ident));
+                Ok(Expr::Call {
+                    name: "@APPLY".into(),
+                    args,
+                })
+            }
             Token::Ident(ident) => {
                 if matches!(self.peek(), Token::LParen) {
                     let mut args = self.arguments(&ident)?;

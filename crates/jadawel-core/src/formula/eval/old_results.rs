@@ -63,7 +63,7 @@ impl EvalCtx<'_, '_> {
         self.unsupported = true;
         self.lacks
             .now
-            .get_or_insert_with(|| OldResult::Name(name.into()));
+            .get_or_insert_with(|| OldResult::Name(crate::formula::ast::without_mark(name).into()));
     }
 
     pub(super) fn lacks_file(&mut self) {

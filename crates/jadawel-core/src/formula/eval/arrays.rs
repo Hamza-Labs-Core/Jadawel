@@ -10,6 +10,7 @@ use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
 pub(super) use lambda::named_lambda;
+use lambda::MOST_COPIED;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -716,11 +717,28 @@ pub(super) fn unknown(value: &CellValue) -> bool {
     matches!(value, CellValue::Number(n) if n.is_nan())
 }
 
-/// Put `value` where a formula uses `name`, and count the parts that were looked at.
+/// Put `value` where a formula uses `name`, and count the parts that were looked at. Copies of a
+/// `LAMBDA` count more. They end at [`MOST_COPIED`], and then the result must not be used.
 pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u64) {
+    let copy = if lambda::is_lambda(value) {
+        lambda::parts(value).saturating_mul(lambda::WORK_PER_COPY)
+    } else {
+        0
+    };
+    substitute_part(expr, name, (value, copy), work);
+}
+
+fn substitute_part(expr: &mut Expr, name: &str, value: (&Expr, u64), work: &mut u64) {
+    if value.1 > 0 && *work > MOST_COPIED {
+        return;
+    }
     *work += 1;
+    let substitute = substitute_part;
     match expr {
-        Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => *expr = value.clone(),
+        Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => {
+            *work += value.1;
+            *expr = value.0.clone();
+        }
         Expr::Unary { expr, .. } => substitute(expr, name, value, work),
         Expr::Binary { left, rest } => {
             substitute(left, name, value, work);
@@ -746,7 +764,8 @@ pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u
             for (i, arg) in args.iter_mut().enumerate() {
                 if is_let && i % 2 == 0 && i < last {
                     // From its own value on, the inner name is what counts.
-                    again |= matches!(arg, Expr::Name(n) if same_name(n, name));
+                    again |= matches!(arg, Expr::Name(n)
+                        if same_name(lambda::plain(n), lambda::plain(name)));
                     continue;
                 }
                 substitute(arg, name, value, work);
@@ -1933,6 +1952,8 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         }
         let mut args = args.to_vec();
+        // All names together, so that functions in functions do not grow without end.
+        let mut work = 0;
         for i in (0..args.len() - 1).step_by(2) {
             let Expr::Name(name) = args[i].clone() else {
                 return Err(CellError::Name);
@@ -1944,8 +1965,12 @@ impl EvalCtx<'_, '_> {
             if let Some(placing) = placing.as_deref_mut() {
                 self.walk(wb, at, &mut args[i + 1], false, placing);
             }
+            let is_lambda = lambda::is_lambda(&args[i + 1]);
             let value = if is_reference(&args[i + 1]) {
                 args[i + 1].clone()
+            } else if is_lambda {
+                // The names before this one are in it already.
+                self.closed(&args[i + 1])?
             } else {
                 let value = args[i + 1].clone();
                 let grid = self.grid(wb, at, &value);
@@ -1955,7 +1980,7 @@ impl EvalCtx<'_, '_> {
                     None => Expr::Array(Arc::new(grid)),
                 }
             };
-            let mut work = 0;
+            let before = work;
             let last = args.len() - 1;
             for (j, arg) in args.iter_mut().enumerate().skip(i + 2) {
                 // The others are names. The last one is the result.
@@ -1963,7 +1988,10 @@ impl EvalCtx<'_, '_> {
                     substitute(arg, &name, &value, &mut work);
                 }
             }
-            if let Some(error) = self.charge_work(work) {
+            if is_lambda && work > MOST_COPIED {
+                return Err(self.hit_limit());
+            }
+            if let Some(error) = self.charge_work(work - before) {
                 return Err(error);
             }
         }
