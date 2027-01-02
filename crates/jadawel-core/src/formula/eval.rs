@@ -37,6 +37,7 @@ mod matrix;
 mod moving;
 mod old_results;
 mod patterns;
+mod places;
 mod rules;
 mod sparse;
 pub(crate) mod spill;
@@ -310,22 +311,17 @@ fn recalculate_workbook_inner(
         // What a file leaves out takes its share of the work as well. It is counted once, and then
         // all passes together have what is left.
         let whole = (missing > 0).then(|| target.clone());
-        let mut left = limits.max_steps.saturating_sub(missing);
+        let budget = EvalLimits {
+            max_steps: limits.max_steps.saturating_sub(missing),
+            ..limits.clone()
+        };
         let mut report = spill::settle(
             target,
-            limits,
+            &budget,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                let limits = EvalLimits {
-                    max_steps: left,
-                    ..limits.clone()
-                };
                 let mut told = told.clone();
-                let report = recalculate_once(wb, &limits, now, seed, deadline, spills, &mut told)?;
-                if missing > 0 {
-                    left = left.saturating_sub(report.steps_used);
-                }
-                Ok(report)
+                recalculate_once(wb, limits, now, seed, deadline, spills, &mut told)
             },
         )?;
         report.steps_used = report.steps_used.saturating_add(missing);
@@ -857,9 +853,11 @@ fn recalculate_once(
                 for &((s, _, _), range, _, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
-                            pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
-                                wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c)).cloned()
-                            });
+                            let cell = wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c));
+                            spills.note_older((s, r, c), cell);
+                            pre_pass_snapshot
+                                .entry((s, r, c))
+                                .or_insert_with(|| cell.cloned());
                         }
                     }
                 }
@@ -867,12 +865,6 @@ fn recalculate_once(
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
                 let mut discarded_sheets: HashSet<usize> = HashSet::new();
-                let most_cells = wb.max_cells();
-                let mut live_total_cells: usize = wb
-                    .sheets
-                    .iter()
-                    .map(|s| s.cells.len())
-                    .fold(0usize, usize::saturating_add);
                 let max_passes = parsed_anchors.len().saturating_add(1).min(33);
                 let mut converged = false;
 
@@ -954,7 +946,7 @@ fn recalculate_once(
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
-                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        spills.drops_cell();
                                         discarded_sheets.insert(s);
                                         ctx.limit_coords.insert((s, r, c));
                                         unsupported_coords.insert((s, r, c));
@@ -983,7 +975,7 @@ fn recalculate_once(
                                         if !was_limited {
                                             any_array_changed = true;
                                         }
-                                    } else if live_total_cells < most_cells {
+                                    } else if spills.room() > 0 {
                                         ctx.limit_coords.remove(&(s, r, c));
                                         if ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));
@@ -1000,8 +992,14 @@ fn recalculate_once(
                                             },
                                         );
                                         materialized_followers.insert((s, r, c));
-                                        live_total_cells = live_total_cells.saturating_add(1);
+                                        spills.adds_cell();
                                         any_array_changed = true;
+                                    } else {
+                                        // Newer results took the room after the count at the
+                                        // start. What reads this cell has no result then.
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed |= !was_limited;
                                     }
                                 }
                                 if is_follower {

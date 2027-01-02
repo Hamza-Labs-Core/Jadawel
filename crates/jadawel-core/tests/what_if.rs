@@ -4,8 +4,9 @@ use jadawel_core::{
     calculation::{Calculation, Mode},
     edit::Forecast,
     model::{parse_cell_ref, parse_range_ref, Cell, CellError, CellValue, ChartKind, MergedRange},
+    parse_bytes,
     what_if::Scenario,
-    write_ods, write_xlsx, EditSession, EvalLimits,
+    write_ods, write_xlsx, EditSession, EvalLimits, SecurityLimits,
 };
 use package::{Package, SALES};
 
@@ -942,6 +943,11 @@ fn many_cells_that_tables_do_not_have_take_their_share_of_the_work() {
 
 /// Tables with 4096 cells each, of which a file only has the first one, from the column K on.
 fn with_sparse_tables(e: &EditSession, tables: u32, mode: Mode) -> EditSession {
+    with_tables(e, tables, 4096, mode)
+}
+
+/// The same with this many cells in each.
+fn with_tables(e: &EditSession, tables: u32, rows: u32, mode: Mode) -> EditSession {
     let mut wb = e.workbook().clone();
     wb.calculation.mode = mode;
     for table in 0..tables {
@@ -949,7 +955,7 @@ fn with_sparse_tables(e: &EditSession, tables: u32, mode: Mode) -> EditSession {
         let body = MergedRange {
             start_row: 1,
             start_col: col,
-            end_row: 4096,
+            end_row: rows,
             end_col: col,
         };
         let cells = [("A1*10", 0, None), ("TABLE(,A1)", 1, Some(body))];
@@ -1041,6 +1047,101 @@ fn results_stay_in_their_cells_if_there_is_no_room_for_the_tables() {
             assert!(!e.recalc_report().timed_out, "{what}");
             let new = [Some(9.), None, None, Some(9.)];
             assert_eq!(results_in_f(&e), new, "{what}");
+        }
+    }
+}
+
+/// Ten cells of a file, of which an edit takes the two in F2:F3 out for a moment. Then they only need
+/// the two that there still may be, or one if F2 has a format and stays for that. The cell of the
+/// formula itself is there all the time.
+#[test]
+fn results_come_back_if_there_is_room_for_just_the_cells_that_are_gone() {
+    let book = with_sparse_tables(&book(&SPILLED), 1, Mode::AutoNoTable);
+    for is_bold in [false, true] {
+        let mut wb = book.workbook().clone();
+        if is_bold {
+            let mut style = wb.style(0).clone();
+            style.font.bold = true;
+            let id = wb.add_style(style);
+            wb.sheets[0].get_cell_mut(1, 5).unwrap().style_id = id;
+        }
+        let file = write_xlsx(&wb).unwrap();
+        for most in [10, 11] {
+            let what = format!("{is_bold}, {most}");
+            let limits = SecurityLimits {
+                max_materialized_cells: most,
+                ..Default::default()
+            };
+            let mut wb = parse_bytes(&file, Some("room.xlsx"), &limits).unwrap();
+            wb.calculation.mode = Mode::AutoNoTable;
+            assert_eq!(wb.sheets[0].cells.len(), 10, "{what}");
+            let mut e = EditSession::from_workbook(wb);
+            with_limit(&mut e, 4_000);
+            e.set_cell_input(0, 20, 0, "1").unwrap();
+            assert!(e.recalc_report().timed_out, "{what}");
+            let count = e.workbook().sheets[0].cells.len();
+            assert!(count <= most, "{what}: {count}");
+            if most == 10 {
+                // One is missing, and no part of a result is shown.
+                assert_eq!(results_in_f(&e), [Some(3.), None, None, Some(17.)]);
+                continue;
+            }
+            let all = [Some(3.), Some(9.), Some(5.), Some(17.)];
+            assert_eq!(results_in_f(&e), all, "{what}");
+            assert!(e.recalc_report().blocked_coords.is_empty(), "{what}");
+            let again = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+            assert!(again.text(SALES).contains(r#"ref="F1:F3""#), "{what}");
+        }
+    }
+}
+
+/// Also beside a table that has all of its cells, and in the trials of one that is worked out: for
+/// its empty header A1 is empty, so there F1 gets another size once more.
+#[test]
+fn all_passes_together_keep_to_the_limit_beside_a_table_with_all_cells() {
+    let mut cells = SPILLED;
+    cells[0].1 = "2";
+    let book = book(&cells);
+    let old = [Some(9.), None, None, Some(9.)];
+    let new = [Some(3.), Some(9.), Some(5.), Some(17.)];
+    assert_eq!(results_in_f(&book), old);
+    for (mode, input) in [
+        (Mode::AutoNoTable, "0"),
+        (Mode::Automatic, "0"),
+        (Mode::Automatic, "3"),
+    ] {
+        let what = format!("{mode:?}, {input}");
+        let book = with_tables(&book, 1, 1, mode);
+        let new = if input == "0" {
+            new
+        } else {
+            [Some(5.), None, None, Some(5.)]
+        };
+        let calculate = |most: usize| {
+            let mut e = EditSession::from_workbook(book.workbook().clone());
+            with_limit(&mut e, most);
+            e.set_cell_input(0, 0, 0, input).unwrap();
+            let report = e.recalc_report();
+            let found = results_in_f(&e);
+            if !report.timed_out {
+                assert!(report.steps_used <= most, "{what}: {most}");
+                assert_eq!(found, new, "{what}: {most}");
+            } else if mode == Mode::Automatic {
+                assert_eq!(found, old, "{what}: {most}");
+            } else {
+                // Each has an old or a new result, and an old one says so.
+                let is_old = |at| report.timed_out_coords.contains(&at);
+                assert!(found[..3] == new[..3] || found[..3] == old[..3], "{most}");
+                assert!(found[..3] == new[..3] || is_old((0, 0, 5)), "{most}");
+                assert!(found[3] == new[3] || is_old((0, 0, 6)), "{most}");
+            }
+            (report.timed_out, report.steps_used)
+        };
+        let (is_late, steps) = calculate(100_000);
+        assert!(!is_late, "{what}");
+        assert_eq!(calculate(steps), (false, steps), "{what}");
+        for most in 1..steps {
+            assert!(calculate(most).0, "{what}: {most} of {steps}");
         }
     }
 }
