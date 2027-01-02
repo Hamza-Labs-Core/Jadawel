@@ -495,6 +495,9 @@ impl EvalCtx<'_, '_> {
             }
             part.keep_rows(kept);
         }
+        // What is not known can be in any group, or in none.
+        let mut grids = [&rows].into_iter().chain(&cols).chain(&filter);
+        self.unsupported |= grids.any(|grid| grid.cells.iter().any(unknown));
         let auto = matches!(values.first(), CellValue::Text(_))
             && values.rows > 1
             && matches!(values.at(1, 0), CellValue::Number(_));

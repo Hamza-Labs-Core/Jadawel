@@ -42,8 +42,10 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+use arrays::{
+    can_be_blank, can_be_error, has_blocks, is_error, known_gaps, literal, unknown, Goal,
+};
 pub(crate) use arrays::{can_give_block, gives_block, is_newer};
-use arrays::{has_blocks, known_gaps, literal, unknown, Goal};
 pub(crate) use dates::{month_named, names_month, MonthName};
 pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
@@ -1843,7 +1845,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             for v in &vals {
                 match v {
                     CellValue::Error(e) => return Err(*e),
-                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Number(n) => {
+                        // The least of some numbers would pass over it.
+                        self.unsupported |= unknown(v);
+                        out.push(*n);
+                    }
                     CellValue::Bool(b) if !by_ref => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Text(_) | CellValue::RichText(_) if !by_ref => {
                         match self.coerce_number(wb, v) {
@@ -2212,7 +2218,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                         if self.limit_hit && v == CellValue::Error(CellError::Limit) {
                             return v;
                         }
-                        if matches!(v, CellValue::Number(_)) {
+                        if matches!(v, CellValue::Number(_)) && !is_error(&v) {
+                            // Nobody knows whether this one is a number.
+                            self.unsupported |= can_be_error(&v);
                             count += 1;
                         }
                     }
@@ -2227,6 +2235,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                             return v;
                         }
                         if !v.is_empty() {
+                            self.unsupported |= can_be_blank(&v);
                             count += 1;
                         }
                     }

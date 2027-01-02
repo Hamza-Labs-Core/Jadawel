@@ -145,7 +145,11 @@ impl EvalCtx<'_, '_> {
             let all = self.each(&[value, &found], |_, values| {
                 let is_used = is_caught(&values[0]);
                 needs_more |= is_used && is_open(&values[1]);
-                values[usize::from(is_used)].clone()
+                match is_used {
+                    // Nobody knows whether `IFNA` leaves such an error.
+                    false if unknown(&values[0]) && is_error(&values[0]) => open::anything(),
+                    _ => values[usize::from(is_used)].clone(),
+                }
             });
             if self.unsupported || self.limit_hit {
                 break;
@@ -418,25 +422,29 @@ impl EvalCtx<'_, '_> {
                 }
             }
             ("IFERROR" | "IFNA", [value, fallback]) => {
-                let is_caught = |value: &CellValue| {
-                    *value != OPEN
-                        && matches!(value, CellValue::Error(error)
-                            if name == "IFERROR" || *error == CellError::Na)
+                let is_caught = |value: &CellValue| match value {
+                    CellValue::Error(CellError::Na) => true,
+                    value => name == "IFERROR" && *value != OPEN && is_error(value),
                 };
                 let value = self.deciding(wb, at, value)?;
                 if !value.is_one() {
                     // Then it is not looked at, which could be more than there is room for.
                     if !value.cells.iter().any(is_caught) && seen::is_always_one(wb, at, fallback) {
-                        return Some(value);
+                        return Some(moved(value));
                     }
                     let fallback = self.known_of(wb, at, fallback)?;
                     return self.each_known(&[&value, &fallback], |_, values| {
-                        values[usize::from(is_caught(&values[0]))].clone()
+                        match is_caught(&values[0]) {
+                            true => values[1].clone(),
+                            // Nobody knows whether `IFNA` leaves such an error.
+                            false if is_open(&values[0]) => OPEN,
+                            false => values[0].clone(),
+                        }
                     });
                 }
                 match value.first() {
-                    first if is_open(&first) => None,
                     first if is_caught(&first) => self.known_of(wb, at, fallback),
+                    first if is_open(&first) => None,
                     // It is not described whether one value is repeated for a block.
                     _ => (!seen::can_fill(wb, at, fallback) || self.is_one_by_now(wb))
                         .then_some(value),
