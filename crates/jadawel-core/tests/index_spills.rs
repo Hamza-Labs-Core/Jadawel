@@ -1394,6 +1394,10 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
     let twos = 1e-300 * power(2., 1_500) * power(2., 1_500);
     let halves = 1e300 * power(0.5, 1_500) * power(0.5, 1_500);
     let threes = 1e-200 * power(3., 700) * power(3., 700);
+    let (plus, minus) = ("0*#+10000000001", "0*#-10000000001");
+    let (there, back) = (format!("{plus},{minus}"), format!("{minus},{plus}"));
+    // The square of this one is too large until there are enough others.
+    let far_one = 3e154 * (3e154 / (ROWS + 2.)) * ((ROWS + 1.) / (ROWS + 2.));
     for (op, values, wanted) in [
         (1, "0*@+1E303", 1e303),
         (1, "0*@+0.1", 0.1),
@@ -1403,6 +1407,27 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
         (1, "1E308,1E308", 1e308),
         (1, "-1E308,0*@+1E308", 1e308 * ((ROWS - 1.) / all)),
         (1, "{1;2;2;5}", 2.5),
+        // What is left after two large ones have taken each other away.
+        (1, "1E20,-1E20,3", 1.),
+        (1, "1E20,-1E20,0*@+3", 3. * ROWS / (ROWS + 2.)),
+        (1, "0*@+1E20,0*@-1E20,3", 3. / (2. * ROWS + 1.)),
+        (1, "0*@+1E308,0*@-1E308", 0.),
+        (9, "1E20,-1E20,0*@+3", 3. * ROWS),
+        (9, there.as_str(), 0.),
+        (9, back.as_str(), 0.),
+        (1, there.as_str(), 0.),
+        (1, back.as_str(), 0.),
+        // Only a square on the way is too large.
+        (11, "0,1.5E154", 5.625e307),
+        (11, "1.5E154,0", 5.625e307),
+        (10, "0,1.5E154", 1.125e308),
+        (8, "0,1.5E154", 7.5e153),
+        (7, "0,1.5E154", 1.5e154 * 0.5_f64.sqrt()),
+        (8, "{1E200;3E200}", 1e200),
+        (8, "1E308,-1E308", 1e308),
+        (11, "0,3E154,0*@", far_one),
+        (11, "0*@,3E154,0", far_one),
+        (8, "0,3E154,0*@", far_one.sqrt()),
         (7, near, (1. / all).sqrt()),
         (7, near_back, (1. / all).sqrt()),
         (8, near, ROWS.sqrt() / all),
@@ -1419,6 +1444,8 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
         (10, "{1;2;2;5}", 3.),
         (9, "0*@+3,7", 3. * ROWS + 7.),
         (9, "-1E308,0*@+2E302", (1e302 * ROWS - 5e307) * 2.),
+        (9, "0*@+2E302,-1E308", (1e302 * ROWS - 5e307) * 2.),
+        (9, "1E308,1E308,-1E308", 1e308),
         // A factor that is too large or too small by itself, and one that makes up for it.
         (6, "1E-300,0*ROW(A5001:A6500)+2", twos),
         (6, "0*ROW(A5001:A6500)+2,1E-300", twos),
@@ -1427,8 +1454,19 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
         (6, "1E300,0*ROW(A5001:A6500)+0.5", halves),
         (6, "0*ROW(A5001:A5700)+3,1E-200", threes),
         (6, "0*ROW(A5001:A5003)+1.5,{2;4}", 27.),
+        // The same as one value for all of these rows, which are the last ones of the sheet.
+        (6, "1E-300,0*ROW(A1047077:A1048576)+2", twos),
+        (6, "0*ROW(A1047077:A1048576)+2,1E-300", twos),
+        (6, "1E-300,0*ROW(A1047077:A1048576)-2", twos),
+        (6, "1E-300,0*ROW(A1047076:A1048576)-2", -2. * twos),
+        (6, "1E300,0*ROW(A1047077:A1048576)+0.5", halves),
+        (6, "0*ROW(A1047077:A1048576)+0.5,1E300", halves),
+        (6, "0*ROW(A1047877:A1048576)+3,1E-200", threes),
+        (6, "0*ROW(A1048574:A1048576)+1.5,{2;4}", 27.),
     ] {
         let values = values.replace('@', "ROW(A11:A1048576)");
+        // One row more than a million.
+        let values = values.replace('#', "ROW(A48576:A1048576)");
         let formula = format!("=AGGREGATE({op},6,{values})");
         let new = book("", "", &formula);
         let again = EditSession::from_workbook(reopened(new.workbook()));
@@ -1449,11 +1487,59 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
         "9,6,0*ROW(A11:A1048576)+1E303",
         "6,6,1E-300,0*ROW(A11:A1048576)+2",
         "11,6,{1E200;3E200}",
+        "6,6,1E-300,0*ROW(A1047077:A1048576)+4",
+        "9,6,1E308,0*ROW(A11:A1048576)+2E302",
     ] {
         let formula = format!("=AGGREGATE({values})");
-        let s = book("", "", &formula);
-        assert_eq!(filled(&s), "#NUM!", "{formula}");
-        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        let new = book("", "", &formula);
+        let again = EditSession::from_workbook(reopened(new.workbook()));
+        for mut s in [new, again] {
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(filled(&s), "#NUM!", "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+    }
+}
+
+/// The same for numbers in cells, each of which is there once.
+#[test]
+fn a_subtotal_of_cells_keeps_what_is_left_of_large_numbers() {
+    for (cells, op, wanted) in [
+        (["=1E20", "=-1E20", "3"], 1, 1.),
+        (["=1E20", "=-1E20", "3"], 9, 3.),
+        (["=1E308", "=1E308", "=-1E308"], 9, 1e308),
+        (["=1E308", "=1E308", "=1E308"], 1, 1e308),
+        (["0", "=1.5E154", ""], 11, 5.625e307),
+        (["0", "=1.5E154", ""], 10, 1.125e308),
+        (["=1.5E154", "0", ""], 8, 7.5e153),
+        // The mean of one number is that number.
+        (["0.1", "0.1", "0.1"], 1, 0.1),
+        (["1", "2", "6"], 1, 3.),
+        (["1", "2", "6"], 10, 7.),
+    ] {
+        for formula in [
+            format!("=SUBTOTAL({op},H1:H3)"),
+            format!("=SUBTOTAL({},H1:H3)", op + 100),
+            format!("=AGGREGATE({op},6,H1:H3)"),
+        ] {
+            let mut new = book("", "", &formula);
+            for (cell, input) in ["H1", "H2", "H3"].into_iter().zip(cells) {
+                put(&mut new, cell, input);
+            }
+            let again = EditSession::from_workbook(reopened(new.workbook()));
+            for mut s in [new, again] {
+                s.recalculate_with_date(None).unwrap();
+                let CellValue::Number(got) = value(&s, "F1") else {
+                    panic!("{formula} of {cells:?}: {:?}", value(&s, "F1"))
+                };
+                let room = if wanted == 0.1 { 0. } else { wanted * 1e-12 };
+                assert!(
+                    (got - wanted).abs() <= room,
+                    "{formula} of {cells:?}: {got}, not {wanted}"
+                );
+                assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            }
+        }
     }
 }
 
