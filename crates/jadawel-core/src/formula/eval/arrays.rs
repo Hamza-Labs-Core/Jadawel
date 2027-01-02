@@ -337,6 +337,10 @@ const WITH_GAPS: &[&str] = &[
 /// Ctrl+Shift+Enter does. Nobody can type it.
 pub(super) const BLOCK: &str = "{}";
 
+/// What takes the place of a value that read a cell without a result and cannot be worked out a
+/// second time. Whoever needs it has read such a cell. Nobody can type it.
+pub(in crate::formula) const NO_RESULT: &str = "{?}";
+
 /// Whether a formula has something that only came with formulas that fill the cells they
 /// need.
 pub(crate) fn is_newer(wb: &Workbook, formula: &str) -> bool {
@@ -686,6 +690,90 @@ pub(super) fn literal(value: &CellValue) -> Expr {
             Expr::Array(Arc::new(Grid::one(value.clone())))
         }
     }
+}
+
+/// Whether a part of a formula may take the place of a name as it is written.
+fn is_short(expr: &Expr) -> bool {
+    fn fits(expr: &Expr, room: &mut usize) -> bool {
+        if *room == 0 {
+            return false;
+        }
+        *room -= 1;
+        match expr {
+            Expr::Unary { expr, .. } | Expr::Spilled(expr) => fits(expr, room),
+            Expr::Binary { left, rest } => {
+                fits(left, room) && rest.iter().all(|(_, right)| fits(right, room))
+            }
+            Expr::Call { args, .. } => args.iter().all(|arg| fits(arg, room)),
+            _ => true,
+        }
+    }
+    fits(expr, &mut 256)
+}
+
+/// Whether an expression or a part of it is such a one.
+fn has_part(expr: &Expr, is_such: &dyn Fn(&Expr) -> bool) -> bool {
+    is_such(expr)
+        || match expr {
+            Expr::Unary { expr, .. } | Expr::Spilled(expr) => has_part(expr, is_such),
+            Expr::Binary { left, rest } => {
+                has_part(left, is_such) || rest.iter().any(|(_, right)| has_part(right, is_such))
+            }
+            Expr::Call { args, .. } => args.iter().any(|arg| has_part(arg, is_such)),
+            _ => false,
+        }
+}
+
+/// What takes the place of a name of `LET` whose `value` read a cell without a result, if only
+/// those that need the name should read it. It is the value as it is written, or [`NO_RESULT`] if
+/// that would be another one there, or takes too long to work out each time. `None` if the name
+/// needs the value right away. `later` is the rest of the `LET`, and `has_place` says that the value is cells. `is_tried` if all of it is only tried.
+fn waiting(
+    wb: &Workbook,
+    at: CellCoord,
+    (name, value): (&str, &Expr),
+    later: &[Expr],
+    has_place: bool,
+    is_tried: bool,
+) -> Option<Expr> {
+    let is_name = |part: &Expr| match part {
+        Expr::Name(n) | Expr::Call { name: n, .. } => {
+            same_name(lambda::plain(n), lambda::plain(name))
+        }
+        _ => false,
+    };
+    if !later.iter().any(|arg| has_part(arg, &is_name)) {
+        return Some(value.clone());
+    }
+    // Each place would have another number.
+    let is_random = |part: &Expr| {
+        matches!(part, Expr::Call { name, .. }
+            if matches!(name.as_str(), "RAND" | "RANDBETWEEN" | "RANDARRAY")
+                || named_lambda(wb, at, name).is_some())
+    };
+    if !is_short(value) || has_part(value, &is_random) {
+        return Some(Expr::Call {
+            name: NO_RESULT.into(),
+            args: Vec::new(),
+        });
+    }
+    let has_names = has_part(value, &|part| matches!(part, Expr::Name(_)));
+    if is_tried {
+        // An inner name could be the same as one in the value.
+        let is_inner = |part: &Expr| matches!(part, Expr::Call { name, .. } if matches!(name.as_str(), "LET" | "LAMBDA"));
+        let is_hidden = has_names && later.iter().any(|arg| has_part(arg, &is_inner));
+        return (!is_hidden).then(|| value.clone());
+    }
+    if has_names || has_place {
+        return None;
+    }
+    if lines::is_known(wb, at, &mut value.clone(), lines::Asked::Passed) {
+        return Some(value.clone());
+    }
+    Some(Expr::Call {
+        name: BLOCK.into(),
+        args: vec![value.clone()],
+    })
 }
 
 /// Cells as a part of a formula.
@@ -1119,6 +1207,7 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            NO_RESULT => return Grid::one(self.no_result()),
             "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
@@ -1220,6 +1309,14 @@ impl EvalCtx<'_, '_> {
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// See [`NO_RESULT`]. Where no cell counts as one without a result, this is none either.
+    pub(super) fn no_result(&mut self) -> CellValue {
+        let is_unknown = !self.unknown_coords.is_empty();
+        self.unsupported |= is_unknown;
+        self.reads_unknown |= is_unknown;
+        CellValue::Empty
     }
 
     /// A result that a function was told. One that is left out is zero.
@@ -1948,11 +2045,39 @@ impl EvalCtx<'_, '_> {
                 args[i + 1].clone()
             } else {
                 let value = args[i + 1].clone();
+                let before = self.take_gaps();
+                let draw = self.draw;
+                let steps = self.audit.as_ref().map(|log| log.len());
                 let grid = self.grid(wb, at, &value);
-                match grid.place {
-                    Some(range) => reference(wb, range),
-                    None if grid.is_one() => literal(&grid.first()),
-                    None => Expr::Array(Arc::new(grid)),
+                let waits = if self.reads_unknown && !self.limit_hit {
+                    let (has_place, is_tried) = (grid.place.is_some(), placing.is_some());
+                    waiting(
+                        wb,
+                        at,
+                        (name.as_str(), &value),
+                        &args[i + 2..],
+                        has_place,
+                        is_tried,
+                    )
+                } else {
+                    None
+                };
+                if waits.is_some() {
+                    // It was only tried. What needs the name reads the cell without a result again,
+                    // and says so in the steps of an audit.
+                    if let Some((log, steps)) = self.audit.as_deref_mut().zip(steps) {
+                        log.truncate(steps);
+                    }
+                    let has_gap = self.has_other_gap(wb, at, &value, draw, placing.as_deref());
+                    self.unsupported = has_gap || self.limit_hit;
+                    self.reads_unknown = self.limit_hit;
+                }
+                self.has_gaps(before);
+                match (waits, grid.place) {
+                    (Some(value), _) => value,
+                    (None, Some(range)) => reference(wb, range),
+                    (None, None) if grid.is_one() => literal(&grid.first()),
+                    (None, None) => Expr::Array(Arc::new(grid)),
                 }
             };
             let mut work = 0;

@@ -51,12 +51,15 @@ impl EvalCtx<'_, '_> {
         let [database, field, criteria] = args else {
             return Err(CellError::Value);
         };
-        let data = self
-            .resolve_range_bounds(wb, (sheet, row, col), database)
-            .ok_or(CellError::Value)?;
-        let filter = self
-            .resolve_range_bounds(wb, (sheet, row, col), criteria)
-            .ok_or(CellError::Value)?;
+        let mut cells_of = |arg: &Expr| {
+            let range = self.resolve_range_bounds(wb, (sheet, row, col), arg);
+            if range.is_none() {
+                self.asks_for(wb, (sheet, row, col), arg);
+            }
+            range.ok_or(CellError::Value)
+        };
+        let data = cells_of(database)?;
+        let filter = cells_of(criteria)?;
         let (s, top, left, bottom, right) = data;
         let (cs, head, first, last, end) = filter;
         if head >= last || top >= bottom {

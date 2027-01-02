@@ -9,7 +9,7 @@ use super::inputs::{has_changed, Inputs};
 use super::EvalCtx;
 use crate::formula::ast::{CellCoord, DependencyGraph};
 use crate::formula::cells::is_shared;
-use crate::model::{CellError, CellValue, MergedRange, Workbook};
+use crate::model::{Cell, CellError, CellValue, MergedRange, Workbook};
 
 /// Why the result in a cell may be out of date.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +75,7 @@ impl EvalCtx<'_, '_> {
     pub(super) fn begin(&mut self) {
         self.draw = 0;
         self.unsupported = false;
+        self.reads_unknown = false;
         self.limit_hit = false;
         self.lacks.now = None;
     }
@@ -249,10 +250,14 @@ fn value_of(wb: &Workbook, at: CellCoord) -> Option<(&CellValue, bool)> {
     Some((&cell.value, cell.worked_out.0))
 }
 
-/// Whether there is a result in the cell. One that says itself that there is none is not.
+/// Whether there is a result in the cell, or only in those around it. One that says itself that
+/// there is none is not.
 fn has_result(wb: &Workbook, at: CellCoord) -> bool {
     value_of(wb, at).is_some_and(|(value, _)| match value {
-        CellValue::Empty => false,
+        CellValue::Empty => {
+            let cell = wb.sheets[at.0].get_cell(at.1, at.2);
+            cell.is_some_and(Cell::lacks_first_result)
+        }
         CellValue::Error(error) => !error.is_ours(),
         _ => true,
     })

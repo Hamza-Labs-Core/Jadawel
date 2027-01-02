@@ -77,7 +77,7 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
-          cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
+          bash .github/scripts/show-failures.sh cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
   build-and-test:
     name: ${{ matrix.platform }}
@@ -129,7 +129,8 @@ jobs:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
           JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
-        run: cargo test --release --locked -j 4 --no-fail-fast
+        shell: bash
+        run: bash .github/scripts/show-failures.sh cargo test --release --locked -j 4 --no-fail-fast
       # With --workspace also for a single test: with one package alone, cargo
       # would choose other features and compile the windows again.
       - name: Run release crash & memory check
@@ -291,7 +292,8 @@ jobs:
           JADAWEL_KEEP_DIR: ${{ runner.temp }}/saved
           JADAWEL_XLSX_DIR: ${{ runner.temp }}/saved
           JADAWEL_MEMORY_SUMMARY_FILE: ${{ runner.temp }}/memory-summary.md
-        run: cargo test --workspace --no-fail-fast --locked -j 4
+        shell: bash
+        run: bash .github/scripts/show-failures.sh cargo test --workspace --no-fail-fast --locked -j 4
 
       - name: Publish debug memory summary
         if: ${{ always() }}

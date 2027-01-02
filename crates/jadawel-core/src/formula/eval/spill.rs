@@ -38,8 +38,9 @@ fn intersect(a: MergedRange, b: MergedRange) -> bool {
 }
 
 /// Empty the cells of one result and return what was in them, row by row. The cell with
-/// the formula keeps its value.
-fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange) -> Vec<CellValue> {
+/// the formula keeps its value. If it `removes` cells, those go that [`put`] makes again just
+/// as they were.
+fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, removes: bool) -> Vec<CellValue> {
     let mut values = Vec::new();
     for row in range.start_row..=range.end_row {
         for col in range.start_col..=range.end_col {
@@ -60,21 +61,30 @@ fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange) -> Vec<CellValue>
                 values.push(cell.value.clone());
                 continue;
             }
-            values.push(std::mem::take(&mut cell.value));
-            if *cell == Cell::default() {
+            let value = std::mem::take(&mut cell.value);
+            let is_plain = *cell == Cell::default();
+            if removes && is_plain && !value.is_empty() && sheet.empty_style(row, col).is_none() {
                 sheet.cells.remove(&(row, col));
             }
+            values.push(value);
         }
     }
     values
 }
 
-fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValue]) {
+/// Fill the cells of one result, and return those that were not there before.
+fn put(
+    sheet: &mut Sheet,
+    at: (u32, u32),
+    range: MergedRange,
+    values: &[CellValue],
+) -> Vec<(u32, u32)> {
+    let mut added = Vec::new();
     let mut values = values.iter();
     for row in range.start_row..=range.end_row {
         for col in range.start_col..=range.end_col {
             let Some(value) = values.next() else {
-                return;
+                return added;
             };
             if (row, col) == at || value.is_empty() {
                 continue;
@@ -92,10 +102,30 @@ fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValu
                             ..Cell::default()
                         },
                     );
+                    added.push((row, col));
                 }
             }
         }
     }
+    added
+}
+
+/// See [`Cell::lacks_first_result`].
+pub(super) fn lacks_first(wb: &Workbook, (sheet, row, col): CellCoord) -> bool {
+    let cell = wb.sheets.get(sheet).and_then(|s| s.get_cell(row, col));
+    cell.is_some_and(Cell::lacks_first_result)
+}
+
+/// All cells of [`lacks_first`]. They look empty and are not: whatever reads one while nothing
+/// is worked out again has to be told.
+pub(crate) fn lacking_first(wb: &Workbook) -> BTreeSet<CellCoord> {
+    let sheets = wb.sheets.iter().enumerate();
+    let cells = sheets.flat_map(|(index, sheet)| {
+        let cells = sheet.cells.busy();
+        let cells = cells.filter(|(_, cell)| cell.lacks_first_result());
+        cells.map(move |(&(row, col), _)| (index, row, col))
+    });
+    cells.collect()
 }
 
 fn update_extents(sheet: &mut Sheet) {
@@ -228,7 +258,7 @@ pub(crate) fn retract(wb: &mut Workbook) {
             let spill = Spill {
                 rows: range.end_row - range.start_row + 1,
                 cols: range.end_col - range.start_col + 1,
-                values: take(sheet, at, range),
+                values: take(sheet, at, range, true),
                 out: true,
                 cleared: cleared.unwrap_or(0),
             };
@@ -260,6 +290,20 @@ pub(crate) fn put_back(wb: &mut Workbook) {
     }
 }
 
+/// How many cells went away as [`retract`] took a result out of them. Those with a format are
+/// still there.
+fn taken(sheet: &Sheet, at: CellCoord, saved: &Spill) -> usize {
+    if !saved.out {
+        return 0;
+    }
+    let places = cells(at, saved.range((at.1, at.2)));
+    let values = saved.values.iter().skip(1);
+    let gone = places.zip(values).filter(|(place, value)| {
+        !value.is_empty() && !sheet.cells.contains_key(&(place.1, place.2))
+    });
+    gone.count()
+}
+
 struct Held {
     /// The size that the other formulas are told before this one is worked out.
     expected: (u32, u32),
@@ -269,6 +313,8 @@ struct Held {
     blocked: bool,
     /// The cells that it fills now.
     now: Option<MergedRange>,
+    /// Those of them that were not there before.
+    added: Vec<(u32, u32)>,
     /// What it was before, for a formula that cannot be worked out here.
     saved: Arc<Spill>,
     /// `saved` was worked out here and is not the result of the file.
@@ -285,6 +331,15 @@ struct Held {
     told: Vec<MergedRange>,
     /// The size that it may have then.
     most: (u32, u32),
+    /// `saved` was in its cells before, and the results of others took their room.
+    crowded: bool,
+    /// How many cells are kept free for it because of that.
+    reserved: usize,
+    /// How many cells `saved` needs, see [`taken`].
+    taken: usize,
+    /// Others took the room of a new result that is no larger than it can be. See
+    /// [`Spills::is_displaced`].
+    displaced: bool,
 }
 
 /// The formulas that fill other cells, while a workbook is worked out.
@@ -293,8 +348,20 @@ pub(super) struct Spills {
     held: BTreeMap<CellCoord, Held>,
     /// Older array formulas, which own their cells.
     fixed: Vec<(usize, MergedRange)>,
-    /// Cells that may still be added.
-    room: usize,
+    /// The cells that there are now, and the most that there may be. Whatever adds one while a
+    /// workbook is worked out, or takes one away, counts it here.
+    cells: usize,
+    most_cells: usize,
+    /// How many of those that may still come are only for older results. See [`Held::reserved`].
+    waiting: usize,
+    /// How many there still could be if all results from before were in their cells.
+    spare: usize,
+    /// How many the last result needed that had no room.
+    needed: Option<usize>,
+    /// What was in the cells that the older ones fill, before the first pass that came to them.
+    /// It is only kept if there can be several passes, as each one goes back by itself.
+    older: HashMap<CellCoord, Option<Cell>>,
+    keeps_older: bool,
     /// A result over a result of a formula further up has to give way next time.
     again: bool,
     /// Whether the last formula left other values around it than before.
@@ -322,6 +389,7 @@ impl Spills {
                                 found: None,
                                 blocked: false,
                                 now: None,
+                                added: Vec::new(),
                                 saved: saved.clone(),
                                 worked_out: cell.worked_out.0,
                                 forced: None,
@@ -330,6 +398,10 @@ impl Spills {
                                 in_doubt: Vec::new(),
                                 told: Vec::new(),
                                 most: (1, 1),
+                                crowded: false,
+                                reserved: 0,
+                                taken: taken(sheet, (index, row, col), saved),
+                                displaced: false,
                             },
                         );
                     }
@@ -346,8 +418,97 @@ impl Spills {
                 held.told = free_cells(wb, at, held.most, &out.fixed);
             }
         }
-        out.room = wb.max_cells().saturating_sub(cells);
+        out.cells = cells;
+        out.most_cells = wb.max_cells();
+        let taken = out.held.values().map(|held| held.taken).sum();
+        out.spare = out.most_cells.saturating_sub(cells).saturating_sub(taken);
         out
+    }
+
+    /// How many cells may still be added.
+    pub(super) fn room(&self) -> usize {
+        let free = self.most_cells.saturating_sub(self.cells);
+        free.saturating_sub(self.waiting)
+    }
+
+    /// The same for one formula, which can have the cells that are kept free for its older result.
+    fn room_for(&self, at: CellCoord, is_saved: bool) -> usize {
+        let own = self.held.get(&at);
+        let own = own.map_or(0, |held| held.reserved.saturating_sub(held.added.len()));
+        let others = if is_saved && own > 0 {
+            0
+        } else {
+            self.waiting.saturating_sub(own)
+        };
+        let free = self.most_cells.saturating_sub(self.cells);
+        free.saturating_sub(others)
+    }
+
+    /// Take note of the older results that lost their room in this pass. Returns whether there are
+    /// any that did not lose it before.
+    fn note_crowded(&mut self) -> bool {
+        let mut is_new = false;
+        for held in self.held.values_mut() {
+            if held.unseen && !held.blocked && held.saved.out && !held.crowded {
+                held.crowded = true;
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    /// Keep the room of those free, while no result is in its cells.
+    fn reserve(&mut self, wb: &Workbook) {
+        self.waiting = 0;
+        for (&at, held) in &mut self.held {
+            let Some(sheet) = wb.sheets.get(at.0).filter(|_| held.crowded) else {
+                continue;
+            };
+            held.reserved = taken(sheet, at, &held.saved);
+            self.waiting = self.waiting.saturating_add(held.reserved);
+        }
+    }
+
+    /// An older array formula has one more cell for its values.
+    pub(super) fn adds_cell(&mut self) {
+        self.cells = self.cells.saturating_add(1);
+    }
+
+    /// It has one less.
+    pub(super) fn drops_cell(&mut self) {
+        self.cells = self.cells.saturating_sub(1);
+    }
+
+    /// Take note of what is in a cell that an older array formula is about to fill.
+    pub(super) fn note_older(&mut self, at: CellCoord, cell: Option<&Cell>) {
+        // The results of the formulas themselves are kept elsewhere.
+        if self.keeps_older && cell.is_none_or(|cell| cell.formula.is_none()) {
+            self.older.entry(at).or_insert_with(|| cell.cloned());
+        }
+    }
+
+    /// Put all of that back, and take the cells away again that were added.
+    fn older_back(&mut self, wb: &mut Workbook) {
+        let mut sheets = BTreeSet::new();
+        for (at, cell) in self.older.drain() {
+            let Some(sheet) = wb.sheets.get_mut(at.0) else {
+                continue;
+            };
+            let before = sheet.cells.len();
+            match cell {
+                Some(cell) => {
+                    sheet.cells.insert((at.1, at.2), cell);
+                }
+                None => {
+                    sheet.cells.remove(&(at.1, at.2));
+                }
+            }
+            self.cells = (self.cells + sheet.cells.len()).saturating_sub(before);
+            sheets.insert(at.0);
+        }
+        for index in sheets {
+            update_extents(&mut wb.sheets[index]);
+        }
     }
 
     pub(super) fn is_circular(&mut self, at: CellCoord) {
@@ -358,6 +519,20 @@ impl Spills {
 
     pub(super) fn holds(&self, at: CellCoord) -> bool {
         self.held.contains_key(&at)
+    }
+
+    /// Whether the cells around a formula have the result of the file again, which has none for
+    /// the cell of the formula. That one stays empty then: an error in it would be a result of
+    /// our own, and the others would go with it the next time.
+    pub(super) fn lacks_first(&self, wb: &Workbook, at: CellCoord) -> bool {
+        self.keeps(at) && lacks_first(wb, at)
+    }
+
+    /// Whether a formula has no new result and an older one is kept for it, in the cells or
+    /// out of sight.
+    pub(super) fn keeps(&self, at: CellCoord) -> bool {
+        let held = self.held.get(&at);
+        held.is_some_and(|held| held.restored || held.unseen)
     }
 
     /// The cells of formulas that have to stay in doubt, whatever the others are told.
@@ -386,7 +561,8 @@ impl Spills {
             .collect()
     }
 
-    /// Empty the cells around one formula, or all of them.
+    /// Empty the cells around one formula, or all of them. The cells that the results added go
+    /// away, whatever format they have from their row or column, and all others stay.
     fn withdraw(&mut self, wb: &mut Workbook, only: Option<CellCoord>) -> Vec<CellValue> {
         let mut last = Vec::new();
         let mut sheets = BTreeSet::new();
@@ -399,8 +575,12 @@ impl Spills {
                 continue;
             };
             let before = sheet.cells.len();
-            last = take(sheet, (at.1, at.2), range);
-            self.room += before - sheet.cells.len();
+            last = take(sheet, (at.1, at.2), range, false);
+            self.waiting += held.reserved.min(held.added.len());
+            for cell in std::mem::take(&mut held.added) {
+                sheet.cells.remove(&cell);
+            }
+            self.cells = self.cells.saturating_sub(before - sheet.cells.len());
             if let Some(cell) = sheet.cells.get_mut(&(at.1, at.2)) {
                 cell.array_range = None;
             }
@@ -501,7 +681,7 @@ fn nothing_new(
         late.insert(at);
         let sheet = wb.sheets.get_mut(at.0);
         if let Some(cell) = sheet.and_then(|sheet| sheet.get_cell_mut(at.1, at.2)) {
-            if cell.value.is_empty() {
+            if cell.value.is_empty() && !cell.lacks_first_result() {
                 cell.set_result(CellValue::Error(CellError::Limit));
             }
         }
@@ -527,13 +707,17 @@ pub(super) fn settle(
         &mut Spills,
     ) -> Result<RecalcReport>,
 ) -> Result<RecalcReport> {
+    let extents: Vec<(u32, u32)> = wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
+    let circular_path = wb.circular_path.clone();
     retract(wb);
     let mut spills = Spills::of(wb);
     spills.moving = Moving::of(wb);
     if spills.held.is_empty() && !spills.moving.possible {
         return pass(wb, limits, deadline, &mut spills);
     }
-    let formulas: Vec<(CellCoord, Original)> = wb
+    spills.keeps_older = true;
+    // A sum can get the format of what it adds up, so that is kept as well.
+    let formulas: Vec<(CellCoord, Original, usize)> = wb
         .sheets
         .iter()
         .enumerate()
@@ -541,15 +725,36 @@ pub(super) fn settle(
             let cells = sheet.cells.busy();
             cells
                 .filter(|(_, cell)| cell.formula.is_some())
-                .map(move |(&(row, col), cell)| ((index, row, col), Original::of(cell)))
+                .map(move |(&(row, col), cell)| {
+                    ((index, row, col), Original::of(cell), cell.style_id)
+                })
         })
         .collect();
     let restore = |wb: &mut Workbook| {
-        for ((sheet, row, col), original) in &formulas {
+        for ((sheet, row, col), original, style_id) in &formulas {
             if let Some(cell) = wb.sheets[*sheet].get_cell_mut(*row, *col) {
                 original.put_back(cell);
+                cell.style_id = *style_id;
             }
         }
+        wb.circular_path.clone_from(&circular_path);
+    };
+    // Nothing is left of any pass after this.
+    let start_over = |wb: &mut Workbook, spills: &mut Spills, report: RecalcReport| {
+        spills.withdraw(wb, None);
+        // An earlier pass may have given the older ones cells that now have to go, as the results
+        // from before come back into theirs.
+        spills.older_back(wb);
+        // All of the older results fit, so nothing has to be kept free for some of them.
+        spills.waiting = 0;
+        restore(wb);
+        for held in spills.held.values_mut() {
+            held.found = None;
+            held.blocked = false;
+            held.unseen = false;
+            held.in_doubt.clear();
+        }
+        nothing_new(wb, report, formulas.iter().map(|&(at, ..)| at))
     };
     let mut steps = 0usize;
     for number in 1.. {
@@ -558,28 +763,53 @@ pub(super) fn settle(
             Ok(report) => report,
             Err(error) => {
                 spills.withdraw(wb, None);
+                // An earlier pass may have given the older ones cells that now have to go, as
+                // the newer results come back into theirs.
+                spills.older_back(wb);
                 restore(wb);
                 put_back(wb);
+                for (sheet, extent) in wb.sheets.iter_mut().zip(extents) {
+                    (sheet.max_row, sheet.max_col) = extent;
+                }
                 return Err(error);
             }
         };
         steps = steps.saturating_add(report.steps_used);
         report.steps_used = steps;
-        if report.timed_out && spills.moving.is_open() {
+        let mut is_undone = report.timed_out && spills.moving.is_open();
+        if is_undone {
             // Some results may come from cells that were not worked out yet.
-            spills.withdraw(wb, None);
-            restore(wb);
-            for held in spills.held.values_mut() {
-                held.found = None;
-                held.blocked = false;
-            }
-            report = nothing_new(wb, report, formulas.iter().map(|&(at, _)| at));
+            report = start_over(wb, &mut spills, report);
         }
         let again = !report.timed_out
             && number < MAX_PASSES
             && (spills.moving.next(&report.circular_coords, number)
                 || spills.next(&report.circular_coords, number));
+        let mut is_crowded = false;
+        let mut is_last = false;
         if !again {
+            spills.leave_the_rest(wb);
+            // New results that took the room of older ones have to do without it.
+            // If one of those was worked out here, it may need what the new ones were made of, and
+            // then there is nothing that fits.
+            let is_displaced = !report.timed_out && spills.has_displaced();
+            is_crowded = is_displaced || (!report.timed_out && spills.note_crowded());
+            is_last = !is_crowded || is_displaced || number >= MAX_PASSES;
+        }
+        if is_last {
+            if is_crowded || report.timed_out && !is_undone && spills.is_crowded() {
+                // What was added until now has the room of results that are still needed. All of
+                // those had theirs before.
+                report = start_over(wb, &mut spills, report);
+                spills.leave_the_rest(wb);
+                is_undone = true;
+            }
+            if is_undone {
+                for (sheet, extent) in wb.sheets.iter_mut().zip(&extents) {
+                    sheet.max_row = sheet.max_row.max(extent.0);
+                    sheet.max_col = sheet.max_col.max(extent.1);
+                }
+            }
             let circular = spills.held.iter();
             report.circular_coords.extend(
                 circular
@@ -587,19 +817,24 @@ pub(super) fn settle(
                     .map(|(&at, _)| at),
             );
             report.circular_cells = report.circular_coords.len();
-            spills.leave_the_rest(wb);
             let blocked = spills.held.iter().filter(|(_, held)| held.blocked);
             report.blocked_coords = blocked.map(|(&at, _)| at).collect();
             spills.finish(wb);
             return Ok(report);
         }
         spills.withdraw(wb, None);
+        if is_crowded {
+            spills.older_back(wb);
+        }
         restore(wb);
         for held in spills.held.values_mut() {
             held.found = None;
             held.blocked = false;
             held.unseen = false;
             held.in_doubt.clear();
+        }
+        if is_crowded {
+            spills.reserve(wb);
         }
     }
     unreachable!("the loop only ends with a result")
@@ -615,20 +850,62 @@ impl Spills {
             .map(|(&at, _)| at)
             .collect();
         for at in rest {
-            let saved = self.held[&at].saved.clone();
-            if saved.values.is_empty() {
-                continue;
-            }
-            let size = (saved.rows, saved.cols);
-            if let Some(error) = self.blocked(wb, at, size, &mut |_| false) {
+            if let Some(error) = self.leave(wb, at) {
                 self.keep(at);
                 if let Some(held) = self.held.get_mut(&at) {
                     held.blocked = error == CellError::Spill;
                 }
-            } else {
-                self.fill(wb, at, size, &saved.values);
-                self.restored(at);
             }
+        }
+    }
+
+    /// Whether an older result is out of sight only because there is no room for its cells.
+    fn is_crowded(&self) -> bool {
+        let mut held = self.held.values();
+        held.any(|held| held.unseen && !held.blocked)
+    }
+
+    /// Whether the result that just had no room would have it if no other one had got larger. One
+    /// that needs more than that is too large by itself.
+    fn is_displaced(&self, at: CellCoord) -> bool {
+        let held = self.held.get(&at);
+        let held = held.filter(|held| held.saved.out && held.saved.values.len() > 1);
+        held.zip(self.needed)
+            .is_some_and(|(held, needed)| needed <= held.taken.saturating_add(self.spare))
+    }
+
+    fn has_displaced(&self) -> bool {
+        let mut held = self.held.values();
+        held.any(|held| held.unseen && held.displaced)
+    }
+
+    /// Put the result that a formula had back in its cells, or say why that cannot be.
+    fn leave(&mut self, wb: &mut Workbook, at: CellCoord) -> Option<CellError> {
+        let saved = self.held.get(&at)?.saved.clone();
+        if saved.values.is_empty() {
+            return None;
+        }
+        let size = (saved.rows, saved.cols);
+        let error = self.blocked(wb, at, size, &saved.values, true, &mut |_| false);
+        if error.is_none() {
+            self.fill(wb, at, size, &saved.values);
+            self.restored(at);
+        }
+        error
+    }
+
+    /// A formula that cannot be read has no turn among the others, and those that read its
+    /// cells need them before. What has no place now gets another try after them.
+    pub(super) fn leave_unread(&mut self, wb: &mut Workbook, at: CellCoord) {
+        let Some(held) = self.held.get(&at) else {
+            return;
+        };
+        let size = (held.saved.rows, held.saved.cols);
+        if held.forced.is_some() || held.saved.values.is_empty() || self.leave(wb, at).is_some() {
+            return;
+        }
+        if let Some(held) = self.held.get_mut(&at) {
+            held.found = Some(size);
         }
     }
 
@@ -661,24 +938,29 @@ impl Spills {
             end_col: at.2 + cols - 1,
         };
         let before = sheet.cells.len();
-        put(sheet, (at.1, at.2), range, values);
-        self.room = self.room.saturating_sub(sheet.cells.len() - before);
+        held.added = put(sheet, (at.1, at.2), range, values);
+        let own = held.reserved.min(held.added.len());
+        self.waiting = self.waiting.saturating_sub(own);
+        self.cells = self.cells.saturating_add(sheet.cells.len() - before);
         if let Some(cell) = sheet.get_cell_mut(at.1, at.2) {
             cell.array_range = Some(range);
         }
         held.now = Some(range);
     }
 
-    /// Why a result cannot be shown. `spend` counts the cells that are looked at, and
-    /// says when that is too much.
+    /// Why a result with these `values` cannot be shown, which `is_saved` if it is the older one.
+    /// `spend` counts the cells that are looked at, and says when that is too much.
     fn blocked(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
         (rows, cols): (u32, u32),
+        values: &[CellValue],
+        is_saved: bool,
         spend: &mut dyn FnMut(u64) -> bool,
     ) -> Option<CellError> {
         let (index, row, col) = at;
+        self.needed = None;
         if (rows, cols) == (1, 1) {
             return None;
         }
@@ -721,20 +1003,30 @@ impl Spills {
         if hit {
             return Some(CellError::Spill);
         }
+        // The cells that [`put`] would add: not the one of the formula or another that is there,
+        // and none for a blank value. Values that `values` leaves out count as well.
+        let mut added = (rows as usize)
+            .saturating_mul(cols as usize)
+            .saturating_sub(values.len());
+        let others = values.iter().skip(1);
+        added += others.filter(|value| !value.is_empty()).count();
         let mut seen = 0;
         for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(range.end_row, u32::MAX)) {
             seen += 1;
             if seen % 4096 == 0 && spend(4096) {
                 return Some(CellError::Limit);
             }
-            if (r, c) != (row, col)
-                && (range.start_col..=range.end_col).contains(&c)
-                && (cell.formula.is_some() || !cell.value.is_empty())
-            {
+            if (r, c) == (row, col) || !(range.start_col..=range.end_col).contains(&c) {
+                continue;
+            }
+            if cell.formula.is_some() || !cell.value.is_empty() {
                 return Some(CellError::Spill);
             }
+            let place = (r - row) as usize * cols as usize + (c - col) as usize;
+            added -= usize::from(values.get(place).is_some_and(|value| !value.is_empty()));
         }
-        if (rows as usize).saturating_mul(cols as usize) > self.room {
+        if added > self.room_for(at, is_saved) {
+            self.needed = Some(added);
             return Some(CellError::Limit);
         }
         None
@@ -978,6 +1270,9 @@ impl EvalCtx<'_, '_> {
             return CellValue::Empty;
         };
         held.blocked = held.forced == Some(CellError::Spill);
+        // That was for the values that the other cells had before.
+        held.unseen = false;
+        held.displaced = false;
         if let Some(error) = held.forced {
             held.found = Some((1, 1));
             self.unsupported |= error == CellError::Unknown;
@@ -999,8 +1294,9 @@ impl EvalCtx<'_, '_> {
             return CellValue::Empty;
         };
         let saved = held.saved.clone();
+        let worked_out = held.worked_out;
         let has_none = self.limit_hit || self.unsupported;
-        let is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !held.worked_out);
+        let mut is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !worked_out);
         if has_none && !is_saved {
             let area = self.in_doubt(wb, at, expr, spills, grid.size());
             spills.touched = before.len() > 1 || doubted != area;
@@ -1023,12 +1319,27 @@ impl EvalCtx<'_, '_> {
                 }
             }
         }
-        let size = (grid.size().0 as u32, grid.size().1 as u32);
-        let blocked = spills.blocked(wb, at, size, &mut |work| self.charge_work(work).is_some());
-        if let Some(error) = blocked {
-            if error == CellError::Limit {
-                let _ = self.hit_limit();
+        let mut size = (grid.size().0 as u32, grid.size().1 as u32);
+        let mut spend = |work| self.charge_work(work).is_some();
+        let mut blocked = spills.blocked(wb, at, size, &grid.cells, is_saved, &mut spend);
+        if blocked == Some(CellError::Limit) {
+            let _ = self.hit_limit();
+            if !is_saved && !saved.values.is_empty() && (self.ran_out() || !worked_out) {
+                // There is no room for the new result, so the older one is still needed.
+                is_saved = true;
+                size = (saved.rows, saved.cols);
+                grid = Grid::new(size.0 as usize, size.1 as usize, saved.values.clone());
+                let mut spend = |work| self.charge_work(work).is_some();
+                blocked = spills.blocked(wb, at, size, &grid.cells, true, &mut spend);
+            } else if !is_saved && spills.is_displaced(at) {
+                spills.keep(at);
+                if let Some(held) = spills.held.get_mut(&at) {
+                    held.displaced = true;
+                }
             }
+        }
+        let kept = is_saved.then_some(WorkedOut(worked_out));
+        if let Some(error) = blocked {
             if is_saved {
                 spills.keep(at);
             }
@@ -1037,7 +1348,7 @@ impl EvalCtx<'_, '_> {
                 held.blocked = error == CellError::Spill;
             }
             spills.touched = before.len() > 1 || !doubted.is_empty();
-            return self.own(wb, at, CellValue::Error(error), is_saved);
+            return self.own(wb, at, CellValue::Error(error), kept);
         }
         if let Some(held) = spills.held.get_mut(&at) {
             held.found = Some(size);
@@ -1055,7 +1366,7 @@ impl EvalCtx<'_, '_> {
                 self.is_known(at, range);
             }
         }
-        self.own(wb, at, first, is_saved)
+        self.own(wb, at, first, kept)
     }
 
     /// The cells that a formula without a result may fill in Excel look empty here. What
@@ -1120,15 +1431,23 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The caller leaves a cell alone whose formula cannot be worked out, so a saved
-    /// result has to be in there already.
-    fn own(&self, wb: &mut Workbook, at: CellCoord, value: CellValue, is_saved: bool) -> CellValue {
-        if is_saved {
+    /// result has to be in there already. So has what is known about it: with other values
+    /// around it, the same formula may have had a result of our own a moment ago.
+    fn own(
+        &self,
+        wb: &mut Workbook,
+        at: CellCoord,
+        value: CellValue,
+        kept: Option<WorkedOut>,
+    ) -> CellValue {
+        if let Some(worked_out) = kept {
             if let Some(cell) = wb
                 .sheets
                 .get_mut(at.0)
                 .and_then(|sheet| sheet.get_cell_mut(at.1, at.2))
             {
                 cell.value = value.clone();
+                cell.worked_out = worked_out;
             }
         }
         value

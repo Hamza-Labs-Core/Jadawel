@@ -654,6 +654,21 @@ impl Cell {
         }
     }
 
+    /// Whether a file has results around this formula and none in its own cell. The others are
+    /// still those of the file, and nobody knows what belongs here.
+    pub(crate) fn lacks_first_result(&self) -> bool {
+        let is_large = |a: MergedRange| (a.start_row, a.start_col) != (a.end_row, a.end_col);
+        let has_others = |spill: &Arc<Spill>| match &*spill.values {
+            // They are in their cells.
+            [] => self.array_range.is_some_and(is_large),
+            values => values.iter().any(|value| !value.is_empty()),
+        };
+        self.formula.is_some()
+            && self.value.is_empty()
+            && !self.worked_out.0
+            && self.spill.as_ref().is_some_and(has_others)
+    }
+
     /// The cells of an array formula that can only be changed together.
     pub fn fixed_array(&self) -> Option<MergedRange> {
         self.array_range.filter(|_| self.spill.is_none())

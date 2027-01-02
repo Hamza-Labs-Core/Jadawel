@@ -137,15 +137,15 @@ pub(super) struct Ranks {
 
 #[derive(Clone, Copy)]
 struct Held<T> {
-    /// Whether there is a cell with no known result, or this is not described.
-    unsure: bool,
+    /// What is said if there is a cell with no known result, or this is not described.
+    unsure: Gaps,
     result: Attempt<T>,
 }
 
 #[derive(Clone)]
 struct Ranked {
-    /// Whether there is a cell with no known result.
-    unsure: bool,
+    /// What is said if there is a cell with no known result.
+    unsure: Gaps,
     numbers: Attempt<Arc<[f64]>>,
 }
 
@@ -465,10 +465,7 @@ impl EvalCtx<'_, '_> {
 
     /// Work something out, and say whether it is unsure.
     fn held<T>(&mut self, work: impl FnOnce(&mut Self) -> Attempt<T>) -> Held<T> {
-        let before = std::mem::take(&mut self.unsupported);
-        let result = work(self);
-        let unsure = self.unsupported;
-        self.unsupported |= before;
+        let (result, unsure) = self.gaps_of(work);
         Held { unsure, result }
     }
 
@@ -484,7 +481,7 @@ impl EvalCtx<'_, '_> {
         let ranges = self.ranges_of(wb, at, args);
         let key = ranges.zip(FUNCTIONS.binary_search(&name).ok());
         if let Some(&known) = key.as_ref().and_then(|key| self.ranks.results.get(key)) {
-            self.unsupported |= known.unsure;
+            self.has_gaps(known.unsure);
             return known.result;
         }
         let found = self.held(work);
@@ -499,7 +496,7 @@ impl EvalCtx<'_, '_> {
     fn line_of(&mut self, wb: &Workbook, at: CellCoord, a: &Expr, b: &Expr) -> Attempt<Line> {
         let key = self.ranges_of(wb, at, [a, b]);
         if let Some(&known) = key.as_ref().and_then(|key| self.ranks.lines.get(key)) {
-            self.unsupported |= known.unsure;
+            self.has_gaps(known.unsure);
             return known.result;
         }
         let found = self.held(|ctx| {
@@ -559,13 +556,10 @@ impl EvalCtx<'_, '_> {
         };
         if let Some(known) = key.and_then(|key| self.ranks.by_range.get(&key)) {
             let known = known.clone();
-            self.unsupported |= known.unsure;
+            self.has_gaps(known.unsure);
             return known.numbers;
         }
-        let before = std::mem::take(&mut self.unsupported);
-        let numbers = self.list_of(wb, at, arg);
-        let unsure = self.unsupported;
-        self.unsupported |= before;
+        let (numbers, unsure) = self.gaps_of(|ctx| ctx.list_of(wb, at, arg));
         let numbers: Attempt<Arc<[f64]>> = match numbers {
             Ok(mut numbers) => {
                 if let Some(error) = self.charge_work(numbers.len() as u64) {

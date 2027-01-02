@@ -163,6 +163,7 @@ pub fn steps(wb: &Workbook, at: CellCoord) -> Vec<String> {
         &EvalLimits::for_security_limits(&wb.limits),
         super::eval::local_now(),
         Some(&mut log),
+        &super::spill::lacking_first(wb),
     );
     if log.is_empty() || log.len() >= 512 {
         log.push(format!("={text} → {}", result.to_plain_string()));
@@ -189,6 +190,7 @@ fn label(expr: &Expr, depth: u8) -> String {
     let part = |e: &Expr| label(e, depth - 1);
     let prefix = |s: &Option<String>| s.as_ref().map_or_else(String::new, |n| format!("{n}!"));
     match expr {
+        Expr::Call { name, .. } if name == super::eval::NO_RESULT => "…".into(),
         Expr::CellRef { sheet, row, col } => {
             format!("{}{}", prefix(sheet), format_cell_ref(*row, *col))
         }
@@ -235,6 +237,8 @@ fn label(expr: &Expr, depth: u8) -> String {
             UnaryOp::Pos => format!("+{}", part(expr)),
             UnaryOp::Percent => format!("{}%", part(expr)),
         },
+        // A part that works with blocks, which nobody has written like that.
+        Expr::Call { name, args } if name == "{}" && args.len() == 1 => label(&args[0], depth),
         Expr::Call { name, args } => {
             let mut parts = args.iter().take(3).map(part).collect::<Vec<_>>();
             if args.len() > 3 {

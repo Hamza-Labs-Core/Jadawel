@@ -42,6 +42,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+pub(super) use arrays::NO_RESULT;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -324,6 +325,18 @@ fn random_seed() -> u64 {
     hasher.finish() ^ clock.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// The formulas that cannot be read and have a result, in their own cell or around it.
+fn with_result<'a>(
+    wb: &'a Workbook,
+    unread: &'a [(CellCoord, CellError)],
+) -> impl Iterator<Item = CellCoord> + 'a {
+    let cells = unread.iter().map(|&(at, _)| at);
+    cells.filter(|&(sheet, row, col)| {
+        let cell = wb.sheets.get(sheet).and_then(|s| s.get_cell(row, col));
+        cell.is_some_and(|cell| !cell.value.is_empty() || cell.lacks_first_result())
+    })
+}
+
 fn recalculate_once(
     wb: &mut Workbook,
     limits: &EvalLimits,
@@ -397,7 +410,8 @@ fn recalculate_once(
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
     if !preflight_array_cell_budget(wb, &array_anchors, limits, deadline, &mut preflight_steps)? {
-        let late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
+        let mut late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
+        late.extend(with_result(wb, &parse_errors));
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
@@ -442,17 +456,7 @@ fn recalculate_once(
         true,
     )?;
     if graph_timed_out {
-        let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
-        for ((s, r, c), _) in &parse_errors {
-            if wb
-                .sheets
-                .get(*s)
-                .and_then(|sh| sh.get_cell(*r, *c))
-                .is_some_and(|cell| !cell.value.is_empty())
-            {
-                unsupported_coords.insert((*s, *r, *c));
-            }
-        }
+        let unsupported_coords: BTreeSet<CellCoord> = with_result(wb, &parse_errors).collect();
         let mut late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
         late.extend(&unsupported_coords);
         let report = RecalcReport {
@@ -504,7 +508,13 @@ fn recalculate_once(
     let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
     let mut unknown_coords: BTreeSet<CellCoord> = BTreeSet::new();
     for ((s, r, c), err) in parse_errors {
+        spills.leave_unread(wb, (s, r, c));
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
+            if cell.lacks_first_result() {
+                unknown_coords.insert((s, r, c));
+                unsupported_coords.insert((s, r, c));
+                continue;
+            }
             let is_new = cell.value.is_empty();
             if is_new || cell.worked_out.0 {
                 cell.set_result(CellValue::Error(err));
@@ -575,6 +585,7 @@ fn recalculate_once(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
         unknown_coords,
         lacks: Default::default(),
@@ -658,7 +669,7 @@ fn recalculate_once(
                         .get_mut(coord.0)
                         .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
                     {
-                        if cell.value.is_empty() {
+                        if cell.value.is_empty() && !cell.lacks_first_result() {
                             cell.set_result(CellValue::Error(CellError::Limit));
                         }
                     }
@@ -682,6 +693,7 @@ fn recalculate_once(
                 let val = wb.round_result(coord, val);
                 let used_unsupported = ctx.unsupported;
                 let hit_limit = ctx.limit_hit;
+                let lacks_first = (hit_limit || used_unsupported) && spills.lacks_first(wb, coord);
                 if let Some(cell) = wb
                     .sheets
                     .get_mut(coord.0)
@@ -696,13 +708,17 @@ fn recalculate_once(
                         if ctx.timed_out {
                             timed_out_coords.insert(coord);
                         }
-                        if stays {
+                        if stays || lacks_first {
                             continue;
                         }
-                    } else if used_unsupported && stays {
+                    } else if used_unsupported && (stays || lacks_first) {
                         // The formula needs something this engine cannot compute: whatever the
                         // authoring application cached is the only trustworthy result.
                         unsupported_coords.insert(coord);
+                        if lacks_first {
+                            // What reads this cell finds no result there.
+                            ctx.mark_unknown(coord, true);
+                        }
                         continue;
                     } else {
                         ctx.limit_coords.remove(&coord);
@@ -793,9 +809,11 @@ fn recalculate_once(
                 for &((s, _, _), range, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
-                            pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
-                                wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c)).cloned()
-                            });
+                            let cell = wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c));
+                            spills.note_older((s, r, c), cell);
+                            pre_pass_snapshot
+                                .entry((s, r, c))
+                                .or_insert_with(|| cell.cloned());
                         }
                     }
                 }
@@ -803,12 +821,6 @@ fn recalculate_once(
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
                 let mut discarded_sheets: HashSet<usize> = HashSet::new();
-                let most_cells = wb.max_cells();
-                let mut live_total_cells: usize = wb
-                    .sheets
-                    .iter()
-                    .map(|s| s.cells.len())
-                    .fold(0usize, usize::saturating_add);
                 let max_passes = parsed_anchors.len().saturating_add(1).min(33);
                 let mut converged = false;
 
@@ -883,7 +895,7 @@ fn recalculate_once(
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
-                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        spills.drops_cell();
                                         discarded_sheets.insert(s);
                                         ctx.limit_coords.insert((s, r, c));
                                         unsupported_coords.insert((s, r, c));
@@ -912,7 +924,7 @@ fn recalculate_once(
                                         if !was_limited {
                                             any_array_changed = true;
                                         }
-                                    } else if live_total_cells < most_cells {
+                                    } else if spills.room() > 0 {
                                         ctx.limit_coords.remove(&(s, r, c));
                                         if ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));
@@ -929,8 +941,14 @@ fn recalculate_once(
                                             },
                                         );
                                         materialized_followers.insert((s, r, c));
-                                        live_total_cells = live_total_cells.saturating_add(1);
+                                        spills.adds_cell();
                                         any_array_changed = true;
+                                    } else {
+                                        // Newer results took the room after the count at the
+                                        // start. What reads this cell has no result then.
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed |= !was_limited;
                                     }
                                 }
                                 if is_follower {
@@ -966,9 +984,16 @@ fn recalculate_once(
                         ctx.begin();
                         let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
                         let expr = placed.as_ref().unwrap_or(expr);
+                        let mut is_new = false;
                         let val = if spills.holds(coord) {
+                            let own = |wb: &Workbook| {
+                                let cell = wb.sheets.get(coord.0)?.get_cell(coord.1, coord.2);
+                                cell.map(|cell| cell.value.clone())
+                            };
+                            let before = own(wb);
                             let val = ctx.eval_spill(wb, coord, expr, spills);
                             any_ordinary_changed |= spills.touched;
+                            is_new = before != own(wb);
                             val
                         } else {
                             ctx.eval_cell(wb, coord, expr)
@@ -979,6 +1004,12 @@ fn recalculate_once(
                         ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
+                        // Then its older result is in the cell already, or why that has no place.
+                        // What was there before this calculation can be older than that.
+                        let keeps = (hit_limit || used_unsupported) && spills.keeps(coord);
+                        any_ordinary_changed |= keeps && is_new;
+                        // One that is blocked says so, and that is known.
+                        let says_so = keeps && !spills.lacks_first(wb, coord);
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
@@ -986,9 +1017,9 @@ fn recalculate_once(
                         {
                             let original = original_values
                                 .get(&coord)
-                                .filter(|original| original.stays(ctx.ran_out()));
-                            any_ordinary_changed |=
-                                ctx.mark_unknown(coord, used_unsupported && original.is_none());
+                                .filter(|original| !keeps && original.stays(ctx.ran_out()));
+                            let is_unknown = used_unsupported && original.is_none() && !says_so;
+                            any_ordinary_changed |= ctx.mark_unknown(coord, is_unknown);
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
@@ -1015,6 +1046,9 @@ fn recalculate_once(
                                     any_ordinary_changed = true;
                                 }
                                 unsupported_coords.remove(&coord);
+                            }
+                            if keeps {
+                                continue;
                             }
                             let val = ctx.without_result(val);
                             if cell.value != val {
@@ -1151,16 +1185,20 @@ pub fn evaluate_formula_str_at(
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
 ) -> CellValue {
-    evaluate_with_steps(wb, (sheet_idx, row, col), formula, limits, now, None)
+    let at = (sheet_idx, row, col);
+    let lacking = spill::lacking_first(wb);
+    evaluate_with_steps(wb, at, formula, limits, now, None, &lacking)
 }
 
-pub(super) fn evaluate_with_steps(
+/// `lacking` is [`spill::lacking_first`] of the workbook, which several formulas can share.
+pub(crate) fn evaluate_with_steps(
     wb: &Workbook,
     (sheet_idx, row, col): CellCoord,
     formula: &str,
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
     audit: Option<&mut Vec<String>>,
+    lacking: &BTreeSet<CellCoord>,
 ) -> CellValue {
     let mut expr = match wb.parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
@@ -1174,6 +1212,8 @@ pub(super) fn evaluate_with_steps(
         return CellValue::Error(CellError::Limit);
     };
     let empty = HashSet::new();
+    // Each step of an audit has to read its cells itself to say what it found there.
+    let totals = audit.is_none().then(HashMap::new);
     let mut ctx = EvalCtx {
         audit,
         limits,
@@ -1189,10 +1229,11 @@ pub(super) fn evaluate_with_steps(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
-        unknown_coords: BTreeSet::new(),
+        unknown_coords: lacking.clone(),
         lacks: Default::default(),
-        totals: Some(HashMap::new()),
+        totals,
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
@@ -1202,11 +1243,19 @@ pub(super) fn evaluate_with_steps(
         seed: random_seed(),
         draw: 0,
     };
-    if let Some(written) = written {
-        expr = ctx.place(wb, at, &written, true).0;
+    if let Some(written) = &written {
+        expr = ctx.place(wb, at, written, true).0;
         settle_lines(wb, at, &mut expr, None);
     }
-    ctx.eval_expr(wb, sheet_idx, row, col, &expr)
+    let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
+    let value = ctx.result_of_no_cell(value);
+    let is_literal = matches!(expr, Expr::Number(_) | Expr::Text(_) | Expr::Bool(_));
+    if let (Some(written), Some(log), true) = (&written, ctx.audit, is_literal) {
+        // `LET(x,INDIRECT(A1),7)` is only a 7 by now, which is no step. The ones that were made to
+        // find that out are not the end.
+        super::audit::record(log, written, &value);
+    }
+    value
 }
 
 /// Evaluate a single ad-hoc formula string with an explicit optional [`CivilDate`]
@@ -1255,8 +1304,9 @@ pub fn evaluate_formula_str_with_clock(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
-        unknown_coords: BTreeSet::new(),
+        unknown_coords: spill::lacking_first(wb),
         lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
@@ -1276,7 +1326,7 @@ pub fn evaluate_formula_str_with_clock(
     if let Some(err) = ctx.deadline.clock_error() {
         return Err(err.into());
     }
-    Ok(value)
+    Ok(ctx.result_of_no_cell(value))
 }
 
 /// What a cell had before anything was worked out.
@@ -1348,6 +1398,8 @@ struct EvalCtx<'a, 'c> {
     /// Cells whose own formula is not supported and that have no saved result. What another
     /// formula makes of them, such as `ISERROR`, is not known either.
     unknown_coords: BTreeSet<CellCoord>,
+    /// Something that was worked out since this was last reset read one of them.
+    reads_unknown: bool,
     lacks: old_results::Lacks,
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
@@ -1368,11 +1420,20 @@ struct EvalCtx<'a, 'c> {
     draw: u64,
 }
 
+/// Why something that was worked out has no result.
+#[derive(Clone, Copy, Default)]
+struct Gaps {
+    /// See [`EvalCtx::unsupported`].
+    unsupported: bool,
+    /// See [`EvalCtx::reads_unknown`].
+    reads_unknown: bool,
+}
+
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
 #[derive(Clone, Copy, Default)]
 struct RangeTotals {
-    /// Whether there is a cell with no known result.
-    unsure: bool,
+    /// What is said if there is a cell with no known result.
+    unsure: Gaps,
     error: Option<CellError>,
     sum: f64,
     numbers: usize,
@@ -1409,6 +1470,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
+    /// What a formula gives that no cell has. If it read a cell that is known to have no result,
+    /// it says so as a cell would.
+    fn result_of_no_cell(&self, value: CellValue) -> CellValue {
+        if self.unsupported && self.reads_unknown {
+            return self.without_result(value);
+        }
+        value
+    }
+
     /// Returns whether that is new.
     fn mark_unknown(&mut self, at: CellCoord, is_unknown: bool) -> bool {
         if is_unknown {
@@ -1418,16 +1488,43 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
+    /// Work something out, and say what only this had no result for. Whoever keeps the one has to
+    /// keep the other, see [`Self::has_gaps`].
+    fn gaps_of<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> (T, Gaps) {
+        let before = self.take_gaps();
+        let result = work(self);
+        let found = self.take_gaps();
+        self.has_gaps(before);
+        self.has_gaps(found);
+        (result, found)
+    }
+
+    fn take_gaps(&mut self) -> Gaps {
+        Gaps {
+            unsupported: std::mem::take(&mut self.unsupported),
+            reads_unknown: std::mem::take(&mut self.reads_unknown),
+        }
+    }
+
+    fn has_gaps(&mut self, gaps: Gaps) {
+        self.unsupported |= gaps.unsupported;
+        self.reads_unknown |= gaps.reads_unknown;
+    }
+
     /// Take note of a cell that a formula reads.
     fn reads(&mut self, at: CellCoord) {
         self.limit_hit |= self.limit_coords.contains(&at);
-        self.unsupported |= self.unknown_coords.contains(&at);
+        let is_unknown = self.unknown_coords.contains(&at);
+        self.unsupported |= is_unknown;
+        self.reads_unknown |= is_unknown;
     }
 
     /// Take note of a range that a formula reads.
     fn reads_range(&mut self, (s, r1, c1, r2, c2): RangeKey) {
         self.limit_hit |= self.range_has(true, s, r1, c1, r2, c2);
-        self.unsupported |= self.range_has(false, s, r1, c1, r2, c2);
+        let has_unknown = self.range_has(false, s, r1, c1, r2, c2);
+        self.unsupported |= has_unknown;
+        self.reads_unknown |= has_unknown;
     }
 
     /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
@@ -1591,9 +1688,19 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             self.depth -= 1;
             return CellValue::Error(self.hit_limit());
         }
+        // Each step says for itself whether it has a result.
+        let before = self.audit.is_some().then(|| {
+            let unsupported = std::mem::take(&mut self.unsupported);
+            (unsupported, std::mem::take(&mut self.reads_unknown))
+        });
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
-        if let Some(log) = self.audit.as_deref_mut() {
-            super::audit::record(log, expr, &val);
+        if let Some((unsupported, reads_unknown)) = before {
+            let told = self.result_of_no_cell(val.clone());
+            if let Some(log) = self.audit.as_deref_mut() {
+                super::audit::record(log, expr, &told);
+            }
+            self.unsupported |= unsupported;
+            self.reads_unknown |= reads_unknown;
         }
         self.depth -= 1;
         val
@@ -1929,7 +2036,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut all = self.totals_of(wb, at, &args[0])?;
                 for arg in &args[1..] {
                     let one = self.totals_of(wb, at, arg)?;
-                    all.unsure |= one.unsure;
                     all.error = all.error.or(one.error);
                     all.sum += one.sum;
                     all.numbers += one.numbers;
@@ -1948,18 +2054,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         // While arrays are worked out nothing is known for long, so each formula looks again.
         if let Some(totals) = self.totals.as_ref().and_then(|known| known.get(&key)) {
             let totals = *totals;
-            self.unsupported |= totals.unsure;
+            self.has_gaps(totals.unsure);
             return Some(totals);
         }
-        let before = std::mem::take(&mut self.unsupported);
-        let mut totals = self
-            .scan_totals(wb, key)
-            .unwrap_or_else(|error| RangeTotals {
-                error: Some(error),
-                ..RangeTotals::default()
-            });
-        totals.unsure = self.unsupported;
-        self.unsupported |= before;
+        let (found, unsure) = self.gaps_of(|ctx| ctx.scan_totals(wb, key));
+        let mut totals = found.unwrap_or_else(|error| RangeTotals {
+            error: Some(error),
+            ..RangeTotals::default()
+        });
+        totals.unsure = unsure;
         // A limit has to be met again by each formula that reads the range.
         if !self.limit_hit {
             if let Some(known) = &mut self.totals {
@@ -2922,8 +3025,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 self.statistic(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
 
+            arrays::NO_RESULT => self.no_result(),
+
             // What could be said about them was put in their place.
             "INDIRECT" | "OFFSET" => {
+                self.asks_again(wb, (sheet_idx, cur_row, cur_col), name, args);
                 self.unsupported = true;
                 CellValue::Error(CellError::Value)
             }

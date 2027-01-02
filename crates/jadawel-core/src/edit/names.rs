@@ -35,6 +35,8 @@ impl Workbook {
     pub fn managed_names(&self) -> Vec<ManagedName> {
         let mut result = Vec::new();
         let limits = EvalLimits::default();
+        let now = crate::formula::eval::local_now();
+        let lacking = crate::formula::spill::lacking_first(self);
         let mut add = |scope: Option<usize>, name: &String, formula: &String| {
             let (hidden, attrs) = match scope {
                 Some(i) => (
@@ -48,13 +50,9 @@ impl Workbook {
             {
                 return;
             }
-            let value = crate::formula::evaluate_formula_str(
-                self,
-                scope.unwrap_or(0),
-                0,
-                0,
-                formula,
-                &limits,
+            let at = (scope.unwrap_or(0), 0, 0);
+            let value = crate::formula::eval::evaluate_with_steps(
+                self, at, formula, &limits, now, None, &lacking,
             );
             result.push(ManagedName {
                 scope,

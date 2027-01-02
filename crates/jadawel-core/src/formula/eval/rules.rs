@@ -32,17 +32,19 @@ fn in_doubt(wb: &Workbook) -> Option<BTreeSet<CellCoord>> {
     let mut found = BTreeSet::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
         for (&(row, col), cell) in sheet.cells.scan() {
+            // The cells around this one have their results.
+            let is_alone = cell.lacks_first_result();
             let is_unknown = match cell.value {
                 CellValue::Error(CellError::Name) => cell.worked_out.0,
                 CellValue::Error(error) => error.is_ours(),
                 _ => false,
             };
-            if !is_unknown {
+            if !is_unknown && !is_alone {
                 continue;
             }
             let at = (index, row, col);
             found.insert(at);
-            if let Some(spill) = &cell.spill {
+            if let Some(spill) = cell.spill.as_ref().filter(|_| !is_alone) {
                 let size = (spill.rows.max(ANY_SIZE.0), spill.cols.max(ANY_SIZE.1));
                 for area in spill::free_cells(wb, at, size, &[]) {
                     found.extend(spill::cells(at, area));
@@ -213,6 +215,7 @@ impl<'a> Checks<'a> {
             unsupported: false,
             limit_hit: false,
             no_clock: false,
+            reads_unknown: false,
             limit_coords: BTreeSet::new(),
             unknown_coords: self.shared.in_doubt.take().unwrap_or_default(),
             lacks: Default::default(),
