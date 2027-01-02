@@ -1045,6 +1045,7 @@ impl EvalCtx<'_, '_> {
                 }
                 left
             }
+            Expr::Call { name, .. } if name == TOO_MUCH => Grid::error(self.hit_limit()),
             Expr::Call { name, args } => self.call(wb, at, name, args),
             _ => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
         }

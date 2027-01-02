@@ -285,8 +285,8 @@ pub struct DependencyGraph {
     shared: SharedRanges,
     /// More cells that depend on a cell. They have no part in the order of calculation.
     pub(super) loose: HashMap<CellCoord, Vec<CellCoord>>,
-    /// Formulas that call too much to find all that they read. What is known of them is here, but
-    /// none of them may be worked out with it.
+    /// Formulas that call too much to find all that they read. None of what they read is here, since
+    /// a part of it could look like a circle. What reads them is, and they have no new result.
     pub(super) incomplete: BTreeSet<CellCoord>,
 }
 
@@ -365,14 +365,14 @@ impl DependencyGraph {
             }
 
             let mut cell_deps = Vec::new();
-            let (called, is_all) = if has_functions {
+            let called = if has_functions {
                 called_by(wb, coord, [expr], &mut steps)
             } else {
-                (Vec::new(), true)
+                Some(Vec::new())
             };
-            if !is_all {
+            let Some(called) = called else {
                 return (graph, steps, true);
-            }
+            };
             let called = called.iter().map(|(at, body)| (*at, body));
             for (at, expr) in std::iter::once((coord, expr)).chain(called) {
                 if collect_expr_deps_budgeted(
@@ -463,14 +463,16 @@ impl DependencyGraph {
             let mut cell_deps = Vec::new();
             let also = also.get(&coord).into_iter().flatten();
             let said = std::iter::once(expr).chain(also);
-            let (called, is_all) = if has_functions {
+            let called = if has_functions {
                 called_by(wb, coord, said.clone(), &mut steps)
             } else {
-                (Vec::new(), true)
+                Some(Vec::new())
             };
-            if !is_all {
+            let Some(called) = called else {
                 graph.incomplete.insert(coord);
-            }
+                graph.deps.insert(coord, Vec::new());
+                continue;
+            };
             let called = called.iter().map(|(at, body)| (*at, body));
             for (at, expr) in said.map(|expr| (coord, expr)).chain(called) {
                 if collect_expr_deps_with_deadline(
@@ -669,9 +671,12 @@ impl DependencyGraph {
 /// dependencies (a name that refers to itself must not recurse forever).
 const MAX_NAME_DEPTH: usize = 8;
 
-/// The most names and functions that are looked up for what one formula calls. One with more of them
+/// The most names and functions that are followed for what one formula calls. One with more of them
 /// has no result, see [`DependencyGraph::incomplete`].
 const MAX_FUNCTIONS: usize = 256;
+/// The same name can be written in several ways and on several sheets, and each of them has to be
+/// looked up to know that it is the same one.
+const MAX_LOOKED_UP: usize = 4 * MAX_FUNCTIONS;
 /// A function that only says that the formula takes more work than there is. Nobody can type this.
 pub(super) const TOO_MUCH: &str = "@LIMIT";
 /// Parser nesting allowed inside a defined name's definition.
@@ -738,60 +743,135 @@ fn has_functions(wb: &Workbook) -> bool {
 
 /// The functions with a name in the workbook that a formula calls, directly or in another one or
 /// in a name, each of them once, also if it calls itself. What they read is read by the formula,
-/// with their sheet and its cell. What was looked at is added to `steps`. The last part says whether
-/// these are all of them, and not only the first ones of too many.
+/// with their sheet and its cell. What was looked at is added to `steps`. `None` if there are too
+/// many to find all of them.
 fn called_by<'a>(
     wb: &Workbook,
     at: CellCoord,
     formula: impl IntoIterator<Item = &'a Expr>,
     steps: &mut usize,
-) -> (Vec<(CellCoord, Expr)>, bool) {
+) -> Option<Vec<(CellCoord, Expr)>> {
     let mut found = Vec::new();
-    let mut known = HashSet::new();
+    let mut looked_up = HashSet::new();
+    let mut counted = HashSet::new();
     let mut names = Vec::new();
+    let mut own = HashMap::new();
     for expr in formula {
-        names_in(at.0, expr, &mut names, steps);
+        names_in(at.0, expr, &mut own, &mut names, steps);
     }
     while let Some((sheet, name, is_call)) = names.pop() {
-        let key = (sheet, name.clone(), is_call);
-        if known.contains(&key) {
+        let name = without_outside(&name);
+        let name = match name.strip_prefix("_XLUDF.") {
+            Some(name) if is_call => name,
+            _ => name,
+        };
+        let key = (sheet, spelling(wb, sheet, name), is_call);
+        if looked_up.contains(&key) {
             continue;
         }
-        if known.len() >= MAX_FUNCTIONS {
-            return (found, false);
+        // One that is used as a value and called, or reached from two sheets, is still one.
+        let meant = match wb.resolve_name(sheet, name) {
+            Some((_, text)) => Ok(text.as_ptr()),
+            None => Err(name.to_lowercase()),
+        };
+        // These only hold a formula together, and the last one is put around a part of it.
+        let is_form = is_call && meant.is_err() && matches!(name, "LAMBDA" | "LET" | "SINGLE");
+        let is_new = !is_form && !counted.contains(&meant);
+        let is_full = is_new && counted.len() >= MAX_FUNCTIONS;
+        if is_full || looked_up.len() >= MAX_LOOKED_UP {
+            return None;
         }
-        known.insert(key);
+        looked_up.insert(key);
+        if is_new {
+            counted.insert(meant);
+        }
         let from = (sheet, at.1, at.2);
         if is_call {
             // A function is worked out for the sheet where it is called.
-            if let Some((_, body)) = named_lambda(wb, from, &name) {
-                names_in(sheet, &body, &mut names, steps);
+            if let Some((_, body)) = named_lambda(wb, from, name) {
+                names_in(sheet, &body, &mut own, &mut names, steps);
                 found.push((from, body));
             }
-        } else if let Some((scope, value)) = tables::definition(wb, from, &name, NAME_PARSE_DEPTH) {
+        } else if let Some((scope, value)) = tables::definition(wb, from, name, NAME_PARSE_DEPTH) {
             // The cells that it means are found where it is used.
-            names_in(scope, &value, &mut names, steps);
+            names_in(scope, &value, &mut own, &mut names, steps);
         }
     }
-    (found, true)
+    Some(found)
 }
 
-/// The names in a formula, and the functions that it calls, which the last part says.
-fn names_in(sheet: usize, expr: &Expr, names: &mut Vec<(usize, String, bool)>, steps: &mut usize) {
+/// One way to write a name for all that mean the same. A file can have two names that only differ in
+/// their case, and then each of them means itself.
+fn spelling(wb: &Workbook, sheet: usize, name: &str) -> String {
+    let on_sheet = wb.sheets.get(sheet);
+    let is_there = on_sheet.is_some_and(|sheet| sheet.local_names.contains_key(name))
+        || wb.defined_names.contains_key(name);
+    if is_there {
+        name.to_owned()
+    } else {
+        name.to_lowercase()
+    }
+}
+
+/// The names in a formula, and the functions that it calls, which the last part says. `own` has how
+/// often a `LET` or `LAMBDA` around this part gives a name, if nobody has marked it. Those are none
+/// of the workbook, and neither is what only stands around a part, such as a call of a result.
+fn names_in(
+    sheet: usize,
+    expr: &Expr,
+    own: &mut HashMap<String, usize>,
+    names: &mut Vec<(usize, String, bool)>,
+    steps: &mut usize,
+) {
     *steps += 1;
     match expr {
-        Expr::Name(name) if !name.ends_with(INSIDE) => names.push((sheet, name.clone(), false)),
-        Expr::Unary { expr, .. } | Expr::Spilled(expr) => names_in(sheet, expr, names, steps),
+        Expr::Name(name) if !name.ends_with(INSIDE) => {
+            let is_own = !own.is_empty() && own.contains_key(&tables::plain(name).to_lowercase());
+            if !is_own {
+                names.push((sheet, name.clone(), false));
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => names_in(sheet, expr, own, names, steps),
         Expr::Binary { left, rest } => {
-            names_in(sheet, left, names, steps);
+            names_in(sheet, left, own, names, steps);
             for (_, right) in rest {
-                names_in(sheet, right, names, steps);
+                names_in(sheet, right, own, names, steps);
             }
         }
         Expr::Call { name, args } => {
-            names.push((sheet, name.clone(), true));
-            for arg in args {
-                names_in(sheet, arg, names, steps);
+            if !name.is_empty() && !name.starts_with(['@', '{']) {
+                names.push((sheet, name.clone(), true));
+            }
+            let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let mut given = Vec::new();
+            let mut next = None;
+            for (index, arg) in args.iter().enumerate() {
+                let gives = is_let && tables::gives_name(index, args.len())
+                    || is_lambda && index + 1 < args.len();
+                match arg {
+                    Expr::Name(name) if gives => {
+                        *steps += 1;
+                        if !name.ends_with(INSIDE) {
+                            next = Some(tables::plain(name).to_lowercase());
+                        }
+                    }
+                    _ => names_in(sheet, arg, own, names, steps),
+                }
+                // The value in a `LET` does not know its own name yet.
+                if !(is_let && gives) {
+                    if let Some(name) = next.take() {
+                        *own.entry(name.clone()).or_insert(0) += 1;
+                        given.push(name);
+                    }
+                }
+            }
+            for name in given {
+                if let Some(count) = own.get_mut(&name) {
+                    *count -= 1;
+                    if *count == 0 {
+                        own.remove(&name);
+                    }
+                }
             }
         }
         _ => {}

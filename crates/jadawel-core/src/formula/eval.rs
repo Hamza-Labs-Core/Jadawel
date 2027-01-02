@@ -1733,6 +1733,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
                 lv
             }
+            // No name is looked up for this. It says itself that there is no result.
+            Expr::Call { name, .. } if name == TOO_MUCH => CellValue::Error(self.hit_limit()),
             Expr::Call { name, .. }
                 if has_blocks(expr)
                     || arrays::named_lambda(wb, (sheet_idx, cur_row, cur_col), name).is_some() =>
@@ -2951,7 +2953,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 self.unsupported = true;
                 CellValue::Error(CellError::Value)
             }
-            TOO_MUCH => CellValue::Error(self.hit_limit()),
 
             // === Information ===
             name if info::FUNCTIONS.contains(&name) => {
