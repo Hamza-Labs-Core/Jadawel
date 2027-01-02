@@ -61,6 +61,60 @@ fn a_typed_formula_never_shows_a_guess() {
     assert_eq!(shown(&s, "E1"), "#NAME?");
 }
 
+/// A cell that shows that there is no result counts as one that kept an older result does.
+#[test]
+fn a_formula_without_a_result_is_counted() {
+    let mut s = session(TABLE);
+    let count = |s: &EditSession| s.recalc_report().unsupported_cells;
+    put(&mut s, "E1", SUM);
+    assert_eq!((shown(&s, "E1").as_str(), count(&s)), (UNKNOWN, 1));
+    assert!(s.recalc_report().incomplete());
+    put(&mut s, "F1", "=E1*2");
+    assert_eq!((shown(&s, "F1").as_str(), count(&s)), (UNKNOWN, 2));
+    s.recalculate_with_date(None).unwrap();
+    assert_eq!(count(&s), 2);
+    put(&mut s, "A3", "4");
+    assert_eq!((shown(&s, "F1").as_str(), count(&s)), ("14", 0));
+    assert!(!s.recalc_report().incomplete());
+    put(&mut s, "A3", "TRUE");
+    assert_eq!(count(&s), 2);
+    // An unknown name says itself what is wrong.
+    put(&mut s, "F1", "");
+    put(&mut s, "E1", "=NOSUCHTHING(1)");
+    assert_eq!((shown(&s, "E1").as_str(), count(&s)), ("#NAME?", 0));
+}
+
+/// A function that wants a number passes on the error that it gets, and the first one of two.
+#[test]
+fn a_function_of_numbers_passes_on_an_error() {
+    let mut s = session(&[("A1", "=NA()"), ("B1", "=1/0"), ("C1", "2")]);
+    for (formula, wanted) in [
+        ("=ABS(A1)", "#N/A"),
+        ("=INT(B1)", "#DIV/0!"),
+        ("=SIGN(A1)", "#N/A"),
+        ("=EXP(A1)", "#N/A"),
+        ("=SQRT(A1)", "#N/A"),
+        ("=LN(B1)", "#DIV/0!"),
+        ("=LOG10(A1)", "#N/A"),
+        ("=LOG(C1,A1)", "#N/A"),
+        ("=ROUND(A1,B1)", "#N/A"),
+        ("=ROUND(C1,B1)", "#DIV/0!"),
+        ("=MOD(A1,C1)", "#N/A"),
+        ("=MOD(C1,A1)", "#N/A"),
+        ("=MOD(B1,A1)", "#DIV/0!"),
+        ("=POWER(C1,A1)", "#N/A"),
+        ("=CHOOSE(A1,1,2)", "#N/A"),
+        ("=DATE(2020,A1,B1)", "#N/A"),
+        ("=HIJRI.YEAR(A1)", "#N/A"),
+        ("=HIJRI.DATE(1446,B1,A1)", "#DIV/0!"),
+        ("=IFNA(ABS(A1),7)", "7"),
+        ("=IFNA(ABS(B1),7)", "#DIV/0!"),
+    ] {
+        put(&mut s, "E1", formula);
+        assert_eq!(shown(&s, "E1"), wanted, "{formula}");
+    }
+}
+
 #[test]
 fn a_result_goes_when_it_can_no_longer_be_worked_out() {
     let mut s = session(TABLE);

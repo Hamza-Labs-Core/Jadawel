@@ -1318,15 +1318,7 @@ impl EvalCtx<'_, '_> {
                 Ok(value)
             }
             "ROWS" | "COLUMNS" if args.len() == 1 => {
-                let source = self.source(wb, at, &args[0]);
-                if let Source::Block(grid) = &source {
-                    if let [CellValue::Error(error)] = grid.cells.as_slice() {
-                        return Grid::error(*error);
-                    }
-                }
-                let (rows, cols) = source.size();
-                let count = if name == "ROWS" { rows } else { cols };
-                return Grid::one(CellValue::Number(count as f64));
+                return Grid::one(self.line_count(wb, at, name, &args[0]));
             }
             "ROW" | "COLUMN" => match args {
                 [arg] => self.numbers(wb, at, name == "ROW", arg),
@@ -1335,6 +1327,25 @@ impl EvalCtx<'_, '_> {
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// How many rows or columns `ROWS` or `COLUMNS` finds. No cell is read for that.
+    pub(super) fn line_count(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        arg: &Expr,
+    ) -> CellValue {
+        let source = self.source(wb, at, arg);
+        if let Source::Block(grid) = &source {
+            if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                return CellValue::Error(*error);
+            }
+        }
+        let (rows, cols) = source.size();
+        let count = if name == "ROWS" { rows } else { cols };
+        CellValue::Number(count as f64)
     }
 
     /// What there is instead of one of these parts if it is not known which one counts: a value that
