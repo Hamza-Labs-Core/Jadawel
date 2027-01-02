@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{JadawelError, Result};
@@ -571,7 +572,7 @@ fn assign(used: &HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<
         let name = column_name(text, MAX_COLUMN_NAME);
         // A shorter name was not in the table, and a reference could mean another column with it.
         let is_cut = units(text) > MAX_COLUMN_NAME;
-        let is_meant = is_cut && names.is_meant(&column_key(&name), None);
+        let is_meant = is_cut && names.is_meant(&column_key(&name), false);
         *out = if !is_meant && names.add(at, &name) {
             Some(name)
         } else if let Some(name) = names.numbered(at, &name, whole && own.is_some()) {
@@ -585,84 +586,214 @@ fn assign(used: &HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<
     out.into_iter().collect()
 }
 
-/// A [`column_key`] with letters such as `_x0041_`. They are letters only with a small `x`, but
-/// names are found in any case: for the name `_X0041_2`, a formula can have `_x0041_2`, which means
-/// `A2` if there is no such name.
-struct Written {
+/// A [`column_key`], and where it has a sigma at the end of a word or another one elsewhere. Only
+/// such a sigma can be a large one in a formula, and a large one is found by where it is.
+struct Key {
     text: String,
+    /// The second byte of each.
+    sigmas: Vec<usize>,
+}
+
+impl Key {
+    fn new(text: &str) -> Self {
+        let mut sigmas = Vec::new();
+        if text.contains(['σ', 'ς']) {
+            let by_place = text.replace(['σ', 'ς'], "Σ").to_lowercase();
+            let both = text.char_indices().zip(by_place.chars());
+            let same = both.filter(|((_, a), b)| a == b && matches!(a, 'σ' | 'ς'));
+            sigmas.extend(same.map(|((at, _), _)| at + 1));
+        }
+        Self {
+            text: text.to_owned(),
+            sigmas,
+        }
+    }
+
+    /// Whether this part can be written in a way that is the part of `other` from `to` on.
+    fn has_same(&self, part: Range<usize>, other: &Self, to: usize) -> bool {
+        let start = part.start;
+        let a = &self.text.as_bytes()[part];
+        let Some(b) = other.text.as_bytes().get(to..to + a.len()) else {
+            return false;
+        };
+        if a == b {
+            return true;
+        }
+        if self.sigmas.is_empty() || other.sigmas.is_empty() {
+            return false;
+        }
+        a.iter().zip(b).enumerate().all(|(i, (a, b))| {
+            let is_large = |key: &Self, at: usize| key.sigmas.binary_search(&at).is_ok();
+            a == b || (is_large(self, start + i) && is_large(other, to + i))
+        })
+    }
+}
+
+/// The name of a column that references can mean already.
+struct Other {
+    key: Key,
+    /// Such a name is not found by other letters, even by one that is the same in small letters.
+    is_ascii: bool,
+}
+
+/// A name with letters such as `_x0041_`. They are letters only with a small `x`, but names are
+/// found in any case: for the name `_X0041_2`, a formula can have `_x0041_2`, which means `A2` if
+/// there is no such name.
+struct Written {
+    key: Key,
     /// Where each one starts, and what it means. Two of them can share a `_`, and then only one
     /// of both is a letter.
-    letters: Vec<(usize, String)>,
+    letters: Vec<(usize, char)>,
 }
 
 impl Written {
     fn new(key: &str) -> Option<Self> {
-        let text = one_sigma(key);
-        let letter = |(at, _): (usize, &str)| {
-            let letter = written_letter(&text[at..])?.to_string().to_lowercase();
-            Some((at, one_sigma(&letter)))
-        };
-        let letters: Vec<_> = text.match_indices("_x").filter_map(letter).collect();
-        (!letters.is_empty()).then_some(Self { text, letters })
+        let letter = |(at, _): (usize, &str)| Some((at, written_letter(&key[at..])?));
+        let letters: Vec<_> = key.match_indices("_x").filter_map(letter).collect();
+        (!letters.is_empty()).then(|| Self {
+            key: Key::new(key),
+            letters,
+        })
     }
 
     /// Whether a formula that writes this name in some way can mean `other` with it.
-    fn can_mean(&self, other: &str) -> bool {
-        let (text, other) = (self.text.as_bytes(), other.as_bytes());
-        let (Some((start, _)), Some((last, _))) = (self.letters.first(), self.letters.last())
-        else {
-            return false;
-        };
-        let end = last + WRITTEN_LETTER;
-        if !other.starts_with(&text[..*start]) || !other.ends_with(&text[end..]) {
-            return false;
-        }
+    fn can_mean(&self, other: &Other) -> bool {
+        let (end, other_end) = (self.key.text.len(), other.key.text.len());
         // How far both are the same, with each letter as it is written or as what it means.
-        let mut same = BTreeSet::from([(*start, *start)]);
+        let mut same = BTreeSet::from([(0, 0)]);
         while let Some((at, to)) = same.pop_first() {
-            if at == end {
-                if other[to..] == text[end..] {
+            let next = self.letters.partition_point(|(start, _)| *start < at);
+            let next = self.letters.get(next);
+            let stop = next.map_or(end, |(start, _)| *start);
+            if !self.key.has_same(at..stop, &other.key, to) {
+                continue;
+            }
+            let to = to + stop - at;
+            let Some(&(at, letter)) = next else {
+                if to == other_end {
                     return true;
                 }
                 continue;
-            }
-            if other.get(to) == Some(&text[at]) {
+            };
+            // As it is written, which starts with a `_`.
+            if other.key.text.as_bytes().get(to) == Some(&b'_') {
                 same.insert((at + 1, to + 1));
             }
-            if let Ok(index) = self.letters.binary_search_by_key(&at, |(at, _)| *at) {
-                let letter = &self.letters[index].1;
-                if other[to..].starts_with(letter.as_bytes()) {
-                    same.insert((at + WRITTEN_LETTER, to + letter.len()));
-                }
+            let small = letter.to_lowercase().to_string();
+            let is_found = match letter {
+                _ if other.is_ascii && !letter.is_ascii() => false,
+                'Σ' => other.key.sigmas.binary_search(&(to + 1)).is_ok(),
+                _ => other.key.text.as_bytes()[to..].starts_with(small.as_bytes()),
+            };
+            if is_found {
+                same.insert((at + WRITTEN_LETTER, to + small.len()));
             }
         }
         false
     }
 }
 
-/// Which small sigma a word has depends on the letters after it, and a written one changes them.
-fn one_sigma(key: &str) -> String {
-    key.replace('ς', "σ")
+/// What a [`column_key`] has in common with every name that it can mean, and with every name that
+/// can mean it: all letters without any `_`, and each `_x0041_` as what it means, over and over.
+/// Without a `_`, no two such letters share anything, so their order does not matter.
+fn family(key: &str) -> String {
+    fn add(out: &mut Vec<char>, c: char) {
+        match c {
+            '_' => return,
+            // Which one it is depends on the letters around it, and those can change.
+            'ς' => out.push('σ'),
+            _ => out.push(c),
+        }
+        let Some(start) = out.len().checked_sub(WRITTEN_LETTER - 2) else {
+            return;
+        };
+        let hex: Option<u32> = match &out[start..] {
+            ['x', digits @ ..] => digits
+                .iter()
+                .try_fold(0, |all, c| Some(all * 16 + c.to_digit(16)?)),
+            _ => None,
+        };
+        if let Some(letter) = hex.and_then(char::from_u32) {
+            out.truncate(start);
+            for c in letter.to_lowercase() {
+                add(out, c);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(key.len());
+    for c in key.chars() {
+        add(&mut out, c);
+    }
+    out.into_iter().collect()
 }
 
-/// How many names are compared for the numbers of one table. After that, a number at the end of
-/// any other name is taken.
-const MOST_COMPARED: usize = 1_000_000;
+/// Whether a column can get a new name.
+enum Place {
+    Free,
+    /// Only a column after this one can.
+    After(usize),
+    Taken,
+}
+
+/// The numbers with so many digits that go after one name. Each one is looked at once, and once
+/// more if it was free only for later columns, so thousands of columns with one name do not each
+/// start again.
+struct Numbers {
+    next: u32,
+    end: u32,
+    /// Those that are free after a column, by its place.
+    later: BTreeSet<(usize, u32)>,
+    /// Those that are free by now.
+    free: BTreeSet<u32>,
+}
+
+impl Numbers {
+    fn new(digits: u32) -> Self {
+        let end = 10_u32.pow(digits);
+        Self {
+            next: (end / 10).max(2),
+            end,
+            later: BTreeSet::new(),
+            free: BTreeSet::new(),
+        }
+    }
+
+    /// The first number for the column at `at`. Later calls are for later columns.
+    fn take(&mut self, at: usize, mut place: impl FnMut(u32) -> Place) -> Option<u32> {
+        while let Some((_, number)) = self.later.first().copied().filter(|(after, _)| *after < at) {
+            self.later.pop_first();
+            self.free.insert(number);
+        }
+        while let Some(number) = self.free.pop_first() {
+            if matches!(place(number), Place::Free) {
+                return Some(number);
+            }
+        }
+        while self.next < self.end {
+            let number = self.next;
+            self.next += 1;
+            match place(number) {
+                Place::Free => return Some(number),
+                Place::After(after) => {
+                    self.later.insert((after, number));
+                }
+                Place::Taken => {}
+            }
+        }
+        None
+    }
+}
 
 /// The names of a table while its columns get theirs.
 struct Names {
     /// Each [`column_key`], with the columns that have it and whether their text is ASCII.
     used: HashMap<String, Vec<(usize, bool)>>,
-    /// The names that references can mean already.
-    others: Vec<String>,
-    /// Which of them end with a number, such as 2 and 12 for `Price12`.
-    ends: HashMap<u32, Vec<usize>>,
-    /// How many names can still be compared.
-    compared: usize,
-    /// The next number to try after a name with so many digits. The ones before it are taken, so
-    /// thousands of columns with one name do not each start again. If nothing is compared, all
-    /// names with a written letter share one, without a name.
-    next: HashMap<(String, u32), u32>,
+    /// The names that references can mean already, and whether all with that key are ASCII.
+    others: Vec<(String, bool)>,
+    /// The same by their [`family`], once a name asks for them.
+    families: Option<HashMap<String, Vec<Other>>>,
+    /// By the key of the name before the number, whether it is ASCII, and how many digits follow.
+    numbers: HashMap<(String, bool, u32), Numbers>,
     next_blank: u32,
 }
 
@@ -674,9 +805,8 @@ impl Names {
                 .map(|key| (key.clone(), vec![(0, false)]))
                 .collect(),
             others: Vec::new(),
-            ends: HashMap::new(),
-            compared: MOST_COMPARED,
-            next: HashMap::new(),
+            families: None,
+            numbers: HashMap::new(),
             next_blank: 1,
         }
     }
@@ -714,42 +844,54 @@ impl Names {
 
     /// The names so far are those that no number may take a reference from.
     fn others_are_known(&mut self) {
-        self.others = self.used.keys().map(|key| one_sigma(key)).collect();
-        for (index, key) in self.others.iter().enumerate() {
-            let start = key.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-            for at in start.max(key.len().saturating_sub(9))..key.len() {
-                if let Some(number) = key[at..]
-                    .parse()
-                    .ok()
-                    .filter(|_| !key[at..].starts_with('0'))
-                {
-                    self.ends.entry(number).or_default().push(index);
-                }
-            }
-        }
+        let others = self.used.iter().map(|(key, columns)| {
+            let is_ascii = columns.iter().all(|(_, is_ascii)| *is_ascii);
+            (key.clone(), is_ascii)
+        });
+        self.others = others.collect();
     }
 
     /// Whether a formula can write this new [`column_key`] in a way that means another column
-    /// now. A `number` at its end is at the end of the other name as well.
-    fn is_meant(&mut self, key: &str, number: Option<u32>) -> bool {
+    /// now. If it `has_twin`, which is an earlier one in ASCII with the same key, then that one
+    /// keeps everything that is written in ASCII.
+    fn is_meant(&mut self, key: &str, has_twin: bool) -> bool {
         let Some(written) = Written::new(key) else {
             return false;
         };
-        let count = match number {
-            Some(number) => self.ends.get(&number).map_or(0, Vec::len),
-            None => self.others.len(),
-        };
-        if count > self.compared {
-            self.compared = 0;
-            return true;
+        let families = self.families.get_or_insert_with(|| {
+            let mut families: HashMap<String, Vec<Other>> = HashMap::new();
+            for (key, is_ascii) in &self.others {
+                let other = Other {
+                    key: Key::new(key),
+                    is_ascii: *is_ascii,
+                };
+                families.entry(family(key)).or_default().push(other);
+            }
+            families
+        });
+        let others = families.get(&family(key));
+        others.into_iter().flatten().any(|other| {
+            let is_kept = has_twin && other.is_ascii;
+            !is_kept && written.can_mean(other)
+        })
+    }
+
+    /// Whether the column at `at` can get this new name, so that every reference still finds the
+    /// column that it finds now.
+    fn place(&mut self, at: usize, name: &str) -> Place {
+        let (key, is_ascii) = (column_key(name), column_text(name).is_ascii());
+        let twins = self.used.get(&key);
+        // Only after a name in ASCII, one with other letters is another name.
+        if twins.is_some_and(|twins| is_ascii || twins.iter().any(|(_, is_ascii)| !is_ascii)) {
+            return Place::Taken;
         }
-        self.compared -= count;
-        match number {
-            Some(number) => self.ends.get(&number).is_some_and(|ends| {
-                let mut ends = ends.iter();
-                ends.any(|&index| written.can_mean(&self.others[index]))
-            }),
-            None => self.others.iter().any(|other| written.can_mean(other)),
+        let after = twins.and_then(|twins| twins.iter().map(|(at, _)| *at).max());
+        if self.is_meant(&key, after.is_some()) {
+            return Place::Taken;
+        }
+        match after {
+            Some(after) if after >= at => Place::After(after),
+            _ => Place::Free,
         }
     }
 
@@ -762,23 +904,16 @@ impl Names {
                 return None;
             }
             let start = column_name(name, room);
-            let mut key = column_key(&start);
-            if self.compared == 0 && Written::new(&key).is_some() {
-                key.clear();
-            }
-            let next = (key, digits);
-            let end = 10_u32.pow(digits);
-            let mut number = self.next.get(&next).copied().unwrap_or((end / 10).max(2));
-            let mut found = None;
-            while number < end && found.is_none() {
+            let is_ascii = column_text(&start).is_ascii();
+            let tried = (column_key(&start), is_ascii, digits);
+            let numbers = self.numbers.remove(&tried);
+            let mut numbers = numbers.unwrap_or_else(|| Numbers::new(digits));
+            let number = numbers.take(at, |number| self.place(at, &format!("{start}{number}")));
+            self.numbers.insert(tried, numbers);
+            if let Some(number) = number {
                 let name = format!("{start}{number}");
-                let is_meant = self.is_meant(&column_key(&name), Some(number));
-                found = (!is_meant && self.add(at, &name)).then_some(name);
-                number += 1;
-            }
-            self.next.insert(next, number);
-            if found.is_some() {
-                return found;
+                self.take(column_key(&name), at, is_ascii);
+                return Some(name);
             }
         }
         None
@@ -2722,7 +2857,7 @@ mod tests {
 
     #[test]
     fn a_written_name_can_mean_others() {
-        for (key, other, can) in [
+        for (name, other, can) in [
             ("_x0041_2", "a2", true),
             ("_x0041_2", "price2", false),
             ("_x0041_2", "a3", false),
@@ -2731,12 +2866,222 @@ mod tests {
             ("_x0041_x0042_2", "ax0042_2", true),
             ("_x0041_x0042_2", "_x0041b2", true),
             ("_x0041_x0042_2", "ab2", false),
-            ("_x212a_2", "k2", true),
+            // What is ASCII is not found by other letters.
+            ("_x212a_2", "K2", false),
+            ("_x212a_2", "\u{212a}2", true),
+            ("_x004b_2", "K2", true),
+            ("_x004b_2", "\u{212a}2", true),
+            ("\u{212a}_x0041_2", "KA2", true),
+            ("K_x0041_2", "\u{212a}A2", true),
+            // A large sigma is another small one before a letter than at the end.
             ("\u{3b1}\u{3c2}_x0041_2", "\u{3b1}\u{3c3}a2", true),
+            ("\u{3b1}\u{3c3}_x0041_2", "\u{3b1}\u{3c3}a2", true),
+            ("\u{3b1}\u{3c3}_x0041_2", "\u{3b1}\u{3c2}a2", false),
+            ("_x0041_\u{3c2}2", "a\u{3c3}2", false),
+            ("_x0041_\u{3c3}2", "a\u{3c2}2", true),
+            ("\u{3b1}_x03a3_2", "\u{3b1}\u{3c2}2", true),
+            ("\u{3b1}_x03a3_2", "\u{3b1}\u{3c3}2", false),
+            ("\u{3b1}_x03c3_2", "\u{3b1}\u{3c3}2", true),
+            ("\u{3b1}_x03c3_2", "\u{3b1}\u{3c2}2", false),
         ] {
-            let written = Written::new(key).unwrap();
-            assert_eq!(written.can_mean(&one_sigma(other)), can, "{key} {other}");
+            let written = Written::new(&name.to_lowercase()).unwrap();
+            let key = Key::new(&other.to_lowercase());
+            let is_ascii = other.is_ascii();
+            let found = written.can_mean(&Other { key, is_ascii });
+            assert_eq!(found, can, "{name} {other}");
+            if can {
+                let [name, other] = [name, other].map(|name| family(&name.to_lowercase()));
+                assert_eq!(name, other);
+            }
         }
         assert!(Written::new("price_x2").is_none());
+    }
+
+    /// All ways to write a name that differ in small and large letters.
+    fn written_ways(name: &str) -> Vec<String> {
+        name.chars().fold(vec![String::new()], |all, c| {
+            let ways = match c {
+                'k' | 'K' | '\u{212a}' => "kK\u{212a}".to_owned(),
+                'σ' | 'ς' | 'Σ' => "σςΣ".to_owned(),
+                _ if c.is_ascii_digit() => c.to_string(),
+                _ => c.to_lowercase().chain(c.to_uppercase()).collect(),
+            };
+            let all = all.iter();
+            all.flat_map(|start| ways.chars().map(move |c| format!("{start}{c}")))
+                .collect()
+        })
+    }
+
+    /// A name gets the first number with which every reference still finds its column, and no
+    /// other one.
+    #[test]
+    fn a_number_is_the_first_one_that_references_allow() {
+        use crate::formula::tables::column_named;
+        use crate::xml_text::to_column;
+        let find =
+            |names: &[String], text: &str| column_named(names.iter().map(String::as_str), text);
+        let others = [
+            "KZ2",
+            "\u{212a}Z2",
+            "_X212A_Z2",
+            "_X004B_Z2",
+            "KA2",
+            "\u{212a}A2",
+            "K_X0041_2",
+            "\u{212a}_X0041_2",
+            "\u{3c3}A2",
+            "\u{3c2}A2",
+            "\u{3b1}\u{3c2}2",
+            "\u{3b1}\u{3c3}2",
+        ];
+        let mut looked = 0;
+        for own in [
+            "KZ",
+            "\u{212a}Z",
+            "_X212A_Z",
+            "_X004B_Z",
+            "K_X0041_",
+            "\u{212a}_X0041_",
+            "\u{3a3}_X0041_",
+            "\u{3c3}_X0041_",
+            "\u{3b1}_X03A3_",
+            "\u{3b1}_X03C2_",
+        ] {
+            for first in others {
+                for second in others {
+                    for (texts, at) in [
+                        ([own, own, first, second], 1),
+                        ([own, first, own, second], 2),
+                        ([first, own, second, own], 3),
+                        ([first, second, own, own], 3),
+                    ] {
+                        let old = texts.map(|text| to_column(text).into_owned());
+                        let new = column_names(&old.each_ref().map(|name| Wanted::Own(name)));
+                        let others_stay = (0..4).all(|i| i == at || new[i] == old[i]);
+                        if !others_stay || new[at] == old[at] {
+                            continue;
+                        }
+                        looked += 1;
+                        let allowed = (2..10).find(|number| {
+                            let text = format!("{own}{number}");
+                            let mut now = old.to_vec();
+                            now[at] = to_column(&text).into_owned();
+                            let is_kept = |way: &String| {
+                                let before = find(&old, way);
+                                before.is_none() || before == find(&now, way)
+                            };
+                            find(&now, &text) == Some(at) && written_ways(&text).iter().all(is_kept)
+                        });
+                        let wanted = allowed.map(|number| format!("{}{number}", old[at]));
+                        assert_eq!(Some(&new[at]), wanted.as_ref(), "{texts:?}");
+                    }
+                }
+            }
+        }
+        assert!(looked > 1_000, "{looked}");
+    }
+
+    /// A number is free if only other letters have it, and the long name stays whole.
+    #[test]
+    fn a_letter_like_another_one_takes_no_numbers() {
+        let middle = "n".repeat(246);
+        let own = format!("_X212A_{middle}Z");
+        let ascii: Vec<String> = (2..10).map(|i| format!("K{middle}Z{i}")).collect();
+        let kelvin: Vec<String> = (2..10).map(|i| format!("\u{212a}{middle}Z{i}")).collect();
+        let names_of = |first: &[String], last: &[String]| {
+            let all = first.iter().chain(last);
+            let wanted: Vec<_> = all.map(|name| Wanted::Own(name)).collect();
+            whole_column_names(&wanted)
+        };
+        let both = [own.clone(), own.clone()];
+        let wanted = [own.clone(), format!("{own}2")];
+        assert_eq!(names_of(&both, &ascii).unwrap()[..2], wanted);
+        assert_eq!(names_of(&ascii, &both).unwrap()[8..], wanted);
+        // With a small `x`, these are found.
+        assert_eq!(names_of(&both, &kelvin), None);
+        let less = [&kelvin[..3], &kelvin[4..]].concat();
+        assert_eq!(names_of(&both, &less).unwrap()[1], format!("{own}5"));
+
+        // The letter itself: after the names in ASCII it is found as another one, and before
+        // them it would take their references.
+        let own = format!("\u{212a}{}Z", "n".repeat(252));
+        let ascii: Vec<String> = (2..10)
+            .map(|i| format!("K{}Z{i}", "n".repeat(252)))
+            .collect();
+        let both = [own.clone(), own.clone()];
+        let wanted = [own.clone(), format!("{own}2")];
+        assert_eq!(names_of(&ascii, &both).unwrap()[8..], wanted);
+        assert_eq!(names_of(&both, &ascii), None);
+        // Numbers that were not free for the first ones are free for the last one.
+        let all = both.iter().chain(&ascii).chain(&both[1..]);
+        let wanted: Vec<_> = all.map(|name| Wanted::Own(name)).collect();
+        let names = column_names(&wanted);
+        assert_eq!(names[1], format!("\u{212a}{}10", "n".repeat(252)));
+        assert_eq!(names[10], format!("{own}2"));
+    }
+
+    /// However many names a table has, the last one is looked at as the first one is.
+    #[test]
+    fn many_names_leave_enough_room_for_a_long_one() {
+        let start = std::time::Instant::now();
+        let own = format!("_X0041_{}Z", "n".repeat(246));
+        for count in [1_000, 8_180] {
+            let pairs = (0..count).flat_map(|i| vec![format!("_X0041_v{i}q2"); 2]);
+            let prices = (3..10).map(|i| format!("Price{i}"));
+            let texts: Vec<String> = pairs
+                .chain([own.clone(), own.clone()])
+                .chain(prices)
+                .collect();
+            let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+            let names = whole_column_names(&wanted).unwrap();
+            assert_eq!(names[2 * count + 1], format!("{own}2"));
+            assert_eq!(names[1], "_X0041_v0q22");
+            assert_eq!(names, column_names(&wanted));
+        }
+
+        // Names that are the same for 240 letters, and one of them is meant each time.
+        let same = "n".repeat(230);
+        let texts: Vec<String> = (0..5_461)
+            .flat_map(|i| {
+                let own = format!("_X0041_{same}{i:04}q");
+                [own.clone(), own, format!("a{same}{i:04}q2")]
+            })
+            .collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        let names = whole_column_names(&wanted).unwrap();
+        for (i, names) in names.chunks(3).enumerate() {
+            assert_eq!(names[1], format!("_X0041_{same}{i:04}q3"));
+        }
+        assert!(start.elapsed().as_secs() < 20);
+    }
+
+    /// Names that differ only in which of their letters are written, which are all one family.
+    #[test]
+    fn a_large_family_takes_no_long_time() {
+        let start = std::time::Instant::now();
+        let text = |bits: u32, more: &str| {
+            let letter = |bit| {
+                if (bits >> bit) & 1 == 1 {
+                    "_X0041_"
+                } else {
+                    "A"
+                }
+            };
+            (0..12).map(letter).collect::<String>() + more
+        };
+        let is_even = |bits: &u32| bits.count_ones().is_multiple_of(2);
+        let own = (0..1 << 12).filter(is_even);
+        let other = (0..1 << 12).filter(|bits| !is_even(bits));
+        let texts: Vec<String> = other
+            .map(|bits| text(bits, "2"))
+            .chain(own.clone().flat_map(|bits| vec![text(bits, ""); 2]))
+            .collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        let names = whole_column_names(&wanted).unwrap();
+        for (bits, names) in own.zip(names[1 << 11..].chunks(2)) {
+            let number = if bits == 0 { "2" } else { "3" };
+            assert_eq!(names, [text(bits, ""), text(bits, number)]);
+        }
+        assert!(start.elapsed().as_secs() < 20);
     }
 }
