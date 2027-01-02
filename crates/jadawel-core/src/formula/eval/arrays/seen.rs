@@ -2,6 +2,7 @@
 //! What can be seen of a result without working it out: whether it has several rows or columns,
 //! and whether it can be a zero, for which `INDEX` gives all of them. What is not certain counts
 //! as both.
+use super::extent::PARTS;
 use super::lambda::{is_lambda, parts, plain, signature};
 use super::*;
 use crate::formula::eval::texts::regional_number;
@@ -977,6 +978,9 @@ impl Look<'_> {
             return Seen::anything();
         }
         match expr {
+            // One number for many, and a value that nobody knows, are no errors.
+            Expr::Number(number) if number.is_nan() => Seen::one(Number::unknown(self.is_inside)),
+            Expr::Error(CellError::Unknown) => Seen::one(Number::unknown(self.is_inside)),
             Expr::Number(number) => Seen::one(Number::of(*number)),
             Expr::Bool(is_true) => Seen::one(Number::truth(*is_true)),
             Expr::Missing => Seen::one(Number::blank()),
@@ -997,8 +1001,9 @@ impl Look<'_> {
                     let all_are = |test: fn(f64) -> bool| {
                         values.len() <= MOST_VALUES
                             && values.iter().all(|value| match value {
-                                CellValue::Number(number) => test(*number),
+                                CellValue::Number(number) => !number.is_nan() && test(*number),
                                 CellValue::Bool(is_true) => *is_true,
+                                CellValue::Error(CellError::Unknown) => false,
                                 CellValue::Error(_) => true,
                                 _ => false,
                             })
@@ -1123,7 +1128,7 @@ impl Look<'_> {
 
     fn call(&mut self, at: CellCoord, name: &str, args: &[Expr], depth: usize) -> Seen {
         match (name, args) {
-            (BLOCK, [expr]) => return self.part(at, expr, depth),
+            (BLOCK | PARTS, [expr]) => return self.part(at, expr, depth),
             ("LET", _) => return self.named(at, args, depth),
             // Without a call it is an error.
             ("LAMBDA", _) => return Seen::error(),

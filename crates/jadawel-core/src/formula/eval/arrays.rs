@@ -12,6 +12,7 @@ use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
 pub(super) use extent::Goal;
+use extent::PARTS;
 use lambda::MOST_COPIED;
 pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
 
@@ -1051,30 +1052,27 @@ impl EvalCtx<'_, '_> {
                 for (op, right) in rest {
                     let right = self.grid(wb, at, right);
                     left = self.each(&[&left, &right], |ctx, values| {
-                        match (&values[0], &values[1]) {
-                            (CellValue::Error(e), _) | (_, CellValue::Error(e)) => {
-                                CellValue::Error(*e)
-                            }
-                            (a, b) if unknown(a) || unknown(b) => {
-                                // Nothing times any number is nothing.
-                                let mut nothing =
-                                    |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
-                                CellValue::Number(
-                                    if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
-                                        0.
-                                    } else {
-                                        f64::NAN
-                                    },
-                                )
-                            }
-                            (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
-                        }
+                        ctx.combined(wb, *op, &values[0], &values[1])
                     });
                 }
                 left
             }
             Expr::Call { name, args } => self.call(wb, at, name, args),
             _ => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
+        }
+    }
+
+    /// Two values of blocks with an operator between them.
+    fn combined(&mut self, wb: &Workbook, op: BinaryOp, a: &CellValue, b: &CellValue) -> CellValue {
+        match (a, b) {
+            (CellValue::Error(e), _) | (_, CellValue::Error(e)) => CellValue::Error(*e),
+            (a, b) if unknown(a) || unknown(b) => {
+                // Nothing times any number is nothing.
+                let mut nothing = |v: &CellValue| self.coerce_number(wb, v) == Ok(0.);
+                let is_nothing = op == BinaryOp::Mul && (nothing(a) || nothing(b));
+                CellValue::Number(if is_nothing { 0. } else { f64::NAN })
+            }
+            (a, b) => self.eval_binary(wb, op, a.clone(), b.clone()),
         }
     }
 
@@ -1220,6 +1218,13 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            PARTS => {
+                self.unsupported = true;
+                match args {
+                    [expr] => return self.grid(wb, at, expr),
+                    _ => Err(CellError::Value),
+                }
+            }
             "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
@@ -1301,13 +1306,12 @@ impl EvalCtx<'_, '_> {
                     }
                     // Its size counts as well, and where the value has no more rows or columns
                     // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
-                    // zero from a cell. Only the size is needed of a part that is not used, also if
-                    // nothing else is known about it.
+                    // zero from a cell. Only the size is needed of values that are not used, also
+                    // if nothing else is known about them.
                     let before = std::mem::take(&mut self.unsupported);
                     let fallback = self.grid(wb, at, &args[1]);
                     if std::mem::replace(&mut self.unsupported, before) {
-                        if let Some(result) =
-                            self.beside_unused(wb, at, &value, &args[1], is_caught)
+                        if let Some(result) = self.beside_open(wb, at, &value, &args[1], is_caught)
                         {
                             return result;
                         }
