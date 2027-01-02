@@ -24,6 +24,8 @@ pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
         is_inside: false,
         seen: 0,
         lines: 0,
+        made: 0,
+        read: 0,
         cells: HashMap::new(),
         is_named: false,
     };
@@ -44,6 +46,8 @@ pub(super) fn takes_all(wb: &Workbook, at: CellCoord, expr: &Expr) -> All {
         is_inside: false,
         seen: 0,
         lines: 0,
+        made: 0,
+        read: 0,
         cells: HashMap::new(),
         is_named: false,
     };
@@ -379,6 +383,9 @@ fn has_room(most: f64, last: f64) -> bool {
 /// A number as a multiple of the value of one name or cell, and something added to that. A value
 /// that is not known is the same one wherever it is used, so `i-i` is nothing whatever `i` is.
 ///
+/// What is no such multiple, as `i*i` or `i+j`, is a value of its own from there on. So what is lost
+/// of it afterwards is still seen, as in `i*i+1E17-1E17`. See [`Look::followed`].
+///
 /// This is how the formula is written, and what is worked out can be another number because of
 /// rounding. [`Self::is_exact`] says that it is this one for any value.
 ///
@@ -482,6 +489,13 @@ impl Line {
 
     fn last_digit(self) -> f64 {
         last_digit(self.times).min(last_digit(self.plus))
+    }
+
+    /// Whether so much of it was rounded that some of a place can be lost. What is made of it in
+    /// another way than this one can say has lost that as well.
+    fn is_rough(self) -> bool {
+        let off = self.off();
+        off.is_nan() || off >= 0.001
     }
 
     /// Whether perhaps no part of it depends on the value.
@@ -668,6 +682,30 @@ struct Number {
     /// The same for the last name that got it. That one has its value once, however it was worked
     /// out, so `j-j` is nothing for `LET(j,i+1,j-j)` as well, where `i+1` can have been rounded.
     own: Option<Line>,
+    /// The values that are not known and have a part in it, each as one bit. Two numbers without
+    /// one in common do not take anything away from each other that is in both.
+    sources: u128,
+    /// The least that it is if all of its cells are places. Two numbers that are not less than zero
+    /// do not take anything away from each other when they are added.
+    floor: f64,
+    /// How it was worked out.
+    work: Work,
+}
+
+/// How a number was worked out, as far as something can be rounded there. What only has its own
+/// digits can be taken away from another such number, and the difference has the right size. That is
+/// not so for two products, and not for a sum, where the smaller number can have been lost.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    Nothing,
+    Product,
+    Sum,
+}
+
+/// The bit of a value in [`Number::sources`]. Two of them can have the same one in a formula with
+/// many, and then less is certain.
+fn source(of: u64) -> u128 {
+    1 << (of % 128)
 }
 
 impl Number {
@@ -685,6 +723,9 @@ impl Number {
             is_small: false,
             line: None,
             own: None,
+            sources: 0,
+            floor: f64::NEG_INFINITY,
+            work: Work::Nothing,
         }
     }
 
@@ -731,6 +772,9 @@ impl Number {
             is_small: false,
             line: None,
             own: None,
+            sources: 0,
+            floor: f64::NEG_INFINITY,
+            work: Work::Nothing,
         }
     }
 
@@ -738,6 +782,7 @@ impl Number {
     fn cell() -> Self {
         Self {
             is_cell: true,
+            floor: 1.,
             ..Self::unknown(false)
         }
     }
@@ -766,6 +811,42 @@ impl Number {
             is_told: self.is_told || (self.is_answer && is_open),
             ..self
         }
+    }
+
+    /// See [`Self::floor`].
+    fn floor(&self) -> f64 {
+        self.is.unwrap_or(self.floor.max(self.range.least))
+    }
+
+    /// See [`Line::is_rough`].
+    fn is_rough(&self) -> bool {
+        self.is.is_none() && self.line.is_some_and(Line::is_rough)
+    }
+
+    /// The same for what is worked out with the other one.
+    fn floor_of(&self, op: BinaryOp, other: &Self) -> f64 {
+        let (a, b) = (self.floor(), other.floor());
+        match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => other.is.map_or(f64::NEG_INFINITY, |b| a - b),
+            BinaryOp::Mul if a >= 0. && b >= 0. => a * b,
+            BinaryOp::Div if a >= 0. && b >= 0. => 0.,
+            BinaryOp::Pow if a >= 1. && b >= 0. => 1.,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    /// Whether these two can have something in common that is taken away here, so that only what was
+    /// rounded says what is left.
+    fn can_cancel(&self, op: BinaryOp, other: &Self) -> bool {
+        let can_shrink = match op {
+            BinaryOp::Add => !(self.floor() >= 0. && other.floor() >= 0.),
+            BinaryOp::Sub => true,
+            _ => false,
+        };
+        let is_rounded =
+            self.work.max(other.work) == Work::Sum || self.work.min(other.work) == Work::Product;
+        can_shrink && is_rounded && self.sources & other.sources != 0
     }
 
     /// Whether it is certainly an error.
@@ -944,6 +1025,9 @@ impl Number {
         Self {
             is_cell: !all.is_empty() && all.iter().all(|number| number.is_cell),
             is_small: all.iter().any(|number| number.is_small),
+            floor: all.iter().map(Self::floor).fold(f64::INFINITY, f64::min),
+            work: Self::work_of(all),
+            line: all.iter().any(Self::is_rough).then_some(Line::LOST),
             ..Self::unknown(is_told)
         }
         .sized(
@@ -953,10 +1037,19 @@ impl Number {
         )
     }
 
+    fn work_of(all: &[Self]) -> Work {
+        all.iter()
+            .map(|number| number.work)
+            .max()
+            .unwrap_or(Work::Nothing)
+    }
+
     /// What is worked out with these in a way that is not looked at.
     fn from(all: &[Self]) -> Self {
         Self {
             is_answer: all.iter().any(|number| number.is_answer),
+            work: Self::work_of(all),
+            line: all.iter().any(Self::is_rough).then_some(Line::LOST),
             ..Self::unknown(
                 all.iter()
                     .any(|number| number.is_told || number.is_nothing()),
@@ -1019,14 +1112,27 @@ impl Number {
                 self.lines(op, other, |number| number.own),
             ),
         };
-        let is_gone = |line: Line| line.is_exact && line.times == 0.;
-        if let Some(number) = same {
+        // Without the value there is only what was added to it, which is a zero for `i-i` and none
+        // for `i/i*1`.
+        let fixed = |line: Option<Line>| {
+            let line = line.filter(|line| line.is_exact && line.times == 0.)?;
+            Some(line.plus)
+        };
+        if let Some(number) = same.or_else(|| fixed(line)).or_else(|| fixed(own)) {
             range = Range::only(number);
-        } else if line.is_some_and(is_gone) || own.is_some_and(is_gone) {
-            range = Range::only(0.);
         }
         // What is made of nothing can be nothing as well. A line says that itself.
         let is_told = is_told || (line.is_none() && (self.is_nothing() || other.is_nothing()));
+        let is_rough = is_worked_out && (self.is_rough() || other.is_rough());
+        let is_lost = is_rough || self.can_cancel(op, &other);
+        let line = line.or(is_lost.then_some(Line::LOST));
+        let work = match op {
+            BinaryOp::Add | BinaryOp::Sub if self.is != Some(0.) && other.is != Some(0.) => {
+                Work::Sum
+            }
+            BinaryOp::Add | BinaryOp::Sub => self.work.max(other.work),
+            _ => self.work.max(other.work).max(Work::Product),
+        };
         // A sum with a place is as ordinary as the place, but a part of one can be too small.
         let is_scaled = matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
         // With a place above it, it is no place any more, also where it can be no zero.
@@ -1044,6 +1150,9 @@ impl Number {
                 is_small: self.is_small || other.is_small || (is_scaled && !stays),
                 line,
                 own,
+                sources: self.sources | other.sources,
+                floor: self.floor_of(op, &other),
+                work,
                 ..Self::unknown(is_told || is_nothing)
             }
             .sized(never_zero, range),
@@ -1084,8 +1193,12 @@ struct Look<'a> {
     seen: u64,
     /// The values of names and cells that are not known. See [`Line`].
     lines: u64,
-    /// Those of cells. One has the same value wherever the formula reads it.
-    cells: HashMap<CellCoord, u64>,
+    /// The values that are made of those in another way than a [`Line`] can say.
+    made: u64,
+    /// What was read for the part that is looked at. See [`Number::sources`].
+    read: u128,
+    /// The values of cells and ranges. Each has the same one wherever the formula reads it.
+    cells: HashMap<RangeKey, u64>,
     /// This is in a `LET`.
     is_named: bool,
 }
@@ -1110,6 +1223,7 @@ impl Look<'_> {
                 self.lines += 1;
                 number.own = Some(Line::value(self.lines));
                 number.line = number.line.or(number.own);
+                number.sources |= source(self.lines);
             }
         }
         self.names = Some(Rc::new(Name {
@@ -1122,21 +1236,59 @@ impl Look<'_> {
     /// The number in a cell. Without a function or a name, one of the cells is what somebody wants,
     /// and what is made of it is not looked at.
     fn cell(&mut self, at: CellCoord, sheet: Option<&str>, row: u32, col: u32) -> Number {
+        let found = self.range(at, sheet, (row, col, row, col));
+        Number {
+            line: found.map(|(of, _)| Line::value(of)),
+            sources: found.map_or(0, |(_, sources)| sources),
+            ..Number::cell()
+        }
+    }
+
+    /// The number of the values in these cells and their [`Number::sources`], in a function or
+    /// beside a name.
+    fn range(
+        &mut self,
+        at: CellCoord,
+        sheet: Option<&str>,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+    ) -> Option<(u64, u128)> {
         let sheet = match sheet {
             Some(name) => self.wb.sheet_index_by_name(name),
             None => Some(at.0),
         };
-        let line = sheet
-            .filter(|_| self.is_inside || self.is_named)
-            .map(|sheet| {
-                let next = self.lines + 1;
-                let of = *self.cells.entry((sheet, row, col)).or_insert(next);
-                self.lines = self.lines.max(of);
-                Line::value(of)
-            });
+        let sheet = sheet.filter(|_| self.is_followed())?;
+        let next = self.lines + 1;
+        let of = *self.cells.entry((sheet, r1, c1, r2, c2)).or_insert(next);
+        self.lines = self.lines.max(of);
+        // Other ranges that were read can have some of the same cells.
+        let has_same = |(s, top, left, bottom, right): RangeKey| {
+            s == sheet
+                && r1.min(r2) <= top.max(bottom)
+                && r1.max(r2) >= top.min(bottom)
+                && c1.min(c2) <= left.max(right)
+                && c1.max(c2) >= left.min(right)
+        };
+        self.seen = self.seen.saturating_add(self.cells.len() as u64 / 16);
+        let same = self.cells.iter().filter(|(cells, _)| has_same(**cells));
+        let sources = same.fold(0_u128, |sources, (_, of)| sources | source(*of));
+        Some((of, sources))
+    }
+
+    fn is_followed(&self) -> bool {
+        self.is_inside || self.is_named
+    }
+
+    /// The same as a value of its own if it is not known and no [`Line`] says what it is, so that
+    /// what is lost of it from here on is seen.
+    fn followed(&mut self, number: Number) -> Number {
+        if number.is.is_some() || number.line.is_some() || !self.is_followed() {
+            return number;
+        }
+        self.made += 1;
         Number {
-            line,
-            ..Number::cell()
+            // None of the others has such a number.
+            line: Some(Line::value(u64::MAX - self.made)),
+            ..number
         }
     }
 
@@ -1204,7 +1356,14 @@ impl Look<'_> {
     }
 
     fn part(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
-        let found = self.unsettled(at, expr, depth);
+        let before = std::mem::take(&mut self.read);
+        let mut found = self.unsettled(at, expr, depth);
+        let is_count = matches!(expr, Expr::Call { name, .. } if counts(name) || counts_some(name));
+        if !is_count {
+            found.number.sources |= self.read;
+        }
+        self.read = before | found.number.sources;
+        found.number = self.followed(found.number);
         Seen {
             number: found.number.settled(),
             ..found
@@ -1276,7 +1435,12 @@ impl Look<'_> {
                 number: if (start_row, start_col) == (end_row, end_col) {
                     self.cell(at, sheet.as_deref(), *start_row, *start_col)
                 } else {
-                    Number::cell()
+                    let cells = (*start_row, *start_col, *end_row, *end_col);
+                    let found = self.range(at, sheet.as_deref(), cells);
+                    Number {
+                        sources: found.map_or(0, |(_, sources)| sources),
+                        ..Number::cell()
+                    }
                 },
                 ..Seen::sure(start_row != end_row, start_col != end_col)
             },
@@ -1326,6 +1490,12 @@ impl Look<'_> {
                 number.line = number.line.map(scaled);
                 number.own = number.own.map(scaled);
                 number.is_rest = false;
+                if *op != UnaryOp::Pos {
+                    number.floor = f64::NEG_INFINITY;
+                }
+                if *op == UnaryOp::Percent {
+                    number.work = number.work.max(Work::Product);
+                }
                 let range = number.range;
                 let never_zero = number.never_zero && *op != UnaryOp::Percent;
                 *number = number.sized(
@@ -1358,6 +1528,7 @@ impl Look<'_> {
                     );
                     // A text, or whether one is more than another one, is not looked at.
                     number.is_told |= self.is_inside && !is_sum && number.is.is_none();
+                    let number = self.followed(number);
                     left = Seen {
                         number,
                         ..left.with(right)
@@ -1804,6 +1975,8 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
                 is_answer: from.number.is_answer,
                 is_cell: from.number.is_cell,
                 is_small: from.number.is_small,
+                floor: from.number.floor,
+                work: from.number.work,
                 ..Number::unknown(is_told)
             }
             .sized(from.number.is_never_zero(), from.number.range())
@@ -1938,6 +2111,23 @@ fn is_truth(name: &str) -> bool {
     )
 }
 
+/// Functions that count from one, as the kinds of errors and values do. A sheet has no more rows
+/// than that, so nothing is lost of such a number.
+fn counts(name: &str) -> bool {
+    matches!(
+        name,
+        "MATCH" | "XMATCH" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "TYPE" | "ERROR.TYPE"
+    )
+}
+
+/// Others that count, where it can be a zero.
+fn counts_some(name: &str) -> bool {
+    matches!(
+        name,
+        "COUNT" | "COUNTA" | "COUNTBLANK" | "COUNTIF" | "COUNTIFS" | "LEN"
+    )
+}
+
 /// Up to here there is room for every whole number, also for a few times as many.
 const MOST_WHOLE: f64 = 1e15;
 
@@ -2052,11 +2242,6 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ..Number::of(is)
         };
     }
-    // These count from one, as the kinds of errors and values do.
-    let counts = matches!(
-        name,
-        "MATCH" | "XMATCH" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "TYPE" | "ERROR.TYPE"
-    );
     // `MAX` and `MIN` also have those that are not known, which may not count.
     let counted = || {
         let numbers = seen
@@ -2152,7 +2337,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             (false, range)
         }
         _ if is_truth(name) => (false, Range::TRUTH),
-        _ if counts => (false, Range::over(1.)),
+        _ if counts(name) => (false, Range::over(1.)),
         _ => (false, Range::ANY),
     };
     Number {
@@ -2160,10 +2345,19 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
         is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
         is_rest: matches!((name, numbers), ("MOD", [_, by]) if by.is.is_some_and(is_divisor)),
+        // A sign is no more than one, and the others keep a whole number that is less.
+        floor: match numbers.first() {
+            Some(number) if is_rounded && number.floor() >= 0. => number.floor().floor().min(1.),
+            _ => f64::NEG_INFINITY,
+        },
         // What is left after a part of one is a zero for `INDEX`.
         line: match (name, numbers) {
             ("MOD", [_, by]) if by.range().is_all_zero() => Some(Line::NOTHING),
-            _ => None,
+            // The others can be too small for that one.
+            ("SUM", [_, _, ..]) if counted().any(|number| number.abs() >= MOST_WHOLE) => {
+                Some(Line::LOST)
+            }
+            _ => found.line,
         },
         ..found
     }

@@ -2291,6 +2291,117 @@ fn a_place_that_rounding_can_take_away_is_not_taken_for_certain() {
     );
 }
 
+/// What is left without the value is what was added to it. That is a zero only if nothing was.
+#[test]
+fn a_value_that_is_divided_by_itself_is_one_and_no_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        ("i/i*1-1", all, false, false),
+        ("1*(i/i)-1", all, false, false),
+        ("i/i/1-1", all, false, false),
+        ("1-i/i*1", all, false, false),
+        ("-(i/i)+1", all, false, false),
+        ("(i/i*1-1)*5", all, false, false),
+        ("i/i*1-i/i", all, false, false),
+        ("i/i*2-2", all, false, false),
+        ("(i-i)*1", all, false, false),
+        ("0-(i-i)*1", all, false, false),
+        // None of these is a zero, whatever the value is.
+        ("i/i*1", first, true, true),
+        ("i/i*1+1", second, true, true),
+        ("i/i*1+i/i", second, true, true),
+        ("i/i*3-1", second, true, true),
+        ("2-(i-i)*1", second, true, true),
+        ("1+(i/i*1-1)", first, true, true),
+    ];
+    check_with_cell("2", &in_all_ways(&places));
+}
+
+/// `i*i` is no multiple of `i`, and neither is what is made of two cells. Rounding can take such a
+/// value away all the same.
+#[test]
+fn a_value_that_is_no_multiple_of_a_cell_can_be_taken_away() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    check_with_cell(
+        "2",
+        &in_all_ways(&[
+            ("i*i+1E17-1E17", all, false, false),
+            ("1E17+i*i-1E17", all, false, false),
+            ("-(i*i+1E17-1E17)", all, false, false),
+            ("(i*i+1E17-1E17)*3", all, false, false),
+            ("i^2+1E17-1E17", all, false, false),
+            ("8/i+1E17-1E17", all, false, false),
+            ("i+B2+1E17-1E17", all, false, false),
+            ("i*B2+1E17-1E17", all, false, false),
+            ("LET(j,i*i,j+1E17-1E17)", all, false, false),
+            ("LET(j,i*i+1E17,j-1E17)", all, false, false),
+        ]),
+    );
+    // The same value twice, where the last digit of it has no room.
+    check_with_cell(
+        "=2^27",
+        &in_all_ways(&[
+            ("i*i-(i*i-1)", all, false, false),
+            ("i*i+1-i*i", all, false, false),
+            ("LET(j,i*i,j+1-j)", all, false, false),
+            ("LET(j,i*i,j-(i*i-1))", all, false, false),
+            ("LET(j,i*i,j-j+1)", first, true, true),
+        ]),
+    );
+    // A place that is made of cells in the usual ways is one place.
+    check_with_cell(
+        "1",
+        &in_all_ways(&[
+            ("i*i", first, true, false),
+            ("i^2", first, true, false),
+            ("i*i+1", second, true, false),
+            ("i*i*2", second, true, false),
+            ("i*i+i", second, true, false),
+            ("i*i-i+1", first, true, false),
+            ("i*i+1E15-1E15", first, true, false),
+            ("i+B2-2", second, true, false),
+            ("i*B2-1", second, true, false),
+            ("LET(j,i*i,j+1)", second, true, false),
+        ]),
+    );
+    // What a function makes of it is one as well, also where nobody calls a function.
+    check_places(&[
+        ("ABS(i)+1E17-1E17", all, false),
+        ("INT(i)+1E17-1E17", all, false),
+        ("IF(i>1,i,1)+1E17-1E17", all, false),
+        ("i*i+1E18-1E18", all, false),
+        ("i+B3+1E18-1E18", all, false),
+        // It was lost before the function or the product got it.
+        ("ABS(i+1E17)-1E17", all, false),
+        ("(i+1E17)*(B3-8)-1E17", all, false),
+        ("IF(i>1,i+1E17,1)-1E17", all, false),
+        ("SUM(i,1E17)-1E17", all, false),
+        ("i+B3-i-8", first, false),
+        ("SUM(B2:B4)+1-SUM(B2:B3)-5", first, false),
+        ("i*i-(i*i-1)", first, false),
+        ("i*i-i*i+1", first, true),
+        ("i*i-8", first, true),
+        ("i*B3-26", first, true),
+        ("i+B3-11", first, true),
+    ]);
+    // These take one thing away from another where nothing was lost before.
+    let names = "i,B2,a,MAX(B2:B4),b,MIN(B2:B4)";
+    let places = [
+        "a-b-5",
+        "(i-1)*B3-17",
+        "(i-1)*B2+B2-8",
+        "COUNT(B2:B4)+1-COUNT(B2:B3)-1",
+        "i+MATCH(9,B2:B4,0)-MATCH(5,B2:B4,0)-1",
+    ];
+    let cases = places.map(|place| {
+        let formula = format!("LET({names},INDEX(B2:B4,{place}))");
+        (formula, first, true)
+    });
+    check_with_cell("2", &cases);
+}
+
 /// A name has one value however it was worked out, and so have the same steps with it. Another name
 /// for the same formula, or the same name in another place, can have another one.
 #[test]
