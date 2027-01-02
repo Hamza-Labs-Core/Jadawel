@@ -2586,6 +2586,67 @@ fn a_sum_of_numbers_that_are_the_same_for_every_value_is_certain() {
     }
 }
 
+/// What a function makes of such numbers is one as well. Where that is not looked at, it can still
+/// be all of another one.
+#[test]
+fn a_number_that_is_the_same_for_every_value_can_be_taken_away_in_a_function() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let mut places = Vec::new();
+    for same in [
+        "PRODUCT(#)",
+        "PRODUCT(#,#)",
+        "MAX(#)",
+        "MIN(#,2)",
+        "ABS(#)",
+        "ROUND(#,0)",
+        "SQRT(#)",
+        // Nobody looks at what these make of it.
+        "MEDIAN(#)",
+        "IF(i<>7,#,1)",
+    ] {
+        places.extend([
+            (format!("SUM(#,-{same})"), all, false),
+            (format!("SUM(-{same},#)"), all, false),
+            (format!("SUM({same},-(#))"), all, false),
+            (format!("SUM(-(#),{same})"), all, false),
+            (format!("SUM(#,-{same},#,-1)"), all, false),
+            // Nothing is taken away here.
+            (same.to_owned(), first, true),
+            (format!("SUM(#,{same})"), second, true),
+            (format!("SUM({same},#)"), second, true),
+        ]);
+    }
+    places.extend([
+        ("SUM(1,-PRODUCT(#))".into(), all, false),
+        ("#-PRODUCT(#)".into(), all, false),
+        ("PRODUCT(#)-1".into(), all, false),
+        ("MAX(#)-1".into(), all, false),
+        // Something is left, and it is the same for every value.
+        ("SUM(#,-PRODUCT(#),1)".into(), first, true),
+        ("SUM(1,#,-PRODUCT(#))".into(), first, true),
+        ("SUM(#,-PRODUCT(#),#,1)".into(), second, true),
+    ]);
+    let mut cases = Vec::new();
+    for one in ["i^0", "POWER(i,0)"] {
+        for (place, wanted, is_one) in &places {
+            cases.extend(captured(&place.replace('#', one), "j", *wanted, *is_one));
+        }
+    }
+    for cell in ["2", "0.5", "-3", "=2^53"] {
+        check_with_cell(cell, &cases);
+    }
+    // The function can be told the value, or read it itself.
+    let ways = [
+        ("SUM(i^0,-PRODUCT(i^0))", all, false, false),
+        ("SUM(-PRODUCT(i^0),i^0)", all, false, false),
+        ("SUM(i^0,-MEDIAN(i^0))", all, false, false),
+        ("SUM(i^0,PRODUCT(i^0))", second, true, true),
+        ("PRODUCT(i^0)", first, true, true),
+    ];
+    check_with_cell("2", &in_all_ways(&ways));
+}
+
 /// Beside a number that is the same for every value, the others are no more certain than before.
 #[test]
 fn a_sum_with_such_a_number_and_another_one_is_as_certain_as_the_other_one() {

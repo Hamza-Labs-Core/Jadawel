@@ -193,7 +193,8 @@ impl Seen {
     }
 
     /// As a number that is written there, if it is a [`Self::fixed`] one. That has nothing of the
-    /// values in it, so nothing can be taken away from it that is in another number.
+    /// values in it, so nothing can be taken away from it that is in another number. One that can
+    /// be the same number for every value as well is another matter, see [`meets_fixed`].
     fn written(self) -> Self {
         match self.fixed() {
             Some(number) if self.number.is.is_none() => Self {
@@ -2419,6 +2420,51 @@ fn is_divisor(by: f64) -> bool {
     (1. ..=MOST_WHOLE).contains(&by) && by.fract() == 0.
 }
 
+/// What a function makes of these numbers, as far as that is looked at.
+fn worked_out(name: &str, numbers: &[f64]) -> Option<f64> {
+    Some(match (name, numbers) {
+        ("ABS", [n]) => n.abs(),
+        ("COS", [n]) => n.cos(),
+        ("EXP", [n]) => n.exp(),
+        ("LN", [n]) => n.ln(),
+        ("SIN", [n]) => n.sin(),
+        ("SQRT", [n]) => n.sqrt(),
+        ("INT", [n]) => n.floor(),
+        ("SIGN", [n]) if *n == 0. => 0.,
+        ("SIGN", [n]) => n.signum(),
+        ("TRUNC", [n]) => decimal::round(*n, 0, Rounding::TowardsZero),
+        ("ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC", [n, digits]) => {
+            decimal::round(*n, digits.trunc() as i32, rounding(name)?)
+        }
+        ("MOD", [_, 0.]) => f64::NAN,
+        ("MOD", [n, by]) => n - by * (n / by).floor(),
+        ("SUM", all @ [_, ..]) => all.iter().sum(),
+        ("PRODUCT", all @ [_, ..]) => all.iter().product(),
+        ("MIN", all @ [_, ..]) => all.iter().copied().fold(f64::INFINITY, f64::min),
+        ("MAX", all @ [_, ..]) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        _ => return None,
+    })
+}
+
+/// Whether one of these is the same number for every value, and another one that is made of the
+/// same value perhaps is as well, in a way that no [`Line`] says. Then one can be all of the other,
+/// as in `SUM(i^0,-MEDIAN(i^0))`. What certainly changes with the value, as `i` does, is none.
+fn meets_fixed(seen: &[Seen]) -> bool {
+    let can_be_fixed = Traces::COPY
+        .and(Traces::MOST)
+        .and(Traces::LEAST)
+        .and(Traces::QUOTIENT);
+    let (mut fixed, mut others) = (0, 0);
+    for value in seen.iter().filter(|value| value.number.is.is_none()) {
+        if value.fixed().is_some() {
+            fixed |= value.number.sources;
+        } else if value.number.traces.has(can_be_fixed) {
+            others |= value.number.sources;
+        }
+    }
+    fixed & others != 0
+}
+
 /// The number that a function gives, if its arguments say that.
 fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     if (name, seen.len()) == ("NA", 0) {
@@ -2483,32 +2529,11 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             };
         }
     }
-    let known: Option<Vec<f64>> = seen.iter().map(|value| value.known()).collect();
-    let is = known.and_then(|known| {
-        let number = match (name, known.as_slice()) {
-            ("ABS", [n]) => n.abs(),
-            ("COS", [n]) => n.cos(),
-            ("EXP", [n]) => n.exp(),
-            ("LN", [n]) => n.ln(),
-            ("SIN", [n]) => n.sin(),
-            ("SQRT", [n]) => n.sqrt(),
-            ("INT", [n]) => n.floor(),
-            ("SIGN", [n]) if *n == 0. => 0.,
-            ("SIGN", [n]) => n.signum(),
-            ("TRUNC", [n]) => decimal::round(*n, 0, Rounding::TowardsZero),
-            ("ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC", [n, digits]) => {
-                decimal::round(*n, digits.trunc() as i32, rounding(name)?)
-            }
-            ("MOD", [_, 0.]) => f64::NAN,
-            ("MOD", [n, by]) => n - by * (n / by).floor(),
-            ("SUM", all @ [_, ..]) => all.iter().sum(),
-            ("PRODUCT", all @ [_, ..]) => all.iter().product(),
-            ("MIN", all @ [_, ..]) => all.iter().copied().fold(f64::INFINITY, f64::min),
-            ("MAX", all @ [_, ..]) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            _ => return None,
-        };
-        Some(number)
-    });
+    let made_of = |one: fn(Seen) -> Option<f64>| {
+        let numbers: Option<Vec<f64>> = seen.iter().map(|value| one(*value)).collect();
+        numbers.and_then(|numbers| worked_out(name, &numbers))
+    };
+    let is = made_of(Seen::known);
     // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing.
     let can_be_left_out = |value: &Seen| {
         let kind = value.number.kind;
@@ -2524,11 +2549,10 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ..Number::of(is)
         };
     }
-    // A sum of numbers that are the same for every value is such a number, however much of one is in
-    // another one. It is added up as it will be, so what is rounded there is rounded here.
-    let total = (name == "SUM" && !seen.is_empty()).then(|| Range::total(seen));
-    let is_fixed = !is_unsure && seen.iter().all(|value| value.fixed().is_some());
-    let certain = total.filter(|_| is_fixed);
+    // What is made of numbers that are the same for every value is such a number, however much of
+    // one is in another one. It is worked out as it will be, so what is rounded there is rounded
+    // here.
+    let certain = made_of(Seen::fixed).filter(|_| !is_unsure).map(Range::only);
     if let Some((range, line)) = certain.and_then(|range| Some((range, range.constant()?))) {
         return Number {
             line: Some(line),
@@ -2539,8 +2563,11 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         .sized(false, range);
     }
     // It can also be certain that nothing is left where it is not certain that all of them count.
+    let total = (name == "SUM" && !seen.is_empty()).then(|| Range::total(seen));
     let is_nothing = total.is_some_and(Range::is_all_zero);
-    // Beside others, such a number is as one that is written there.
+    // Beside others, such a number is as one that is written there, but for those that can be one
+    // of its kind.
+    let meets_fixed = name == "SUM" && meets_fixed(seen);
     let written: Vec<Seen>;
     let written_numbers: Vec<Number>;
     let (seen, numbers) = if name == "SUM" {
@@ -2672,7 +2699,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     // Whether these take one thing away from another that it can be made of.
     let can_undo = match name {
         "SUM" | "AVERAGE" | "MEDIAN" => {
-            (traces.has(Traces::TURNED) && Number::have_same(numbers))
+            (traces.has(Traces::TURNED) && (meets_fixed || Number::have_same(numbers)))
                 || (traces.has(Traces::QUOTIENT) && traces.has(Traces::TURNED))
         }
         "MOD" | "SUMXMY2" | "SUMX2MY2" => Number::have_same(numbers),
