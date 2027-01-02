@@ -1049,6 +1049,8 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
     let (first, second) = (["3", "", ""], ["9", "", ""]);
     let value = ["#VALUE!", "", ""];
     let divided = ["#DIV/0!", "", ""];
+    let unknown = ["#UNKNOWN!", "", ""];
+    let bare = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,1)-f(#)))";
     let less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),1)-1))";
     let one_less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),2)-1))";
     let missing = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(f(#),0)))";
@@ -1137,15 +1139,48 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
             all,
             false,
         ),
-        // A function that nobody calls is an error, too.
+        // A function that nobody calls is an error, too. Here it is beside a call, which says that
+        // the formula can be a block.
+        (bare, "1", all, false),
+        (bare, "1,2", value, true),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,2)-f(#)))",
+            "1",
+            first,
+            true,
+        ),
+        // Without any call, it only turns out to be a block when it is worked out, and then it has
+        // no certain result. The same formula without a function has none either.
         (
             "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,1)-#))",
             "1",
-            all,
+            unknown,
             false,
+        ),
+        (
+            "@LET(t,B2:B4,INDEX(t,IFERROR(NA(),1)-#))",
+            "1",
+            unknown,
+            false,
+        ),
+        // One cell is one in any case.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,2)-#))",
+            "1",
+            first,
+            true,
         ),
     ];
     check_fallbacks(&cases);
+    for name in ["IFERROR", "IFNA"] {
+        // A function that nobody calls is #CALC!, and not #N/A.
+        let with = |value: &str| {
+            results(&format!(
+                "=LET(f,LAMBDA(x,1),{name}({value},INDEX(B2:B4,IFNA(f,0))))"
+            ))
+        };
+        assert_eq!([with("NA()"), with("7")], ["#CALC!", "7"], "{name}");
+    }
 }
 
 /// Each function calls the one before it twice.
