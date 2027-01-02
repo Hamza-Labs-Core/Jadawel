@@ -315,6 +315,10 @@ pub(super) struct Spills {
     /// workbook is worked out, or takes one away, counts it here.
     cells: usize,
     most_cells: usize,
+    /// What was in the cells that the older ones fill, before the first pass that came to them.
+    /// It is only kept if there can be several passes, as each one goes back by itself.
+    older: HashMap<CellCoord, Option<Cell>>,
+    keeps_older: bool,
     /// A result over a result of a formula further up has to give way next time.
     again: bool,
     /// Whether the last formula left other values around it than before.
@@ -384,6 +388,38 @@ impl Spills {
     /// It has one less.
     pub(super) fn drops_cell(&mut self) {
         self.cells = self.cells.saturating_sub(1);
+    }
+
+    /// Take note of what is in a cell that an older array formula is about to fill.
+    pub(super) fn note_older(&mut self, at: CellCoord, cell: Option<&Cell>) {
+        // The results of the formulas themselves are kept elsewhere.
+        if self.keeps_older && cell.is_none_or(|cell| cell.formula.is_none()) {
+            self.older.entry(at).or_insert_with(|| cell.cloned());
+        }
+    }
+
+    /// Put all of that back, and take the cells away again that were added.
+    fn older_back(&mut self, wb: &mut Workbook) {
+        let mut sheets = BTreeSet::new();
+        for (at, cell) in self.older.drain() {
+            let Some(sheet) = wb.sheets.get_mut(at.0) else {
+                continue;
+            };
+            let before = sheet.cells.len();
+            match cell {
+                Some(cell) => {
+                    sheet.cells.insert((at.1, at.2), cell);
+                }
+                None => {
+                    sheet.cells.remove(&(at.1, at.2));
+                }
+            }
+            self.cells = (self.cells + sheet.cells.len()).saturating_sub(before);
+            sheets.insert(at.0);
+        }
+        for index in sheets {
+            update_extents(&mut wb.sheets[index]);
+        }
     }
 
     pub(super) fn is_circular(&mut self, at: CellCoord) {
@@ -577,12 +613,14 @@ pub(super) fn settle(
         &mut Spills,
     ) -> Result<RecalcReport>,
 ) -> Result<RecalcReport> {
+    let extents: Vec<(u32, u32)> = wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
     retract(wb);
     let mut spills = Spills::of(wb);
     spills.moving = Moving::of(wb);
     if spills.held.is_empty() && !spills.moving.possible {
         return pass(wb, limits, deadline, &mut spills);
     }
+    spills.keeps_older = true;
     let formulas: Vec<(CellCoord, Original)> = wb
         .sheets
         .iter()
@@ -608,8 +646,14 @@ pub(super) fn settle(
             Ok(report) => report,
             Err(error) => {
                 spills.withdraw(wb, None);
+                // An earlier pass may have given the older ones cells that now have to go, as
+                // the newer results come back into theirs.
+                spills.older_back(wb);
                 restore(wb);
                 put_back(wb);
+                for (sheet, extent) in wb.sheets.iter_mut().zip(extents) {
+                    (sheet.max_row, sheet.max_col) = extent;
+                }
                 return Err(error);
             }
         };
@@ -618,6 +662,7 @@ pub(super) fn settle(
         if report.timed_out && spills.moving.is_open() {
             // Some results may come from cells that were not worked out yet.
             spills.withdraw(wb, None);
+            spills.older_back(wb);
             restore(wb);
             for held in spills.held.values_mut() {
                 held.found = None;

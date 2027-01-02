@@ -808,9 +808,11 @@ fn recalculate_once(
                 for &((s, _, _), range, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
-                            pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
-                                wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c)).cloned()
-                            });
+                            let cell = wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c));
+                            spills.note_older((s, r, c), cell);
+                            pre_pass_snapshot
+                                .entry((s, r, c))
+                                .or_insert_with(|| cell.cloned());
                         }
                     }
                 }

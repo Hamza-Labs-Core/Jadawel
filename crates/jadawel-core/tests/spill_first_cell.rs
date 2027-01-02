@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A file can have the results around a formula that fills several cells, and none for the cell of
 //! the formula itself. The others stay as long as nobody knows better ones.
-use jadawel_core::formula::audit;
+use jadawel_core::clock::{CalcClock, CivilDate, ClockError};
+use jadawel_core::formula::{audit, recalculate_workbook_with_clock};
 use jadawel_core::validation::{EntryRule, EntryTest};
 use jadawel_core::{evaluate_formula_str, CellError, EditSession, EvalLimits, OldResult};
 use jadawel_core::{model::CellValue, Cell, SecurityLimits, Workbook};
 use jadawel_core::{parse_bytes, recalculate_workbook};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod cells;
 mod package;
@@ -518,6 +520,74 @@ fn older_and_newer_results_share_the_cells_that_there_may_be() {
             }
         }
     }
+}
+
+/// It always says the same time, and an earlier one when it is asked for the `breaks`th time.
+struct BrokenClock {
+    breaks: usize,
+    asked: AtomicUsize,
+}
+
+impl CalcClock for BrokenClock {
+    fn monotonic_ms(&self) -> Result<f64, ClockError> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(if asked == self.breaks { 1. } else { 2. })
+    }
+
+    fn local_date(&self) -> Result<CivilDate, ClockError> {
+        Err(ClockError::Unavailable)
+    }
+}
+
+/// F1 has three results in the file and one now, which takes two passes. The first one gives D2 a
+/// cell. Wherever the clock breaks, the workbook is as it was, and no larger than it may be.
+#[test]
+fn a_broken_clock_leaves_no_cells_of_an_earlier_pass() {
+    let s = session(&[("D1", "2"), ("F1", "=SEQUENCE(3)")]);
+    let file = Package::read_all(&saved(&s));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">1+1</f><v>7</v></c>";
+    let file = file.replace(SALES, "<c r=\"D1\"><v>2</v></c>", array);
+    let file = file.replace(SALES, "SEQUENCE(3)", "SEQUENCE(1)");
+    let limits = SecurityLimits {
+        max_materialized_cells: 4,
+        ..Default::default()
+    };
+    let before = parse_bytes(&file.bytes(), Some("a.xlsx"), &limits).unwrap();
+    let calculate = |breaks: usize| {
+        let mut wb = before.clone();
+        let clock = BrokenClock {
+            breaks,
+            asked: AtomicUsize::new(0),
+        };
+        let result = recalculate_workbook_with_clock(&mut wb, &EvalLimits::default(), &clock);
+        (wb, result.is_ok(), clock.asked.into_inner())
+    };
+    let look = |wb: &Workbook| {
+        let sheet = &wb.sheets[0];
+        let s = EditSession::from_workbook(wb.clone());
+        let columns = [column(&s, "D", 1..=3), column(&s, "F", 1..=4)];
+        let size = (sheet.cells.len(), sheet.max_row, sheet.max_col);
+        (columns, sheet.get_cell(1, 3).is_some(), size)
+    };
+    let (done, is_done, asked) = calculate(usize::MAX);
+    assert!(is_done);
+    assert_eq!(look(&done).0, [vec!["2", "2", ""], vec!["1", "", "", ""]]);
+    let old = look(&before);
+    assert_eq!(old.0, [vec!["7", "", ""], vec!["1", "2", "3", ""]]);
+    assert_eq!((old.1, old.2 .0), (false, 4));
+    let mut broken = 0;
+    for breaks in 1..asked {
+        let (mut wb, is_ok, _) = calculate(breaks);
+        if is_ok {
+            continue;
+        }
+        broken += 1;
+        assert_eq!(look(&wb), old, "{breaks}");
+        // And nothing is in the way of the next calculation.
+        recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        assert_eq!(look(&wb), look(&done), "{breaks}");
+    }
+    assert!(broken > 0);
 }
 
 /// D2 has no cell in the file, and J1 reads it. If the newer results take the last room, there is
