@@ -13,7 +13,7 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use crate::ods_arrays::{self, Array, Arrays, Found};
+use crate::ods_arrays::{self, Array, Arrays, Found, Written};
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
@@ -47,8 +47,8 @@ enum ParsedOdsCellItem {
         repeat: u32,
         style_id: usize,
         value: CellValue,
-        /// How an error is written, if that is not as here. See [`Found`].
-        error: Option<Arc<str>>,
+        /// How it is written, if a formula of this sheet needs to know it. See [`Found`].
+        written: Option<Written>,
         formula: Option<Arc<str>>,
         hyperlink: Option<Arc<Hyperlink>>,
         note: Option<(Arc<str>, Arc<str>)>,
@@ -599,10 +599,7 @@ fn parse_odf_document(
 
         let mut places = crate::validation::Places::default();
         let mut filtered = Vec::new();
-        let mut arrays = Found {
-            is_named: attr_local(table, "name").is_some_and(|name| !name.is_empty()),
-            ..Found::default()
-        };
+        let mut arrays = Found::new(attr_local(table, "name").is_some_and(|name| !name.is_empty()));
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
@@ -1355,8 +1352,10 @@ struct OdsCells {
     lost_drawings: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_ods_cells(
     row_node: Node<'_, '_>,
+    mut has_mark: bool,
     style_map: &HashMap<String, usize>,
     date_style: usize,
     date_1904: bool,
@@ -1454,6 +1453,13 @@ fn read_ods_cells(
 
         // Without a formula it means nothing.
         let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
+        // The results of a formula come after it.
+        let written = match error {
+            _ if !has_mark => None,
+            Some(error) => Some(Written::Error(error)),
+            None => Written::of(cell_node, &value),
+        };
+        has_mark |= matches!(array, Some(Array::Filling(_)));
 
         if !value.is_empty()
             || formula.is_some()
@@ -1472,7 +1478,7 @@ fn read_ods_cells(
             repeat: repeat_cols,
             style_id,
             value,
-            error,
+            written,
             formula,
             hyperlink,
             note,
@@ -1591,6 +1597,7 @@ fn parse_ods_row(
         lost_drawings,
     } = read_ods_cells(
         row_node,
+        arrays.has_mark(),
         style_map,
         date_style,
         date_1904,
@@ -1727,7 +1734,7 @@ fn parse_ods_row(
                     repeat,
                     style_id,
                     value,
-                    error,
+                    written,
                     formula,
                     hyperlink,
                     note,
@@ -1809,10 +1816,10 @@ fn parse_ods_row(
                             _ => array.and_then(Array::repeated),
                         };
                         if let Some(array) = array {
-                            arrays.arrays.push(((r, c), array));
+                            arrays.add((r, c), array);
                         }
-                        if let Some(error) = error {
-                            arrays.errors.insert((r, c), error.clone());
+                        if let Some(written) = written {
+                            arrays.write_down((r, c), written.clone());
                         }
                         if let Some((text, author)) = note {
                             sheet.comments.insert((r, c), text.clone());

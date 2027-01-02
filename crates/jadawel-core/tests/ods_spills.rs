@@ -638,6 +638,254 @@ fn an_array_with_a_fixed_size_comes_before_a_mark() {
     }
 }
 
+/// Every formula has its mark or the size of its array in the file, and never both.
+fn says_one(wb: &Workbook, is_fixed: bool, what: &str) {
+    for format in FORMATS {
+        changed(wb, format, |xml| {
+            let has = |name: &str| xml.contains(&format!(" {name}=\""));
+            let found = [MARK, ROWS, COLS].map(has);
+            assert_eq!(found, [!is_fixed, is_fixed, is_fixed], "{what} in {format}");
+            xml.to_owned()
+        });
+    }
+}
+
+/// Somebody made an array of a formula from here in another program, which left our mark. The array
+/// keeps the cells that it says, whatever the mark has.
+#[test]
+fn a_fixed_size_in_the_cell_of_a_mark_comes_first() {
+    for (text, first, size, range) in [
+        ("INDEX({3;9;5},A1)", "0", ("3", "1"), "F1:F3"),
+        ("INDEX(B2:B4,A1)", "0", ("3", "1"), "F1:F3"),
+        // It has other cells than the formula had.
+        ("INDEX({3;9;5},A1)", "0", ("2", "1"), "F1:F2"),
+        ("INDEX({3;9;5},A1)", "0", ("4", "2"), "F1:G4"),
+        ("INDEX({3;9;5},A1)", "0", ("1", "1"), "F1"),
+        // The mark is that of one cell.
+        ("INDEX({3;9;5},A1)", "2", ("3", "1"), "F1:F3"),
+        ("INDEX({3;9;5},A1)", "2", ("1", "1"), "F1"),
+    ] {
+        let dynamic = book(first, &format!("={text}"));
+        says_one(dynamic.workbook(), false, text);
+        // The same array as it is made here, with what is left below it.
+        let mut wb = book(first, "").workbook().clone();
+        let end = at(range).end_row;
+        for (row, value) in [(1, 9.), (2, 5.)] {
+            if first == "0" && row > end {
+                let value = CellValue::Number(value);
+                wb.sheets[0].set_cell(
+                    row,
+                    5,
+                    Cell {
+                        value,
+                        ..Cell::default()
+                    },
+                );
+            }
+        }
+        let cell = Cell {
+            formula: Some(text.into()),
+            array_range: Some(at(range)),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 5, cell);
+        for format in FORMATS {
+            let what = format!("{text} from {first}, {range} in {format}");
+            let mut same = EditSession::from_workbook(wb.clone());
+            let mut s = changed(dynamic.workbook(), format, |xml| {
+                with_size(xml, size.0, size.1)
+            });
+            let fixed = (false, Some(at(range)));
+            assert_eq!(state(&s, "F1"), fixed, "{what}");
+            for value in ["1", "2", "0", "2"] {
+                put(&mut same, "A1", value);
+                put(&mut s, "A1", value);
+                assert_eq!(filled(&s), filled(&same), "{what} for {value}");
+                assert_eq!(state(&s, "F1"), fixed, "{what} for {value}");
+                says_one(s.workbook(), true, &what);
+                s = again(s.workbook(), format);
+                assert_eq!(filled(&s), filled(&same), "{what} for {value} again");
+                assert_eq!(state(&s, "F1"), fixed, "{what} for {value} again");
+            }
+        }
+    }
+    // Also where the formula has no room.
+    let mut s = book("2", "=INDEX(B2:B4,A1)");
+    put(&mut s, "F2", "keep");
+    put(&mut s, "A1", "0");
+    assert_eq!(filled(&s), "#SPILL!|keep");
+    says_one(s.workbook(), false, "without room");
+}
+
+/// Another program can write the same number as something else, such as a day. That is no result of
+/// the formula, and stays. What is written as before belongs to the formula.
+#[test]
+fn a_result_of_another_kind_belongs_to_the_one_who_wrote_it() {
+    const FLOAT: &str = r#"office:value-type="float" office:value="9""#;
+    const DAY: &str = r#"office:value-type="date" office:date-value="1900-01-09""#;
+    const NOON: &str = r#"office:value-type="date" office:date-value="1900-01-09T12:00:00.000000""#;
+    const TRUE: &str = r#"office:value-type="boolean" office:boolean-value="true""#;
+    const TEXT: &str = r#"office:value-type="string""#;
+    let date = "yyyy-mm-dd";
+    for (input, code, old, new, is_ours) in [
+        ("9", "", FLOAT, FLOAT, true),
+        (
+            "9",
+            "",
+            FLOAT,
+            r#"office:value="9" office:value-type="float""#,
+            true,
+        ),
+        ("9", "", FLOAT, DAY, false),
+        (
+            "9",
+            "",
+            FLOAT,
+            r#"office:value-type="percentage" office:value="9""#,
+            false,
+        ),
+        (
+            "9",
+            "",
+            FLOAT,
+            r#"office:value-type="currency" office:currency="EUR" office:value="9""#,
+            false,
+        ),
+        (
+            "9",
+            "",
+            FLOAT,
+            r#"office:value-type="float" office:value="9.0""#,
+            false,
+        ),
+        // Here these formats are written as plain numbers, and come back.
+        ("9", "0%", FLOAT, FLOAT, true),
+        ("9", "0%", FLOAT, DAY, false),
+        ("9", "$0.00", FLOAT, FLOAT, true),
+        ("9", "hh:mm", FLOAT, FLOAT, true),
+        ("9", date, DAY, DAY, true),
+        ("9", date, DAY, FLOAT, false),
+        (
+            "9",
+            date,
+            DAY,
+            r#"office:value-type="date" office:date-value="1900-01-09T00:00:00""#,
+            false,
+        ),
+        ("9.5", date, NOON, NOON, true),
+        (
+            "9.5",
+            date,
+            NOON,
+            r#"office:value-type="date" office:date-value="1900-01-09T12:00:00""#,
+            false,
+        ),
+        (
+            "9.5",
+            date,
+            NOON,
+            r#"office:value-type="float" office:value="9.5""#,
+            false,
+        ),
+        ("TRUE", "", TRUE, TRUE, true),
+        (
+            "TRUE",
+            "",
+            TRUE,
+            r#"office:value-type="boolean" office:boolean-value="1""#,
+            false,
+        ),
+        (
+            "TRUE",
+            "",
+            TRUE,
+            r#"office:value-type="float" office:value="1""#,
+            false,
+        ),
+        ("two", "", TEXT, TEXT, true),
+        ("two", "", TEXT, "", false),
+        (
+            "two",
+            "",
+            TEXT,
+            r#"office:value-type="time" office:time-value="PT2H""#,
+            false,
+        ),
+    ] {
+        let mut first = book("0", "=INDEX(B2:B4,A1)");
+        put(&mut first, "B3", input);
+        if !code.is_empty() {
+            let style = StylePatch {
+                num_fmt_code: Some(Some(code.into())),
+                ..StylePatch::default()
+            };
+            restyle(&mut first, "F1:F3", style);
+        }
+        for format in FORMATS {
+            let what = format!("{input} as {code}, {new} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| {
+                assert!(xml.contains(old), "{what}");
+                after_formula(xml, old, new)
+            });
+            let all = at("F1:F3");
+            assert_eq!(state(&s, "F1"), (true, is_ours.then_some(all)), "{what}");
+            let there = [value(&s, "F2"), value(&s, "F3")];
+            assert_ne!(there[0], CellValue::Empty, "{what}");
+            let wanted = match is_ours {
+                true => [CellValue::Empty, CellValue::Empty],
+                false => there.clone(),
+            };
+            put(&mut s, "A1", "2");
+            for _ in 0..2 {
+                assert_eq!([value(&s, "F2"), value(&s, "F3")], wanted, "{what}");
+                assert_eq!(state(&s, "F1"), (true, None), "{what}");
+                s = again(s.workbook(), format);
+            }
+            put(&mut s, "A1", "0");
+            for _ in 0..2 {
+                assert_eq!([value(&s, "F2"), value(&s, "F3")], there, "{what}");
+                assert_eq!(state(&s, "F1"), (true, is_ours.then_some(all)), "{what}");
+                assert_eq!(shown(&s, "F1") == "#SPILL!", !is_ours, "{what}");
+                s = again(s.workbook(), format);
+            }
+        }
+    }
+}
+
+/// In a book from 1904 a day has another number in the file than here, and it is that one which
+/// somebody can write in its place.
+#[test]
+fn a_number_in_the_place_of_a_day_from_1904_stays() {
+    let mut wb = book("0", "").workbook().clone();
+    wb.date_1904 = true;
+    let mut first = EditSession::from_workbook(wb);
+    put(&mut first, "F1", "=INDEX(B2:B4,A1)");
+    let style = StylePatch {
+        num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+        ..StylePatch::default()
+    };
+    restyle(&mut first, "F1:F3", style);
+    for format in FORMATS {
+        let plain = again(first.workbook(), format);
+        assert_eq!(state(&plain, "F1"), (true, Some(at("F1:F3"))), "{format}");
+        let CellValue::Number(day) = value(&plain, "F2") else {
+            panic!("no day in {format}");
+        };
+        let mut s = changed(first.workbook(), format, |xml| {
+            let old = r#"office:value-type="date" office:date-value="1904-01-10""#;
+            assert!(xml.contains(old), "{format}");
+            let new = format!(r#"office:value-type="float" office:value="{day}""#);
+            after_formula(xml, old, &new)
+        });
+        assert_eq!(state(&s, "F1"), (true, None), "{format}");
+        put(&mut s, "A1", "2");
+        for _ in 0..2 {
+            assert_eq!(value(&s, "F2"), CellValue::Number(day), "{format}");
+            s = again(s.workbook(), format);
+        }
+    }
+}
+
 fn put_on(s: &mut EditSession, sheet: usize, cell: &str, input: &str) {
     let c = at(cell);
     s.set_cell_input(sheet, c.start_row, c.start_col, input)
@@ -864,39 +1112,56 @@ fn a_damaged_mark_takes_no_cells() {
         format!("3 +3 1 {formula} {results}"),
         format!("3 -3 1 {formula} {results}"),
         format!("3 4294967299 1 {formula} {results}"),
-        format!("3 2 1 {formula} {results}"),
         format!("3 3 1 {formula}"),
         format!("3 3 1 {formula} -"),
         format!("3 1 1 {formula} {results}"),
         format!("3 3 1 {formula} {results} 1"),
         format!("3  3 1 {formula} {results}"),
-        format!("3 3 1 {results} {formula}"),
         format!("3 3 1 {} {results}", &formula[1..]),
         format!("3 3 1 ع{} {results}", &formula[2..]),
         mark.to_uppercase() + "G",
     ];
-    for mark in &marks {
+    // This one can be read, and is that of another formula.
+    let foreign = format!("3 3 1 {results} {formula}");
+    for mark in marks.iter().chain([&foreign]) {
         let mut s = open_flat(&with(&xml, MARK, mark));
         assert_eq!(state(&s, "F1"), (false, None), "{mark}");
         assert_eq!(filled(&s), "3|9|5", "{mark}");
         put(&mut s, "A1", "2");
         assert_eq!(filled(&s), "9|9|5", "{mark}");
     }
-    // The results are not the ones that it was made for.
-    let other = format!("3 3 1 {formula} {formula}");
-    assert_eq!(
-        state(&open_flat(&with(&xml, MARK, &other)), "F1"),
-        (true, None)
-    );
-    // Beside the size of an array it has to be the same one.
+    // The results are not the ones that it was made for, or not as many. The formula still fills
+    // the cells that it needs, and none of these is its own.
+    let others = [
+        format!("3 3 1 {formula} {formula}"),
+        format!("3 2 1 {formula} {results}"),
+        format!("3 4 1 {formula} {results}"),
+    ];
+    for mark in &others {
+        let mut s = open_flat(&with(&xml, MARK, mark));
+        assert_eq!(state(&s, "F1"), (true, None), "{mark}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), "9|9|5", "{mark}");
+    }
+    // The size of an array counts if it is one, with our mark and without it.
     let xml = with_size(&xml, "3", "1");
-    assert_eq!(state(&open_flat(&xml), "F1"), (true, Some(at("F1:F3"))));
+    assert_eq!(state(&open_flat(&xml), "F1"), (false, Some(at("F1:F3"))));
     for value in ["2", "0", "-3", "", "x", "4294967299", long.as_str()] {
-        let s = open_flat(&with(&xml, ROWS, value));
-        assert_eq!(state(&s, "F1"), (false, None), "{value}");
-        let s = open_flat(&without(&with(&xml, ROWS, value), MARK));
         let fixed = (value == "2").then(|| at("F1:F2"));
+        let s = open_flat(&with(&xml, ROWS, value));
         assert_eq!(state(&s, "F1"), (false, fixed), "{value}");
+        let s = open_flat(&without(&with(&xml, ROWS, value), MARK));
+        assert_eq!(state(&s, "F1"), (false, fixed), "{value}");
+    }
+    // It also does if the mark is not that of what is there.
+    for mark in others.iter().chain([&foreign]) {
+        let s = open_flat(&with(&xml, MARK, mark));
+        assert_eq!(state(&s, "F1"), (false, Some(at("F1:F3"))), "{mark}");
+    }
+    // Beside a mark that nobody can read it is not certain.
+    for mark in &marks {
+        let s = open_flat(&with(&xml, MARK, mark));
+        assert_eq!(state(&s, "F1"), (false, None), "{mark}");
     }
     let s = open_flat(&without(&without(&xml, ROWS), MARK));
     assert_eq!(state(&s, "F1"), (false, None));

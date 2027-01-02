@@ -11,8 +11,10 @@
 //!
 //! The results are those of one sheet, which is known by its name. So a mark still counts after the
 //! sheets got another order, and not in a copy on another sheet or after another program gave the
-//! sheet another name. An array with a fixed size comes before every mark. What nobody can tell
-//! apart are cells in which another program wrote the same again that was there.
+//! sheet another name. An array with a fixed size comes before every mark, also one in its own cell:
+//! nothing here writes both, so somebody else made the array. A result also has to be written as it is
+//! here, as a day is not the same as its number. What nobody can tell apart are cells in which another
+//! program wrote the same again that was there.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -29,6 +31,7 @@ use crate::security::SecurityLimits;
 use crate::what_if::DataTable;
 use crate::write_ods::{expression, iso_date, link_address, without_lost, EXTRA};
 
+const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const ROWS: &str = "number-matrix-rows-spanned";
 const COLS: &str = "number-matrix-columns-spanned";
@@ -45,7 +48,10 @@ const BYTES_PER_CELL: usize = 32;
 /// The format has dates and no serial numbers, and they are read as those of a book from 1900.
 const READ_FROM_1904: bool = false;
 
-/// What the hash has before a text and before an error, which can have the same letters.
+/// What the hash has before a number and before a day, which can be the same number here.
+const NUMBER: u8 = 2;
+const DAY: u8 = 6;
+/// What it has before a text and before an error, which can have the same letters.
 const TEXT: u8 = 3;
 const ERROR: u8 = 5;
 
@@ -78,12 +84,96 @@ impl Array {
 /// What a sheet of a file has for these formulas.
 #[derive(Default)]
 pub(crate) struct Found {
-    pub(crate) arrays: Vec<(At, Array)>,
-    /// How each error is written that has other letters than here, such as `#n/a`. As a value it is
-    /// the same error, but somebody else wrote it.
-    pub(crate) errors: HashMap<At, Arc<str>>,
+    arrays: Vec<(At, Array)>,
+    /// What the file says about values, for those of which the value alone does not say it. The
+    /// results of a mark come after it, so nothing is taken down before there is one.
+    written: HashMap<At, Written>,
+    has_mark: bool,
     /// The file has a name for the sheet.
-    pub(crate) is_named: bool,
+    is_named: bool,
+}
+
+impl Found {
+    pub(crate) fn new(is_named: bool) -> Self {
+        Self {
+            is_named,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn add(&mut self, at: At, array: Array) {
+        self.has_mark |= matches!(array, Array::Filling(_));
+        self.arrays.push((at, array));
+    }
+
+    pub(crate) fn has_mark(&self) -> bool {
+        self.has_mark
+    }
+
+    pub(crate) fn write_down(&mut self, at: At, written: Written) {
+        if self.has_mark {
+            self.written.insert(at, written);
+        }
+    }
+}
+
+/// How a value is written in a file, if the value does not say that.
+#[derive(Debug, Clone)]
+pub(crate) enum Written {
+    /// An error that has other letters than here, such as `#n/a`. As a value it is the same one, but
+    /// somebody else wrote it.
+    Error(Arc<str>),
+    /// A number that is written as a day.
+    Day,
+    /// Nothing here writes it like that, such as a number as a percentage or a text without a type.
+    Other,
+}
+
+impl Written {
+    /// What a cell says about the value that was read from it.
+    pub(crate) fn of(node: Node<'_, '_>, value: &CellValue) -> Option<Self> {
+        let given = |name: &str| node.attribute((OFFICE, name));
+        let is_ours = match (value, given("value-type")) {
+            // There is nothing in it that could get lost.
+            (CellValue::Empty, _) => true,
+            (CellValue::Number(number), Some("float")) => {
+                given("value").is_some_and(|text| text == crate::write::number(*number))
+            }
+            (CellValue::Number(_), Some("date")) => {
+                let is_ours = given("date-value").is_some_and(is_our_day);
+                return Some(if is_ours { Self::Day } else { Self::Other });
+            }
+            (CellValue::Bool(is_true), Some("boolean")) => {
+                given("boolean-value") == Some(if *is_true { "true" } else { "false" })
+            }
+            (CellValue::Text(_) | CellValue::RichText(_) | CellValue::Error(_), Some("string")) => {
+                true
+            }
+            _ => false,
+        };
+        (!is_ours).then_some(Self::Other)
+    }
+}
+
+/// Whether a day is written as [`iso_date`] does: with a time only if it is not midnight, and with
+/// all of its digits then.
+fn is_our_day(text: &str) -> bool {
+    let fits = |text: &str, like: &str| {
+        text.len() == like.len()
+            && text
+                .bytes()
+                .zip(like.bytes())
+                .all(|(byte, like)| match like {
+                    b'0' => byte.is_ascii_digit(),
+                    _ => byte == like,
+                })
+    };
+    const MIDNIGHT: &str = "00:00:00.000000";
+    let (day, time) = match text.split_once('T') {
+        Some((day, time)) => (day, Some(time)),
+        None => (text, None),
+    };
+    fits(day, "0000-00-00") && time.is_none_or(|time| time != MIDNIGHT && fits(time, MIDNIGHT))
 }
 
 /// The mark of a formula that fills the cells that it needs.
@@ -153,8 +243,10 @@ fn size(text: &str) -> Option<u32> {
     (number > 0).then_some(number)
 }
 
-/// What a cell with a formula says about several cells. Nothing if it is damaged, or if its parts
-/// do not go together: then it is a formula like any other.
+/// What a cell with a formula says about several cells. Nothing if it is damaged: then it is a
+/// formula like any other. The size of an array is what every program knows, so it counts also if the
+/// mark is still there. Only beside a mark that nobody can read it is not certain who wrote it, as
+/// older ones of ours had both.
 pub(crate) fn read(node: Node<'_, '_>) -> Option<Array> {
     let given = |name: &str| node.attribute((TABLE, name)).map(size);
     let spans = match (given(ROWS), given(COLS)) {
@@ -165,10 +257,10 @@ pub(crate) fn read(node: Node<'_, '_>) -> Option<Array> {
     let Some(mark) = node.attribute((EXTRA, MARK)) else {
         return spans.map(|(rows, cols)| Array::Fixed(rows, cols));
     };
-    let is_same = |claim: &Claim| spans.is_none_or(|spans| spans == (claim.rows, claim.cols));
-    match Claim::read(mark).filter(is_same) {
-        Some(claim) => Some(Array::Filling(claim)),
-        None => spans.map(|(rows, cols)| Array::Doubted(rows, cols)),
+    match (Claim::read(mark), spans) {
+        (Some(_), Some((rows, cols))) => Some(Array::Fixed(rows, cols)),
+        (Some(claim), None) => Some(Array::Filling(claim)),
+        (None, _) => spans.map(|(rows, cols)| Array::Doubted(rows, cols)),
     }
 }
 
@@ -194,11 +286,12 @@ fn hash_of_sheet(name: &str) -> Hash {
     finish(hash)
 }
 
-/// The number that a file gives back for this one.
-fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<f64> {
+/// The number that a file gives back for this one, and whether it is written as one or as a day.
+fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<(u8, f64)> {
     match iso_date(wb, cell, number) {
-        Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, READ_FROM_1904),
-        None => Some(number),
+        Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, READ_FROM_1904)
+            .map(|number| (DAY, number)),
+        None => Some((NUMBER, number)),
     }
 }
 
@@ -411,14 +504,14 @@ impl Arrays {
     }
 
     /// The hash of the results in the other cells, with their links. Before a book is saved it is
-    /// there, and the hash is the one of what its file gives back. `errors` are those of
-    /// [`Found`].
+    /// there, and the hash is the one of what its file gives back. `written` is that of
+    /// [`Found`]. There is none if something else wrote one of them.
     fn results(
         &mut self,
         sheet: &Sheet,
         range: MergedRange,
         saved: Option<&Workbook>,
-        errors: &HashMap<At, Arc<str>>,
+        written: &HashMap<At, Written>,
     ) -> Option<Hash> {
         let mut hash = Sha256::new();
         hash.update(b"results\0");
@@ -441,17 +534,22 @@ impl Arrays {
                     add(0, "");
                     continue;
                 };
+                let written = written.get(&(row, col));
+                if matches!(written, Some(Written::Other)) {
+                    return None;
+                }
                 // What the file has as the text of this cell, if the value is not read yet.
                 let mut text = None;
                 match &cell.value {
                     CellValue::Empty => add(0, ""),
                     CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
                     CellValue::Number(number) => {
-                        let number = match saved {
-                            Some(wb) => kept_number(wb, &cell, *number)?,
-                            None => *number,
+                        let (kind, number) = match (saved, written) {
+                            (Some(wb), _) => kept_number(wb, &cell, *number)?,
+                            (None, Some(Written::Day)) => (DAY, *number),
+                            (None, _) => (NUMBER, *number),
                         };
-                        add(2, &crate::write::number(number));
+                        add(kind, &crate::write::number(number));
                     }
                     value if saved.is_some() => {
                         let text = text.insert(self.saved_text(value)?);
@@ -462,14 +560,14 @@ impl Arrays {
                     }
                     // Here it is what it is. Another program can write a text that looks like an
                     // error, and that is no result of the formula.
-                    CellValue::Error(error) => match errors.get(&(row, col)) {
-                        Some(text) => {
+                    CellValue::Error(error) => match written {
+                        Some(Written::Error(text)) => {
                             if !self.spend_text(text.len()) {
                                 return None;
                             }
                             add(ERROR, text);
                         }
-                        None => add(ERROR, error.as_str()),
+                        _ => add(ERROR, error.as_str()),
                     },
                     value => add(TEXT, &self.text(value)?),
                 }
@@ -591,7 +689,7 @@ impl Arrays {
             }
             let range = claim.results.and_then(|results| {
                 let range = self.free(sheet, at, (claim.rows, claim.cols))?;
-                let now = self.results(sheet, range, None, &found.errors)?;
+                let now = self.results(sheet, range, None, &found.written)?;
                 (now == results).then_some(range)
             });
             filling += 1;
