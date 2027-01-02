@@ -1302,6 +1302,18 @@ pub(super) fn unused_names<'a>(
     for sheet in &wb.sheets {
         for column in sheet.tables.iter().flat_map(|table| &table.columns) {
             see(&column_text(&column.name));
+        }
+    }
+    each_formula(wb, &see);
+    let used = used.into_inner();
+    let free = (0..).filter(|number| !used.contains(number));
+    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+}
+
+/// Everything in a workbook that can name the columns of tables.
+fn each_formula(wb: &Workbook, see: &dyn Fn(&str)) {
+    for sheet in &wb.sheets {
+        for column in sheet.tables.iter().flat_map(|table| &table.columns) {
             let formulas = [
                 &column.calculated_column_formula,
                 &column.totals_row_formula,
@@ -1315,9 +1327,26 @@ pub(super) fn unused_names<'a>(
         crate::chart_parts::each_reference(sheet, see);
     }
     wb.defined_names.values().for_each(|f| see(f));
-    let used = used.into_inner();
-    let free = (0..).filter(|number| !used.contains(number));
-    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+}
+
+/// After columns got new names, an error if a formula that uses them is longer than Excel
+/// allows. One that was too long `before` is not the fault of the names.
+pub(super) fn check_renamed(before: &Workbook, after: &Workbook) -> Result<()> {
+    let too_long = |wb: &Workbook| {
+        let found = std::cell::RefCell::new(HashSet::<String>::new());
+        each_formula(wb, &|formula| {
+            if formula.contains('[') && check_formula_length(formula).is_err() {
+                found.borrow_mut().insert(formula.to_owned());
+            }
+        });
+        found.into_inner()
+    };
+    let now = too_long(after);
+    if now.is_empty() || now.is_subset(&too_long(before)) {
+        return Ok(());
+    }
+    tracing::debug!("refused names that make a formula too long");
+    refuse(FORMULA_LENGTH_MESSAGE)
 }
 
 /// A column with a new name, and the names and the cells of its table.

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use jadawel_core::calculation::Mode;
 use jadawel_core::edit::{
-    TableSetup, INPUT_SPILL_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
+    TableSetup, FORMULA_LENGTH_MESSAGE, INPUT_SPILL_MESSAGE, TABLE_CHARACTER_MESSAGE,
+    TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
 };
 use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
@@ -437,7 +438,7 @@ fn formulas_follow_the_names_that_a_header_gives() {
                 assert_eq!(sums(wb), values);
             };
             check(s.workbook());
-            s.recalculate_with_date(None).unwrap();
+            s.recalculate_in_place_with_date(None).unwrap();
             check(s.workbook());
 
             // All of it is one step.
@@ -447,7 +448,7 @@ fn formulas_follow_the_names_that_a_header_gives() {
             assert!(!s.workbook().sheets[0].tables[0].header_row);
             assert!(!s.undo());
             assert!(s.redo());
-            s.recalculate_with_date(None).unwrap();
+            s.recalculate_in_place_with_date(None).unwrap();
             check(s.workbook());
 
             let mut again = EditSession::from_workbook(reopened(s.workbook()));
@@ -477,6 +478,80 @@ fn a_refused_header_leaves_the_names_in_formulas() {
         assert!(old.cells == new.cells && old.tables == new.tables);
     }
     assert_eq!(before.defined_names, now.defined_names);
+}
+
+#[test]
+fn a_header_does_not_make_a_formula_too_long() {
+    let long = "A".repeat(255);
+    // 31 columns with this name fit in a formula, and 32 need 8,420 characters.
+    for (count, in_name, fits) in [(31, false, true), (32, false, false), (32, true, false)] {
+        for mode in [Mode::Automatic, Mode::Manual] {
+            let (s, id) = sales(&long, "Units");
+            let formula = format!("SUM({})", vec!["Sales[Column1]"; count].join(","));
+            let mut wb = s.workbook().clone();
+            if in_name {
+                wb.defined_names.insert("Many".into(), formula);
+            } else {
+                let cell = Cell {
+                    formula: Some(formula.into()),
+                    ..Cell::default()
+                };
+                wb.sheets[1].set_cell(5, 0, cell);
+            }
+            wb.calculation.mode = mode;
+            let mut s = EditSession::from_workbook(wb);
+            s.recalculate_in_place_with_date(None).unwrap();
+            let before = s.workbook().clone();
+            let result = s.update_table_options(0, id, &ON);
+            if fits {
+                result.unwrap();
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                again.recalculate_with_date(None).unwrap();
+                let total = again.workbook().sheets[1].get_cell(5, 0).unwrap();
+                assert_eq!(total.value, CellValue::Number(4. * count as f64));
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(FORMULA_LENGTH_MESSAGE), "{error}");
+            let now = s.workbook();
+            for (old, new) in before.sheets.iter().zip(&now.sheets) {
+                assert!(old.cells == new.cells && old.tables == new.tables);
+            }
+            assert_eq!(before.defined_names, now.defined_names);
+            assert_eq!(s.revision(), 0);
+            assert!(!s.can_undo());
+        }
+    }
+}
+
+#[test]
+fn a_header_that_formulas_cannot_name_in_a_file_is_refused() {
+    for hidden in ['\u{1}', '\u{b}', '\u{1f}', '\u{fffe}'] {
+        for way in WAYS {
+            // Without the hidden letter, this would be the other column.
+            let mut wb = book("x").workbook().clone();
+            for (col, text) in [(0, format!("Net{hidden}Price")), (1, "NetPrice".into())] {
+                wb.sheets[0].get_cell_mut(0, col).unwrap().value = CellValue::text(text);
+            }
+            refused(
+                &mut EditSession::from_workbook(wb),
+                way,
+                TABLE_CHARACTER_MESSAGE,
+            );
+        }
+    }
+    // Formulas keep these, and a text that only looks like a hidden letter.
+    for first in ["Net\nPrice", "Net\tPrice", "Net_x000B_Price"] {
+        let (mut s, id) = sales(first, "NetPrice");
+        s.update_table_options(0, id, &ON).unwrap();
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_with_date(None).unwrap();
+        for wb in [s.workbook(), again.workbook()] {
+            assert_eq!(value(wb, 0, 0), CellValue::text(first));
+            let values = [6., 8., 4., 12., 4.].map(CellValue::Number);
+            assert_eq!(sums(wb), values, "{first:?}");
+        }
+    }
 }
 
 /// The dialog takes no row of data for a header. The names stay, and get a row of their own.

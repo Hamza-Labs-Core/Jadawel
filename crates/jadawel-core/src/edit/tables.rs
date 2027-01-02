@@ -30,6 +30,11 @@ pub const TABLE_HEADER_MESSAGE: &str =
 pub const TABLE_NAME_MESSAGE: &str =
     "A column name can have up to 255 characters. Shorten the header first.";
 
+/// Shown when a header has a letter that a formula in a file cannot have, such as a vertical
+/// tab. Without it, the formula could mean another column.
+pub const TABLE_CHARACTER_MESSAGE: &str =
+    "A header has a hidden character that formulas cannot keep in a file. Type that header again first.";
+
 /// Shown when a picture is in the cells of a new total row.
 pub const TABLE_PICTURE_MESSAGE: &str =
     "There is a picture in the total row. Move the picture first, or turn off the total row.";
@@ -153,7 +158,18 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
     }
     match &cell.value {
         CellValue::Empty => Ok(String::new()),
-        text @ (CellValue::Text(_) | CellValue::RichText(_)) => Ok(text.to_plain_string()),
+        text @ (CellValue::Text(_) | CellValue::RichText(_)) => {
+            let text = text.to_plain_string();
+            // A return becomes a line break.
+            let is_lost = |c: char| c != '\r' && crate::xml_text::is_written(c);
+            if !text.trim().is_empty() && text.contains(is_lost) {
+                tracing::debug!("refused a header that formulas cannot name in a file");
+                return Err(JadawelError::MalformedContent(
+                    TABLE_CHARACTER_MESSAGE.into(),
+                ));
+            }
+            Ok(text)
+        }
         value => {
             let shown = wb.format_cell_value(value, cell.style_id);
             if says(wb, value, &shown) {

@@ -129,13 +129,11 @@ fn arrays(sheet: &Sheet) -> impl Iterator<Item = MergedRange> + '_ {
     cells.filter_map(|(_, cell)| cell.fixed_array())
 }
 
-/// A total row cannot have results of a formula in it: the table would say that they are totals
-/// of its own, and take some of them away with the row. An older array formula can be in the
-/// row as a whole.
+/// A total row cannot have results of a formula in it, and no older array formula either: the
+/// table would make each of them a total of its own.
 pub(super) fn check_no_results(sheet: &Sheet, line: MergedRange) -> Result<()> {
-    let is_there = |(_, area)| spill::size_of(area) > 1 && ranges_intersect(area, line);
-    let is_torn = |area| ranges_intersect(area, line) && !cut::holds(line, area);
-    if spill::claims(sheet).into_iter().any(is_there) || arrays(sheet).any(is_torn) {
+    let mut areas = filled_areas(sheet).into_iter();
+    if areas.any(|area| ranges_intersect(area, line)) {
         tracing::debug!("refused a row of a table over results");
         return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
     }
@@ -2758,6 +2756,16 @@ mod tests {
             let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
             assert!(old.cells == new.cells && old.tables == new.tables);
             assert_eq!(history(&s), steps);
+
+            // One that would be in the row as a whole does not become totals either.
+            let mut s = with_array("A5:B5*2", "E5:F5", mode);
+            create_with(&mut s, "E3:F4", true, false).unwrap();
+            let id = s.wb.sheets[0].tables[0].id;
+            table_refused(&mut s, |s| s.update_table_options(0, id, &total));
+            assert_eq!(array(&s, "E5"), Some(area("E5:F5")));
+            set_table(&mut s, true, true).unwrap();
+            assert_eq!(text_at(&s, "E5"), "Total");
+            assert_eq!(array(&s, "E6"), Some(area("E6:F6")));
 
             // One of a file that is in the row as a whole goes with it. No new table has one.
             let mut s = with_array("A5:B5*2", "E5:F5", mode);

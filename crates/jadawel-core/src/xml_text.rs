@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 /// Whether XML has no way to write this letter, or does not keep it.
-fn is_written(c: char) -> bool {
+pub(crate) fn is_written(c: char) -> bool {
     matches!(c, '\0'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
 }
 

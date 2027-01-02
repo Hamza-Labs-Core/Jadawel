@@ -121,8 +121,8 @@ pub use sort_filter::{
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
 pub use tables::{
-    TableSetup, SHEET_END_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE, TABLE_PICTURE_MESSAGE,
-    TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE,
+    TableSetup, SHEET_END_MESSAGE, TABLE_CHARACTER_MESSAGE, TABLE_HEADER_MESSAGE,
+    TABLE_NAME_MESSAGE, TABLE_PICTURE_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE,
 };
 pub use views::{
     AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
@@ -4076,6 +4076,7 @@ impl EditSession {
                 sort_filter::refresh_visibility(wb, sheet_idx, pass);
             };
             let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {
+                paste::check_renamed(before, &edit.wb)?;
                 if !checks {
                     return Ok(());
                 }
