@@ -686,3 +686,31 @@ fn only_a_label_that_is_the_text_of_its_own_cell_follows() {
         check(&s, "Item2", wanted);
     }
 }
+
+/// `_x0050_` is a P in a file, so these formulas mean `Price` too. Both ways of a new name are
+/// followed, and also one that only changes the text of the reference.
+#[test]
+fn a_reference_in_the_way_of_a_file_follows_its_header() {
+    for is_replaced in [false, true] {
+        let mut s = sales();
+        let input = "=SUM(Sales[_x0050_rice])+LAMBDA([Price],0)()";
+        put(&mut s, "H2", input);
+        assert_eq!(shown(&s, "H2"), "3");
+        let parameter = if is_replaced {
+            s.replace("rice", "ost", with_formulas(), ReplaceIn::Sheet(0))
+                .unwrap();
+            "Post"
+        } else {
+            put(&mut s, "B1", "Post");
+            "Price"
+        };
+        let wanted = format!("SUM(Sales[Post])+LAMBDA([{parameter}],0)()");
+        assert_eq!(formula(&s, "H2"), wanted);
+        assert_eq!(shown(&s, "H2"), "3");
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        put(&mut again, "B2", "4");
+        assert_eq!(shown(&again, "H2"), shown(&again, "H1"));
+        assert!(s.undo());
+        assert_eq!(formula(&s, "H2"), input.trim_start_matches('='));
+    }
+}

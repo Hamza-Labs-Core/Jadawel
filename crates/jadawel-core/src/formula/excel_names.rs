@@ -257,6 +257,42 @@ enum Call {
     Other,
 }
 
+/// Where `LAMBDA` has parameters that may be left out, such as `[rate]`. They look like columns.
+pub(crate) fn optional_parameters(formula: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    // Whether each call around this part is one of `LAMBDA`.
+    let mut open = Vec::new();
+    let mut is_lambda = false;
+    let mut before = None;
+    let mut i = 0;
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        let end = i + len;
+        if formula[i..end].trim().is_empty() {
+            i = end;
+            continue;
+        }
+        let after = formula[end..].trim_start().chars().next();
+        match piece {
+            Piece::Other('(') => open.push(is_lambda),
+            Piece::Other(')') => {
+                open.pop();
+            }
+            Piece::Closed(text) if text.starts_with('[') => {
+                let is_whole =
+                    matches!(before, Some('(' | ',' | ';')) && matches!(after, Some(',' | ';'));
+                if is_whole && open.last() == Some(&true) {
+                    found.push(i);
+                }
+            }
+            _ => {}
+        }
+        is_lambda = matches!(piece, Piece::Name(name) if same(plain_function(name), "LAMBDA"));
+        before = formula[i..end].chars().next_back();
+        i = end;
+    }
+    found
+}
+
 struct Open {
     call: Call,
     argument: usize,
@@ -681,6 +717,23 @@ mod tests {
         let before = formula.clone();
         import_math_and_financial_calls(&mut formula, &own);
         assert_eq!(formula, before);
+    }
+
+    #[test]
+    fn parameters_are_told_from_columns() {
+        // `[p]` is one, and `[c]` is a column.
+        for formula in [
+            "LAMBDA(x,[p],x+p)(1,[c])",
+            "_xlfn.lambda ( [p] ; [p] , [c]+SUM([c],[c]) )",
+            "SUM([c],[c])+LAMBDA([c])()+LET(x,[c],x)",
+            "LAMBDA([p],SUM([c],1)+LAMBDA([p],[c])(2))",
+            "LAMBDA(SUM([c],2),x,[c]+1)&\"LAMBDA([c],1)\"",
+            "'LAMBDA('!A1+([c])+T[c]",
+        ] {
+            let found = optional_parameters(formula);
+            let wanted = formula.match_indices("[p]").map(|(at, _)| at);
+            assert_eq!(found, wanted.collect::<Vec<_>>(), "{formula}");
+        }
     }
 
     #[test]

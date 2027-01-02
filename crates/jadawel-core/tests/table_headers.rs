@@ -9,6 +9,7 @@ use jadawel_core::edit::{
 };
 use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
+use jadawel_core::table_xml::{rewrite_structured_refs_in_formula, StructuredRefRewrite};
 use jadawel_core::{
     parse_bytes, write_xlsx, Cell, CellValue, EditSession, SecurityLimits, StylePatch, Workbook,
 };
@@ -732,4 +733,166 @@ fn a_header_from_the_dialog_keeps_the_names_of_the_columns() {
     let other = wb.sheets[1].get_cell(0, 0).unwrap();
     assert_eq!(other.formula.as_deref(), Some("SUM(Sales[Column1])"));
     assert_eq!(other.value, CellValue::Number(4.));
+}
+
+/// Turn on the header of [`sales`] when `formula` is in this cell, which then has to be `after`.
+/// It gives `old` all the time, and `new` when A2 is 10 and not 1.
+fn follows(
+    headers: (&str, &str),
+    at: (usize, u32, u32),
+    (formula, after): (&str, &str),
+    (old, new): (CellValue, CellValue),
+) {
+    let (mut s, id) = sales(headers.0, headers.1);
+    s.set_cell_input(at.0, at.1, at.2, &format!("={formula}"))
+        .unwrap();
+    let check = |wb: &Workbook, text: Option<&str>, value: &CellValue| {
+        let cell = wb.sheets[at.0].get_cell(at.1, at.2).unwrap();
+        assert_eq!(cell.value, *value, "{formula}");
+        if let Some(text) = text {
+            assert_eq!(cell.formula.as_deref(), Some(text));
+        }
+    };
+    check(s.workbook(), Some(formula), &old);
+    let others = sums(s.workbook());
+    s.update_table_options(0, id, &ON).unwrap();
+    for _ in 0..2 {
+        check(s.workbook(), Some(after), &old);
+        assert_eq!(sums(s.workbook()), others, "{formula}");
+        s.recalculate_in_place_with_date(None).unwrap();
+        check(s.workbook(), Some(after), &old);
+        assert_eq!(sums(s.workbook()), others, "{formula}");
+
+        assert!(s.undo());
+        assert_eq!(names(s.workbook()), ["Column1", "Column2"]);
+        check(s.workbook(), Some(formula), &old);
+        s.recalculate_in_place_with_date(None).unwrap();
+        check(s.workbook(), Some(formula), &old);
+        assert!(s.redo());
+    }
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    again.recalculate_with_date(None).unwrap();
+    check(again.workbook(), None, &old);
+    assert_eq!(sums(again.workbook()), others, "{formula}");
+    for s in [&mut s, &mut again] {
+        s.set_cell_input(0, 1, 0, "10").unwrap();
+        check(s.workbook(), None, &new);
+    }
+}
+
+#[test]
+fn a_parameter_is_no_column() {
+    let number = CellValue::Number;
+    for (formula, after, old, new) in [
+        (
+            "LAMBDA(x,[Column1],x+Column1)(1,2)",
+            "LAMBDA(x,[Column1],x+Column1)(1,2)",
+            number(3.),
+            number(3.),
+        ),
+        // In the last argument it is a column again.
+        (
+            "LAMBDA( [Column1] ,SUM([Column1])+Column1)(2)",
+            "LAMBDA( [Column1] ,SUM([x])+Column1)(2)",
+            number(6.),
+            number(15.),
+        ),
+        (
+            "SUM([Column1],[Column1])&\"[Column1]\"",
+            "SUM([x],[x])&\"[Column1]\"",
+            CellValue::text("8[Column1]"),
+            CellValue::text("26[Column1]"),
+        ),
+    ] {
+        follows(("x", "Units"), (0, 1, 1), (formula, after), (old, new));
+    }
+}
+
+#[test]
+fn a_range_of_columns_can_have_any_names() {
+    for (first, second, [a, b]) in [
+        ("Price", "Units!", ["[Price]", "[[Units!]]"]),
+        ("Price!", "Units", ["[[Price!]]", "[Units]"]),
+        ("a!b", "c'!", ["[[a!b]]", "[[c''!]]"]),
+    ] {
+        for (formula, after) in [
+            (
+                "SUM(Sales[Column1]:Sales[Column2])",
+                format!("SUM(Sales{a}:Sales{b})"),
+            ),
+            (
+                "SUM(Sales[Column2]:Sales[Column1])",
+                format!("SUM(Sales{b}:Sales{a})"),
+            ),
+        ] {
+            let values = (CellValue::Number(12.), CellValue::Number(21.));
+            follows(
+                (first, second),
+                (1, 5, 0),
+                (formula, after.as_str()),
+                values,
+            );
+        }
+    }
+}
+
+/// `_x0043_` is a C in a file, and `_x0043_olumn1` means Column1 while no header says just that.
+#[test]
+fn a_name_in_the_way_of_a_file_stays_with_its_column() {
+    for first in ["Price", "Column1"] {
+        for (formula, after) in [
+            ("SUM(Sales[_x0043_olumn1])", format!("SUM(Sales[{first}])")),
+            (
+                "SUM(Sales[[#Data],[_x0043_olumn1]])",
+                format!("SUM(Sales[[#Data],[{first}]])"),
+            ),
+        ] {
+            let values = (CellValue::Number(4.), CellValue::Number(13.));
+            let headers = (first, "_x0043_olumn1");
+            follows(headers, (1, 5, 0), (formula, after.as_str()), values);
+        }
+    }
+    // What the header says goes first from then on.
+    let (mut s, id) = sales("Price", "_x0043_olumn1");
+    s.update_table_options(0, id, &ON).unwrap();
+    s.set_cell_input(1, 5, 0, "=SUM(Sales[_x0043_olumn1])")
+        .unwrap();
+    s.set_cell_input(0, 0, 0, "Cost").unwrap();
+    let cell = s.workbook().sheets[1].get_cell(5, 0).unwrap();
+    assert_eq!(cell.value, CellValue::Number(8.));
+    let formula = cell.formula.as_deref();
+    assert_eq!(formula, Some("SUM(Sales[_x0043_olumn1])"));
+}
+
+#[test]
+fn only_references_to_the_table_get_new_names() {
+    let [old, new] = [["a", "b", "c"], ["b", "a", "c"]].map(|names| names.map(String::from));
+    let action = StructuredRefRewrite::RenameColumns {
+        table_name: "Sales",
+        old: &old,
+        new: &new,
+        rewrite_unqualified: true,
+    };
+    for (formula, after) in [
+        // Two columns that swap their names.
+        (
+            "Sales[a]+[@b]+sales[[A]:[c]]",
+            "Sales[b]+[@a]+sales[[b]:[c]]",
+        ),
+        ("[a]:Sales[b]", "[b]:Sales[a]"),
+        (
+            "LAMBDA([a],[a])+_xlfn.LAMBDA(x,[b],1)",
+            "LAMBDA([a],[b])+_xlfn.LAMBDA(x,[b],1)",
+        ),
+    ] {
+        assert_eq!(rewrite_structured_refs_in_formula(formula, &action), after);
+    }
+    for same in [
+        "Other[a]+Sales[c]+Sales[none]+Sales[#All]+\"Sales[a]\"",
+        "[1]Sheet1!A1+[a]Sheet1!A1+[a]Jan:Mar!A1",
+        "[1]!Sales[a]+[Book.xlsx]!Sales[[#Data],[a b]:[a]]",
+        "Book.xlsx!Sales[a]+'[a]Sheet1'!A1+'C:\\Book.xlsx'!Sales[a]",
+    ] {
+        assert_eq!(rewrite_structured_refs_in_formula(same, &action), same);
+    }
 }

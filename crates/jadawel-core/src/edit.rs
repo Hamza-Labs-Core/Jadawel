@@ -4211,22 +4211,8 @@ fn rewrite_workbook_structured_refs(
 ) {
     wb.references.1 = new_reference_state();
     // Formulas name a column by its text.
-    let (old, new);
+    let old;
     let action = &match action {
-        StructuredRefRewrite::RenameColumn {
-            table_name,
-            old_col,
-            new_col,
-            rewrite_unqualified,
-        } => {
-            (old, new) = (column_text(old_col), column_text(new_col));
-            StructuredRefRewrite::RenameColumn {
-                table_name,
-                old_col: &old,
-                new_col: &new,
-                rewrite_unqualified: *rewrite_unqualified,
-            }
-        }
         StructuredRefRewrite::DeleteColumn {
             table_name,
             deleted_col,
@@ -4242,15 +4228,15 @@ fn rewrite_workbook_structured_refs(
         other => other.clone(),
     };
     let qualified_only = match action {
-        StructuredRefRewrite::RenameColumn {
+        StructuredRefRewrite::RenameColumns {
             table_name,
-            old_col,
-            new_col,
+            old,
+            new,
             ..
-        } => StructuredRefRewrite::RenameColumn {
+        } => StructuredRefRewrite::RenameColumns {
             table_name,
-            old_col,
-            new_col,
+            old,
+            new,
             rewrite_unqualified: false,
         },
         StructuredRefRewrite::DeleteColumn {
@@ -4302,7 +4288,8 @@ fn rewrite_workbook_structured_refs(
         for (&(r, c), cell) in sheet.cells.busy_mut() {
             if let Some(ref f) = cell.formula {
                 // Only brackets name a column.
-                if matches!(action, StructuredRefRewrite::RenameColumn { .. }) && !f.contains('[') {
+                if matches!(action, StructuredRefRewrite::RenameColumns { .. }) && !f.contains('[')
+                {
                     continue;
                 }
                 let in_owner =
@@ -4971,7 +4958,7 @@ fn cleared(sheet: &Sheet, areas: &[MergedRange]) -> BTreeSet<(u32, u32)> {
 fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
     let sheet = &mut wb.sheets[sheet_idx];
     let keys = cleared(sheet, areas);
-    let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> = Vec::new();
+    let mut renamed = Vec::new();
     for key in keys {
         if let Some(t_idx) = sheet
             .tables
@@ -4985,8 +4972,13 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
             let rng = sheet.tables[t_idx].range;
             if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
                 if tc.name != unique_name {
-                    renamed_cols.push((disp, internal, rng, tc.name.clone(), unique_name.clone()));
-                    tc.name = unique_name.clone();
+                    renamed.push(paste::Renamed {
+                        display: disp,
+                        internal,
+                        range: rng,
+                        before: std::mem::replace(&mut tc.name, unique_name.clone()),
+                        after: unique_name.clone(),
+                    });
                     sheet.tables[t_idx].dirty = true;
                 }
             }
@@ -5011,30 +5003,7 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
         }
     }
     recompute_sheet_extents(sheet);
-    for (disp, internal, rng, old_c, new_c) in renamed_cols {
-        rewrite_workbook_structured_refs(
-            wb,
-            Some((sheet_idx, rng)),
-            &StructuredRefRewrite::RenameColumn {
-                table_name: &disp,
-                old_col: &old_c,
-                new_col: &new_c,
-                rewrite_unqualified: true,
-            },
-        );
-        if !internal.eq_ignore_ascii_case(&disp) {
-            rewrite_workbook_structured_refs(
-                wb,
-                None,
-                &StructuredRefRewrite::RenameColumn {
-                    table_name: &internal,
-                    old_col: &old_c,
-                    new_col: &new_c,
-                    rewrite_unqualified: false,
-                },
-            );
-        }
-    }
+    paste::carry_names(wb, sheet_idx, &renamed);
 }
 
 /// This style with another format for numbers.

@@ -2,9 +2,9 @@
 //! Replace what a search finds: in one cell, a sheet or the whole workbook.
 use super::results::Coverage;
 use super::*;
+use crate::formula::tables::column_named;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
-use crate::table_xml::{bracket_references_column, find_brackets};
-use std::borrow::Cow;
+use crate::table_xml::{find_brackets, parse_sref_items, SrefItem};
 use std::ops::Range;
 
 /// The most text that one command writes.
@@ -24,7 +24,7 @@ pub enum ReplaceIn {
 struct NamedColumn<'a> {
     sheet: usize,
     table: &'a Table,
-    name: Cow<'a, str>,
+    column: usize,
 }
 
 /// The places in the formula of a cell that name one of these columns. Such a reference follows
@@ -42,7 +42,12 @@ fn places_of(text: &str, at: (usize, u32, u32), columns: &[NamedColumn<'_>]) -> 
                     .any(|own| own.to_lowercase() == name.to_lowercase()),
                 None => column.sheet == at.0 && own.range.contains(at.1, at.2),
             };
-            is_own && bracket_references_column(brackets, &column.name)
+            let is_meant = |item: &SrefItem| {
+                let names = own.columns.iter().map(|c| c.name.as_str());
+                matches!(item, SrefItem::Column(name)
+                    if column_named(names, name) == Some(column.column))
+            };
+            is_own && parse_sref_items(brackets).is_some_and(|items| items.iter().any(is_meant))
         })
     })
 }
@@ -333,7 +338,7 @@ impl EditSession {
                 if sheet.filtered_out(row) {
                     continue;
                 }
-                for (col, column) in (table.range.start_col..).zip(&table.columns) {
+                for (column, col) in (0..table.columns.len()).zip(table.range.start_col..) {
                     let is_there = match place {
                         ReplaceIn::Cell(_, r, c) => (r, c) == (row, col),
                         _ => true,
@@ -353,7 +358,7 @@ impl EditSession {
                         named.push(NamedColumn {
                             sheet: index,
                             table,
-                            name: column_text(&column.name),
+                            column,
                         });
                     }
                 }

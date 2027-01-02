@@ -1060,30 +1060,6 @@ mod tests {
     }
 
     #[test]
-    fn names_on_the_way_to_others_stay_short() {
-        let mut s = EditSession::new_blank(false);
-        let marks = "\u{E000}".repeat(5000);
-        let sheet = &mut s.wb.sheets[0];
-        let formulas = [
-            format!("LEN(\"{marks}\")"),
-            // Three names that are taken. The apostrophe in the second one says nothing.
-            "SUM(Sales[\u{E000}1],Sales[\u{E000}1'2],Sales[\u{E000}3])".into(),
-            format!("Sales[\u{E000}{}]", "9".repeat(50)),
-        ];
-        for (row, formula) in (0..).zip(formulas) {
-            let cell = Cell {
-                formula: Some(formula.into()),
-                ..Cell::default()
-            };
-            sheet.set_cell(row, 0, cell);
-        }
-        let gone = ["\u{E000}2", "a"];
-        let names = paste::unused_names(&s.wb, gone.into_iter(), 9);
-        let numbers = [4, 5, 6, 7, 8, 9, 10, 11, 13];
-        assert_eq!(names, numbers.map(|n| format!("\u{E000}{n}")));
-    }
-
-    #[test]
     fn places_are_counted_in_areas_of_any_size() {
         let places: HashSet<_> = (0..40).map(|n| (n * 7 % 13, n * 5 % 11)).collect();
         let mut areas = vec![MergedRange::clamped(0, 0, u32::MAX - 1, u32::MAX - 1)];
