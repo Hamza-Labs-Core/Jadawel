@@ -2152,12 +2152,17 @@ fn a_part_of_a_value_that_rounding_can_hide_is_not_taken_for_certain() {
 
 /// Checks the formulas as fallbacks that are used and not used, with this in D1.
 fn check_with_cell(cell: &str, cases: &[(String, [&str; 3], bool)]) {
+    check_with_cells(&[("D1", cell)], cases);
+}
+
+/// The same with these in their cells.
+fn check_with_cells(cells: &[(&str, &str)], cases: &[(String, [&str; 3], bool)]) {
     let mut wrong = Vec::new();
     for name in ["IFERROR", "IFNA"] {
         for (fallback, wanted, is_one) in cases {
             let with = |value: &str| {
                 let input = format!("={name}({value},{fallback})");
-                (filled_with(&[("D1", cell)], 1, &input), input)
+                (filled_with(cells, 1, &input), input)
             };
             let (found, used) = with("NA()");
             if found != *wanted {
@@ -2170,7 +2175,7 @@ fn check_with_cell(cell: &str, cases: &[(String, [&str; 3], bool)]) {
             }
         }
     }
-    assert!(wrong.is_empty(), "D1 is {cell}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "With {cells:?}:\n{}", wrong.join("\n"));
 }
 
 /// The ways in which a place in a function can get the number in D1. What a parameter gets can be
@@ -2757,6 +2762,77 @@ fn a_sum_that_is_never_less_than_one_is_no_zero() {
         cases.extend(captured(place, "j", first, false));
     }
     check_with_cell("2", &cases);
+}
+
+/// The same places for a name that `INDEX` gives a value. With a zero in D1 it has two of them,
+/// and what adds up gets both.
+fn captured_twice<'a>(j: &str, wanted: [&'a str; 3], is_one: bool) -> Case<'a> {
+    let fallback = format!("LET(i,INDEX(C2:C3,D1),j,{j},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+    (fallback, wanted, is_one)
+}
+
+/// A sum is only certain if each part of it is one value. Here two ones are taken away from a 2, and
+/// in an average both are lost and still count: 4/5 is no place.
+#[test]
+fn a_sum_with_several_values_for_one_name_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let twice = |places: &[(&str, [&'static str; 3], bool)]| -> Vec<_> {
+        let cases = places.iter();
+        cases
+            .map(|&(place, wanted, is_one)| captured_twice(place, wanted, is_one))
+            .collect()
+    };
+    let ones = [("D1", "0"), ("C2", "1"), ("C3", "1")];
+    check_with_cells(
+        &ones,
+        &twice(&[
+            ("SUM(MAX(i,2),-(i^0))", all, false),
+            ("SUM(-(i^0),MAX(i,2))", all, false),
+            ("AVERAGE(2^53,ABS(i),-(2^53),4)", all, false),
+            // In this order they are added to each other before, and a 2 is not lost.
+            ("AVERAGE(ABS(i),2^53,-(2^53),4)", first, false),
+            // Each of these is a number that is known, and there are two of it.
+            ("SUM(2,-(i^0))", all, false),
+            ("SUM(2,-(i/i))", all, false),
+            ("SUM(2,-IF(i/i,1,2))", all, false),
+            ("SUM(2,-SORT(i^0))", all, false),
+            ("PRODUCT(2,i^0/2)", all, false),
+            // Two of them only make these larger, or are one again.
+            ("SUM(MAX(i,1),i^0)", ["5", "", ""], true),
+            ("SUM(2,i-i)", second, true),
+            ("SUM(MAX(i,2),-MAX(i^0))", first, true),
+            ("SUM(MAX(i,2),-SUM(1,i-i))", first, true),
+            ("PRODUCT(2,i^0)", second, true),
+            ("MAX(i^0,2)", second, true),
+            // This is as ordinary as the values are.
+            ("SUM(i,-1)", first, true),
+        ]),
+    );
+    // The same formulas are no more certain while D1 has another number.
+    let one = [("D1", "1"), ("C2", "1"), ("C3", "1")];
+    check_with_cells(
+        &one,
+        &twice(&[
+            ("SUM(MAX(i,2),-(i^0))", first, false),
+            ("SUM(2,-(i^0))", first, false),
+            ("AVERAGE(2^53,ABS(i),-(2^53),4)", first, false),
+        ]),
+    );
+    // A place that is never a zero gives one value, whatever D1 is.
+    let mut cases = Vec::new();
+    for from in ["INDEX(C2:C3,1)", "INDEX(C2:C3,MAX(D1,1))", "INDEX(C2,D1)"] {
+        for place in [
+            "SUM(MAX(i,2),-(i^0))",
+            "AVERAGE(2^53,ABS(i),-(2^53),4)",
+            "SUM(2,-(i^0))",
+        ] {
+            let fallback = format!("LET(i,{from},j,{place},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+            cases.push((fallback, first, true));
+        }
+    }
+    check_with_cells(&ones, &cases);
+    check_with_cells(&one, &cases);
 }
 
 /// A text or TRUE in a cell is no number for an average, and without any it is an error.
