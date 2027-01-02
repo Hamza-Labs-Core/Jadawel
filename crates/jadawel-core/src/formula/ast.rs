@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
-use crate::formula::eval::{defined_lambda, without_user_defined};
+use crate::formula::eval::{defined_lambda, is_always_one, keeps_list, without_user_defined};
 use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
@@ -17,6 +17,11 @@ pub enum UnaryOp {
     Pos,
     Percent,
 }
+
+/// The number of a row or column that stands for many different ones. Like every value that is not
+/// known it is none that can be compared, and its bits say that it is certainly a number, one or more
+/// and less than two to the power of 21. See `eval/arrays/open.rs`.
+pub(crate) const SOME_ROW: f64 = f64::from_bits(0x7ff8_0000_8001_0000 | 21);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -128,7 +133,7 @@ impl Grid {
         }
         // One value for many different ones.
         CellValue::Number(if is_cut {
-            f64::NAN
+            SOME_ROW
         } else {
             f64::from(first) + index as f64
         })
@@ -154,7 +159,7 @@ impl Grid {
         for row in old_rows - 1..self.rows {
             // The last one still stands for many different ones.
             let number = if self.more_rows > 0 && row + 1 == self.rows {
-                f64::NAN
+                SOME_ROW
             } else {
                 f64::from(first) + row as f64
             };
@@ -960,16 +965,63 @@ fn is_only_located(
     if callback(function, args) == Some(index) {
         return true;
     }
-    asks_where(function, args, index)
-        && match &args[index] {
-            Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
-            Expr::Name(name) => {
-                tables::definition(wb, at, name, NAME_PARSE_DEPTH).is_some_and(|(_, def)| {
-                    matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })
-                })
-            }
-            _ => false,
+    asks_where(function, args, index) && is_place(wb, at, &args[index])
+}
+
+/// Whether this is a cell or a range, or a name for one.
+fn is_place(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    match expr {
+        Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
+        Expr::Name(name) => tables::definition(wb, at, name, NAME_PARSE_DEPTH)
+            .is_some_and(|(_, def)| matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })),
+        _ => false,
+    }
+}
+
+/// What a function has to know of its arguments. Of `ROWS(INDEX(B2:B4,A1))` that is A1: no value in
+/// B2:B4 changes how many rows there are, so a formula in them can read this one.
+fn read_parts<'a>(wb: &Workbook, at: CellCoord, function: &str, args: &'a [Expr]) -> Vec<&'a Expr> {
+    if let ("ROWS" | "COLUMNS", [arg]) = (function, args) {
+        let mut places = Vec::new();
+        if only_told(wb, at, arg, true, &mut places) {
+            return places;
         }
+    }
+    let parts = args.iter().enumerate();
+    let parts = parts.filter(|&(index, _)| !is_only_located(wb, at, function, args, index));
+    parts.map(|(_, arg)| arg).collect()
+}
+
+/// Whether this is an `INDEX` of cells, or of another such one. Then `places` gets the rows and
+/// columns that it is told. One inside that is told several rows or columns gives their values and
+/// not where they are, and an error that is taken out of those is the result. That cannot be if
+/// this one is only counted and keeps several of them, as the evaluator does it in `indexed`.
+fn only_told<'a>(
+    wb: &Workbook,
+    at: CellCoord,
+    expr: &'a Expr,
+    is_counted: bool,
+    places: &mut Vec<&'a Expr>,
+) -> bool {
+    let Expr::Call { name, args } = expr else {
+        return false;
+    };
+    let ([from, told @ ..], "INDEX") = (args.as_slice(), name.as_str()) else {
+        return false;
+    };
+    if !matches!(told.len(), 1 | 2) {
+        return false;
+    }
+    places.extend(told);
+    if is_place(wb, at, from) {
+        return true;
+    }
+    let is_counted = is_counted && keeps_list(wb, at, from, told);
+    let is_one = |expr: &Expr| {
+        matches!(expr, Expr::Call { args, .. }
+            if args.iter().skip(1).all(|arg| is_always_one(wb, at, arg)))
+    };
+    (is_counted || is_one(from)) && only_told(wb, at, from, is_counted, places)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1093,10 +1145,7 @@ fn collect_expr_deps_budgeted(
                 }
                 return false;
             }
-            for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, at, name, args, index) {
-                    continue;
-                }
+            for a in read_parts(wb, at, name, args) {
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -1267,10 +1316,7 @@ fn collect_expr_deps_with_deadline(
                 }
                 return Ok(false);
             }
-            for (index, a) in args.iter().enumerate() {
-                if is_only_located(wb, at, name, args, index) {
-                    continue;
-                }
+            for a in read_parts(wb, at, name, args) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,

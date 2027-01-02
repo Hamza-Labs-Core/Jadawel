@@ -127,6 +127,7 @@ impl EvalCtx<'_, '_> {
             "TRIMRANGE" if rest.len() <= 2 => {
                 let rows = mode(self.setting(wb, at, args, 1, 3.)?)?;
                 let cols = mode(self.setting(wb, at, args, 2, 3.)?)?;
+                self.unsupported |= (rows, cols) != (0, 0) && source.cells.iter().any(can_be_blank);
                 let (top, h) = trim(height, source.rows, rows, |r| {
                     (0..source.cols).all(|c| source.at(r, c).is_empty())
                 });
@@ -180,7 +181,11 @@ impl EvalCtx<'_, '_> {
                 let ignore = mode(self.setting(wb, at, args, 1, 0.)?)?;
                 let by_col = match args.get(2) {
                     None | Some(Expr::Missing) => false,
-                    Some(arg) => coerce_bool(&self.grid(wb, at, arg).first())?,
+                    Some(arg) => {
+                        let by_col = self.grid(wb, at, arg).first();
+                        self.unsupported |= unknown(&by_col);
+                        coerce_bool(&by_col)?
+                    }
                 };
                 self.flatten_range(&source, ignore, by_col, name == "TOCOL")
             }
@@ -228,11 +233,12 @@ impl EvalCtx<'_, '_> {
             for j in 0..inner {
                 let (r, c) = if by_col { (j, i) } else { (i, j) };
                 let value = source.at(r, c);
-                if (ignore & 1 != 0 && value.is_empty())
-                    || (ignore & 2 != 0 && matches!(value, CellValue::Error(_)))
-                {
+                if (ignore & 1 != 0 && value.is_empty()) || (ignore & 2 != 0 && is_error(value)) {
                     continue;
                 }
+                // Nobody knows whether this one is left out, and so how many there are.
+                self.unsupported |= (ignore & 1 != 0 && can_be_blank(value))
+                    || (ignore & 2 != 0 && can_be_error(value));
                 let copies = if j + 1 == inner {
                     1 + if by_col {
                         source.more_rows

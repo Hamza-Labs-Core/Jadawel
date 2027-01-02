@@ -2,9 +2,11 @@
 //! What can be seen of a result without working it out: whether it has several rows or columns,
 //! and whether it can be a zero, for which `INDEX` gives all of them. What is not certain counts
 //! as both.
+use super::extent::PARTS;
 use super::lambda::{is_lambda, parts, plain, signature};
 use super::*;
 use crate::formula::eval::texts::regional_number;
+use crate::formula::functions::built_in;
 use std::rc::Rc;
 
 /// How many parts of formulas are looked at for one result.
@@ -51,6 +53,41 @@ pub(super) fn takes_all(wb: &Workbook, at: CellCoord, expr: &Expr) -> All {
     } else {
         All::No
     }
+}
+
+/// Whether an `INDEX` in this can have a zero later, as in `INDEX(B2:B4,A1)`, so that the result
+/// is a block for some values of the cells that it reads and one value for others. What would be
+/// worked out twice for a block, or would have no certain result as one, does not count.
+pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_grid: has_blocks(expr),
+        ..Look::new(wb)
+    };
+    let found = look.part(at, expr, 0);
+    found.may_fill && !look.is_barred && look.seen <= MOST_SEEN
+}
+
+/// The same for a formula that fills cells which somebody chose. These are there for any number of
+/// values, so whole rows and columns count as well, and so does what is worked out twice.
+pub(in crate::formula::eval) fn may_fill_array(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_array: true,
+        ..Look::new(wb)
+    };
+    look.part(at, expr, 0).may_fill && look.seen <= MOST_SEEN
+}
+
+/// Whether this part of a formula certainly has one value, whatever is in the cells that it reads.
+/// Every number that is not known can be a zero for an `INDEX` in it, unless it is certain that it
+/// is none. Something such as `SUM` still makes one value out of all rows. A function or a name
+/// that is not known can give anything.
+pub(crate) fn is_always_one(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_inside: true,
+        is_strict: true,
+        ..Look::new(wb)
+    };
+    !look.part(at, expr, 0).fills() && look.seen <= MOST_SEEN
 }
 
 /// Whether an `INDEX` gives all rows or columns for a zero that is worked out.
@@ -106,6 +143,12 @@ struct Seen {
     can_repeat: bool,
     /// An `INDEX` in it gives all rows or columns.
     takes_all: All,
+    /// An `INDEX` in it gives all rows or columns if a number that is not known is a zero.
+    may_fill: bool,
+    /// There can be more than one cell, whatever is in the cells that it reads.
+    is_fixed: bool,
+    /// These are whole rows or columns of a sheet.
+    is_line: bool,
     /// Its first value, which is the only one if there are no others. What is said about zeros
     /// is true for the others as well.
     number: Number,
@@ -119,6 +162,9 @@ impl Seen {
             is_many: false,
             can_repeat: false,
             takes_all: All::No,
+            may_fill: false,
+            is_fixed: false,
+            is_line: false,
             number,
         }
     }
@@ -134,6 +180,9 @@ impl Seen {
             is_many: false,
             can_repeat: false,
             takes_all: All::No,
+            may_fill: false,
+            is_fixed: rows || cols,
+            is_line: false,
             number: Number::unknown(false),
         }
     }
@@ -155,8 +204,12 @@ impl Seen {
             Some(All::Yes) => All::Yes,
             _ => takes_all().max().unwrap_or(All::No).min(All::Maybe),
         };
+        let number = Number::either(&numbers, test.number.is_told || test.number.is_answer);
         Self {
-            number: Number::either(&numbers, test.number.is_told || test.number.is_answer),
+            number: Number {
+                has_cell: number.has_cell || test.number.has_cell,
+                ..number
+            },
             is_many: values.iter().all(|value| value.is_many),
             takes_all: test.takes_all.max(chosen),
             ..values.iter().copied().fold(test, Self::with)
@@ -183,6 +236,8 @@ impl Seen {
             is_many: self.is_many || other.is_many,
             can_repeat: self.can_repeat || other.can_repeat,
             takes_all: self.takes_all.max(other.takes_all),
+            may_fill: self.may_fill || other.may_fill,
+            is_fixed: self.is_fixed || other.is_fixed,
             ..self
         }
     }
@@ -792,6 +847,8 @@ struct Number {
     /// It is not known, and that is only because of what is in cells. A number of the formula that
     /// a cell only chooses is not one. This says nothing about its size. See [`Self::is_small`].
     is_cell: bool,
+    /// It is not known, and what is in cells has a part in it, also if something else has.
+    has_cell: bool,
     /// It is not known, and certainly a number if it is no error: something was worked out. What
     /// only was chosen can be a text or TRUE, which a sum leaves out in some places.
     is_number: bool,
@@ -905,6 +962,7 @@ impl Number {
             is_told: false,
             is_answer: false,
             is_cell: false,
+            has_cell: false,
             is_number: false,
             cells: None,
             held: Held::Cells,
@@ -958,6 +1016,7 @@ impl Number {
             is_told,
             is_answer: false,
             is_cell: false,
+            has_cell: false,
             is_number: false,
             cells: None,
             held: Held::Cells,
@@ -975,6 +1034,7 @@ impl Number {
     fn cell() -> Self {
         Self {
             is_cell: true,
+            has_cell: true,
             floor: 1.,
             ..Self::unknown(false)
         }
@@ -1317,6 +1377,7 @@ impl Number {
         }
         Self {
             is_cell: !all.is_empty() && all.iter().all(|number| number.is_cell),
+            has_cell: all.iter().any(|number| number.has_cell),
             is_small: all.iter().any(|number| number.is_small),
             floor: all.iter().map(Self::floor).fold(f64::INFINITY, f64::min),
             work: Self::work_of(all),
@@ -1341,6 +1402,7 @@ impl Number {
     /// What is worked out with these in a way that is not looked at.
     fn from(all: &[Self]) -> Self {
         Self {
+            has_cell: all.iter().any(|number| number.has_cell),
             is_answer: all.iter().any(|number| number.is_answer),
             work: Self::work_of(all),
             traces: Traces::of(all).and(Traces::COPY),
@@ -1453,6 +1515,7 @@ impl Number {
             None => Self {
                 is_answer,
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
+                has_cell: self.has_cell || other.has_cell,
                 is_number: is_worked_out,
                 is_small: self.is_small || other.is_small || (is_scaled && !stays),
                 line,
@@ -1503,6 +1566,14 @@ struct Look<'a> {
     names: Names,
     /// This is in a function. There a number that is not looked at can always be a zero.
     is_inside: bool,
+    /// Nothing is taken for granted. See [`is_always_one`].
+    is_strict: bool,
+    /// The whole formula is worked out with blocks, also where it gives one value.
+    is_grid: bool,
+    /// See [`may_fill`].
+    is_barred: bool,
+    /// See [`may_fill_array`].
+    is_array: bool,
     /// The parts that were looked at.
     seen: u64,
     /// The values of names and cells that are not known. See [`Line`].
@@ -1527,6 +1598,10 @@ impl<'a> Look<'a> {
             wb,
             names: None,
             is_inside: false,
+            is_strict: false,
+            is_grid: false,
+            is_barred: false,
+            is_array: false,
             seen: 0,
             lines: 0,
             made: 0,
@@ -1764,10 +1839,9 @@ impl Look<'_> {
         }
         self.read = before | found.number.sources;
         found.number = self.followed(found.number);
-        Seen {
-            number: found.number.settled(),
-            ..found
-        }
+        let mut number = found.number.settled();
+        number.is_told |= self.is_strict && number.is.is_none();
+        Seen { number, ..found }
     }
 
     fn unsettled(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
@@ -1776,6 +1850,9 @@ impl Look<'_> {
             return Seen::anything();
         }
         match expr {
+            // One number for many, and a value that nobody knows, are no errors.
+            Expr::Number(number) if number.is_nan() => Seen::one(Number::unknown(self.is_inside)),
+            Expr::Error(CellError::Unknown) => Seen::one(Number::unknown(self.is_inside)),
             Expr::Number(number) => Seen::one(Number::of(*number)),
             Expr::Bool(is_true) => Seen::one(Number::truth(*is_true)),
             Expr::Missing => Seen::one(Number::blank()),
@@ -1796,8 +1873,9 @@ impl Look<'_> {
                     let all_are = |test: fn(f64) -> bool| {
                         values.len() <= MOST_VALUES
                             && values.iter().all(|value| match value {
-                                CellValue::Number(number) => test(*number),
+                                CellValue::Number(number) => !number.is_nan() && test(*number),
                                 CellValue::Bool(is_true) => *is_true,
+                                CellValue::Error(CellError::Unknown) => false,
                                 CellValue::Error(_) => true,
                                 _ => false,
                             })
@@ -1832,6 +1910,7 @@ impl Look<'_> {
                 end_row,
                 end_col,
             } => Seen {
+                is_line: !self.is_array && is_whole_line(expr),
                 number: if (start_row, start_col) == (end_row, end_col) {
                     self.cell(at, sheet.as_deref(), *start_row, *start_col)
                 } else {
@@ -1863,6 +1942,7 @@ impl Look<'_> {
                         self.names = outside;
                         found
                     }
+                    None if self.is_strict => Seen::anything(),
                     None => Seen::one(Number::unknown(false)),
                 },
             },
@@ -1943,6 +2023,8 @@ impl Look<'_> {
                 left
             }
             Expr::Call { name, args } => self.call(at, name, args, depth),
+            // A table or another file.
+            _ if self.is_strict => Seen::anything(),
             _ => Seen::one(Number::unknown(false)),
         }
     }
@@ -1963,7 +2045,7 @@ impl Look<'_> {
 
     fn call(&mut self, at: CellCoord, name: &str, args: &[Expr], depth: usize) -> Seen {
         match (name, args) {
-            (BLOCK, [expr]) => return self.part(at, expr, depth),
+            (BLOCK | PARTS, [expr]) => return self.part(at, expr, depth),
             ("LET", _) => return self.named(at, args, depth),
             // Without a call it is an error.
             ("LAMBDA", _) => return Seen::error(),
@@ -1991,6 +2073,7 @@ impl Look<'_> {
                     .with(self.part(at, values, depth));
                 return Seen {
                     is_many: false,
+                    may_fill: false,
                     ..found
                 };
             }
@@ -2006,6 +2089,9 @@ impl Look<'_> {
                 names: None,
             };
             return self.called(at, &function, args, depth);
+        }
+        if self.is_strict && built_in(name).is_none() {
+            return Seen::anything();
         }
         match (name, args) {
             ("IF", [test, rest @ ..]) if matches!(rest.len(), 1 | 2) => {
@@ -2027,6 +2113,8 @@ impl Look<'_> {
                     found.number.is_answer |= test.number.is_answer;
                     return found;
                 }
+                // For several tests each part is worked out, and the test once more.
+                self.is_barred |= test.may_fill;
                 let values = [self.part(at, yes, depth), self.part(at, no, depth)];
                 Seen::either(test, &values)
             }
@@ -2046,6 +2134,7 @@ impl Look<'_> {
                     found.number.is_answer |= which.number.is_answer;
                     return found;
                 }
+                self.is_barred |= which.may_fill;
                 let rest: Vec<Seen> = rest.iter().map(|arg| self.part(at, arg, depth)).collect();
                 Seen::either(which, &rest)
             }
@@ -2071,6 +2160,16 @@ impl Look<'_> {
                         return self.without_texts(name, &rest);
                     }
                 }
+                self.is_barred |= match (name, seen.as_slice()) {
+                    // With blocks all of their parts are worked out.
+                    ("IFS" | "SWITCH", _) => true,
+                    // Where blocks are worked out, one value with such a fallback is not certain,
+                    // unless it is only one for what is in the cells now.
+                    ("IFERROR" | "IFNA", [value, fallback]) => {
+                        self.is_grid && fallback.is_fixed && value.known().is_none()
+                    }
+                    _ => false,
+                };
                 let mut found = result(name, args, &seen);
                 // What is made of an error is not looked at. What was said about one stays that in
                 // the number itself. See [`Number::settled`].
@@ -2229,6 +2328,11 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 } else {
                     value.takes_all
                 },
+                may_fill: match is_used {
+                    Some(true) => fallback.may_fill,
+                    Some(false) => value.may_fill,
+                    None => value.may_fill || fallback.may_fill,
+                },
                 ..value.with(*fallback)
             }
         }
@@ -2323,6 +2427,8 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                     };
                     found = Seen {
                         takes_all,
+                        may_fill: found.may_fill
+                            || (value.may_fill && !is_whole && takes_each(name)),
                         ..found.with(*value)
                     };
                 }
@@ -2397,6 +2503,14 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         [place] => (all(place), from.cols),
         _ => (true, true),
     };
+    // Without a cell in it, a place that can mean all of them always can.
+    let is_always = |place: &Seen| all(place) && !place.number.has_cell;
+    let is_fixed = from.is_fixed
+        && match places {
+            [row, col] => (from.rows && is_always(row)) || (from.cols && is_always(col)),
+            [place] => (from.rows && from.cols) || is_always(place),
+            _ => true,
+        };
     // A zero that is certain, in what certainly has more rows or columns.
     let is_zero = |place: &Seen| place.known().is_some_and(|number| number.trunc() == 0.);
     let has_zero = match places {
@@ -2409,6 +2523,16 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         true => from.takes_all,
         false => All::No,
     };
+    // A cell can have a zero, if nothing says otherwise. Whole rows and columns of the sheet
+    // stay one value, unless the formula asks for all of them.
+    let can_be_zero = |place: &Seen| !place.number.is_never_zero();
+    let (has_rows, has_cols) = (from.rows || from.may_fill, from.cols || from.may_fill);
+    let may_fill = !from.is_line
+        && match places {
+            [row, col] => (has_rows && can_be_zero(row)) || (has_cols && can_be_zero(col)),
+            [place] => (has_rows && has_cols) || ((has_rows || has_cols) && can_be_zero(place)),
+            _ => false,
+        };
     // Any other place can be a zero later, as a cell can.
     let is_open = |place: &Seen| !place.number.is_never_zero();
     // A row and a column that are never a zero give one cell of it, however many it has.
@@ -2442,6 +2566,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             Number {
                 is_answer: from.number.is_answer,
                 is_cell: from.number.is_cell,
+                has_cell: from.number.has_cell || places.iter().any(|place| place.number.has_cell),
                 is_small: from.number.is_small,
                 floor: from.number.floor,
                 work: from.number.work,
@@ -2453,6 +2578,8 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             .sized(from.number.is_never_zero(), from.number.range())
         },
         takes_all,
+        may_fill,
+        is_fixed,
         can_repeat,
         ..Seen::block(rows, cols)
     };

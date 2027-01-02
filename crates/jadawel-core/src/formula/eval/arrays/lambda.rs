@@ -306,14 +306,13 @@ impl EvalCtx<'_, '_> {
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
                 Some(arg) if is_lambda(arg) => self.closed(arg)?,
                 Some(arg) if is_placed && is_reference(arg) => arg.clone(),
-                Some(arg) => {
-                    let grid = self.grid(wb, at, arg);
+                Some(arg) => self.named_value(wb, at, arg, |grid| {
                     if is_placed {
                         in_place(wb, grid)
                     } else {
                         array(grid)
                     }
-                }
+                }),
             };
             substitute(&mut body, n, &value, &mut work);
             if is_lambda(&value) && work > MOST_COPIED {
@@ -510,6 +509,9 @@ impl EvalCtx<'_, '_> {
             }
             part.keep_rows(kept);
         }
+        // What is not known can be in any group, or in none.
+        let mut grids = [&rows].into_iter().chain(&cols).chain(&filter);
+        self.unsupported |= grids.any(|grid| grid.cells.iter().any(unknown));
         let auto = matches!(values.first(), CellValue::Text(_))
             && values.rows > 1
             && matches!(values.at(1, 0), CellValue::Number(_));

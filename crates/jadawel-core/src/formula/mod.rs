@@ -19,14 +19,14 @@ pub(crate) mod tables;
 pub use ast::{CellCoord, DependencyGraph, Expr, Grid};
 pub(crate) use caret::reference_spans;
 pub use caret::{help, insert_function, references, Help, Names, Offer, Reference};
+pub(crate) use eval::{
+    can_give_block, is_newer, lacks_result, month_named, names_month, note_inputs,
+    shows_unresolved, spill, text_number, MonthName, WAS_OLD,
+};
 pub use eval::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
-};
-pub(crate) use eval::{
-    gives_block, is_newer, month_named, names_month, note_inputs, spill, text_number, MonthName,
-    WAS_OLD,
 };
 pub use excel_names::to_shown as shown_formula;
 pub use missing::{missing, Missing};

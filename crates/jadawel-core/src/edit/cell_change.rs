@@ -23,6 +23,7 @@ impl Saved {
             && cell.spill.is_none()
             && cell.picture.is_none()
             && !cell.worked_out.0
+            && !cell.worked_out.1
             && cell.inputs.0 == 0
         {
             Self::Plain(cell.value, cell.style_id)

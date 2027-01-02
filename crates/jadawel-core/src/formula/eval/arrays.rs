@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
+mod extent;
 mod lambda;
+mod open;
 mod seen;
 mod shape;
 use super::lookup::Attempt;
@@ -9,11 +11,17 @@ use super::moving::is_moving;
 use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
-use crate::formula::ast::Grid;
+use crate::formula::ast::{Grid, SOME_ROW};
+pub(super) use extent::Goal;
+use extent::PARTS;
 pub(super) use lambda::named_lambda;
 use lambda::MOST_COPIED;
 pub(in crate::formula) use lambda::{defined_lambda, without_user_defined};
 pub(super) use lambda::{is_lambda, parts, plain};
+use open::Outcome;
+pub(super) use open::{can_be_blank, can_be_error, is_error, is_open_truth};
+pub(crate) use seen::is_always_one;
+pub(super) use seen::may_fill_array;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -447,8 +455,90 @@ fn is_table(expr: &Expr) -> bool {
 }
 
 /// A row or column of `INDEX` that means all of them.
-pub(super) fn is_all(arg: &Expr) -> bool {
+fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
+}
+
+/// The same for a list of one value as well, as in `INDEX(A1:A3,{0})`. What counts as a zero there is
+/// what [`EvalCtx::indexed`] takes for one.
+pub(super) fn means_all(wb: &Workbook, arg: &Expr) -> bool {
+    let Expr::Array(grid) = arg else {
+        return is_all(arg);
+    };
+    grid.is_one()
+        && match grid.first() {
+            CellValue::Empty => true,
+            CellValue::Number(number) => number.trunc() == 0.,
+            CellValue::Bool(is_true) => !is_true,
+            CellValue::Error(_) => false,
+            text => matches!(
+                texts::regional_number(wb, &text.to_plain_string()),
+                Some(Ok(number)) if number.trunc() == 0.
+            ),
+        }
+}
+
+/// How many values an `INDEX` has that is told these rows and columns, if one of them is a list in
+/// the formula with several of them. There are as many whatever it takes them from.
+fn list_size(wb: &Workbook, at: CellCoord, told: &[Expr]) -> Option<(usize, usize)> {
+    let mut size = (1, 1);
+    for arg in told {
+        match arg {
+            Expr::Array(grid) => size = (size.0.max(grid.rows), size.1.max(grid.cols)),
+            _ if is_always_one(wb, at, arg) => {}
+            _ => return None,
+        }
+    }
+    (size != (1, 1)).then_some(size)
+}
+
+/// At least how many rows and columns an `INDEX` has that gives several values of a list, and not
+/// only one. It can still be an error if there is no such row or column, or for an error that is
+/// all of the source.
+fn told_size(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(usize, usize)> {
+    let Expr::Call { name, args } = expr else {
+        return None;
+    };
+    let ([from, told @ ..], "INDEX") = (args.as_slice(), name.as_str()) else {
+        return None;
+    };
+    if !matches!(told.len(), 1 | 2) {
+        return None;
+    }
+    if told.iter().all(|arg| means_all(wb, arg)) {
+        return told_size(wb, at, from);
+    }
+    list_size(wb, at, told).or_else(|| line_size(wb, at, told_size(wb, at, from)?, told))
+}
+
+/// The same for one whole row or column of a list with this size.
+fn line_size(
+    wb: &Workbook,
+    at: CellCoord,
+    (rows, cols): (usize, usize),
+    told: &[Expr],
+) -> Option<(usize, usize)> {
+    let one = |arg: &Expr| is_always_one(wb, at, arg);
+    let all = |arg: &Expr| means_all(wb, arg);
+    match told {
+        // One number for a single row counts its columns.
+        [row] if rows > 1 && cols > 1 && one(row) => Some((1, cols)),
+        [row, col] if all(row) && rows > 1 && one(col) => Some((rows, 1)),
+        [row, col] if all(col) && cols > 1 && one(row) => Some((1, cols)),
+        _ => None,
+    }
+}
+
+/// Whether an `INDEX` of `from` that is `told` these rows and columns gives all of it, or certainly
+/// several values. Then none of them can be an error of the whole, and only their number matters.
+pub(crate) fn keeps_list(wb: &Workbook, at: CellCoord, from: &Expr, told: &[Expr]) -> bool {
+    if told.iter().all(|arg| means_all(wb, arg)) {
+        return true;
+    }
+    let Some(size) = told_size(wb, at, from) else {
+        return false;
+    };
+    list_size(wb, at, told).is_some() || line_size(wb, at, size, told).is_some()
 }
 
 /// Whether an argument has to be worked out as a block even where one value is expected.
@@ -493,15 +583,42 @@ pub(super) fn needs_grid(expr: &Expr, legacy_array: bool) -> bool {
 /// Whether a formula that somebody types fills more than its own cell, or has to work
 /// with blocks on its way. Whole columns alone stay one value, that of the same row.
 pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
-    let Ok(mut expr) = wb.parse_formula(formula, EvalLimits::default().max_depth) else {
-        return false;
-    };
+    resolved(wb, at, formula).is_some_and(|expr| is_block(wb, at, &expr))
+}
+
+/// The same for a formula that is entered now, also if it only fills more than its own cell for
+/// some values of the cells that it reads, as `INDEX(B2:B4,A1)` does for a zero. One in a file
+/// that does not say so keeps its one value.
+pub(crate) fn can_give_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
+    resolved(wb, at, formula).is_some_and(|expr| {
+        is_block(wb, at, &expr)
+            || (seen::may_fill(wb, at, &expr) && !has_whole_line(wb, at, &expr, 0))
+    })
+}
+
+/// Whether a formula that has the mark keeps its one value while a fallback in it is not used,
+/// because nothing but the cells that it reads says whether it is a block. The names of a `LET`
+/// are still in it here. Once their values are in their places, a zero from a cell looks like one
+/// that is written in the formula.
+fn keeps_one(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
+    resolved(wb, at, formula).is_some_and(|expr| {
+        !is_block(wb, at, &expr) && (!has_blocks(&expr) || seen::may_fill(wb, at, &expr))
+    })
+}
+
+fn resolved(wb: &Workbook, at: CellCoord, formula: &str) -> Option<Expr> {
+    let depth = EvalLimits::default().max_depth;
+    let mut expr = wb.parse_formula(formula, depth).ok()?;
     tables::resolve(wb, at, &mut expr);
-    block(wb, at, &expr, &mut Vec::new(), 0, false)
-        || match seen::takes_all(wb, at, &expr) {
+    Some(expr)
+}
+
+fn is_block(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    block(wb, at, expr, &mut Vec::new(), 0, false)
+        || match seen::takes_all(wb, at, expr) {
             seen::All::Yes => true,
             // A whole column beside it would not stay one value, also if the block is not used.
-            seen::All::Maybe => !has_whole_line(wb, at, &expr, 0),
+            seen::All::Maybe => !has_whole_line(wb, at, expr, 0),
             seen::All::No => false,
         }
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
@@ -614,7 +731,7 @@ fn block(
             }
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
-            "INDEX" if args.iter().skip(1).any(is_all) => true,
+            "INDEX" if args.iter().skip(1).any(|arg| means_all(wb, arg)) => true,
             // The whole row of a table.
             "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], names)) => {
                 true
@@ -743,7 +860,7 @@ pub(super) fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Exp
 const NUMBERS_KEPT: u32 = 1_000;
 
 /// The number that `ROW(A:A)` has in all the rows after the data, a different one in each.
-/// Only what does not depend on it is known.
+/// Only what does not depend on it is known. Whether it can be an error is told apart in [`open`].
 pub(super) fn unknown(value: &CellValue) -> bool {
     matches!(value, CellValue::Number(n) if n.is_nan())
 }
@@ -1012,36 +1129,14 @@ impl EvalCtx<'_, '_> {
             },
             Expr::Unary { op, expr } => {
                 let grid = self.grid(wb, at, expr);
-                self.each(&[&grid], |ctx, values| {
-                    if unknown(&values[0]) {
-                        return values[0].clone();
-                    }
-                    ctx.eval_unary(wb, *op, &values[0])
-                })
+                self.each(&[&grid], |ctx, values| ctx.changed(wb, *op, &values[0]))
             }
             Expr::Binary { left, rest } => {
                 let mut left = self.grid(wb, at, left);
                 for (op, right) in rest {
                     let right = self.grid(wb, at, right);
                     left = self.each(&[&left, &right], |ctx, values| {
-                        match (&values[0], &values[1]) {
-                            (CellValue::Error(e), _) | (_, CellValue::Error(e)) => {
-                                CellValue::Error(*e)
-                            }
-                            (a, b) if unknown(a) || unknown(b) => {
-                                // Nothing times any number is nothing.
-                                let mut nothing =
-                                    |v: &CellValue| ctx.coerce_number(wb, v) == Ok(0.);
-                                CellValue::Number(
-                                    if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
-                                        0.
-                                    } else {
-                                        f64::NAN
-                                    },
-                                )
-                            }
-                            (a, b) => ctx.eval_binary(wb, *op, a.clone(), b.clone()),
-                        }
+                        ctx.combined(wb, *op, &values[0], &values[1])
                     });
                 }
                 left
@@ -1049,6 +1144,38 @@ impl EvalCtx<'_, '_> {
             Expr::Call { name, .. } if name == TOO_MUCH => Grid::error(self.hit_limit()),
             Expr::Call { name, args } => self.call(wb, at, name, args),
             _ => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
+        }
+    }
+
+    /// A value with an operator for it alone. What comes of one that is not known is not known.
+    pub(super) fn changed(&mut self, wb: &Workbook, op: UnaryOp, value: &CellValue) -> CellValue {
+        if unknown(value) {
+            return open::of_one(op, value);
+        }
+        self.eval_unary(wb, op, value)
+    }
+
+    /// Two values with an operator between them, each of which can be one that is not known.
+    pub(super) fn combined(
+        &mut self,
+        wb: &Workbook,
+        op: BinaryOp,
+        a: &CellValue,
+        b: &CellValue,
+    ) -> CellValue {
+        if let Some(error) = open::first_error([a, b]) {
+            return error;
+        }
+        match (a, b) {
+            (a, b) if unknown(a) || unknown(b) => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                    let (a, b) = (self.coerce_number(wb, a), self.coerce_number(wb, b));
+                    open::of_two(op, a, b)
+                }
+                BinaryOp::Concat => open::joined(),
+                _ => open::compared(a, b),
+            },
+            (a, b) => self.eval_binary(wb, op, a.clone(), b.clone()),
         }
     }
 
@@ -1163,6 +1290,19 @@ impl EvalCtx<'_, '_> {
         Ok(pairs)
     }
 
+    /// Whether [`keeps_one`] is true for the formula that is worked out with its mark now.
+    fn is_one_by_now(&self, wb: &Workbook) -> bool {
+        let Some(at) = self.filling else {
+            return false;
+        };
+        let cell = wb
+            .sheets
+            .get(at.0)
+            .and_then(|sheet| sheet.get_cell(at.1, at.2));
+        let formula = cell.and_then(|cell| cell.formula.as_deref());
+        formula.is_some_and(|formula| keeps_one(wb, at, formula))
+    }
+
     /// The value of a part that works with blocks, where one value is expected.
     pub(super) fn one_of(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> CellValue {
         let grid = self.grid_inner(wb, at, expr);
@@ -1181,6 +1321,13 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            PARTS => {
+                self.unsupported = true;
+                match args {
+                    [expr] => return self.grid(wb, at, expr),
+                    _ => Err(CellError::Value),
+                }
+            }
             "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
@@ -1225,7 +1372,8 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_bool(&test.first()) {
-                    _ if unknown(&test.first()) => Ok(test),
+                    _ if is_error(&test.first()) => Ok(Grid::one(test.first())),
+                    _ if unknown(&test.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
                         Some(arg) => self.chosen(wb, at, arg),
@@ -1240,7 +1388,8 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match self.coerce_number(wb, &which.first()) {
-                    _ if unknown(&which.first()) => Ok(which),
+                    _ if is_error(&which.first()) => Ok(Grid::one(which.first())),
+                    _ if unknown(&which.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
                     }
@@ -1250,30 +1399,57 @@ impl EvalCtx<'_, '_> {
             }
             "IFERROR" | "IFNA" if args.len() == 2 => {
                 let value = self.grid(wb, at, &args[0]);
+                let is_caught = |value: &CellValue| match value {
+                    CellValue::Error(CellError::Na) => true,
+                    value => name == "IFERROR" && is_error(value),
+                };
+                // An error that is left can still be #N/A if nobody knows which one it is.
+                let left = |value: &CellValue| match value {
+                    value if unknown(value) && is_error(value) => open::anything(),
+                    value => value.clone(),
+                };
                 if !value.is_one() {
-                    return self.one_by_one(wb, at, name, args);
-                }
-                match value.first() {
-                    CellValue::Error(error) if name == "IFERROR" || error == CellError::Na => {
-                        Ok(self.grid(wb, at, &args[1]))
+                    // One value has no size that counts. If nothing needs it, it is left alone as
+                    // beside a single value, and so is what is not known about it.
+                    if !value.cells.iter().any(is_caught) && seen::is_always_one(wb, at, &args[1]) {
+                        return self.each(&[&value], |_, values| left(&values[0]));
                     }
-                    _ => {
-                        // Whether one value is repeated for a block here is not described.
-                        self.unsupported |= seen::can_fill(wb, at, &args[1]);
-                        Ok(value)
+                    // Its size counts as well, and where the value has no more rows or columns
+                    // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
+                    // zero from a cell. Only the size is needed of values that are not used, also
+                    // if nothing else is known about them.
+                    let before = std::mem::take(&mut self.unsupported);
+                    let fallback = self.grid(wb, at, &args[1]);
+                    if std::mem::replace(&mut self.unsupported, before) {
+                        if let Some(result) = self.beside_open(wb, at, &value, &args[1], is_caught)
+                        {
+                            return result;
+                        }
+                        self.unsupported = true;
                     }
+                    return self.each(&[&value, &fallback], |_, values| {
+                        if is_caught(&values[0]) {
+                            values[1].clone()
+                        } else {
+                            left(&values[0])
+                        }
+                    });
                 }
+                if is_caught(&value.first()) {
+                    return self.grid(wb, at, &args[1]);
+                }
+                // What is made of one number for many can be an error for some of them.
+                if can_be_error(&value.first()) {
+                    let found = self.not_chosen(wb, at, &args[1..]);
+                    return found.unwrap_or_else(Grid::error);
+                }
+                // Whether one value is repeated for a block here is not described. A formula that
+                // only fills other cells for some values keeps the one that it has without them.
+                self.unsupported |= seen::can_fill(wb, at, &args[1]) && !self.is_one_by_now(wb);
+                Ok(value)
             }
             "ROWS" | "COLUMNS" if args.len() == 1 => {
-                let source = self.source(wb, at, &args[0]);
-                if let Source::Block(grid) = &source {
-                    if let [CellValue::Error(error)] = grid.cells.as_slice() {
-                        return Grid::error(*error);
-                    }
-                }
-                let (rows, cols) = source.size();
-                let count = if name == "ROWS" { rows } else { cols };
-                return Grid::one(CellValue::Number(count as f64));
+                return Grid::one(self.line_count(wb, at, name, &args[0]));
             }
             "ROW" | "COLUMN" => match args {
                 [arg] => self.numbers(wb, at, name == "ROW", arg),
@@ -1282,6 +1458,42 @@ impl EvalCtx<'_, '_> {
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// How many rows or columns `ROWS` or `COLUMNS` finds. No cell is read for that.
+    pub(super) fn line_count(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        arg: &Expr,
+    ) -> CellValue {
+        let source = self.source_for(wb, at, arg, true);
+        if let Source::Block(grid) = &source {
+            if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                return CellValue::Error(*error);
+            }
+            // An error has no rows, and what can be one may have none.
+            if grid.is_one() && can_be_error(&grid.first()) {
+                return grid.first();
+            }
+        }
+        let (rows, cols) = source.size();
+        let count = if name == "ROWS" { rows } else { cols };
+        CellValue::Number(count as f64)
+    }
+
+    /// What there is instead of one of these parts if it is not known which one counts: a value that
+    /// is not known either and can be an error. It is only one value if each of them is, and otherwise
+    /// nobody knows how many there are.
+    fn not_chosen(&mut self, wb: &Workbook, at: CellCoord, choices: &[Expr]) -> Attempt<Grid> {
+        let work: u64 = choices.iter().map(parts).sum();
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        let is_one = |choice: &Expr| seen::is_always_one(wb, at, choice);
+        self.unsupported |= !choices.iter().all(is_one);
+        Ok(Grid::one(open::anything()))
     }
 
     /// A result that a function was told. One that is left out is zero.
@@ -1328,7 +1540,7 @@ impl EvalCtx<'_, '_> {
             .collect();
         if to < last {
             // One value for many different ones.
-            cells[len - 1] = CellValue::Number(f64::NAN);
+            cells[len - 1] = CellValue::Number(SOME_ROW);
         }
         let column = Grid {
             more_rows: (last - to) as usize,
@@ -1368,6 +1580,13 @@ impl EvalCtx<'_, '_> {
         let size = sources.first().ok_or(CellError::Value)?.size();
         if sources.iter().any(|source| source.size() != size) {
             // An error says more than that.
+            let is_open = |source: &Source| match source {
+                Source::Block(grid) => grid.is_one() && can_be_error(&grid.first()),
+                Source::Cells(_) => false,
+            };
+            if sources.iter().any(is_open) {
+                return Ok(open::some_error());
+            }
             let mut error = None;
             for source in &sources {
                 error = error.or(self.only_error(wb, source));
@@ -1413,7 +1632,13 @@ impl EvalCtx<'_, '_> {
             let mut product = 1.;
             let mut nothing = false;
             for grid in &grids {
-                match grid.given(row, col, cut) {
+                let value = grid.given(row, col, cut);
+                // Also beside a zero an error is the result.
+                if is_error(&value) && unknown(&value) {
+                    return Ok(value);
+                }
+                self.unsupported |= can_be_error(&value);
+                match value {
                     CellValue::Error(error) => return Err(error),
                     CellValue::Number(n) => {
                         nothing |= n == 0.;
@@ -1564,7 +1789,7 @@ impl EvalCtx<'_, '_> {
                 *value = CellValue::Number(0.);
             }
         }
-        // Whatever the number is, it counts as one.
+        // Whatever the number is, it counts as one. Those two look themselves at what can be an error.
         if !matches!(name, "COUNT" | "COUNTA") {
             self.unsupported |= grid.cells.iter().any(unknown);
         }
@@ -1577,6 +1802,8 @@ impl EvalCtx<'_, '_> {
             }
             // Whether it is the same to have it once and to have it many times.
             let same = match (name, value) {
+                // It counts none of them.
+                ("COUNT", value) if is_open_truth(value) => true,
                 (_, value) if unknown(value) => false,
                 ("ARRAYTOTEXT", _) => false,
                 ("COUNTA" | "XOR", _) => false,
@@ -1668,18 +1895,18 @@ impl EvalCtx<'_, '_> {
         let not_known = |arg: &Expr| matches!(arg, Expr::Number(n) if n.is_nan());
         if grids.is_empty() {
             if given.iter().any(not_known) {
-                return Grid::one(CellValue::Number(f64::NAN));
+                return Grid::one(open::of_call(name, &given));
             }
             return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, &given));
         }
         let grids: Vec<&Grid> = grids.iter().collect();
         self.each(&grids, |ctx, values| {
             let test = places.first() == Some(&0) && unknown(&values[0]);
-            if values.iter().any(unknown) && (name != "IF" || test) {
-                return CellValue::Number(f64::NAN);
-            }
             for (&place, value) in places.iter().zip(values) {
                 given[place] = literal(value);
+            }
+            if values.iter().any(unknown) && (name != "IF" || test) {
+                return open::of_call(name, &given);
             }
             ctx.eval_function(wb, at.0, at.1, at.2, name, &given)
         })
@@ -1710,8 +1937,10 @@ impl EvalCtx<'_, '_> {
         };
         let from = self.grid(wb, at, from);
         let include = self.grid(wb, at, include);
-        if let [CellValue::Error(error)] = include.cells.as_slice() {
-            return Err(*error);
+        if let [value] = include.cells.as_slice() {
+            if is_error(value) {
+                return Ok(Grid::one(value.clone()));
+            }
         }
         let ((rows, cols), size) = (from.size(), include.size());
         let by_row = size == (rows, 1);
@@ -1722,6 +1951,17 @@ impl EvalCtx<'_, '_> {
         if let Some(value) = include.cells.last().filter(|_| include.is_cut()) {
             self.unsupported |= coerce_bool(value) != Ok(false);
         }
+        // An error makes one of all of it, whatever the others are, and so does a text that is
+        // neither TRUE nor FALSE. The first of them counts.
+        if include.cells.iter().any(unknown) {
+            let outcomes = include.cells.iter();
+            let outcomes = outcomes.map(|value| Outcome::with(value, coerce_bool));
+            if let Some(error) = open::first_failure(outcomes) {
+                return Ok(Grid::one(error));
+            }
+        }
+        // With one that is not known nobody knows how many rows there are, or whether there are any.
+        self.unsupported |= include.cells.iter().any(unknown);
         let mut kept = Vec::new();
         for (i, value) in include.cells.iter().enumerate() {
             if coerce_bool(value)? {
@@ -2016,7 +2256,7 @@ impl EvalCtx<'_, '_> {
                 self.closed(&args[i + 1])?
             } else {
                 let value = args[i + 1].clone();
-                in_place(wb, self.grid(wb, at, &value))
+                self.named_value(wb, at, &value, |grid| in_place(wb, grid))
             };
             let before = work;
             let last = args.len() - 1;
@@ -2038,15 +2278,36 @@ impl EvalCtx<'_, '_> {
 
     /// An argument that a function looks into.
     pub(super) fn source(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        self.source_for(wb, at, expr, false)
+    }
+
+    /// `is_counted` if only its size matters.
+    fn source_for(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &Expr,
+        is_counted: bool,
+    ) -> Source {
         if let Some(range) = self.resolve_range_bounds(wb, at, expr) {
             return Source::Cells(range);
         }
-        self.reached(wb, at, expr)
+        self.reached_for(wb, at, expr, is_counted)
     }
 
     /// The cells that `INDEX` or a name leads to, or what else an argument gives. No cell of
     /// a range is read here.
     fn reached(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        self.reached_for(wb, at, expr, false)
+    }
+
+    fn reached_for(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &Expr,
+        is_counted: bool,
+    ) -> Source {
         match expr {
             Expr::Call { name, args } if name == "INDEX" && matches!(args.len(), 2 | 3) => {
                 if let Some(error) = self.tick() {
@@ -2056,7 +2317,7 @@ impl EvalCtx<'_, '_> {
                 let found = if self.depth > self.limits.max_depth {
                     Err(self.hit_limit())
                 } else {
-                    self.indexed(wb, at, args)
+                    self.indexed(wb, at, args, is_counted)
                 };
                 self.depth -= 1;
                 return found.unwrap_or_else(|error| Source::Block(Grid::error(error)));
@@ -2107,23 +2368,39 @@ impl EvalCtx<'_, '_> {
     }
 
     pub(super) fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        let part = self.indexed(wb, at, args)?;
+        let part = self.indexed(wb, at, args, false)?;
         Ok(self.values(wb, part))
     }
 
-    /// Which cells, or part of a block, `INDEX` means.
-    fn indexed(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Source> {
+    /// Which cells, or part of a block, `INDEX` means. If they are only counted, no cell of a range
+    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`. For an
+    /// `INDEX` inside that is only so if this one keeps several of its values: a single one that is
+    /// taken out of a list can be an error, and that has no rows.
+    fn indexed(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+        is_counted: bool,
+    ) -> Attempt<Source> {
         let ([from, _] | [from, _, _]) = args else {
             // One of several areas.
             self.unsupported = true;
             return Err(CellError::Value);
         };
-        let source = self.source(wb, at, from);
+        let is_list_counted = is_counted && keeps_list(wb, at, from, &args[1..]);
+        let source = self.source_for(wb, at, from, is_list_counted);
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return Err(*error);
             }
+            if grid.is_one() && unknown(&grid.first()) && is_error(&grid.first()) {
+                return Ok(Source::Block(Grid::one(grid.first())));
+            }
         }
+        // For an error there is that one, also for a place outside.
+        let can_fail = matches!(&source, Source::Block(grid)
+            if grid.is_one() && can_be_error(&grid.first()));
         let (height, width) = source.size();
         let mut row = self.grid(wb, at, &args[1]);
         let mut col = match args.get(2) {
@@ -2157,6 +2434,10 @@ impl EvalCtx<'_, '_> {
                         // A block of blocks.
                         ctx.unsupported |=
                             (row.is_none() && height > 1) || (col.is_none() && width > 1);
+                        if is_counted {
+                            // There are several, so none of them makes an error of all of it.
+                            return CellValue::Empty;
+                        }
                         let (row, col) = (row.unwrap_or(0), col.unwrap_or(0));
                         ctx.part(wb, &source, Some(row), Some(col)).first()
                     }
@@ -2164,10 +2445,34 @@ impl EvalCtx<'_, '_> {
                 }
             })));
         }
-        self.unsupported |= unknown(&row.first()) || unknown(&col.first());
-        let row = place(self, &row.first(), height)?;
-        let col = place(self, &col.first(), width)?;
-        Ok(source.part(row, col))
+        let places = [row.first(), col.first()];
+        if places.iter().any(unknown) {
+            // The row comes first, and can be outside as well.
+            let mut outcome = |value: &CellValue, size: usize| {
+                if unknown(value) {
+                    Outcome::of_place(value, size)
+                } else {
+                    Outcome::with(value, |value| place(self, value, size))
+                }
+            };
+            let outcomes = [outcome(&places[0], height), outcome(&places[1], width)];
+            let source = if can_fail {
+                Outcome::Unclear
+            } else {
+                Outcome::Works
+            };
+            if let Some(error) = open::first_failure(std::iter::once(source).chain(outcomes)) {
+                return Ok(Source::Block(Grid::one(error)));
+            }
+            self.unsupported = true;
+        }
+        let row = place(self, &places[0], height);
+        let col = place(self, &places[1], width);
+        match (row, col) {
+            (Ok(row), Ok(col)) => Ok(source.part(row, col)),
+            _ if can_fail => Ok(Source::Block(Grid::one(open::some_error()))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
     }
 
     /// Whether a search by halves has only one way to go: all values are like the one that is

@@ -67,10 +67,12 @@ impl EvalCtx<'_, '_> {
             return result(n, n, identity(n));
         }
         let grid = self.grid(wb, at, &args[0]);
+        self.unsupported |= grid.cells.iter().any(unknown);
         let (rows, n) = (grid.rows, grid.cols);
         let mut a = entries(grid)?;
         if name == "MMULT" {
             let b = self.grid(wb, at, &args[1]);
+            self.unsupported |= b.cells.iter().any(unknown);
             let cols = b.cols;
             if n != b.rows {
                 return Err(CellError::Value);

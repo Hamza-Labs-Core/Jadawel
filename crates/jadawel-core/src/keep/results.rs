@@ -7,7 +7,8 @@
 //! file writes these parts anew. It takes the list along, but then the number is wrong and
 //! the list does not count.
 //!
-//! The same part has the results that were out of date, see [`super::old_results`].
+//! The same part has the results that were out of date, see [`super::old_results`], and the cells
+//! of data tables without a result, because `#NAME?` in one of them does not say which it is.
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
@@ -16,8 +17,9 @@ use zip::{ZipArchive, ZipWriter};
 
 use super::package::TYPES;
 use super::xml::{elements, escape, raw, tag_name, Edits};
-use crate::model::{CellError, CellValue, Workbook, WorkedOut};
+use crate::model::{CellError, CellValue, Workbook};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
+use crate::what_if::DataTable;
 use crate::write::{cell_ref_a1, write_drawing_part};
 
 const BOOK_LINKS: &str = "xl/_rels/workbook.xml.rels";
@@ -87,7 +89,7 @@ fn lists(names: &[String], mut text: impl FnMut(&str) -> Option<String>) -> Vec<
 
 /// Put the list into a file that was just written.
 pub(crate) fn add(wb: &Workbook, saved: Vec<u8>) -> Vec<u8> {
-    let sheets = sheets(wb);
+    let sheets = sheets(wb) + &unresolved(wb);
     let old = super::old_results::list(wb);
     let opens = |new: &Vec<u8>| super::opens_again(new, &wb.limits);
     let with = |sheets: &str| with_list(&saved, sheets).filter(opens);
@@ -139,6 +141,57 @@ fn sheets(wb: &Workbook) -> String {
         out += "</sheet>";
     }
     out
+}
+
+/// The cells of data tables without a result. An older version looks for sheets by `name`, and
+/// passes over this.
+fn unresolved(wb: &Workbook) -> String {
+    let mut out = String::new();
+    for sheet in &wb.sheets {
+        let cells = sheet.cells.busy().filter(|(_, cell)| cell.worked_out.1);
+        let cells: Vec<String> = cells.map(|(at, _)| cell_ref_a1(at.0, at.1)).collect();
+        if !cells.is_empty() {
+            let name = escape(&sheet.name);
+            out += &format!("<unresolved sheet=\"{name}\" ref=\"{}\"/>", cells.join(" "));
+        }
+    }
+    out
+}
+
+/// Take note of the cells of data tables that had no result when the file was saved.
+fn read_unresolved(wb: &mut Workbook, root: roxmltree::Node<'_, '_>) {
+    for node in elements(root).filter(|node| node.tag_name().name() == "unresolved") {
+        let name = node.attribute("sheet");
+        let sheet = wb.sheets.iter_mut().find(|s| Some(&*s.name) == name);
+        let Some(sheet) = sheet else {
+            continue;
+        };
+        let tables = sheet.cells.busy().filter_map(|(_, c)| DataTable::of(c));
+        let tables: Vec<_> = tables.collect();
+        let places = node.attribute("ref").unwrap_or_default();
+        // No cell is in the list twice.
+        for place in places.split_ascii_whitespace().take(sheet.cells.len()) {
+            let Some((row, col)) = crate::model::parse_cell_ref(place) else {
+                continue;
+            };
+            if tables.iter().any(|table| table.body.contains(row, col)) {
+                if let Some(cell) = sheet.cells.get_mut(&(row, col)) {
+                    cell.worked_out.1 = true;
+                }
+            }
+        }
+        // What the table reads now would say that an older result in it belongs to that.
+        for table in tables {
+            let is_old = table.positions().any(|at| {
+                let cell = sheet.cells.get(&at);
+                cell.is_some_and(crate::formula::shows_unresolved)
+            });
+            let first = (table.body.start_row, table.body.start_col);
+            if let Some(cell) = sheet.cells.get_mut(&first).filter(|_| is_old) {
+                cell.inputs.0 = crate::formula::WAS_OLD;
+            }
+        }
+    }
 }
 
 /// The file with this list instead of the one it may have, or `None` if there is no change.
@@ -349,6 +402,12 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
     if print.is_none() || root.attribute("print") != print.as_deref() {
         return;
     }
+    read_worked_out(wb, root);
+    read_unresolved(wb, root);
+}
+
+/// Mark the results that were worked out here.
+fn read_worked_out(wb: &mut Workbook, root: roxmltree::Node<'_, '_>) {
     for node in elements(root) {
         let name = node.attribute("name");
         let sheet = wb
@@ -377,7 +436,7 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
                     let Some(cell) = sheet.cells.get_mut(&(row, run.start_col)) else {
                         continue;
                     };
-                    cell.worked_out = WorkedOut(true);
+                    cell.worked_out.0 = true;
                     if let Some(error) = error {
                         if cell.value == CellValue::Error(CellError::Value) {
                             cell.value = CellValue::Error(error);

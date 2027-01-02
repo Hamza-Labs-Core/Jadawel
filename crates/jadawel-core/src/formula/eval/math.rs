@@ -131,6 +131,8 @@ impl EvalCtx<'_, '_> {
                 let b = self.grid(wb, at, &args[1]);
                 let mut sum = 0.;
                 for (x, y, is_many) in self.beside_each_other(&a, &b)? {
+                    // Also beside a text an error is the result.
+                    self.unsupported |= can_be_error(&x) || can_be_error(&y);
                     match (x, y) {
                         (CellValue::Error(e), _) | (_, CellValue::Error(e)) => return Err(e),
                         (CellValue::Number(x), CellValue::Number(y)) => {

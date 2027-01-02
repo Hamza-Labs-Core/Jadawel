@@ -37,6 +37,7 @@ mod matrix;
 mod moving;
 mod old_results;
 mod patterns;
+mod places;
 mod rules;
 mod sparse;
 pub(crate) mod spill;
@@ -44,15 +45,19 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+use arrays::{
+    can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal,
+    may_fill_array, unknown, Goal,
+};
+pub(crate) use arrays::{can_give_block, gives_block, is_always_one, is_newer, keeps_list};
 pub(super) use arrays::{defined_lambda, without_user_defined};
-pub(crate) use arrays::{gives_block, is_newer};
-use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
 pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
 pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
+pub(crate) use what_if::{lacks_result, shows_unresolved};
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
@@ -114,8 +119,8 @@ pub struct RecalcReport {
     pub circular_cells: usize,
     pub steps_used: usize,
     pub timed_out: bool,
-    /// Formula cells that kept a cached value because their syntax, function
-    /// or name is unsupported.
+    /// Formula cells without a result of their own because something in them is
+    /// unsupported: they kept a cached value, or show `#UNKNOWN!` if there was none.
     pub unsupported_cells: usize,
     /// Formulas that an edit replaced by their results, because a table header only
     /// holds text.
@@ -134,7 +139,8 @@ pub struct RecalcReport {
     /// they would go over the edge of the sheet, or their size still changes after many
     /// passes. A formula that only passes on the error of another one is not among them.
     pub blocked_coords: BTreeSet<CellCoord>,
-    /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits.
+    /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits,
+    /// or that show `#UNKNOWN!` because there was none.
     pub unsupported_coords: BTreeSet<CellCoord>,
     /// Formula cells skipped or aborted after step or monotonic-deadline exhaustion.
     pub timed_out_coords: BTreeSet<CellCoord>,
@@ -144,7 +150,7 @@ pub struct RecalcReport {
 }
 
 impl RecalcReport {
-    /// Cached formula values may no longer match their inputs.
+    /// Cached formula values may no longer match their inputs, or there is none.
     pub fn incomplete(&self) -> bool {
         self.timed_out || self.unsupported_cells != 0
     }
@@ -300,15 +306,38 @@ fn recalculate_workbook_inner(
         });
     let report = if tables {
         what_if::calculate(target, limits, now, seed, &mut deadline)?
-    } else {
-        spill::settle(
+    } else if let Some((told, missing)) = what_if::without_result(target, limits.max_steps) {
+        let before = target.old_results.clone();
+        // What a file leaves out takes its share of the work as well. It is counted once, and then
+        // all passes together have what is left.
+        let whole = (missing > 0).then(|| target.clone());
+        let budget = EvalLimits {
+            max_steps: limits.max_steps.saturating_sub(missing),
+            ..limits.clone()
+        };
+        let mut report = spill::settle(
             target,
-            limits,
+            &budget,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                recalculate_once(wb, limits, now, seed, deadline, spills)
+                let mut told = told.clone();
+                recalculate_once(wb, limits, now, seed, deadline, spills, &mut told)
             },
-        )?
+        )?;
+        report.steps_used = report.steps_used.saturating_add(missing);
+        match whole.filter(|_| report.timed_out) {
+            // Nobody gets a mixture of old and new results, as with tables that are worked out.
+            Some(whole) => {
+                *target = whole;
+                what_if::not_begun(target, limits)
+            }
+            None => {
+                what_if::mark_kept(target, &told, &before, &mut report);
+                report
+            }
+        }
+    } else {
+        what_if::not_begun(target, limits)
     };
     if let Some(rounded) = rounded {
         *wb = rounded;
@@ -327,6 +356,8 @@ fn random_seed() -> u64 {
     hasher.finish() ^ clock.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Before this, `unknown` has the cells without a formula of their own for which there is no
+/// result. After it, it has all cells without one, also if they show an error that says so.
 fn recalculate_once(
     wb: &mut Workbook,
     limits: &EvalLimits,
@@ -334,6 +365,7 @@ fn recalculate_once(
     seed: u64,
     deadline: &mut MonotonicDeadline<'_>,
     spills: &mut Spills,
+    unknown: &mut BTreeSet<CellCoord>,
 ) -> Result<RecalcReport> {
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
@@ -533,6 +565,7 @@ fn recalculate_once(
     }
 
     unknown_coords.extend(spills.stuck());
+    unknown_coords.extend(unknown.iter());
 
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
     let (mut order, pending) = graph.topo_sort(&nodes);
@@ -589,6 +622,8 @@ fn recalculate_once(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
+        goal: Goal::Result,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -727,6 +762,12 @@ fn recalculate_once(
                     }
                     ctx.mark_unknown(coord, used_unsupported);
                     let result = ctx.without_result(val);
+                    // Nothing is known about it, as about one that kept an older value.
+                    if used_unsupported && result == CellValue::Error(CellError::Unknown) {
+                        unsupported_coords.insert(coord);
+                    } else if !hit_limit {
+                        unsupported_coords.remove(&coord);
+                    }
                     if size.is_some() {
                         stable &= match (&cell.value, &result) {
                             (CellValue::Number(a), CellValue::Number(b)) => {
@@ -780,7 +821,8 @@ fn recalculate_once(
                 .sort_by_key(|&(coord, _, _)| topo_rank.get(&coord).copied().unwrap_or(usize::MAX));
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
-            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
+            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr, bool)> =
+                Vec::new();
             let mut too_large: HashMap<CellCoord, MergedRange> = HashMap::new();
             for (coord, range, _) in array_anchors {
                 let rows = range
@@ -799,7 +841,9 @@ fn recalculate_once(
                 }
                 if let Some(mut expr) = blocks.remove(&coord) {
                     settle_lines(wb, coord, &mut expr, Some(rows as u64 * cols as u64));
-                    parsed_anchors.push((coord, range, expr));
+                    // `INDEX(B:B,A1)` is a block only for a zero.
+                    let may_fill = !has_blocks(&expr) && may_fill_array(wb, coord, &expr);
+                    parsed_anchors.push((coord, range, expr, may_fill));
                 } else {
                     // Skipping an unparseable multi-cell array leaves its follower range
                     // unevaluated, so cached followers can become stale even when the anchor
@@ -817,12 +861,14 @@ fn recalculate_once(
             }
             let mut has_new_areas = !ctx.limit_areas.is_empty();
             if !parsed_anchors.is_empty() || has_new_areas {
-                for &((s, _, _), range, _) in &parsed_anchors {
+                for &((s, _, _), range, _, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
-                            pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
-                                wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c)).cloned()
-                            });
+                            let cell = wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c));
+                            spills.note_older((s, r, c), cell);
+                            pre_pass_snapshot
+                                .entry((s, r, c))
+                                .or_insert_with(|| cell.cloned());
                         }
                     }
                 }
@@ -830,12 +876,6 @@ fn recalculate_once(
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
                 let mut discarded_sheets: HashSet<usize> = HashSet::new();
-                let most_cells = wb.max_cells();
-                let mut live_total_cells: usize = wb
-                    .sheets
-                    .iter()
-                    .map(|s| s.cells.len())
-                    .fold(0usize, usize::saturating_add);
                 let more_passes = if has_new_areas {
                     too_large.len() + 1
                 } else {
@@ -850,7 +890,7 @@ fn recalculate_once(
                         break;
                     }
                     let mut any_array_changed = std::mem::take(&mut has_new_areas);
-                    for &((s, ar_r, ar_c), range, ref base_expr) in &parsed_anchors {
+                    for &((s, ar_r, ar_c), range, ref base_expr, may_fill) in &parsed_anchors {
                         if ctx.is_exhausted() {
                             ctx.timed_out = true;
                             break;
@@ -860,8 +900,15 @@ fn recalculate_once(
                         let placed =
                             ctx.placed(wb, (s, ar_r, ar_c), spills, cells_of(wb, (s, ar_r, ar_c)));
                         let base_expr = placed.as_ref().unwrap_or(base_expr);
-                        let whole =
-                            has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        let has_grid = has_blocks(base_expr);
+                        let is_sure = !ctx.unsupported && !ctx.limit_hit;
+                        let mut whole = (has_grid || may_fill)
+                            .then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        if !has_grid && is_sure && (ctx.unsupported || ctx.limit_hit) {
+                            // Each cell can still have the one value that it has for a number.
+                            whole = None;
+                            ctx.begin();
+                        }
                         let whole_missing = (ctx.unsupported, ctx.limit_hit);
                         let whole_lack = ctx.lacks.clone_now();
                         for r in range.start_row..=range.end_row {
@@ -915,7 +962,7 @@ fn recalculate_once(
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
-                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        spills.drops_cell();
                                         discarded_sheets.insert(s);
                                         ctx.limit_coords.insert((s, r, c));
                                         unsupported_coords.insert((s, r, c));
@@ -944,7 +991,7 @@ fn recalculate_once(
                                         if !was_limited {
                                             any_array_changed = true;
                                         }
-                                    } else if live_total_cells < most_cells {
+                                    } else if spills.room() > 0 {
                                         ctx.limit_coords.remove(&(s, r, c));
                                         if ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));
@@ -956,13 +1003,19 @@ fn recalculate_once(
                                             c,
                                             Cell {
                                                 value: val,
-                                                worked_out: WorkedOut(true),
+                                                worked_out: WorkedOut(true, false),
                                                 ..Default::default()
                                             },
                                         );
                                         materialized_followers.insert((s, r, c));
-                                        live_total_cells = live_total_cells.saturating_add(1);
+                                        spills.adds_cell();
                                         any_array_changed = true;
+                                    } else {
+                                        // Newer results took the room after the count at the
+                                        // start. What reads this cell has no result then.
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed |= !was_limited;
                                     }
                                 }
                                 if is_follower {
@@ -1122,9 +1175,13 @@ fn recalculate_once(
         order: &order,
         without: &unsupported_coords,
         late: &unsettled,
+        told: unknown,
         areas: &areas,
     };
     let old_results = ctx.old_results(wb, &pass);
+    *unknown = std::mem::take(&mut ctx.unknown_coords);
+    unknown.append(&mut ctx.limit_coords);
+    ctx.add_limit_areas(wb, unknown);
     wb.circular_path = path;
     let report = RecalcReport {
         evaluated_cells: evaluated,
@@ -1235,6 +1292,8 @@ pub(super) fn evaluate_with_steps(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
+        goal: Goal::Result,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -1302,6 +1361,8 @@ pub fn evaluate_formula_str_with_clock(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
+        goal: Goal::Result,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -1352,7 +1413,7 @@ impl Original {
 
     /// Put it back in the cell, and say whether there was something else.
     fn put_back(&self, cell: &mut Cell) -> bool {
-        cell.worked_out = self.worked_out;
+        cell.worked_out.0 = self.worked_out.0;
         let changed = cell.value != self.value;
         if changed {
             cell.value = self.value.clone();
@@ -1419,6 +1480,10 @@ struct EvalCtx<'a, 'c> {
     /// See [`random_seed`].
     seed: u64,
     draw: u64,
+    /// The cell of the formula that can fill others, while it is worked out.
+    filling: Option<CellCoord>,
+    /// Whether only the size of a part is asked for.
+    goal: Goal,
 }
 
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
@@ -1483,6 +1548,24 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     fn reads_range(&mut self, (s, r1, c1, r2, c2): RangeKey) {
         self.limit_hit |= self.range_has(true, s, r1, c1, r2, c2);
         self.unsupported |= self.range_has(false, s, r1, c1, r2, c2);
+    }
+
+    /// Add the cells of [`Self::limit_areas`] that are there.
+    fn add_limit_areas(&mut self, wb: &Workbook, to: &mut BTreeSet<CellCoord>) {
+        for (&(s, _, _), area) in &std::mem::take(&mut self.limit_areas) {
+            let Some(sheet) = wb.sheets.get(s) else {
+                continue;
+            };
+            let first = (area.start_row, area.start_col);
+            for (&(r, c), _) in sheet.cells.scan_range(first..=(area.end_row, area.end_col)) {
+                if self.charge_work(1).is_some() {
+                    return;
+                }
+                if (area.start_col..=area.end_col).contains(&c) {
+                    to.insert((s, r, c));
+                }
+            }
+        }
     }
 
     /// Whether a range has a cell of [`Self::limit_areas`].
@@ -1752,7 +1835,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
-                self.eval_unary(wb, *op, &v)
+                self.changed(wb, *op, &v)
             }
             Expr::Binary { left, rest } => {
                 let mut lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
@@ -1761,12 +1844,19 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if matches!(lv, CellValue::Error(_)) {
                         return lv;
                     }
+                    if unknown(&lv) {
+                        // A number that is not known has no text.
+                        return self.one_of(wb, (sheet_idx, cur_row, cur_col), expr);
+                    }
                     let mut text = lv.to_plain_string();
                     let mut len = text.chars().count();
                     for (_, right) in rest {
                         let value = self.eval_expr(wb, sheet_idx, cur_row, cur_col, right);
                         if matches!(value, CellValue::Error(_)) {
                             return value;
+                        }
+                        if unknown(&value) {
+                            return self.one_of(wb, (sheet_idx, cur_row, cur_col), expr);
                         }
                         let next = value.to_plain_string();
                         len = len.saturating_add(next.chars().count());
@@ -1785,7 +1875,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if let CellValue::Error(e) = rv {
                         return CellValue::Error(e);
                     }
-                    lv = self.eval_binary(wb, *op, lv, rv);
+                    lv = if unknown(&lv) || unknown(&rv) {
+                        self.combined(wb, *op, &lv, &rv)
+                    } else {
+                        self.eval_binary(wb, *op, lv, rv)
+                    };
                 }
                 lv
             }
@@ -1900,7 +1994,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             for v in &vals {
                 match v {
                     CellValue::Error(e) => return Err(*e),
-                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Number(n) => {
+                        // The least of some numbers would pass over it.
+                        self.unsupported |= unknown(v);
+                        out.push(*n);
+                    }
                     CellValue::Bool(b) if !by_ref => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Text(_) | CellValue::RichText(_) if !by_ref => {
                         match self.coerce_number(wb, v) {
@@ -2265,11 +2363,18 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "COUNT" => {
                 let mut count = 0usize;
                 for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
+                    let (values, from_block) =
+                        self.collect_arg_values_ex(wb, sheet_idx, cur_row, cur_col, arg, false);
+                    for v in values {
                         if self.limit_hit && v == CellValue::Error(CellError::Limit) {
                             return v;
                         }
-                        if matches!(v, CellValue::Number(_)) {
+                        if is_open_truth(&v) {
+                            // In a block it is no number. Excel counts one that is there alone.
+                            self.unsupported |= !from_block;
+                        } else if matches!(v, CellValue::Number(_)) && !is_error(&v) {
+                            // Nobody knows whether this one is a number.
+                            self.unsupported |= can_be_error(&v);
                             count += 1;
                         }
                     }
@@ -2284,6 +2389,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                             return v;
                         }
                         if !v.is_empty() {
+                            self.unsupported |= can_be_blank(&v);
                             count += 1;
                         }
                     }
@@ -2607,8 +2713,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "ABS" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::abs),
             "INT" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::floor),
             "SQRT" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n < 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2619,8 +2726,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "PI" => CellValue::Number(std::f64::consts::PI),
             "EXP" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::exp),
             "LN" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n <= 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2629,8 +2737,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "LOG10" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n <= 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2639,13 +2748,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "LOG" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let base = if args.len() >= 2 {
                     match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) {
-                        Some(b) => b,
-                        None => return CellValue::Error(CellError::Value),
+                        Ok(b) => b,
+                        Err(error) => return CellValue::Error(error),
                     }
                 } else {
                     10.0
@@ -2666,13 +2776,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }),
             "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let digits = if args.len() >= 2 {
                     match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) {
-                        Some(d) => d.trunc() as i32,
-                        None => return CellValue::Error(CellError::Value),
+                        Ok(d) => d.trunc() as i32,
+                        Err(error) => return CellValue::Error(error),
                     }
                 } else {
                     0
@@ -2689,11 +2800,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Number(res)
             }
             "MOD" => {
-                let (Some(n), Some(d)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                let [n, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if d == 0.0 {
                     CellValue::Error(CellError::Div0)
@@ -2702,11 +2811,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "POWER" => {
-                let (Some(a), Some(b)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                let [a, b] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let r = a.powf(b);
                 if r.is_finite() {
@@ -2941,8 +3048,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if args.len() < 2 {
                     return CellValue::Error(CellError::Value);
                 }
-                let Some(idx) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let idx = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(idx) => idx,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let i = idx.trunc() as usize;
                 if i == 0 || i >= args.len() {
@@ -2970,6 +3078,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
+            }
+            "ROWS" | "COLUMNS"
+                if matches!(args, [Expr::Call { name, args }]
+                    if name == "INDEX" && matches!(args.len(), 2 | 3)) =>
+            {
+                self.line_count(wb, at, name, &args[0])
             }
             "ROWS" => {
                 if let Some((_, r1, _, r2, _)) =
@@ -3068,12 +3182,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === Gregorian Dates ===
             "DATE" => {
-                let (Some(y), Some(m), Some(d)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                let [y, m, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::serial_of_parts(y, m, d, wb.date_1904) {
                     Some(serial) => CellValue::Number(serial),
@@ -3114,12 +3225,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === First-class Umm al-Qura Hijri Functions ===
             "HIJRI.DATE" => {
-                let (Some(y), Some(m), Some(d)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                let [y, m, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let h = HijriDate {
                     year: y.trunc() as i32,
@@ -3132,8 +3240,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.YEAR" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.year as f64),
@@ -3141,8 +3250,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.MONTH" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.month as f64),
@@ -3150,8 +3260,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.DAY" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.day as f64),
@@ -3159,11 +3270,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.DAYS.IN.MONTH" => {
-                let (Some(y), Some(m)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                let [y, m] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::days_in_month(y.trunc() as i32, m.trunc().clamp(0.0, 255.0) as u8) {
                     Some(days) => CellValue::Number(days as f64),
@@ -3171,8 +3280,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.MONTH.NAME" => {
-                let Some(v) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let v = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(v) => v,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let lang_str = if args.len() >= 2 {
                     self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
@@ -3195,8 +3305,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Text(Arc::from(hijri::month_full(month, lang)))
             }
             "HIJRI.TEXT" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let Some(h) = hijri::excel_serial_to_hijri(s, wb.date_1904) else {
                     return CellValue::Error(CellError::Num);
@@ -3248,11 +3359,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         f: fn(f64) -> f64,
     ) -> CellValue {
         match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
-            Some(n) => CellValue::Number(f(n)),
-            None => CellValue::Error(CellError::Value),
+            Ok(n) => CellValue::Number(f(n)),
+            Err(error) => CellValue::Error(error),
         }
     }
 
+    /// The one number that a function is told, or the error that it is instead. An argument that is
+    /// not there is #VALUE!.
     fn eval_num_arg(
         &mut self,
         wb: &Workbook,
@@ -3261,12 +3374,26 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         cur_col: u32,
         args: &[Expr],
         idx: usize,
-    ) -> Option<f64> {
-        let arg = args.get(idx)?;
+    ) -> lookup::Attempt<f64> {
+        let arg = args.get(idx).ok_or(CellError::Value)?;
         let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg);
         // It may come from a name. No function may take it for a number out of range.
         self.unsupported |= unknown(&val);
-        self.coerce_number(wb, &val).ok()
+        self.coerce_number(wb, &val)
+    }
+
+    /// The first numbers that a function gets. After an error nothing else is worked out.
+    fn eval_num_args<const N: usize>(
+        &mut self,
+        wb: &Workbook,
+        (sheet, row, col): CellCoord,
+        args: &[Expr],
+    ) -> lookup::Attempt<[f64; N]> {
+        let mut numbers = [0.; N];
+        for (index, number) in numbers.iter_mut().enumerate() {
+            *number = self.eval_num_arg(wb, sheet, row, col, args, index)?;
+        }
+        Ok(numbers)
     }
 
     fn eval_text_arg(
