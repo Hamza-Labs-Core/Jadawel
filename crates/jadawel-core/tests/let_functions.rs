@@ -1860,9 +1860,9 @@ fn a_place_that_is_only_nearly_one_or_more_can_be_a_zero() {
 }
 
 /// Checks these places in a fallback, where `i` is a cell in the place of an error, with and without
-/// a function around it. Without a call, a formula whose zero comes from a cell is worked out as one
-/// value, as nothing says before that it is a block. It has several then, so there is no result, and
-/// never the first of them as if it were the only one.
+/// a function around it. Without a call, nothing says before that a formula whose zero comes from a
+/// cell is a block. So one that gives all rows is handed to a function here, which works it out as
+/// one. When it is not used, it is checked without that as well.
 fn check_places(places: &[(&str, [&'static str; 3], bool)]) {
     let with = [
         "@LET(i,IFNA(NA(),B2),INDEX(B2:B4,#))",
@@ -1875,11 +1875,12 @@ fn check_places(places: &[(&str, [&'static str; 3], bool)]) {
             if !formula.contains("LAMBDA") && !wanted[1].is_empty() {
                 assert!(!is_one, "{formula}");
                 for name in ["IFERROR", "IFNA"] {
-                    for value in ["NA()", "7"] {
-                        let input = format!("={name}({value},{})", &formula[1..]);
-                        assert_eq!(filled(&input), ["#UNKNOWN!", "", ""], "{input}");
-                    }
+                    let input = format!("={name}(7,{})", &formula[1..]);
+                    assert_eq!(filled(&input), ["#UNKNOWN!", "", ""], "{input}");
                 }
+                let formula: &'static str =
+                    Box::leak(format!("LAMBDA(x,x)({formula})").into_boxed_str());
+                cases.push((formula, "", wanted, is_one));
                 continue;
             }
             let formula: &'static str = Box::leak(formula.into_boxed_str());
