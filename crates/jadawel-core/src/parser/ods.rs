@@ -48,7 +48,8 @@ enum ParsedOdsCellItem {
         style_id: usize,
         value: CellValue,
         /// How it is written, if a formula of this sheet needs to know it. See [`Found`].
-        written: Option<Written>,
+        /// Few cells have it, so it does not make all of them larger.
+        written: Option<Box<Written>>,
         formula: Option<Arc<str>>,
         hyperlink: Option<Arc<Hyperlink>>,
         note: Option<(Arc<str>, Arc<str>)>,
@@ -1459,7 +1460,7 @@ fn read_ods_cells(
         let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
         // The results of a formula come after it.
         let written = if has_mark {
-            Written::of(cell_node, &value, error, address)
+            Written::of(cell_node, &value, error, address).map(Box::new)
         } else {
             None
         };
@@ -1823,7 +1824,7 @@ fn parse_ods_row(
                             arrays.add((r, c), array);
                         }
                         if let Some(written) = written {
-                            arrays.write_down((r, c), written.clone());
+                            arrays.write_down((r, c), Written::clone(written));
                         }
                         if let Some((text, author)) = note {
                             sheet.comments.insert((r, c), text.clone());
