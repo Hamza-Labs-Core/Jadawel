@@ -5,7 +5,7 @@ use jadawel_core::clock::{CalcClock, CivilDate, ClockError};
 use jadawel_core::formula::{audit, recalculate_workbook_with_clock};
 use jadawel_core::validation::{EntryRule, EntryTest};
 use jadawel_core::{evaluate_formula_str, CellError, EditSession, EvalLimits, OldResult};
-use jadawel_core::{model::CellValue, Cell, SecurityLimits, Workbook};
+use jadawel_core::{model::CellValue, model::ColumnSpec, Cell, SecurityLimits, Workbook};
 use jadawel_core::{parse_bytes, recalculate_workbook};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -588,6 +588,154 @@ fn a_broken_clock_leaves_no_cells_of_an_earlier_pass() {
         assert_eq!(look(&wb), look(&done), "{breaks}");
     }
     assert!(broken > 0);
+}
+
+/// All that there is in the first cells of the sheet, and how far it goes.
+type Look = (Vec<Option<(CellValue, usize, bool)>>, (usize, u32, u32));
+
+fn look_at(wb: &Workbook) -> Look {
+    let sheet = &wb.sheets[0];
+    let cells = (0..5).flat_map(|row| (0..12).map(move |col| (row, col)));
+    let cells = cells.map(|(row, col)| {
+        let cell = sheet.get_cell(row, col)?;
+        Some((cell.value.clone(), cell.style_id, cell.formula.is_some()))
+    });
+    let size = (sheet.cells.len(), sheet.max_row, sheet.max_col);
+    (cells.collect(), size)
+}
+
+/// F1 has two results below each other in the file and next to each other now. The new one in G1
+/// gets the format of its column. That is no reason to leave its cell there, and the cells that
+/// were there before stay, also those with nothing in them.
+#[test]
+fn a_broken_clock_leaves_each_cell_with_its_format() {
+    let s = session(&[("F1", "=SEQUENCE(2)")]);
+    let file = Package::read_all(&saved(&s));
+    let bytes = file.replace(SALES, "SEQUENCE(2)", "SEQUENCE(1,2)").bytes();
+    for (what, most) in [
+        ("only the format of G", 2),
+        ("a plain F2 in a column with a format", 3),
+        ("an F2 with a format", 3),
+        ("a plain G1", 3),
+        ("a G1 with a format", 3),
+    ] {
+        let limits = SecurityLimits {
+            max_materialized_cells: most,
+            ..Default::default()
+        };
+        let mut before = parse_bytes(&bytes, Some("a.xlsx"), &limits).unwrap();
+        let mut bold = before.style(0).clone();
+        bold.font.bold = true;
+        let id = before.add_style(bold);
+        assert_ne!(id, 0);
+        let column = ColumnSpec {
+            default_style_id: Some(id),
+            ..Default::default()
+        };
+        let sheet = &mut before.sheets[0];
+        sheet.columns.insert(6, column);
+        let styled = Cell {
+            style_id: id,
+            ..Default::default()
+        };
+        match what {
+            "a plain F2 in a column with a format" => {
+                sheet.columns.insert(5, column);
+            }
+            "an F2 with a format" => sheet.get_cell_mut(1, 5).unwrap().style_id = id,
+            "a plain G1" => sheet.set_cell(0, 6, Cell::default()),
+            "a G1 with a format" => sheet.set_cell(0, 6, styled),
+            _ => {}
+        }
+        let old = look_at(&before);
+        assert!(old.1 .0 <= most, "{what}");
+        let calculate = |breaks: usize| {
+            let mut wb = before.clone();
+            let clock = BrokenClock {
+                breaks,
+                asked: AtomicUsize::new(0),
+            };
+            let result = recalculate_workbook_with_clock(&mut wb, &EvalLimits::default(), &clock);
+            (wb, result.is_ok(), clock.asked.into_inner())
+        };
+        let (done, is_done, asked) = calculate(usize::MAX);
+        assert!(is_done, "{what}");
+        let value = |row, col| done.sheets[0].get_cell(row, col).map(|c| c.value.clone());
+        assert_eq!(value(0, 5), Some(CellValue::Number(1.)), "{what}");
+        assert_eq!(value(0, 6), Some(CellValue::Number(2.)), "{what}");
+        let style = if what == "a plain G1" { 0 } else { id };
+        assert_eq!(done.sheets[0].get_cell(0, 6).unwrap().style_id, style);
+        let mut broken = 0;
+        for breaks in 1..asked {
+            let (mut wb, is_ok, _) = calculate(breaks);
+            if is_ok {
+                continue;
+            }
+            broken += 1;
+            assert_eq!(look_at(&wb), old, "{what}: {breaks}");
+            recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert_eq!(look_at(&wb), look_at(&done), "{what}: {breaks}");
+        }
+        assert!(broken > 0, "{what}");
+    }
+}
+
+/// F1 has three results in the file and another one now. Before its turn comes, an older array
+/// formula or a newer one can take the room of the three. If the steps run out then, they are still
+/// needed, and come back into their cells.
+#[test]
+fn results_of_a_calculation_that_stops_do_not_take_the_room_of_others() {
+    let older = session(&[("D1", "2"), ("F1", "=SEQUENCE(3)")]);
+    let older = Package::read_all(&saved(&older));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">1+1</f><v>7</v></c>";
+    let older = older.replace(SALES, "<c r=\"D1\"><v>2</v></c>", array);
+    let newer = session(&[("C1", "=SEQUENCE(1,1,5)"), ("F1", "=SEQUENCE(3)")]);
+    let newer = Package::read_all(&saved(&newer));
+    let newer = newer.replace(SALES, "SEQUENCE(1,1,5)", "SEQUENCE(3,1,5)");
+    for (what, file) in [("older", older), ("newer", newer)] {
+        let file = file.replace(SALES, "SEQUENCE(3)", "SEQUENCE(1,1,9)");
+        let limits = SecurityLimits {
+            max_materialized_cells: 4,
+            ..Default::default()
+        };
+        let before = parse_bytes(&file.bytes(), Some("a.xlsx"), &limits).unwrap();
+        let old = look_at(&before);
+        assert_eq!(old.1 .0, 4, "{what}");
+        let mut done = before.clone();
+        let report = recalculate_workbook(&mut done, &EvalLimits::default()).unwrap();
+        assert!(!report.timed_out, "{what}");
+        let results = |wb: &Workbook| {
+            let s = EditSession::from_workbook(wb.clone());
+            column(&s, "F", 1..=3)
+        };
+        assert_eq!(results(&done), ["9", "", ""], "{what}");
+        let (mut stopped, mut kept) = (0, 0);
+        for max_steps in 1..=report.steps_used {
+            let limits = EvalLimits {
+                max_steps,
+                ..Default::default()
+            };
+            let mut wb = before.clone();
+            let report = recalculate_workbook(&mut wb, &limits).unwrap();
+            assert!(wb.sheets[0].cells.len() <= 4, "{what}: {max_steps}");
+            let now = results(&wb);
+            if !report.timed_out {
+                assert_eq!(now, ["9", "", ""], "{what}: {max_steps}");
+                continue;
+            }
+            stopped += 1;
+            if now == ["1", "2", "3"] {
+                kept += 1;
+                // There is no room for anything that is new.
+                assert_eq!(look_at(&wb).1, old.1, "{what}: {max_steps}");
+            } else {
+                assert_eq!(now, ["9", "", ""], "{what}: {max_steps}");
+            }
+            recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert_eq!(look_at(&wb), look_at(&done), "{what}: {max_steps}");
+        }
+        assert!(stopped > 0 && kept > 0, "{what}: {stopped}, {kept}");
+    }
 }
 
 /// D2 has no cell in the file, and J1 reads it. If the newer results take the last room, there is

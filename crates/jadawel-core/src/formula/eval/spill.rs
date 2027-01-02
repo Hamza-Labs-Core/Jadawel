@@ -38,8 +38,9 @@ fn intersect(a: MergedRange, b: MergedRange) -> bool {
 }
 
 /// Empty the cells of one result and return what was in them, row by row. The cell with
-/// the formula keeps its value.
-fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange) -> Vec<CellValue> {
+/// the formula keeps its value. If it `removes` cells, those go that [`put`] makes again just
+/// as they were.
+fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, removes: bool) -> Vec<CellValue> {
     let mut values = Vec::new();
     for row in range.start_row..=range.end_row {
         for col in range.start_col..=range.end_col {
@@ -60,21 +61,30 @@ fn take(sheet: &mut Sheet, at: (u32, u32), range: MergedRange) -> Vec<CellValue>
                 values.push(cell.value.clone());
                 continue;
             }
-            values.push(std::mem::take(&mut cell.value));
-            if *cell == Cell::default() {
+            let value = std::mem::take(&mut cell.value);
+            let is_plain = *cell == Cell::default();
+            if removes && is_plain && !value.is_empty() && sheet.empty_style(row, col).is_none() {
                 sheet.cells.remove(&(row, col));
             }
+            values.push(value);
         }
     }
     values
 }
 
-fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValue]) {
+/// Fill the cells of one result, and return those that were not there before.
+fn put(
+    sheet: &mut Sheet,
+    at: (u32, u32),
+    range: MergedRange,
+    values: &[CellValue],
+) -> Vec<(u32, u32)> {
+    let mut added = Vec::new();
     let mut values = values.iter();
     for row in range.start_row..=range.end_row {
         for col in range.start_col..=range.end_col {
             let Some(value) = values.next() else {
-                return;
+                return added;
             };
             if (row, col) == at || value.is_empty() {
                 continue;
@@ -92,10 +102,12 @@ fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValu
                             ..Cell::default()
                         },
                     );
+                    added.push((row, col));
                 }
             }
         }
     }
+    added
 }
 
 /// See [`Cell::lacks_first_result`].
@@ -246,7 +258,7 @@ pub(crate) fn retract(wb: &mut Workbook) {
             let spill = Spill {
                 rows: range.end_row - range.start_row + 1,
                 cols: range.end_col - range.start_col + 1,
-                values: take(sheet, at, range),
+                values: take(sheet, at, range, true),
                 out: true,
                 cleared: cleared.unwrap_or(0),
             };
@@ -287,6 +299,8 @@ struct Held {
     blocked: bool,
     /// The cells that it fills now.
     now: Option<MergedRange>,
+    /// Those of them that were not there before.
+    added: Vec<(u32, u32)>,
     /// What it was before, for a formula that cannot be worked out here.
     saved: Arc<Spill>,
     /// `saved` was worked out here and is not the result of the file.
@@ -346,6 +360,7 @@ impl Spills {
                                 found: None,
                                 blocked: false,
                                 now: None,
+                                added: Vec::new(),
                                 saved: saved.clone(),
                                 worked_out: cell.worked_out.0,
                                 forced: None,
@@ -472,7 +487,8 @@ impl Spills {
             .collect()
     }
 
-    /// Empty the cells around one formula, or all of them.
+    /// Empty the cells around one formula, or all of them. The cells that the results added go
+    /// away, whatever format they have from their row or column, and all others stay.
     fn withdraw(&mut self, wb: &mut Workbook, only: Option<CellCoord>) -> Vec<CellValue> {
         let mut last = Vec::new();
         let mut sheets = BTreeSet::new();
@@ -485,7 +501,10 @@ impl Spills {
                 continue;
             };
             let before = sheet.cells.len();
-            last = take(sheet, (at.1, at.2), range);
+            last = take(sheet, (at.1, at.2), range, false);
+            for cell in std::mem::take(&mut held.added) {
+                sheet.cells.remove(&cell);
+            }
             self.cells = self.cells.saturating_sub(before - sheet.cells.len());
             if let Some(cell) = sheet.cells.get_mut(&(at.1, at.2)) {
                 cell.array_range = None;
@@ -614,6 +633,7 @@ pub(super) fn settle(
     ) -> Result<RecalcReport>,
 ) -> Result<RecalcReport> {
     let extents: Vec<(u32, u32)> = wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
+    let circular_path = wb.circular_path.clone();
     retract(wb);
     let mut spills = Spills::of(wb);
     spills.moving = Moving::of(wb);
@@ -621,7 +641,8 @@ pub(super) fn settle(
         return pass(wb, limits, deadline, &mut spills);
     }
     spills.keeps_older = true;
-    let formulas: Vec<(CellCoord, Original)> = wb
+    // A sum can get the format of what it adds up, so that is kept as well.
+    let formulas: Vec<(CellCoord, Original, usize)> = wb
         .sheets
         .iter()
         .enumerate()
@@ -629,15 +650,34 @@ pub(super) fn settle(
             let cells = sheet.cells.busy();
             cells
                 .filter(|(_, cell)| cell.formula.is_some())
-                .map(move |(&(row, col), cell)| ((index, row, col), Original::of(cell)))
+                .map(move |(&(row, col), cell)| {
+                    ((index, row, col), Original::of(cell), cell.style_id)
+                })
         })
         .collect();
     let restore = |wb: &mut Workbook| {
-        for ((sheet, row, col), original) in &formulas {
+        for ((sheet, row, col), original, style_id) in &formulas {
             if let Some(cell) = wb.sheets[*sheet].get_cell_mut(*row, *col) {
                 original.put_back(cell);
+                cell.style_id = *style_id;
             }
         }
+        wb.circular_path.clone_from(&circular_path);
+    };
+    // Nothing is left of any pass after this.
+    let start_over = |wb: &mut Workbook, spills: &mut Spills, report: RecalcReport| {
+        spills.withdraw(wb, None);
+        // An earlier pass may have given the older ones cells that now have to go, as the results
+        // from before come back into theirs.
+        spills.older_back(wb);
+        restore(wb);
+        for held in spills.held.values_mut() {
+            held.found = None;
+            held.blocked = false;
+            held.unseen = false;
+            held.in_doubt.clear();
+        }
+        nothing_new(wb, report, formulas.iter().map(|&(at, ..)| at))
     };
     let mut steps = 0usize;
     for number in 1.. {
@@ -659,22 +699,30 @@ pub(super) fn settle(
         };
         steps = steps.saturating_add(report.steps_used);
         report.steps_used = steps;
-        if report.timed_out && spills.moving.is_open() {
+        let mut is_undone = report.timed_out && spills.moving.is_open();
+        if is_undone {
             // Some results may come from cells that were not worked out yet.
-            spills.withdraw(wb, None);
-            spills.older_back(wb);
-            restore(wb);
-            for held in spills.held.values_mut() {
-                held.found = None;
-                held.blocked = false;
-            }
-            report = nothing_new(wb, report, formulas.iter().map(|&(at, _)| at));
+            report = start_over(wb, &mut spills, report);
         }
         let again = !report.timed_out
             && number < MAX_PASSES
             && (spills.moving.next(&report.circular_coords, number)
                 || spills.next(&report.circular_coords, number));
         if !again {
+            spills.leave_the_rest(wb);
+            if report.timed_out && !is_undone && spills.is_crowded() {
+                // What was added until now has the room of results that are still needed. All of
+                // those had theirs before.
+                report = start_over(wb, &mut spills, report);
+                spills.leave_the_rest(wb);
+                is_undone = true;
+            }
+            if is_undone {
+                for (sheet, extent) in wb.sheets.iter_mut().zip(&extents) {
+                    sheet.max_row = sheet.max_row.max(extent.0);
+                    sheet.max_col = sheet.max_col.max(extent.1);
+                }
+            }
             let circular = spills.held.iter();
             report.circular_coords.extend(
                 circular
@@ -682,7 +730,6 @@ pub(super) fn settle(
                     .map(|(&at, _)| at),
             );
             report.circular_cells = report.circular_coords.len();
-            spills.leave_the_rest(wb);
             let blocked = spills.held.iter().filter(|(_, held)| held.blocked);
             report.blocked_coords = blocked.map(|(&at, _)| at).collect();
             spills.finish(wb);
@@ -717,6 +764,12 @@ impl Spills {
                 }
             }
         }
+    }
+
+    /// Whether an older result is out of sight only because there is no room for its cells.
+    fn is_crowded(&self) -> bool {
+        let mut held = self.held.values();
+        held.any(|held| held.unseen && !held.blocked)
     }
 
     /// Put the result that a formula had back in its cells, or say why that cannot be.
@@ -778,7 +831,7 @@ impl Spills {
             end_col: at.2 + cols - 1,
         };
         let before = sheet.cells.len();
-        put(sheet, (at.1, at.2), range, values);
+        held.added = put(sheet, (at.1, at.2), range, values);
         self.cells = self.cells.saturating_add(sheet.cells.len() - before);
         if let Some(cell) = sheet.get_cell_mut(at.1, at.2) {
             cell.array_range = Some(range);
