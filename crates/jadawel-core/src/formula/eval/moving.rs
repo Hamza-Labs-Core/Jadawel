@@ -471,6 +471,16 @@ impl EvalCtx<'_, '_> {
         self.audit = audit;
     }
 
+    /// The same for an argument that has to be cells, if it is such a call.
+    pub(super) fn asks_for(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) {
+        if let Expr::Call { name, args } = arg {
+            if is_moving(arg) {
+                self.asks_again(wb, at, name, args);
+                self.unsupported = true;
+            }
+        }
+    }
+
     /// Whether a part has no result even if each cell that is known to have none had one. `draw` is
     /// where its random numbers begin.
     pub(super) fn has_other_gap(

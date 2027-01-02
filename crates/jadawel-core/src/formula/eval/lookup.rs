@@ -96,7 +96,10 @@ impl EvalCtx<'_, '_> {
                 | Expr::Error(_)
                 | Expr::ExternalInert(_)
         );
-        self.unsupported |= range.is_none() && !known;
+        if range.is_none() {
+            self.unsupported |= !known;
+            self.asks_for(wb, at, arg);
+        }
         range
     }
 

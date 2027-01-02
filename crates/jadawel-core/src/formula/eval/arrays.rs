@@ -337,6 +337,10 @@ const WITH_GAPS: &[&str] = &[
 /// Ctrl+Shift+Enter does. Nobody can type it.
 pub(super) const BLOCK: &str = "{}";
 
+/// What takes the place of a value that read a cell without a result and cannot be worked out a
+/// second time. Whoever needs it has read such a cell. Nobody can type it.
+pub(in crate::formula) const NO_RESULT: &str = "{?}";
+
 /// Whether a formula has something that only came with formulas that fill the cells they
 /// need.
 pub(crate) fn is_newer(wb: &Workbook, formula: &str) -> bool {
@@ -721,9 +725,9 @@ fn has_part(expr: &Expr, is_such: &dyn Fn(&Expr) -> bool) -> bool {
 }
 
 /// What takes the place of a name of `LET` whose `value` read a cell without a result, if only
-/// those that need the name should read it. It is the value as it is written. `None` if that may
-/// be another one there, or takes too long to work out each time. `later` is the rest of the
-/// `LET`, and `has_place` says that the value is cells. `is_tried` if all of it is only tried.
+/// those that need the name should read it. It is the value as it is written, or [`NO_RESULT`] if
+/// that would be another one there, or takes too long to work out each time. `None` if the name
+/// needs the value right away. `later` is the rest of the `LET`, and `has_place` says that the value is cells. `is_tried` if all of it is only tried.
 fn waiting(
     wb: &Workbook,
     at: CellCoord,
@@ -748,7 +752,10 @@ fn waiting(
                 || named_lambda(wb, at, name).is_some())
     };
     if !is_short(value) || has_part(value, &is_random) {
-        return None;
+        return Some(Expr::Call {
+            name: NO_RESULT.into(),
+            args: Vec::new(),
+        });
     }
     let has_names = has_part(value, &|part| matches!(part, Expr::Name(_)));
     if is_tried {
@@ -1200,6 +1207,7 @@ impl EvalCtx<'_, '_> {
                 [expr] => return self.grid(wb, at, expr),
                 _ => Err(CellError::Value),
             },
+            NO_RESULT => return Grid::one(self.no_result()),
             "FILTERXML" => self.filter_xml(wb, at, args),
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
@@ -1301,6 +1309,14 @@ impl EvalCtx<'_, '_> {
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// See [`NO_RESULT`]. Where no cell counts as one without a result, this is none either.
+    pub(super) fn no_result(&mut self) -> CellValue {
+        let is_unknown = !self.unknown_coords.is_empty();
+        self.unsupported |= is_unknown;
+        self.reads_unknown |= is_unknown;
+        CellValue::Empty
     }
 
     /// A result that a function was told. One that is left out is zero.

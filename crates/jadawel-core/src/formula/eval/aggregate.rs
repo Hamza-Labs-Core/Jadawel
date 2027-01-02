@@ -117,6 +117,7 @@ impl EvalCtx<'_, '_> {
                     Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::StructuredRef(_)
                 )
             {
+                self.asks_for(wb, at, arg);
                 self.unsupported = true;
                 return Err(CellError::Value);
             }

@@ -190,6 +190,7 @@ fn label(expr: &Expr, depth: u8) -> String {
     let part = |e: &Expr| label(e, depth - 1);
     let prefix = |s: &Option<String>| s.as_ref().map_or_else(String::new, |n| format!("{n}!"));
     match expr {
+        Expr::Call { name, .. } if name == super::eval::NO_RESULT => "…".into(),
         Expr::CellRef { sheet, row, col } => {
             format!("{}{}", prefix(sheet), format_cell_ref(*row, *col))
         }

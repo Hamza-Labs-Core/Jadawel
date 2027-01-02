@@ -42,6 +42,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+pub(super) use arrays::NO_RESULT;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -3016,6 +3017,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             name if statistics::is_known(name) => {
                 self.statistic(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
+
+            arrays::NO_RESULT => self.no_result(),
 
             // What could be said about them was put in their place.
             "INDIRECT" | "OFFSET" => {

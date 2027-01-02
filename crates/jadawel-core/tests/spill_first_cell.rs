@@ -217,6 +217,13 @@ fn a_reference_that_is_only_tried_has_not_read_it() {
             42.,
         ),
         ("IF(FALSE,INDIRECT(F1),7)", 7.),
+        (
+            "IF(TRUE,IFERROR(NOSUCHTHING(1),42),SUMIF(INDIRECT(F1),1))",
+            42.,
+        ),
+        ("IFERROR(SUMIF(INDIRECT(\"B2:B4\"),8),42)", 8.),
+        ("IFERROR(SUMIF(INDIRECT(\"F\"&3),9),42)", 9.),
+        ("IFERROR(SUBTOTAL(9,INDIRECT(\"B2:B4\")),42)", 24.),
         ("INDIRECT(\"F\"&3)+1", 10.),
         // This asks where F1 is, and not what it has.
         ("OFFSET(F1,2,0)+1", 10.),
@@ -234,6 +241,13 @@ fn a_reference_that_is_only_tried_has_not_read_it() {
         "INDIRECT(F1)",
         "IFERROR(INDIRECT(F1),42)",
         "IFERROR(OFFSET(B2,F1,0),42)",
+        // These want cells and not values.
+        "IFERROR(SUMIF(INDIRECT(F1),1),42)",
+        "IFERROR(SUMIF(B2:B4,8,INDIRECT(F1)),42)",
+        "IFERROR(COUNTIF(OFFSET(B2,F1,0),8),42)",
+        "IFERROR(SUBTOTAL(9,INDIRECT(F1)),42)",
+        "IFERROR(DSUM(INDIRECT(F1),1,B2:B4),42)",
+        "IFERROR(DSUM(B2:B4,1,INDIRECT(F1)),42)",
         "IFERROR(SUM(INDIRECT(INDIRECT(F1))),42)",
         "IF(TRUE,IFERROR(INDIRECT(F1),42),7)",
         "IFERROR(LET(x,F1&\"\",INDIRECT(x)),42)",
@@ -262,6 +276,9 @@ fn a_reference_that_is_only_tried_has_not_read_it() {
     for text in [
         "IFERROR(INDIRECT(F1),42)",
         "LET(x,F1&\"\",IFERROR(INDIRECT(x),42))",
+        "IFERROR(SUMIF(INDIRECT(F1),1),42)",
+        "IFERROR(SUBTOTAL(9,INDIRECT(F1)),42)",
+        "IFERROR(DSUM(INDIRECT(F1),1,B2:B4),42)",
     ] {
         assert_eq!(work_out(&s, text), CellValue::Number(42.), "{text}");
     }
@@ -391,6 +408,15 @@ fn a_name_that_nothing_needs_has_not_read_it() {
         ("LET(x,F1:F3*2,IF(TRUE,7,SUM(x)))", false),
         ("IF(TRUE,7,LET(x,F1&\"\",INDIRECT(x)))", false),
         ("LET(x,INDIRECT(F1)&\"\",7)", false),
+        // Another number each time, so it is only worked out once.
+        ("IF(TRUE,7,LET(x,F1+RAND(),INDIRECT(x)))", false),
+        ("IF(TRUE,7,LET(x,F1+RAND(),y,x&\"\",INDIRECT(y)))", false),
+        ("LET(x,F1+RAND(),IF(TRUE,7,x))", false),
+        ("LET(x,F1+RAND(),y,x*2,7)", false),
+        ("LET(x,F3+RAND(),IF(x=x,7,8))", false),
+        ("LET(x,F1+RAND(),x)", true),
+        ("LET(x,F1+RAND(),IF(TRUE,x,7))", true),
+        ("IFERROR(LET(x,F1+RAND(),INDIRECT(x)),7)", true),
         ("LET(x,F1+1,x)", true),
         ("LET(x,F1+1,y,x*2,y)", true),
         ("LET(x,F1+1,IF(TRUE,x,7))", true),
@@ -812,6 +838,48 @@ fn results_of_a_calculation_that_stops_do_not_take_the_room_of_others() {
             assert_eq!(look_at(&wb), look_at(&done), "{what}: {max_steps}");
         }
         assert!(stopped > 0 && kept > 0, "{what}: {stopped}, {kept}");
+    }
+}
+
+/// D1 wants more cells than it has in the file. F1 comes later and has no new result, so its older
+/// one needs the cells that it had. If there are not enough for both, D1 stays as it is.
+#[test]
+fn a_larger_result_does_not_take_the_cells_of_an_older_one() {
+    for (old, new) in [(1, 3), (2, 4)] {
+        let input = format!("=SEQUENCE({old},1,5)");
+        let s = session(&[("D1", input.as_str()), ("F1", "=SEQUENCE(2,1,8)")]);
+        let file = Package::read_all(&saved(&s));
+        let file = file.replace(SALES, &input[1..], &format!("SEQUENCE({new},1,6)"));
+        let file = file.replace(SALES, "SEQUENCE(2,1,8)", "IFERROR(NOSUCHTHING(1),0)");
+        for most in old + 2..=new + 2 {
+            let limits = SecurityLimits {
+                max_materialized_cells: most,
+                ..Default::default()
+            };
+            let (from, count) = if most == new + 2 { (6, new) } else { (5, old) };
+            let mut wanted: Vec<String> = (from..from + count).map(|n| n.to_string()).collect();
+            wanted.resize(5, String::new());
+            let mut bytes = file.bytes();
+            for round in 0..3 {
+                let what = format!("{old} to {new}, {most}, {round}");
+                let mut wb = parse_bytes(&bytes, Some("a.xlsx"), &limits).unwrap();
+                for _ in 0..2 {
+                    let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+                    assert!(!report.timed_out, "{what}");
+                    let lacks = &report.unsupported_coords;
+                    assert!(lacks.contains(&(0, 0, 5)), "{what}: {lacks:?}");
+                    let is_old = lacks.contains(&(0, 0, 3));
+                    assert_eq!(is_old, count == old, "{what}: {lacks:?}");
+                    assert_eq!(wb.sheets[0].cells.len(), count + 2, "{what}");
+                    let s = EditSession::from_workbook(wb.clone());
+                    assert_eq!(column(&s, "D", 1..=5), wanted, "{what}");
+                    assert_eq!(column(&s, "F", 1..=3), ["8", "9", ""], "{what}");
+                    bytes = saved(&s);
+                }
+                let sheet = Package::read_all(&bytes).text(SALES).to_owned();
+                assert!(first(&sheet).contains("ref=\"F1:F2\""), "{what}: {sheet}");
+            }
+        }
     }
 }
 

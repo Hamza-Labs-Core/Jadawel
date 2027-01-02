@@ -317,6 +317,10 @@ struct Held {
     told: Vec<MergedRange>,
     /// The size that it may have then.
     most: (u32, u32),
+    /// `saved` was in its cells before, and the results of others took their room.
+    crowded: bool,
+    /// How many cells are kept free for it because of that.
+    reserved: usize,
 }
 
 /// The formulas that fill other cells, while a workbook is worked out.
@@ -329,6 +333,8 @@ pub(super) struct Spills {
     /// workbook is worked out, or takes one away, counts it here.
     cells: usize,
     most_cells: usize,
+    /// How many of those that may still come are only for older results. See [`Held::reserved`].
+    waiting: usize,
     /// What was in the cells that the older ones fill, before the first pass that came to them.
     /// It is only kept if there can be several passes, as each one goes back by itself.
     older: HashMap<CellCoord, Option<Cell>>,
@@ -369,6 +375,8 @@ impl Spills {
                                 in_doubt: Vec::new(),
                                 told: Vec::new(),
                                 most: (1, 1),
+                                crowded: false,
+                                reserved: 0,
                             },
                         );
                     }
@@ -392,7 +400,51 @@ impl Spills {
 
     /// How many cells may still be added.
     pub(super) fn room(&self) -> usize {
-        self.most_cells.saturating_sub(self.cells)
+        let free = self.most_cells.saturating_sub(self.cells);
+        free.saturating_sub(self.waiting)
+    }
+
+    /// The same for one formula, which can have the cells that are kept free for its older result.
+    fn room_for(&self, at: CellCoord, is_saved: bool) -> usize {
+        let own = self.held.get(&at);
+        let own = own.map_or(0, |held| held.reserved.saturating_sub(held.added.len()));
+        let others = if is_saved && own > 0 {
+            0
+        } else {
+            self.waiting.saturating_sub(own)
+        };
+        let free = self.most_cells.saturating_sub(self.cells);
+        free.saturating_sub(others)
+    }
+
+    /// Take note of the older results that lost their room in this pass. Returns whether there are
+    /// any that did not lose it before.
+    fn note_crowded(&mut self) -> bool {
+        let mut is_new = false;
+        for held in self.held.values_mut() {
+            if held.unseen && !held.blocked && held.saved.out && !held.crowded {
+                held.crowded = true;
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    /// Keep the room of those free, while no result is in its cells.
+    fn reserve(&mut self, wb: &Workbook) {
+        self.waiting = 0;
+        for (&at, held) in &mut self.held {
+            let Some(sheet) = wb.sheets.get(at.0).filter(|_| held.crowded) else {
+                continue;
+            };
+            let places = cells(at, held.saved.range((at.1, at.2)));
+            let values = held.saved.values.iter().skip(1);
+            let new = places.zip(values).filter(|(place, value)| {
+                !value.is_empty() && !sheet.cells.contains_key(&(place.1, place.2))
+            });
+            held.reserved = new.count();
+            self.waiting = self.waiting.saturating_add(held.reserved);
+        }
     }
 
     /// An older array formula has one more cell for its values.
@@ -502,6 +554,7 @@ impl Spills {
             };
             let before = sheet.cells.len();
             last = take(sheet, (at.1, at.2), range, false);
+            self.waiting += held.reserved.min(held.added.len());
             for cell in std::mem::take(&mut held.added) {
                 sheet.cells.remove(&cell);
             }
@@ -708,9 +761,16 @@ pub(super) fn settle(
             && number < MAX_PASSES
             && (spills.moving.next(&report.circular_coords, number)
                 || spills.next(&report.circular_coords, number));
+        let mut is_crowded = false;
+        let mut is_last = false;
         if !again {
             spills.leave_the_rest(wb);
-            if report.timed_out && !is_undone && spills.is_crowded() {
+            // New results that took the room of older ones have to do without it.
+            is_crowded = !report.timed_out && spills.note_crowded();
+            is_last = !is_crowded || number >= MAX_PASSES;
+        }
+        if is_last {
+            if is_crowded || report.timed_out && !is_undone && spills.is_crowded() {
                 // What was added until now has the room of results that are still needed. All of
                 // those had theirs before.
                 report = start_over(wb, &mut spills, report);
@@ -736,12 +796,18 @@ pub(super) fn settle(
             return Ok(report);
         }
         spills.withdraw(wb, None);
+        if is_crowded {
+            spills.older_back(wb);
+        }
         restore(wb);
         for held in spills.held.values_mut() {
             held.found = None;
             held.blocked = false;
             held.unseen = false;
             held.in_doubt.clear();
+        }
+        if is_crowded {
+            spills.reserve(wb);
         }
     }
     unreachable!("the loop only ends with a result")
@@ -779,7 +845,7 @@ impl Spills {
             return None;
         }
         let size = (saved.rows, saved.cols);
-        let error = self.blocked(wb, at, size, &saved.values, &mut |_| false);
+        let error = self.blocked(wb, at, size, &saved.values, true, &mut |_| false);
         if error.is_none() {
             self.fill(wb, at, size, &saved.values);
             self.restored(at);
@@ -832,6 +898,8 @@ impl Spills {
         };
         let before = sheet.cells.len();
         held.added = put(sheet, (at.1, at.2), range, values);
+        let own = held.reserved.min(held.added.len());
+        self.waiting = self.waiting.saturating_sub(own);
         self.cells = self.cells.saturating_add(sheet.cells.len() - before);
         if let Some(cell) = sheet.get_cell_mut(at.1, at.2) {
             cell.array_range = Some(range);
@@ -839,14 +907,15 @@ impl Spills {
         held.now = Some(range);
     }
 
-    /// Why a result with these `values` cannot be shown. `spend` counts the cells that are
-    /// looked at, and says when that is too much.
+    /// Why a result with these `values` cannot be shown, which `is_saved` if it is the older one.
+    /// `spend` counts the cells that are looked at, and says when that is too much.
     fn blocked(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
         (rows, cols): (u32, u32),
         values: &[CellValue],
+        is_saved: bool,
         spend: &mut dyn FnMut(u64) -> bool,
     ) -> Option<CellError> {
         let (index, row, col) = at;
@@ -914,7 +983,7 @@ impl Spills {
             let place = (r - row) as usize * cols as usize + (c - col) as usize;
             added -= usize::from(values.get(place).is_some_and(|value| !value.is_empty()));
         }
-        if added > self.room() {
+        if added > self.room_for(at, is_saved) {
             return Some(CellError::Limit);
         }
         None
@@ -1181,9 +1250,9 @@ impl EvalCtx<'_, '_> {
             return CellValue::Empty;
         };
         let saved = held.saved.clone();
+        let worked_out = held.worked_out;
         let has_none = self.limit_hit || self.unsupported;
-        let is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !held.worked_out);
-        let kept = is_saved.then_some(WorkedOut(held.worked_out));
+        let mut is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !worked_out);
         if has_none && !is_saved {
             let area = self.in_doubt(wb, at, expr, spills, grid.size());
             spills.touched = before.len() > 1 || doubted != area;
@@ -1206,13 +1275,22 @@ impl EvalCtx<'_, '_> {
                 }
             }
         }
-        let size = (grid.size().0 as u32, grid.size().1 as u32);
+        let mut size = (grid.size().0 as u32, grid.size().1 as u32);
         let mut spend = |work| self.charge_work(work).is_some();
-        let blocked = spills.blocked(wb, at, size, &grid.cells, &mut spend);
-        if let Some(error) = blocked {
-            if error == CellError::Limit {
-                let _ = self.hit_limit();
+        let mut blocked = spills.blocked(wb, at, size, &grid.cells, is_saved, &mut spend);
+        if blocked == Some(CellError::Limit) {
+            let _ = self.hit_limit();
+            if !is_saved && !saved.values.is_empty() && (self.ran_out() || !worked_out) {
+                // There is no room for the new result, so the older one is still needed.
+                is_saved = true;
+                size = (saved.rows, saved.cols);
+                grid = Grid::new(size.0 as usize, size.1 as usize, saved.values.clone());
+                let mut spend = |work| self.charge_work(work).is_some();
+                blocked = spills.blocked(wb, at, size, &grid.cells, true, &mut spend);
             }
+        }
+        let kept = is_saved.then_some(WorkedOut(worked_out));
+        if let Some(error) = blocked {
             if is_saved {
                 spills.keep(at);
             }
