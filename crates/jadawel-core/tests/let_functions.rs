@@ -1859,6 +1859,143 @@ fn a_place_that_is_only_nearly_one_or_more_can_be_a_zero() {
     check_fallbacks(&[(told, "B2", all, false), (told, "0", all, false)]);
 }
 
+/// Checks these places in a fallback, where `i` is a cell in the place of an error, with and without
+/// a function around it.
+fn check_places(places: &[(&str, [&'static str; 3], bool)]) {
+    let with = [
+        "@LET(i,IFNA(NA(),B2),INDEX(B2:B4,#))",
+        "@LET(i,IFNA(NA(),B2),f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    ];
+    let mut cases: Vec<Fallback> = Vec::new();
+    for formula in with {
+        for &(place, wanted, is_one) in places {
+            let formula: &'static str = Box::leak(formula.replace('#', place).into_boxed_str());
+            cases.push((formula, "", wanted, is_one));
+        }
+    }
+    check_fallbacks(&cases);
+}
+
+/// What is TRUE or FALSE is one or nothing where something is added to it.
+#[test]
+fn a_place_with_a_test_in_it_is_one_place_if_it_is_always_one_or_more() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    check_places(&[
+        ("1+(i=9)", first, true),
+        ("1+(i=3)", second, true),
+        ("1+(i<>9)", second, true),
+        ("(i>2)+1", second, true),
+        ("2-(i<=9)", first, true),
+        ("1+(i&\"\"=\"3\")", second, true),
+        ("1+(i=9)*(i>2)", first, true),
+        ("1+NOT(i)", first, true),
+        ("1+AND(i>1,i<9)", second, true),
+        ("1+OR(i=1,i=9)", first, true),
+        ("1+ISNUMBER(i)", second, true),
+        ("1+ISEVEN(i)", first, true),
+        ("IF(i=9,1+(i=9),2-(i=9))", second, true),
+        // These can be a zero, and some are one here.
+        ("i=9", all, false),
+        ("(i=9)*1", all, false),
+        ("1-(i=3)", all, false),
+        ("2-(i=3)-(i>2)", all, false),
+        ("(i=9)+(i=3)", first, false),
+        ("2*(i=3)-1", first, false),
+        ("(1+(i=9))/2", all, false),
+        ("NOT(i)", all, false),
+        ("AND(i>1,i<9)+0", first, false),
+    ]);
+}
+
+/// What is rounded is never less than its least number, rounded in the same way.
+#[test]
+fn a_rounded_place_is_one_place_if_its_least_number_is() {
+    let all = ["3", "9", "5"];
+    let (first, outside) = (["3", "", ""], ["#REF!", "", ""]);
+    check_places(&[
+        ("ROUND(0.5+ABS(i/10),0)", first, true),
+        ("-ROUND(-0.5-ABS(i/10),0)", first, true),
+        ("ROUND(0.95+ABS(i/100),1)", first, true),
+        ("ROUNDUP(0.01+ABS(i/10),0)", first, true),
+        ("ROUNDDOWN(1.29+ABS(i/10),1)", first, true),
+        ("TRUNC(1.2+ABS(i/10))", first, true),
+        ("INT(1.5+ABS(i/10))", first, true),
+        ("ROUND(5+ABS(i/10),-1)", outside, true),
+        ("ROUNDUP(1+ABS(i/10),-1)", outside, true),
+        ("1+MOD(i,3)", first, true),
+        // These can be a zero, and some are one here.
+        ("ROUND(0.4+ABS(i/10),0)", first, false),
+        ("ROUND(0.5-ABS(i/10),0)", all, false),
+        ("ROUND(0.94+ABS(i/100),1)", first, false),
+        ("ROUNDUP(ABS(i/10),0)", first, false),
+        ("ROUNDDOWN(0.9+ABS(i/10),0)", first, false),
+        ("TRUNC(0.9+ABS(i/10))", first, false),
+        ("INT(0.9+ABS(i/10))", first, false),
+        ("ROUND(4+ABS(i/10),-1)", all, false),
+        ("MOD(i,3)", all, false),
+    ]);
+}
+
+/// A name has one value, so what takes it away from itself is nothing, whatever the value is. A
+/// function knows the one that was there when it got its own name.
+#[test]
+fn a_name_that_is_taken_away_from_itself_is_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    check_places(&[
+        ("i-i", all, false),
+        ("-(i-i)", all, false),
+        ("-i+i", all, false),
+        ("(i-i)*2", all, false),
+        ("(i-i)*i", all, false),
+        ("(i-i)^2", all, false),
+        ("ABS(i-i)", all, false),
+        ("i*2-i-i", all, false),
+        ("i/2-i/2", all, false),
+        ("i%-i/100", all, false),
+        ("i+1-1-i", all, false),
+        ("i-(i-0.5)", all, false),
+        ("i<>i", all, false),
+        ("LET(j,i,i-j)", all, false),
+        ("LET(j,i+1,j-i-1)", all, false),
+        // Something is left here.
+        ("i-i+1", first, true),
+        ("1-(i-i)", first, true),
+        ("2+(i-i)*5", second, true),
+        ("i/i", first, true),
+        ("(i=i)+0", first, true),
+        ("i-(i-1)", first, true),
+        ("i*2-i", ["5", "", ""], true),
+        // Another value with the same name, or the same value with another one.
+        ("LET(i,5,i-3)", second, true),
+        ("LET(j,i,i,4,i-j)", first, true),
+        ("LET(j,i,i,B3,i-j-5)", first, true),
+        ("LET(j,B3,j-i-5)", first, true),
+    ]);
+    check_fallbacks(&[
+        // The name has another value where the function is called, and not in the function.
+        (
+            "@LET(i,IFNA(NA(),B2),f,LAMBDA(v,INDEX(v,i-i)),LET(i,2,f(B2:B4)))",
+            "",
+            all,
+            false,
+        ),
+        (
+            "@LET(i,IFNA(NA(),B2),f,LAMBDA(v,i,INDEX(v,i-i+1)),f(B2:B4,B3))",
+            "",
+            first,
+            true,
+        ),
+        (
+            "@LET(i,IFNA(NA(),B2),f,LAMBDA(v,i,INDEX(v,i-i)),f(B2:B4,B3))",
+            "",
+            all,
+            false,
+        ),
+    ]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
