@@ -290,6 +290,8 @@ pub(crate) fn encode_table_references(formula: &str, is_table: impl Fn(&str) -> 
     rewrite_references(formula, None, is_table)
 }
 
+/// Change the references to tables, or put `[]` after those that `is_table` knows when there is
+/// no action. A name that `LET` or `LAMBDA` gives is no table where it is known.
 pub(crate) fn rewrite_references(
     formula: &str,
     action: Option<&StructuredRefRewrite<'_>>,
@@ -339,6 +341,10 @@ fn walk_references(
     let is_parameter = |at: usize| {
         let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
         given.iter().any(|given| given.is_given_at(at))
+    };
+    let is_given = |name: &str, at: usize| {
+        let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
+        given.iter().any(|given| given.is(name, at))
     };
     let mut out = String::with_capacity(formula.len());
     let mut i = 0usize;
@@ -427,7 +433,7 @@ fn walk_references(
                 let next_ch = formula[j..].chars().next();
                 let is_bare_ref =
                     !matches!(next_ch, Some('!' | '.')) && bytes.get(next) != Some(&b'(');
-                if is_bare_ref && action.is_none() && is_table(ident) {
+                if is_bare_ref && action.is_none() && is_table(ident) && !is_given(ident, i) {
                     out.push_str(ident);
                     out.push_str("[]");
                     i = j;
@@ -438,13 +444,17 @@ fn walk_references(
                         StructuredRefRewrite::RenameTable {
                             old_table,
                             new_table,
-                        } if eq_case_insensitive(ident, old_table) => {
+                        } if eq_case_insensitive(ident, old_table) && !is_given(ident, i) => {
                             out.push_str(new_table);
+                            if is_given(new_table, i) {
+                                // Only with brackets it is the table here.
+                                out.push_str("[]");
+                            }
                             i = j;
                             continue;
                         }
                         StructuredRefRewrite::DeleteTable { deleted_table }
-                            if eq_case_insensitive(ident, deleted_table) =>
+                            if eq_case_insensitive(ident, deleted_table) && !is_given(ident, i) =>
                         {
                             out.push_str("#REF!");
                             i = j;
