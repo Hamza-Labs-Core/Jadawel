@@ -42,6 +42,18 @@ fn filled(s: &EditSession) -> String {
     rows.join("|").trim_end_matches('|').to_owned()
 }
 
+/// Numbers of all rows of which one far down is not known. In the second ones every number is that
+/// of its row too, but only after something was worked out with it.
+const ROWS: [&str; 2] = ["ROW(A:A)", "MOD(ROW(A:A),999999)"];
+/// Those of them of which each one is known.
+const KNOWN: &[&str] = &[];
+
+/// Both functions with each of these.
+fn with_rows() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let names = ["IFERROR", "IFNA"].into_iter();
+    names.flat_map(|name| ROWS.map(|numbers| (name, numbers)))
+}
+
 fn is_marked(s: &EditSession, cell: &str) -> bool {
     let c = at(cell);
     let cell = s.workbook().sheets[0].get_cell(c.start_row, c.start_col);
@@ -795,6 +807,157 @@ fn a_size_that_something_unknown_decides_makes_no_result() {
                     put(s, "B2", "1");
                     assert_eq!(filled(s), first, "{formula}");
                 }
+            }
+        }
+    }
+}
+
+/// What is not known can be an error, and nothing times an error is no zero. It can also be what says
+/// which rows are left. Then nobody knows how many rows there are, and a shorter or longer block
+/// would only look right.
+#[test]
+fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
+    for (name, numbers) in with_rows() {
+        for (fallback, first, wanted) in [
+            (
+                "TOCOL(HSTACK(#,NA(),77),IFERROR(0*(1/(@-5000)),2))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "TRANSPOSE(TOROW(HSTACK(#,NA(),77),IFERROR(0*(1/(@-5000)),2)))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "x,1/(@-5000),TOCOL(HSTACK(#,NA(),77),IFERROR(x*0,2))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "TOCOL(HSTACK(#,NA(),77),IFERROR(SUMPRODUCT(0,1/(@-5000)),2))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "TOCOL(HSTACK(#,NA(),77),IFERROR(0*IF(@=5000,NA(),1),2))",
+                "1|9|77",
+                "5000|9",
+            ),
+            // It is #DIV/0! and not #N/A.
+            (
+                "TOCOL(HSTACK(#,NA(),77),2*IFNA(1/(@-5000)+NA(),0))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(@<>5000),C2:C4)+#",
+                "1|9",
+                "5000|9|5050",
+            ),
+            (
+                "m,{1;1}*(@<>5000),FILTER({1;2},m,C2:C4)+#",
+                "1|9",
+                "5000|9|5050",
+            ),
+            (
+                "TRANSPOSE(FILTER({1,2},{1,1}*(@<>5000),TRANSPOSE(C2:C4)))+#",
+                "1|9",
+                "5000|9|5050",
+            ),
+        ] {
+            let fallback = fallback
+                .replace('#', "SUM(INDEX(v,B2))")
+                .replace('@', "INDEX(v,B2)");
+            let formula = format!("={name}(B2:B3,LET(v,{numbers},{fallback}))");
+            let is_known = KNOWN.contains(&numbers);
+            let mut new = book("", "", &formula);
+            put(&mut new, "B2", "1");
+            assert_eq!(filled(&new), first, "{formula}");
+            assert_eq!(new.recalc_report().unsupported_cells, 0, "{formula}");
+            let again = EditSession::from_workbook(reopened(new.workbook()));
+            for (mut s, is_new) in [(new, true), (again, false)] {
+                let check = |s: &EditSession, is_first: bool| {
+                    let shown = filled(s);
+                    let count = s.recalc_report().unsupported_cells;
+                    if is_known {
+                        assert_eq!((shown.as_str(), count), (wanted, 0), "{formula}");
+                        return;
+                    }
+                    assert_eq!(count, 1, "{formula}");
+                    assert!(!shown.starts_with("5000"), "{formula}: {shown}");
+                    // An opened file has what was saved in it until there is another result.
+                    if is_new || !is_first {
+                        assert!(shown.starts_with("#UNKNOWN!"), "{formula}: {shown}");
+                    }
+                };
+                put(&mut s, "B2", "5000");
+                check(&s, true);
+                s.recalculate_with_date(None).unwrap();
+                check(&s, true);
+                let mut next = EditSession::from_workbook(reopened(s.workbook()));
+                next.recalculate_with_date(None).unwrap();
+                assert!(is_known || !filled(&next).starts_with("5000"), "{formula}");
+                let count = usize::from(!is_known);
+                assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
+                // Another result, and then none again.
+                put(&mut s, "B2", "2");
+                assert_eq!(filled(&s), first.replace('1', "2"), "{formula}");
+                assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                put(&mut s, "B2", "5000");
+                check(&s, false);
+            }
+        }
+    }
+}
+
+/// What is certain for any number stays so, and a fallback in the fallback that nothing needs is not
+/// worked out: here it has more rows than there is room for.
+#[test]
+fn a_certain_size_beside_open_values_needs_no_unused_part() {
+    for (name, numbers) in with_rows() {
+        for (fallback, third) in [
+            ("TOCOL(HSTACK(#,5,77),0*@)", "|77"),
+            ("TOCOL(HSTACK(#,5,77),0*((@-5000)/2)^2)", "|77"),
+            ("TOCOL(HSTACK(#,5,77),0*ABS(INT(@)))", "|77"),
+            ("TOCOL(HSTACK(#,5,77),0*IFERROR(@,2))", "|77"),
+            ("TOCOL(HSTACK(#,5,77),0*(@<>5000))", "|77"),
+            ("TOCOL(HSTACK(#,5,77),SUMPRODUCT(0,@))", "|77"),
+            ("FILTER({1;2;3},{1;1;0}*(0*@+1))+#", ""),
+            ("FILTER({1;2}+#,{1;1},SEQUENCE(200001))", ""),
+            ("FILTER({1;2}+#,{TRUE;FALSE},SEQUENCE(200001))", ""),
+            ("TRANSPOSE(FILTER({1,2}+#,{1,1},SEQUENCE(200001)))", ""),
+            ("x,{1;2}+#,FILTER(x,{1;1},SEQUENCE(200001))", ""),
+            ("FILTER({1;2}+#,{1;1})", ""),
+            // There are none, so the last part is needed.
+            ("FILTER({1;2}+#,{0;0},{7;8;77})", "|77"),
+            ("FILTER({1;2}+#,{0;0})", ""),
+            // The sizes do not go together, which is an error for any values.
+            ("FILTER({1;2}+#,{0;0;0},{7;8;77})", ""),
+            ("IFERROR({1;2}+#,SUM(SEQUENCE(200001)))", ""),
+        ] {
+            let fallback = fallback
+                .replace('#', "SUM(INDEX(v,B2))")
+                .replace('@', "INDEX(v,B2)");
+            let formula = format!("={name}(B2:B3,LET(v,{numbers},{fallback}))");
+            let mut new = book("", "", &formula);
+            put(&mut new, "B2", "1");
+            assert_eq!(filled(&new), format!("1|9{third}"), "{formula}");
+            let again = EditSession::from_workbook(reopened(new.workbook()));
+            for mut s in [new, again] {
+                for value in ["5000", "2", "5000"] {
+                    put(&mut s, "B2", value);
+                    for again in ["", " again"] {
+                        let wanted = format!("{value}|9{third}");
+                        assert_eq!(filled(&s), wanted, "{formula}{again}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
+                    }
+                }
+                let mut next = EditSession::from_workbook(reopened(s.workbook()));
+                next.recalculate_with_date(None).unwrap();
+                assert_eq!(filled(&next), format!("5000|9{third}"), "{formula}");
+                assert_eq!(next.recalc_report().unsupported_cells, 0, "{formula}");
             }
         }
     }
