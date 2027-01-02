@@ -472,8 +472,8 @@ fn a_function_that_is_not_needed_does_not_count() {
     }
 }
 
-/// The results in E1:F3, which are the same after everything is worked out again and in a file
-/// that was opened again. C2:C4 has ten times the numbers in B2:B4.
+/// The results in E1:F3. They are the same after everything is worked out again, and in a file that
+/// was opened again, before and after that. C2:C4 has ten times the numbers in B2:B4.
 fn filled(input: &str) -> Vec<String> {
     let mut s = book();
     for (cell, number) in [("C2", "30"), ("C3", "90"), ("C4", "50")] {
@@ -500,10 +500,12 @@ fn filled(input: &str) -> Vec<String> {
 /// that is certain to be one value.
 type Fallback = (&'static str, &'static str, [&'static str; 3], bool);
 
-/// The fallbacks when they are used, and when they are not.
+/// The fallbacks when they are used, and when they are not. It names all that are wrong.
 fn check_fallbacks(cases: &[Fallback]) {
+    let mut wrong = Vec::new();
     for name in ["IFERROR", "IFNA"] {
-        for &(formula, told, wanted, is_one) in cases {
+        for (index, &(formula, told, wanted, is_one)) in cases.iter().enumerate() {
+            let case = index + 1;
             let with = |value: &str| {
                 let (before, fallback) = formula.split_once('@').unwrap();
                 // The fallback ends before the brackets of what is around it.
@@ -514,15 +516,25 @@ fn check_fallbacks(cases: &[Fallback]) {
                 input.replace('#', told)
             };
             let used = with("NA()");
-            assert_eq!(filled(&used), wanted, "{used}");
+            let found = filled(&used);
+            if found != wanted {
+                wrong.push(format!(
+                    "case {case}, used: {used}: {found:?} and not {wanted:?}"
+                ));
+            }
             let unused = with("7");
             let found = filled(&unused);
-            if is_one {
-                assert_eq!(found, ["7", "", ""], "{unused}");
-            } else {
-                assert!(found[0].starts_with("#UNKNOWN!"), "{unused}: {found:?}");
+            let wanted = if is_one { "7" } else { "#UNKNOWN!" };
+            if found != [wanted, "", ""] {
+                wrong.push(format!(
+                    "case {case}, unused: {unused}: {found:?} and not {wanted}"
+                ));
             }
         }
+    }
+    let count = wrong.len();
+    assert!(wrong.is_empty(), "{count} are wrong:\n{}", wrong.join("\n"));
+    for name in ["IFERROR", "IFNA"] {
         // Nobody calls a function here, and one of these cells is what is wanted.
         assert_eq!(results(&format!("={name}(7,INDEX(B2:B4,B2))")), "7");
         let with = |x: &str| results(&format!("={name}(7,LET(x,{x},INDEX(B2:B4,x)))"));
