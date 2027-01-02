@@ -370,10 +370,14 @@ impl Spills {
     /// the cell of the formula. That one stays empty then: an error in it would be a result of
     /// our own, and the others would go with it the next time.
     pub(super) fn lacks_first(&self, wb: &Workbook, at: CellCoord) -> bool {
-        self.held
-            .get(&at)
-            .is_some_and(|held| held.restored || held.unseen)
-            && lacks_first(wb, at)
+        self.keeps(at) && lacks_first(wb, at)
+    }
+
+    /// Whether a formula has no new result and an older one is kept for it, in the cells or
+    /// out of sight.
+    pub(super) fn keeps(&self, at: CellCoord) -> bool {
+        let held = self.held.get(&at);
+        held.is_some_and(|held| held.restored || held.unseen)
     }
 
     /// The cells of formulas that have to stay in doubt, whatever the others are told.
@@ -994,6 +998,8 @@ impl EvalCtx<'_, '_> {
             return CellValue::Empty;
         };
         held.blocked = held.forced == Some(CellError::Spill);
+        // That was for the values that the other cells had before.
+        held.unseen = false;
         if let Some(error) = held.forced {
             held.found = Some((1, 1));
             self.unsupported |= error == CellError::Unknown;
@@ -1017,6 +1023,7 @@ impl EvalCtx<'_, '_> {
         let saved = held.saved.clone();
         let has_none = self.limit_hit || self.unsupported;
         let is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !held.worked_out);
+        let kept = is_saved.then_some(WorkedOut(held.worked_out));
         if has_none && !is_saved {
             let area = self.in_doubt(wb, at, expr, spills, grid.size());
             spills.touched = before.len() > 1 || doubted != area;
@@ -1053,7 +1060,7 @@ impl EvalCtx<'_, '_> {
                 held.blocked = error == CellError::Spill;
             }
             spills.touched = before.len() > 1 || !doubted.is_empty();
-            return self.own(wb, at, CellValue::Error(error), is_saved);
+            return self.own(wb, at, CellValue::Error(error), kept);
         }
         if let Some(held) = spills.held.get_mut(&at) {
             held.found = Some(size);
@@ -1071,7 +1078,7 @@ impl EvalCtx<'_, '_> {
                 self.is_known(at, range);
             }
         }
-        self.own(wb, at, first, is_saved)
+        self.own(wb, at, first, kept)
     }
 
     /// The cells that a formula without a result may fill in Excel look empty here. What
@@ -1136,15 +1143,23 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The caller leaves a cell alone whose formula cannot be worked out, so a saved
-    /// result has to be in there already.
-    fn own(&self, wb: &mut Workbook, at: CellCoord, value: CellValue, is_saved: bool) -> CellValue {
-        if is_saved {
+    /// result has to be in there already. So has what is known about it: with other values
+    /// around it, the same formula may have had a result of our own a moment ago.
+    fn own(
+        &self,
+        wb: &mut Workbook,
+        at: CellCoord,
+        value: CellValue,
+        kept: Option<WorkedOut>,
+    ) -> CellValue {
+        if let Some(worked_out) = kept {
             if let Some(cell) = wb
                 .sheets
                 .get_mut(at.0)
                 .and_then(|sheet| sheet.get_cell_mut(at.1, at.2))
             {
                 cell.value = value.clone();
+                cell.worked_out = worked_out;
             }
         }
         value

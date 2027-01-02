@@ -989,8 +989,9 @@ fn recalculate_once(
                         ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
-                        let lacks_first =
-                            (hit_limit || used_unsupported) && spills.lacks_first(wb, coord);
+                        let keeps = (hit_limit || used_unsupported) && spills.keeps(coord);
+                        // One that is blocked says so, and that is known.
+                        let says_so = keeps && !spills.lacks_first(wb, coord);
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
@@ -999,8 +1000,8 @@ fn recalculate_once(
                             let original = original_values
                                 .get(&coord)
                                 .filter(|original| original.stays(ctx.ran_out()));
-                            any_ordinary_changed |=
-                                ctx.mark_unknown(coord, used_unsupported && original.is_none());
+                            let is_unknown = used_unsupported && original.is_none() && !says_so;
+                            any_ordinary_changed |= ctx.mark_unknown(coord, is_unknown);
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
@@ -1028,7 +1029,7 @@ fn recalculate_once(
                                 }
                                 unsupported_coords.remove(&coord);
                             }
-                            if lacks_first {
+                            if keeps {
                                 continue;
                             }
                             let val = ctx.without_result(val);

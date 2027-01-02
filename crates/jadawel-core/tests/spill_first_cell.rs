@@ -56,12 +56,17 @@ fn open(bytes: &[u8]) -> EditSession {
     EditSession::open(bytes, Some("a.xlsx"), &Default::default()).unwrap()
 }
 
-/// What is left of the file, and the cells with a mark.
-fn check(s: &EditSession, is_old: bool, what: &str) {
+/// What is left of the file.
+fn stays(s: &EditSession, what: &str) {
     assert_eq!(value(s, "F1"), CellValue::Empty, "{what}");
     assert!(!formula(s, "F1").is_empty(), "{what}");
     assert_eq!(column(s, "F", 2..=4), ["8", "9", ""], "{what}");
     assert_eq!([shown(s, "J1"), shown(s, "K1")], ["24", "10"], "{what}");
+}
+
+/// The same, and the cells with a mark.
+fn check(s: &EditSession, is_old: bool, what: &str) {
+    stays(s, what);
     let old = &s.recalc_report().old_results;
     let places: Vec<_> = old.keys().copied().collect();
     if !is_old {
@@ -152,6 +157,37 @@ fn results_around_an_empty_first_cell_get_old_and_are_replaced() {
         assert_eq!(column(s, "F", 1..=3), [UNKNOWN, "", ""]);
         assert_eq!(shown(s, "J1"), UNKNOWN);
     }
+}
+
+/// The formula reads D2, which an older array formula fills. The file has 1 in there, and with
+/// that it has a result of our own for a moment. Then D2 gets its 6.
+#[test]
+fn a_result_on_the_way_does_not_take_their_place() {
+    let mut s = file(OPEN, true);
+    for (cell, input) in [("A2", "6"), ("D1", "6"), ("D2", "1")] {
+        put(&mut s, cell, input);
+    }
+    let file = Package::read_all(&saved(&s));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">A1:A2</f><v>6</v></c>";
+    let file = file.replace(SALES, "<c r=\"D1\"><v>6</v></c>", array);
+    let old = first(file.text(SALES)).to_owned();
+    let new = old.replace("A1", "D2");
+    assert_eq!(new.matches("D2").count(), 2, "{new}");
+    let mut s = open(&file.replace(SALES, &old, &new).bytes());
+    stays(&s, "opened");
+    assert_eq!(column(&s, "D", 1..=2), ["6", "1"]);
+    for round in 0..2 {
+        for input in ["1", "2", "3"] {
+            put(&mut s, "Z9", input);
+            assert_eq!(column(&s, "D", 1..=2), ["6", "6"]);
+            stays(&s, &format!("{round}: {input}"));
+        }
+        s = again(&s);
+        stays(&s, "opened again");
+    }
+    // With a small number the result is ours for good.
+    put(&mut s, "A2", "1");
+    assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
 }
 
 /// Without any time nothing is worked out, and nothing is lost.
