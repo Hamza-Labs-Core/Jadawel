@@ -210,8 +210,10 @@ impl<'l> Count<'l> {
                 _ => filtered.push((start, last)),
             }
         }
+        // No formula gets its cells back here, so nothing has to say how a value is written.
         let cells = read_ods_cells(
             node,
+            false,
             &self.style_map,
             self.date_style,
             self.wb.date_1904,
