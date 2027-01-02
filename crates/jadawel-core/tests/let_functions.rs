@@ -2805,7 +2805,8 @@ fn a_sum_with_several_values_for_one_name_can_be_a_zero() {
             ("SUM(MAX(i,2),-SUM(1,i-i))", first, true),
             ("PRODUCT(2,i^0)", second, true),
             ("MAX(i^0,2)", second, true),
-            // This is as ordinary as the values are.
+            // These are as ordinary as the values are.
+            ("SUM(INDEX({1;1;1},D1))", ["5", "", ""], true),
             ("SUM(i,-1)", first, true),
         ]),
     );
