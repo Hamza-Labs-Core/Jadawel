@@ -9,6 +9,7 @@ use crate::formula::cells::RangeKey;
 use crate::formula::excel_names::plain_function;
 use crate::formula::tables;
 use crate::model::{Cell, CellValue, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+use crate::what_if::DataTable;
 
 /// Nobody knows what the formula reads, so any edit can make its result old.
 const ANY_EDIT: u64 = 1;
@@ -60,6 +61,19 @@ fn given_name(name: &str) -> (&str, bool) {
 }
 
 impl Reads {
+    /// A table has the values and formulas above it and beside it. It puts others in the place of
+    /// what is in its inputs, so that does not count.
+    fn of_table(sheet: usize, DataTable { body, .. }: DataTable) -> Self {
+        let (above, beside) = (body.start_row - 1, body.start_col - 1);
+        Self {
+            ranges: vec![
+                (sheet, above, beside, above, body.end_col),
+                (sheet, above, beside, body.end_row, beside),
+            ],
+            ..Self::default()
+        }
+    }
+
     pub(super) fn of(wb: &Workbook, at: CellCoord, formula: &str) -> Self {
         let mut reads = Self::default();
         reads.text(wb, at, formula, 0);
@@ -367,12 +381,19 @@ impl<'a> Inputs<'a> {
         self.left > 0
     }
 
+    fn table(&self, (sheet, row, col): CellCoord) -> Option<DataTable> {
+        DataTable::of(self.wb.sheets.get(sheet)?.get_cell(row, col)?)
+    }
+
     /// The number for the formula in a cell.
     pub(super) fn number(&mut self, at: CellCoord, formula: &str) -> u64 {
         if !self.spend(4 + formula.len() / 4) {
             return ANY_EDIT;
         }
-        let reads = Reads::of(self.wb, at, formula);
+        let reads = match self.table(at) {
+            Some(table) => Reads::of_table(at.0, table),
+            None => Reads::of(self.wb, at, formula),
+        };
         // A mark too many is better than an old number without one.
         if reads.is_volatile || reads.has_gap || reads.is_unread && reads.ranges.is_empty() {
             return ANY_EDIT;

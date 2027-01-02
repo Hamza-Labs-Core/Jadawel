@@ -57,7 +57,7 @@ pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
 /// Every number that is not known can be a zero for an `INDEX` in it, unless it is certain that it
 /// is none. Something such as `SUM` still makes one value out of all rows. A function or a name
 /// that is not known can give anything.
-pub(super) fn is_always_one(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+pub(crate) fn is_always_one(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     let mut look = Look {
         is_inside: true,
         is_strict: true,
