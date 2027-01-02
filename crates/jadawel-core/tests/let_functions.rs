@@ -486,13 +486,10 @@ fn filled(input: &str) -> Vec<String> {
             .collect()
     };
     let found = cells(&s);
-    let mut sessions = vec![s];
-    // A file has another error for a result that is not known.
-    if !found[0].starts_with("#UNKNOWN!") {
-        let again = reopened(sessions[0].workbook());
-        sessions.push(EditSession::from_workbook(again));
-    }
-    for mut s in sessions {
+    // A file has another error for a result that is not known, and a list that says so.
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    assert_eq!(cells(&again), found, "{input} opened again");
+    for mut s in [s, again] {
         s.recalculate_in_place_with_date(None).unwrap();
         assert_eq!(cells(&s), found, "{input}");
     }
