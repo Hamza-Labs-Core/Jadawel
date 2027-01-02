@@ -2808,7 +2808,15 @@ fn a_sum_with_several_values_for_one_name_can_be_a_zero() {
     );
     // A place that is never a zero gives one value, whatever D1 is.
     let mut cases = Vec::new();
-    for from in ["INDEX(C2:C3,1)", "INDEX(C2:C3,MAX(D1,1))", "INDEX(C2,D1)"] {
+    for from in [
+        "INDEX(C2:C3,1)",
+        "INDEX(C2:C3,MAX(D1,1))",
+        "INDEX(C2,D1)",
+        // One cell is taken out of the values that a zero gives.
+        "INDEX(INDEX(C2:C3,D1),1,1)",
+        "INDEX(INDEX(C2:C3,D1),MAX(D1,1),1)",
+        "LET(k,INDEX(C2:C3,D1),INDEX(k,1,1))",
+    ] {
         for place in [
             "SUM(MAX(i,2),-(i^0))",
             "AVERAGE(2^53,ABS(i),-(2^53),4)",
@@ -2820,6 +2828,83 @@ fn a_sum_with_several_values_for_one_name_can_be_a_zero() {
     }
     check_with_cells(&ones, &cases);
     check_with_cells(&one, &cases);
+    // Here the zero decides again which of them there are.
+    let fallback =
+        |from: &str| format!("LET(i,{from},j,SUM(2,-(i^0)),f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+    let again = fallback("INDEX(INDEX(C2:C3,D1),D1,1)");
+    check_with_cells(&ones, &[(again.clone(), all, false)]);
+    check_with_cells(&one, &[(again, first, false)]);
+}
+
+/// However many zeros there are, their average is one, and so is a sum of FALSE. That is certain,
+/// so all rows are there for every number in D1.
+#[test]
+fn several_zeros_for_one_name_are_a_zero_together() {
+    let all = ["3", "9", "5"];
+    let first = ["3", "", ""];
+    let zeros = [
+        "AVERAGE(IFERROR(i/0,0))",
+        "AVERAGE(IFERROR(i/0,IFS(TRUE,0)))",
+        "AVERAGE(IFERROR(i/0,0),0)",
+        "AVERAGE(0,IFERROR(i/0,0),IFERROR(i/0,0))",
+        "SUM(IFERROR(i/0,0))",
+        "SUM(ISERROR(IFERROR(i/0,1)))",
+        "PRODUCT(ISERROR(IFERROR(i/0,1)))",
+        "MAX(ISERROR(IFERROR(i/0,1)))",
+    ];
+    for (row, of_average) in [("0", all), ("1", first)] {
+        let ones = [("D1", row), ("C2", "1"), ("C3", "1")];
+        let cases = zeros.map(|place| captured_twice(place, all, false));
+        check_with_cells(&ones, &cases);
+        for place in zeros {
+            let formula = format!("=LET(i,INDEX(C2:C3,D1),INDEX(B2:B4,{place}))");
+            assert_eq!(
+                filled_with(&ones, 1, &formula),
+                all,
+                "{formula}: D1 is {row}"
+            );
+        }
+        // Beside another number it makes a difference how many there are: 2/2 and 2/3.
+        let other = captured_twice("AVERAGE(IFERROR(i/0,0),2)", of_average, false);
+        check_with_cells(&ones, &[other]);
+    }
+}
+
+/// One TRUE that was worked out is a one for what adds up. With a zero in D1 there is a block of
+/// them, which is left out, and then the place is a zero.
+#[test]
+fn what_adds_up_leaves_out_true_if_one_name_has_several_values() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        "SUM(ISERROR(i/0))",
+        "PRODUCT(ISERROR(i/0))",
+        "MAX(ISERROR(i/0))",
+        "LET(t,ISERROR(i/0),SUM(t))",
+        "LET(t,ISERROR(i/0),PRODUCT(t))",
+    ];
+    for (row, wanted, of_sum) in [("0", all, second), ("1", first, first)] {
+        let ones = [("D1", row), ("C2", "1"), ("C3", "1")];
+        check_with_cells(
+            &ones,
+            &places.map(|place| captured_twice(place, wanted, false)),
+        );
+        // As numbers they count in a block too.
+        let numbers = [
+            captured_twice("SUM(ISERROR(i/0)*1)", of_sum, true),
+            captured_twice("PRODUCT(ISERROR(i/0)*1)", first, true),
+        ];
+        check_with_cells(&ones, &numbers);
+    }
+    // One cell has one value, which counts whatever is in D1.
+    for row in ["0", "1"] {
+        let cases = [
+            "LET(i,INDEX(C2,D1),j,SUM(ISERROR(i/0)),f,LAMBDA(v,INDEX(v,j)),f(B2:B4))",
+            "LET(i,INDEX(C2:C3,1),j,PRODUCT(ISERROR(i/0)),f,LAMBDA(v,INDEX(v,j)),f(B2:B4))",
+        ];
+        let cases = cases.map(|fallback| (fallback.to_owned(), first, true));
+        check_with_cells(&[("D1", row), ("C2", "1"), ("C3", "1")], &cases);
+    }
 }
 
 /// A text or TRUE in a cell is no number for an average, and without any it is an error.
