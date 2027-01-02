@@ -312,13 +312,28 @@ fn function(name: &str) -> Result<u8> {
         _ => Err(bad()),
     }
 }
+/// Deleting rows leaves out those that a filter hides, and a part of a report would be left.
+fn check_shown(sh: &Sheet, row: u32) -> Result<()> {
+    if sh.filtered_out(row) {
+        tracing::debug!("refused to remove subtotals that a filter hides");
+        return Err(JadawelError::MalformedContent(
+            "Clear the current filter first.".into(),
+        ));
+    }
+    Ok(())
+}
+fn among_results() -> JadawelError {
+    tracing::debug!("refused subtotals among the results of a formula");
+    JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into())
+}
 fn label(sh: &Sheet, r: u32, c: u32) -> String {
     sh.get_cell(r, c)
         .map(|cell| cell.value.to_plain_string())
         .unwrap_or_default()
 }
 impl EditSession {
-    /// Columns are one-based within the selected range, including its header.
+    /// Columns are one-based within the selected range, including its header. Nothing changes
+    /// if a label or a total would be among the results of a formula, or leave no room for them.
     pub fn subtotals(
         &mut self,
         sheet: usize,
@@ -376,6 +391,24 @@ impl EditSession {
         {
             return Err(bad());
         }
+        // A new row among the results of a formula is one of them.
+        let mut crossed = results::filled_areas(sh);
+        crossed.retain_mut(|area| {
+            area.start_row += 1;
+            area.start_row <= area.end_row
+        });
+        let mut crossed = results::Coverage::of(&crossed);
+        let mut is_crossed = |row| crossed.has(row, key) || crossed.has(row, measure);
+        if totals.iter().any(|&(_, end, _)| is_crossed(end + 1)) {
+            return Err(among_results());
+        }
+        // Where the formulas without room are when the new rows are there, two at the end.
+        let ends: Vec<u32> = totals.iter().map(|&(_, end, _)| end).collect();
+        let moved = |(r, c): (u32, u32)| {
+            let above = ends.partition_point(|&end| end < r) as u32;
+            (r + above + u32::from(r > a.end_row), c)
+        };
+        let before = self.snapshot();
         self.as_one_step(|e| {
             // Insert from bottom to top so all source coordinates stay valid.
             for &(_, end, _) in totals.iter().rev() {
@@ -392,6 +425,15 @@ impl EditSession {
                 }
                 .into(),
             ));
+            let sh = &e.wb.sheets[sheet];
+            // The new rows can give a formula more results.
+            let mut filled = results::Coverage::of(&results::filled_areas(sh));
+            for (offset, &(_, end, _)) in totals.iter().enumerate() {
+                let row = end + 1 + if end == last { 0 } else { offset as u32 };
+                if filled.has(row, key) || filled.has(row, measure) {
+                    return Err(among_results());
+                }
+            }
             e.push_undo_checkpoint();
             e.note_inputs();
             let sh = &mut e.wb.sheets[sheet];
@@ -423,10 +465,14 @@ impl EditSession {
                 sh.adjust(false, start, end, true)?;
             }
             e.recalc = e.recalculate()?;
-            Ok(())
+            e.check_room(sheet, &before, &e.recalc, &HashSet::new(), moved)
         })
     }
-    /// Only remove complete reports with a grand total and standalone summary rows.
+    /// Only remove complete reports with a grand total and standalone summary rows. A result
+    /// of a formula is no label of one, whatever it says. A row with some cells of a formula that
+    /// fills several is no summary either, also if they are empty now: it would go without the
+    /// others. Nothing changes if a filter keeps one of the rows out of edits, or if a formula
+    /// has no room for its results afterwards.
     pub fn remove_subtotals(&mut self, sheet: usize, a: MergedRange) -> Result<()> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
@@ -434,6 +480,12 @@ impl EditSession {
         let sh = &self.wb.sheets[sheet];
         let mut rows = BTreeSet::new();
         let mut spans = Vec::new();
+        // Whole rows go, so only the rows of the areas matter.
+        let mut filled = results::filled_areas(sh);
+        for area in &mut filled {
+            (area.start_col, area.end_col) = (0, 0);
+        }
+        let mut filled = results::Coverage::of(&filled);
         for (&(r, c), cell) in sh.cells.busy() {
             let Some(args) = cell
                 .formula
@@ -456,7 +508,7 @@ impl EditSession {
             let Some((&(_, k), name)) = names.next() else {
                 continue;
             };
-            if names.next().is_some() || name.formula.is_some() {
+            if names.next().is_some() || name.formula.is_some() || filled.has(r, 0) {
                 continue;
             }
             let text = name.value.to_plain_string();
@@ -476,6 +528,7 @@ impl EditSession {
         if spans.is_empty() {
             return Err(bad());
         }
+        let before = self.snapshot();
         self.as_one_step(|e| {
             e.push_undo_checkpoint();
             let sh = &mut e.wb.sheets[sheet];
@@ -492,10 +545,21 @@ impl EditSession {
                 }
             }
             sh.excel_view.depths[0] = 0;
-            for row in delete.into_iter().rev() {
+            // The groups are open now, so a row that does not show is hidden for another reason.
+            delete.iter().try_for_each(|&row| check_shown(sh, row))?;
+            let delete: Vec<u32> = delete.into_iter().collect();
+            for &row in delete.iter().rev() {
+                // The filter looks at all rows again after each one that goes, also at those
+                // that were folded when it was applied.
+                check_shown(&e.wb.sheets[sheet], row)?;
                 e.delete_rows(sheet, row, 1)?;
             }
-            Ok(())
+            // Cells that come up can be in the way, and a formula can have more results.
+            let moved = |(r, c): (u32, u32)| {
+                let above = delete.partition_point(|&row| row < r) as u32;
+                (r - above, c)
+            };
+            e.check_room(sheet, &before, &e.recalc, &HashSet::new(), moved)
         })
     }
 }

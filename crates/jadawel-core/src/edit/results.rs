@@ -1717,6 +1717,605 @@ mod tests {
         assert_eq!(results(&s), ["1", "2", "3", ""]);
     }
 
+    const KEY_AND_SUM: MergedRange = MergedRange {
+        start_row: 0,
+        start_col: 0,
+        end_row: 3,
+        end_col: 1,
+    };
+
+    /// These inputs, and a step to undo and one to do again.
+    fn typed(inputs: &[(&str, &str)]) -> EditSession {
+        let mut s = EditSession::new_blank(false);
+        for (name, raw) in inputs.iter().chain(&[("H30", "x"), ("H31", "y")]) {
+            let at = area(name);
+            s.set_cell_input(0, at.start_row, at.start_col, raw)
+                .unwrap();
+        }
+        assert!(s.undo());
+        s
+    }
+
+    /// As it is on request only, with room for all results, and with a claim in J1 that
+    /// leaves it for one cell. The results of the formula in this cell stay in two of them.
+    fn in_each_mode(make: impl Fn() -> EditSession, formula: &str) -> Vec<EditSession> {
+        let at = area(formula);
+        let at = (at.start_row, at.start_col);
+        let stays = |s: &EditSession| s.results_to_keep(0).iter().any(|(own, _)| *own == at);
+        let mut manual = make();
+        manual.wb.calculation.mode = Mode::Manual;
+        let automatic = make();
+        let mut crowded = make();
+        let claim = Cell {
+            formula: Some("SEQUENCE(3)".into()),
+            spill: Some(Arc::default()),
+            array_range: Some(area("J1:J100")),
+            ..cell(1.)
+        };
+        crowded.wb.sheets[0].set_cell(0, 9, claim);
+        crowded.wb.limits = limits(101);
+        assert!(stays(&manual) && !stays(&automatic) && stays(&crowded));
+        let all = vec![manual, automatic, crowded];
+        all.iter().for_each(|s| s.ensure_complete().unwrap());
+        all
+    }
+
+    fn sums(s: &mut EditSession) -> Result<()> {
+        s.subtotals(0, KEY_AND_SUM, 1, 2, "SUM", false)
+    }
+
+    /// What the first two columns show.
+    fn report(s: &EditSession) -> Vec<[String; 2]> {
+        let row = |row: u32| [0, 1].map(|col| shown_at(s, row, col));
+        (0..8).map(row).collect()
+    }
+
+    fn shown_at(s: &EditSession, row: u32, col: u32) -> String {
+        let cell = s.wb.sheets[0].get_cell(row, col);
+        cell.map_or(String::new(), |cell| cell.value.to_plain_string())
+    }
+
+    #[test]
+    fn subtotals_do_not_go_among_results() {
+        let key = ("A2", "=SEQUENCE(3)");
+        let keys = [("A2", "a"), ("A3", "a"), ("A4", "b")];
+        let numbers = [("B2", "10"), ("B3", "20"), ("B4", "30")];
+        let in_key = [&[key][..], &numbers].concat();
+        let in_sum = [&keys[..], &[("B2", "=SEQUENCE(3)")]].concat();
+        let in_both = vec![("A2", "=SEQUENCE(3,2)")];
+        for (inputs, formula) in [(in_key, "A2"), (in_sum, "B2"), (in_both, "A2")] {
+            for mut s in in_each_mode(|| typed(&inputs), formula) {
+                let before = report(&s);
+                assert!(!before[3][0].is_empty() && !before[3][1].is_empty());
+                refused(&mut s, INPUT_SPILL_MESSAGE, sums);
+                assert!(s.can_undo() && s.can_redo());
+                work_out(&mut s);
+                assert_eq!(report(&s), before);
+            }
+        }
+
+        // The cells under the numbers are empty, but the results still want them.
+        let mut s = typed(&[&[("A2", "=SEQUENCE(5,1,1,0)")][..], &numbers].concat());
+        s.wb.calculation.mode = Mode::Manual;
+        s.clear_range(0, 4, 0, 5, 0).unwrap();
+        assert_eq!(report(&s)[4], ["", ""]);
+        refused(&mut s, INPUT_SPILL_MESSAGE, sums);
+
+        // An older array formula gets longer with the new rows, too.
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = typed(&[&[key][..], &numbers].concat());
+            s.wb.sheets[0].get_cell_mut(1, 0).unwrap().spill = None;
+            s.wb.calculation.mode = mode;
+            let array = s.wb.sheets[0].get_cell(1, 0).unwrap().fixed_array();
+            assert_eq!(array, Some(area("A2:A4")));
+            refused(&mut s, INPUT_SPILL_MESSAGE, sums);
+        }
+    }
+
+    #[test]
+    fn subtotals_make_no_room_that_results_take() {
+        // With the new row, one more result goes in it, or too many for the cells below.
+        for count in ["2", "9"] {
+            let formula = format!("=SEQUENCE(IF(ROWS(B2:B4)>3,{count},1))");
+            let mut s = typed(&[
+                ("A2", "1"),
+                ("A3", formula.as_str()),
+                ("A4", "2"),
+                ("B2", "10"),
+                ("B3", "20"),
+                ("B4", "30"),
+            ]);
+            let before = report(&s);
+            assert_eq!(before[2], ["1", "20"]);
+            // The row alone has this effect.
+            let mut other = EditSession::from_workbook(s.workbook().clone());
+            other.insert_rows(0, 3, 1).unwrap();
+            let wanted = if count == "2" {
+                ["1", "2"]
+            } else {
+                ["#SPILL!", ""]
+            };
+            assert_eq!([2, 3].map(|row| shown_at(&other, row, 0)), wanted);
+
+            table_refused(&mut s, sums);
+            assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+            assert!(s.can_undo() && s.can_redo());
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn a_later_calculation_takes_no_room_from_subtotals() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // The row of the first total moves D4, and B2 gets one more result.
+            let mut s = typed(&[
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "b"),
+                ("B2", "=SEQUENCE(ROW(D4)-2)"),
+                ("B4", "30"),
+            ]);
+            s.wb.calculation.mode = mode;
+            let before = report(&s);
+            assert_eq!(before[1..4], [["a", "1"], ["a", "2"], ["b", "30"]]);
+            table_refused(&mut s, sums);
+            assert!(s.can_undo() && s.can_redo() && !s.wb.needs_calculation);
+            assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn subtotals_leave_room_for_results_that_start_with_an_error() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            // E2 has no room, and its error is the first result of B2. The label of the first
+            // total gives B2 a third one.
+            let mut s = typed(&[
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "b"),
+                ("E2", "=SEQUENCE(2)"),
+                ("E3", "20"),
+                ("E4", "30"),
+                ("B2", "=FILTER(E2:E4,(A2:A4=\"a\")+(A2:A4=\"a Total\"))"),
+                ("B4", "30"),
+            ]);
+            s.wb.calculation.mode = mode;
+            let before = report(&s);
+            assert_eq!(before[1..4], [["a", "#SPILL!"], ["a", "20"], ["b", "30"]]);
+            table_refused(&mut s, sums);
+            assert!(s.can_undo() && s.can_redo());
+            assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn subtotals_can_add_up_an_error_that_was_there() {
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = typed(&[
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "b"),
+                ("B2", "=SEQUENCE(2)"),
+                ("B3", "20"),
+                ("B4", "30"),
+            ]);
+            s.wb.calculation.mode = mode;
+            assert_eq!(blocked(&s.wb.sheets[0]), [(1, 1)]);
+            let before = report(&s);
+            sums(&mut s).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            let wanted = [
+                ["a", "#SPILL!"],
+                ["a", "20"],
+                ["a Total", "#SPILL!"],
+                ["b", "30"],
+                ["b Total", "30"],
+                ["Grand Total", "#SPILL!"],
+            ];
+            assert_eq!(report(&s)[1..7], wanted);
+            assert_eq!(blocked(&s.wb.sheets[0]), [(1, 1)]);
+            assert!(s.undo() && s.undo());
+            assert_eq!(report(&s), before);
+        }
+    }
+
+    #[test]
+    fn subtotals_look_at_each_formula_that_loses_its_room() {
+        let numbers = [("B2", "10"), ("B3", "20"), ("B4", "30")];
+        let keys = [
+            ("A2", "1"),
+            ("A3", "=SEQUENCE(IF(ROWS(B2:B4)>3,9,1))"),
+            ("A4", "2"),
+        ];
+        // H1 gets room when A3 loses it.
+        let others = [("H1", "=SEQUENCE(4)"), ("H4", "x")];
+        let mut s = typed(&[&numbers[..], &keys, &others].concat());
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7)]);
+        let mut other = EditSession::from_workbook(s.workbook().clone());
+        other.insert_rows(0, 3, 1).unwrap();
+        assert_eq!(blocked(&other.wb.sheets[0]), [(2, 0)]);
+        table_refused(&mut s, sums);
+        assert!(s.can_undo() && s.can_redo());
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(blocked(&s.wb.sheets[0]), [(0, 7)]);
+
+        // Errors that were there stay or go down with their formulas.
+        let keys = [("A2", "1"), ("A3", "1"), ("A4", "2")];
+        let others = [
+            ("J2", "=SEQUENCE(2)"),
+            ("J3", "x"),
+            ("H4", "=SEQUENCE(1,2)"),
+            ("I4", "x"),
+            ("H6", "=SEQUENCE(2)"),
+            ("H7", "x"),
+        ];
+        let mut s = typed(&[&numbers[..], &keys, &others].concat());
+        assert_eq!(blocked(&s.wb.sheets[0]), [(1, 9), (3, 7), (5, 7)]);
+        sums(&mut s).unwrap();
+        assert_eq!(blocked(&s.wb.sheets[0]), [(1, 9), (4, 7), (8, 7)]);
+        assert_eq!(text_at(&s, "A7"), "Grand Total");
+    }
+
+    #[test]
+    fn subtotals_under_and_beside_results_come_and_go() {
+        let make = || {
+            typed(&[
+                ("A1", "Group"),
+                ("B1", "Sum"),
+                ("A2", "a"),
+                ("A3", "a"),
+                ("A4", "a"),
+                ("B2", "=SEQUENCE(3)"),
+                ("D2", "=SEQUENCE(9)"),
+            ])
+        };
+        for mut s in in_each_mode(make, "B2") {
+            let before = report(&s);
+            let done = |s: &EditSession| {
+                let report = report(s);
+                assert_eq!(report[..4], before[..4]);
+                assert_eq!([&report[4][0], &report[5][0]], ["a Total", "Grand Total"]);
+                let sum = |row| s.wb.sheets[0].get_cell(row, 1).unwrap().formula.clone();
+                assert_eq!(sum(4).as_deref(), Some("SUBTOTAL(9,B2:B4)"));
+                assert_eq!(sum(5).as_deref(), Some("SUBTOTAL(9,B2:B5)"));
+            };
+            sums(&mut s).unwrap();
+            done(&s);
+            assert!(s.undo());
+            assert_eq!(report(&s), before);
+            assert!(s.redo());
+            done(&s);
+            work_out(&mut s);
+            done(&s);
+            assert_eq!(["B5", "B6"].map(|name| text_at(&s, name)), ["6", "6"]);
+            assert_eq!(text_at(&s, "D10"), "9");
+        }
+
+        // With nothing else in their rows, they can go again.
+        let mut s = make();
+        s.clear_range(0, 1, 3, 1, 3).unwrap();
+        let before = report(&s);
+        sums(&mut s).unwrap();
+        work_out(&mut s);
+        s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+        assert_eq!(report(&s), before);
+        assert!(s.undo());
+        assert_eq!(text_at(&s, "A6"), "Grand Total");
+    }
+
+    /// A report of one row with its two totals in rows 3 and 4, and more inputs. The filter
+    /// shows only the rows with these labels.
+    fn filtered_report(labels: &[&str], others: &[(&str, &str)], mode: Mode) -> EditSession {
+        report_with_filter(labels, others, mode, false)
+    }
+
+    /// The same, and all groups can be folded before the filter is applied.
+    fn report_with_filter(
+        labels: &[&str],
+        others: &[(&str, &str)],
+        mode: Mode,
+        folded: bool,
+    ) -> EditSession {
+        use super::outline::Outline;
+        let own = [
+            ("A1", "Group"),
+            ("A2", "a"),
+            ("A3", "a Total"),
+            ("A4", "Grand Total"),
+            ("B1", "Sum"),
+            ("B2", "10"),
+            ("B3", "=SUBTOTAL(9,B2:B2)"),
+            ("B4", "=SUBTOTAL(9,B2:B3)"),
+        ];
+        let mut s = typed(&[&own[..], others].concat());
+        s.outline(0, false, 1, 2, Outline::Group).unwrap();
+        s.outline(0, false, 1, 1, Outline::Group).unwrap();
+        if folded {
+            s.outline(0, false, 3, 3, Outline::Detail(false)).unwrap();
+        }
+        if !labels.is_empty() {
+            let shown = labels.iter().map(|label| label.to_string()).collect();
+            s.filter_values(0, KEY_AND_SUM, 0, shown).unwrap();
+        }
+        type_in(&mut s, &[]);
+        s.wb.calculation.mode = mode;
+        s
+    }
+
+    /// The totals stay, and with them all that the sheet has.
+    fn totals_stay(s: &mut EditSession, why: &str) {
+        let (before, steps) = (s.snapshot(), history(s));
+        let error = s.remove_subtotals(0, KEY_AND_SUM).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+        assert!(old.cells == new.cells);
+        assert!(old.rows == new.rows);
+        assert_eq!(old.filter_hidden_rows, new.filter_hidden_rows);
+        assert!(old.auto_filter == new.auto_filter);
+        assert_eq!(old.outline_depths(), new.outline_depths());
+        assert_eq!(history(s), steps);
+        assert!(s.can_undo() && s.can_redo());
+    }
+
+    #[test]
+    fn totals_that_a_filter_hides_are_not_removed_in_part() {
+        const FILTER: &str = "Clear the current filter first.";
+        // Without one of the rows, G5 loses its room where G6 had none.
+        let others = [
+            ("G5", "=SEQUENCE(1,IF(ROWS(A2:A5)<4,3,2))"),
+            ("I5", "x"),
+            ("G6", "=SEQUENCE(IF(ROWS(A2:A5)<4,1,2))"),
+            ("G7", "x"),
+        ];
+        let all = ["a", "a Total", "Grand Total"];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            for (labels, hidden) in [
+                (&["a", "a Total"][..], 3),
+                (&["a", "Grand Total"][..], 2),
+                (&["a"][..], 2),
+            ] {
+                let mut s = filtered_report(labels, &others, mode);
+                assert!(s.wb.sheets[0].filtered_out(hidden));
+                let shown =
+                    |s: &EditSession| ["G5", "H5", "I5", "G6", "G7"].map(|name| text_at(s, name));
+                let before = shown(&s);
+                assert_eq!(before, ["1", "2", "x", "#SPILL!", "x"]);
+                totals_stay(&mut s, FILTER);
+                s.recalculate_with_date(None).unwrap();
+                assert_eq!(shown(&s), before);
+                // With all rows there, the formula is what stands in the way.
+                s.clear_filter(0).unwrap();
+                type_in(&mut s, &[]);
+                totals_stay(&mut s, INPUT_SPILL_MESSAGE);
+            }
+
+            // Somebody hid the row, and there is a filter.
+            let mut s = filtered_report(&all, &[], mode);
+            s.hide_rows(0, 2..=2).unwrap();
+            type_in(&mut s, &[]);
+            totals_stay(&mut s, FILTER);
+        }
+    }
+
+    #[test]
+    fn totals_that_a_filter_hides_on_the_way_are_not_removed_in_part() {
+        // Without one of the rows, G5 loses its room where G6 had none.
+        let others = [
+            ("G5", "=SEQUENCE(1,IF(ROWS(A2:A5)<4,3,2))"),
+            ("I5", "x"),
+            ("G6", "=SEQUENCE(IF(ROWS(A2:A5)<4,1,2))"),
+            ("G7", "x"),
+        ];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = report_with_filter(&["a", "Grand Total"], &others, mode, true);
+            let shown = |s: &EditSession| {
+                let sheet = &s.wb.sheets[0];
+                // The rows are folded, and the filter did not look at them.
+                assert!(sheet.is_row_hidden(1) && sheet.is_row_hidden(2));
+                assert!(!sheet.is_row_hidden(3) && sheet.filter_hidden_rows.is_empty());
+                assert_eq!(sheet.outline_line(false, 3), (0, true));
+                assert_eq!(sheet.outline_depths(), [2, 0]);
+                ["A3", "A4", "G5", "H5", "I5", "G6", "G7"].map(|name| text_at(s, name))
+            };
+            let before = shown(&s);
+            let wanted = ["a Total", "Grand Total", "1", "2", "x", "#SPILL!", "x"];
+            assert_eq!(before, wanted);
+            totals_stay(&mut s, "Clear the current filter first.");
+            assert_eq!(shown(&s), before);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(shown(&s), before);
+            // With all rows there, the formula is what stands in the way.
+            s.clear_filter(0).unwrap();
+            type_in(&mut s, &[]);
+            totals_stay(&mut s, INPUT_SPILL_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn totals_that_show_or_are_only_folded_are_removed() {
+        use super::outline::Outline;
+        let all = ["a", "a Total", "Grand Total"];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let visible = filtered_report(&all, &[], mode);
+            // The filter hides the row of the group, and not its totals.
+            let detail = filtered_report(&all[1..], &[], mode);
+            assert!(detail.wb.sheets[0].filtered_out(1));
+            let mut folded = filtered_report(&all, &[], mode);
+            folded
+                .outline(0, false, 3, 3, Outline::Detail(false))
+                .unwrap();
+            assert!(folded.wb.sheets[0].filtered_out(2));
+            // The same the other way round.
+            let folded_first = report_with_filter(&all, &[], mode, true);
+            assert!(folded_first.wb.sheets[0].filtered_out(2));
+            // Without a filter, a hidden row goes like any other.
+            let mut by_hand = filtered_report(&[], &[], mode);
+            by_hand.hide_rows(0, 2..=2).unwrap();
+            for (mut s, hides) in [
+                (visible, false),
+                (detail, true),
+                (folded, false),
+                (folded_first, false),
+                (by_hand, false),
+            ] {
+                s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+                let check = |s: &EditSession| {
+                    assert_eq!(
+                        report(s)[..4],
+                        [["Group", "Sum"], ["a", "10"], ["", ""], ["", ""]]
+                    );
+                    assert_eq!(s.wb.sheets[0].outline_depths(), [0, 0]);
+                    assert_eq!(s.wb.sheets[0].is_row_hidden(1), hides);
+                };
+                check(&s);
+                assert!(s.undo());
+                assert_eq!(
+                    ["A3", "A4"].map(|name| text_at(&s, name)),
+                    ["a Total", "Grand Total"]
+                );
+                assert!(s.redo());
+                s.recalculate_with_date(None).unwrap();
+                check(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_is_no_label_of_a_subtotal() {
+        use super::outline::Outline;
+        let make = |labels: &[(&str, &str)]| {
+            let own = [
+                ("B1", "Sum"),
+                ("B2", "10"),
+                ("B3", "=SUBTOTAL(9,B2:B2)"),
+                ("B4", "=SUBTOTAL(9,B2:B3)"),
+                ("D11", "a"),
+                ("D12", "a Total"),
+                ("D13", "Grand Total"),
+            ];
+            let mut s = typed(&[&own[..], labels].concat());
+            s.outline(0, false, 1, 2, Outline::Group).unwrap();
+            s.outline(0, false, 1, 1, Outline::Group).unwrap();
+            assert_eq!(text_at(&s, "A3"), "a Total");
+            assert_eq!(text_at(&s, "A4"), "Grand Total");
+            s
+        };
+        // Somebody typed these.
+        let typed_labels = [
+            ("A1", "Group"),
+            ("A2", "a"),
+            ("A3", "a Total"),
+            ("A4", "Grand Total"),
+        ];
+        let mut s = make(&typed_labels);
+        s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+        assert_eq!(report(&s)[..3], [["Group", "Sum"], ["a", "10"], ["", ""]]);
+
+        // The grand total is an older array formula, with two more cells under it.
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = make(&typed_labels);
+            let sheet = &mut s.wb.sheets[0];
+            sheet.get_cell_mut(3, 1).unwrap().array_range = Some(area("B4:B6"));
+            for row in [4, 5] {
+                sheet.set_cell(row, 1, cell(10.));
+            }
+            s.wb.calculation.mode = mode;
+            let (before, steps) = (s.snapshot(), history(&s));
+            let error = s.remove_subtotals(0, KEY_AND_SUM).unwrap_err();
+            assert!(error.to_string().contains("outline or summary"), "{error}");
+            let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+            assert!(old.cells == new.cells);
+            assert_eq!(new.outline_depths(), [2, 0]);
+            assert_eq!(history(&s), steps);
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["A4", "B4", "B5", "B6"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["Grand Total", "10", "10", "10"]);
+        }
+
+        // Other results are in the rows of both totals, also where somebody cleared them.
+        let kept = |s: &mut EditSession| {
+            let (before, steps) = (s.snapshot(), history(s));
+            assert!(s.remove_subtotals(0, KEY_AND_SUM).is_err());
+            let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+            assert!(old.cells == new.cells);
+            assert_eq!(new.outline_depths(), [2, 0]);
+            assert_eq!(history(s), steps);
+            assert!(s.can_undo() && s.can_redo());
+        };
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = make(&typed_labels);
+            type_in(&mut s, &[("G2", "=SEQUENCE(3)"), ("G5", "x")]);
+            s.wb.calculation.mode = mode;
+            if mode == Mode::Manual {
+                s.clear_range(0, 2, 6, 3, 6).unwrap();
+                type_in(&mut s, &[]);
+                assert_eq!(["G3", "G4"].map(|name| text_at(&s, name)), ["", ""]);
+            }
+            kept(&mut s);
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["G2", "G3", "G4", "G5"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["1", "2", "3", "x"]);
+
+            // Without the two rows, G1 has three results, and G5 comes up to G3.
+            let formula = ("G1", "=SEQUENCE(IF(ROWS(A2:A5)<4,3,1))");
+            let mut s = make(&typed_labels);
+            type_in(&mut s, &[formula, ("G5", "x")]);
+            s.wb.calculation.mode = mode;
+            kept(&mut s);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(["G1", "G5"].map(|name| text_at(&s, name)), ["1", "x"]);
+
+            // They have room here. G6 has none before or after, and J6 goes up whole.
+            let mut s = make(&typed_labels);
+            let others = [
+                formula,
+                ("G6", "=SEQUENCE(2)"),
+                ("G7", "x"),
+                ("J6", "=SEQUENCE(2)"),
+            ];
+            type_in(&mut s, &others);
+            s.wb.calculation.mode = mode;
+            s.remove_subtotals(0, KEY_AND_SUM).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            let shown = ["G1", "G2", "G3", "G4", "G5"].map(|name| text_at(&s, name));
+            assert_eq!(shown, ["1", "2", "3", "#SPILL!", "x"]);
+            assert_eq!(["J4", "J5"].map(|name| text_at(&s, name)), ["1", "2"]);
+            assert_eq!(text_at(&s, "A3"), "");
+            assert!(s.undo() && s.undo());
+            assert_eq!(
+                ["A3", "A4"].map(|name| text_at(&s, name)),
+                ["a Total", "Grand Total"]
+            );
+        }
+
+        let all = [("A1", "Group"), ("A2", "=FILTER(D11:D13,D11:D13<>\"\")")];
+        // Only the last one is a label.
+        let some = [
+            ("A1", "Group"),
+            ("A2", "=FILTER(D11:D12,D11:D12<>\"\")"),
+            ("A4", "Grand Total"),
+        ];
+        for labels in [&all[..], &some] {
+            for mut s in in_each_mode(|| make(labels), "A2") {
+                let (before, steps) = (s.snapshot(), history(&s));
+                let error = s.remove_subtotals(0, KEY_AND_SUM).unwrap_err();
+                assert!(error.to_string().contains("outline or summary"), "{error}");
+                let (old, new) = (&before.sheets[0], &s.wb.sheets[0]);
+                assert!(old.cells == new.cells);
+                assert_eq!(new.outline_depths(), [2, 0]);
+                assert_eq!(history(&s), steps);
+                work_out(&mut s);
+                assert_eq!(text_at(&s, "A3"), "a Total");
+                assert_eq!(["B3", "B4"].map(|name| text_at(&s, name)), ["10", "10"]);
+            }
+        }
+    }
+
     #[test]
     fn a_later_calculation_takes_no_room_from_a_header() {
         for formula in ["=SEQUENCE(ROW(A4)-1)", "=SEQUENCE(ROW(A4)*2-5)"] {
