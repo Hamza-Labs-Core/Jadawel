@@ -2605,6 +2605,111 @@ fn a_pass_that_does_not_end_leaves_nothing_of_the_one_before_it() {
     }
 }
 
+/// The workbook of a file that may have this many cells.
+fn with_most(file: &[u8], most: usize) -> Workbook {
+    let limits = SecurityLimits {
+        max_materialized_cells: most,
+        ..Default::default()
+    };
+    parse_bytes(file, Some("a.xlsx"), &limits).unwrap()
+}
+
+/// D1 gets three values for a zero in A1, and comes before F1, which reads it. F1 stays as it is, so
+/// it still needs its three cells. If there is no room for both, all results stay as they were, with
+/// steps enough for new ones.
+#[test]
+fn a_result_that_gets_larger_does_not_take_the_cells_of_another_one() {
+    let s = session(&[
+        ("A1", "1"),
+        ("B2", "3"),
+        ("B3", "9"),
+        ("B4", "5"),
+        ("D1", "=INDEX(B2:B4,A1)"),
+        ("F1", "=SEQUENCE(3,1,D1)"),
+    ]);
+    let file = saved(&s);
+    let (one, all) = (["3", "", ""], ["3", "9", "5"]);
+    let same = ["3", "4", "5", ""];
+    let look = |s: &EditSession, wanted: [&str; 3], what: &str| {
+        assert_eq!(column(s, "D", 1..=3), wanted, "{what}");
+        assert_eq!(column(s, "F", 1..=4), same, "{what}");
+        let count = if wanted == all { 10 } else { 8 };
+        assert_eq!(s.workbook().sheets[0].cells.len(), count, "{what}");
+        let text = Package::read_all(&saved(s)).text(SALES).to_owned();
+        assert!(text.contains("ref=\"F1:F3\""), "{what}: {text}");
+    };
+    // Whether the results are those of the file or were worked out here.
+    for is_own in [false, true] {
+        for most in [8, 9, 10] {
+            let what = format!("{is_own}, {most}");
+            let mut s = EditSession::from_workbook(with_most(&file, most));
+            if is_own {
+                put(&mut s, "A1", "2");
+                assert_eq!(column(&s, "F", 1..=4), ["9", "10", "11", ""], "{what}");
+                put(&mut s, "A1", "1");
+            }
+            look(&s, one, &what);
+            put(&mut s, "A1", "0");
+            let has_room = most == 10;
+            let wanted = if has_room { all } else { one };
+            look(&s, wanted, &what);
+            assert_eq!(s.recalc_report().incomplete(), !has_room, "{what}");
+            assert!(s.recalc_report().blocked_coords.is_empty(), "{what}");
+
+            let file = saved(&s);
+            let mut wb = with_most(&file, most);
+            for _ in 0..2 {
+                let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+                assert_eq!(report.incomplete(), !has_room, "{what}");
+                look(&EditSession::from_workbook(wb.clone()), wanted, &what);
+            }
+            // With more room the results are there.
+            let mut wb = with_most(&file, 10);
+            let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert!(!report.incomplete(), "{what}");
+            look(&EditSession::from_workbook(wb), all, &what);
+
+            put(&mut s, "A1", "1");
+            look(&s, one, &what);
+            assert!(!s.recalc_report().incomplete(), "{what}");
+        }
+    }
+}
+
+/// A result that is too large by itself says so, and so does one with something in its way. The
+/// others are worked out all the same.
+#[test]
+fn a_result_without_room_or_with_a_cell_in_its_way_still_says_so() {
+    let numbers = [("A1", "0"), ("B2", "3"), ("B3", "9"), ("B4", "5")];
+    // It never had more than its own cell.
+    let mut s = EditSession::from_workbook(with_most(&saved(&session(&numbers)), 6));
+    put(&mut s, "D1", "=INDEX(B2:B4,A1)");
+    assert_eq!(column(&s, "D", 1..=3), ["#LIMIT!", "", ""]);
+    assert!(!s.recalc_report().timed_out);
+
+    // It had two, and wants a third one.
+    let s = session(&[("A1", "2"), ("F1", "=SEQUENCE(A1)")]);
+    let mut s = EditSession::from_workbook(with_most(&saved(&s), 3));
+    put(&mut s, "A1", "1");
+    put(&mut s, "A1", "2");
+    assert_eq!(column(&s, "F", 1..=3), ["1", "2", ""]);
+    put(&mut s, "A1", "3");
+    assert_eq!(column(&s, "F", 1..=3), ["#LIMIT!", "", ""]);
+    assert!(!s.recalc_report().timed_out);
+
+    let mut s = session(&numbers);
+    put(&mut s, "A1", "1");
+    put(&mut s, "D1", "=INDEX(B2:B4,A1)");
+    put(&mut s, "F1", "=SEQUENCE(3,1,D1)");
+    let mut s = EditSession::from_workbook(with_most(&saved(&s), 9));
+    put(&mut s, "F3", "7");
+    put(&mut s, "A1", "0");
+    assert_eq!(column(&s, "D", 1..=3), ["3", "9", "5"]);
+    assert_eq!(column(&s, "F", 1..=3), ["#SPILL!", "", "7"]);
+    assert!(!s.recalc_report().timed_out);
+    assert!(s.recalc_report().blocked_coords.contains(&(0, 0, 5)));
+}
+
 /// It has all values for a zero, also out of whole columns, which fill nothing on their own.
 #[test]
 fn a_fixed_array_gets_all_values_for_a_zero() {
