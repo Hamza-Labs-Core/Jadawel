@@ -1366,7 +1366,7 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
         let columns = table.columns.iter().enumerate();
         let mut used: HashSet<String> = columns
             .filter(|(i, _)| !is_new(*i))
-            .map(|(_, column)| column.name.to_lowercase())
+            .map(|(_, column)| column_key(&column.name))
             .collect();
         for i in (0..table.columns.len()).filter(|&i| is_new(i)) {
             let at = (range.start_row, range.start_col + i as u32);
@@ -1375,7 +1375,7 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             let style_id = old.map_or(0, |cell| cell.style_id);
             let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
             let name = unique_column_name_against(wanted.as_deref(), &used);
-            used.insert(name.to_lowercase());
+            used.insert(column_key(&name));
             let column = &mut table.columns[i];
             if column.name != name {
                 let before = std::mem::replace(&mut column.name, name.clone());

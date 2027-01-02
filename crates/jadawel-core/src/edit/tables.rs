@@ -209,7 +209,7 @@ pub(super) fn header_cells<'a>(
         } else {
             whole_column_name(&to_column(&text), &used).ok_or_else(too_long)?
         };
-        used.insert(name.to_lowercase());
+        used.insert(column_key(&name));
         let shown = column_text(&name);
         let mut value = CellValue::text(&*shown);
         if !is_blank {

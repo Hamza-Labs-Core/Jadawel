@@ -377,7 +377,7 @@ impl Table {
             .iter()
             .enumerate()
             .filter(|&(i, _)| skip_idx != Some(i))
-            .map(|(_, c)| c.name.to_lowercase())
+            .map(|(_, c)| column_key(&c.name))
             .collect();
         unique_column_name_against(preferred, &used)
     }
@@ -433,6 +433,12 @@ pub fn column_text(name: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// What the names of two columns in one table may not share. References go by the text that a
+/// header shows, in any case, so `_x005F_x0041_` and `_X0041_` are the same name for them.
+pub fn column_key(name: &str) -> String {
+    column_text(name).to_lowercase()
+}
+
 /// `text` as the name of a column. A name that is fine already stays as it is.
 fn column_name(text: &str, longest: usize) -> String {
     let shown = column_text(text);
@@ -459,24 +465,24 @@ fn column_name(text: &str, longest: usize) -> String {
     out
 }
 
-/// Allocates a unique non-empty column name given a set of already-used lowercase names.
+/// Allocates a unique non-empty column name given the [`column_key`] of each used one.
 /// Preserves leading/trailing spaces verbatim (as Excel requires so header cells and
 /// structured references like `Sales[[ Cost ]]` always agree).
 ///
 /// The name is written as Excel files have it: at most [`MAX_COLUMN_NAME`] characters, and
 /// a line break as `_x000a_`. [`column_text`] gives what its header cell shows.
-pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<String>) -> String {
+pub fn unique_column_name_against(preferred: Option<&str>, used: &HashSet<String>) -> String {
     let base = preferred.filter(|s| !s.trim().is_empty());
     if let Some(raw) = base {
         let raw = column_name(raw, MAX_COLUMN_NAME);
-        if !used_lower.contains(&raw.to_lowercase()) {
+        if !used.contains(&column_key(&raw)) {
             return raw;
         }
         let mut suffix = 2u32;
         loop {
             let end = suffix.to_string();
             let candidate = column_name(&raw, MAX_COLUMN_NAME - end.len()) + &end;
-            if !used_lower.contains(&candidate.to_lowercase()) {
+            if !used.contains(&column_key(&candidate)) {
                 return candidate;
             }
             suffix = suffix.saturating_add(1);
@@ -485,7 +491,7 @@ pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<
     let mut n = 1u32;
     loop {
         let candidate = format!("Column{n}");
-        if !used_lower.contains(&candidate.to_lowercase()) {
+        if !used.contains(&column_key(&candidate)) {
             return candidate;
         }
         n = n.saturating_add(1);
@@ -494,9 +500,9 @@ pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<
 
 /// The name that [`unique_column_name_against`] gives a column for `text`, if that leaves all of
 /// the text in it. `None` if it is too long, also with the number that it needs.
-pub(crate) fn whole_column_name(text: &str, used_lower: &HashSet<String>) -> Option<String> {
+pub(crate) fn whole_column_name(text: &str, used: &HashSet<String>) -> Option<String> {
     let whole = column_name(text, usize::MAX);
-    let free = |name: &String| !used_lower.contains(&name.to_lowercase());
+    let free = |name: &String| !used.contains(&column_key(name));
     let room = MAX_COLUMN_NAME.checked_sub(column_text(&whole).encode_utf16().count())?;
     if free(&whole) {
         return Some(whole);
