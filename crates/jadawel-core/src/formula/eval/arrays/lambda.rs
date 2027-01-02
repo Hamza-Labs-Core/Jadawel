@@ -121,8 +121,22 @@ pub(in crate::formula) fn named_lambda(
     at: CellCoord,
     name: &str,
 ) -> Option<(usize, Expr)> {
+    defined_lambda(wb, at, without_user_defined(name))
+}
+
+/// The name of a function without what a file puts before one that is not of Excel. That is there
+/// once: what comes after it is the name, also if it starts the same way.
+pub(in crate::formula) fn without_user_defined(name: &str) -> &str {
+    name.strip_prefix("_XLUDF.").unwrap_or(name)
+}
+
+/// The function with exactly this name in the workbook.
+pub(in crate::formula) fn defined_lambda(
+    wb: &Workbook,
+    at: CellCoord,
+    name: &str,
+) -> Option<(usize, Expr)> {
     let sheet = at.0;
-    let name = name.strip_prefix("_XLUDF.").unwrap_or(name);
     if wb.defined_names.is_empty() && wb.sheets.get(sheet)?.local_names.is_empty() {
         return None;
     }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
-use crate::formula::eval::named_lambda;
+use crate::formula::eval::{defined_lambda, without_user_defined};
 use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
@@ -697,6 +697,34 @@ pub(super) fn asks_where(function: &str, args: &[Expr], index: usize) -> bool {
     }
 }
 
+/// Which argument of a function is one that it calls for each value, as in `MAP(A1:A9,Twice)`.
+fn callback_place(function: &str, count: usize) -> Option<usize> {
+    match function {
+        "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => count.checked_sub(1),
+        "GROUPBY" => Some(2),
+        "PIVOTBY" => Some(3),
+        _ => None,
+    }
+}
+
+/// The same if only its name is there. That is no value, so nothing in it is read where the name
+/// is defined: the function is worked out for the sheet of the formula.
+pub(super) fn callback(function: &str, args: &[Expr]) -> Option<usize> {
+    let index = callback_place(function, args.len())?;
+    matches!(args.get(index), Some(Expr::Name(_))).then_some(index)
+}
+
+/// The name of such a function without what a file puts before it.
+pub(super) fn callback_name(name: &str) -> &str {
+    let name = without_outside(name);
+    name.strip_prefix("_xleta.").unwrap_or(name)
+}
+
+/// Whether this is a function. The name of one has no value without a call, and reads nothing.
+fn is_function(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
+}
+
 /// Find the formulas in a range. Returns whether the steps or the time ran out.
 fn add_range_deps(
     formula_cells: &FormulaCells,
@@ -754,23 +782,32 @@ fn called_by<'a>(
     let mut found = Vec::new();
     let mut looked_up = HashSet::new();
     let mut counted = HashSet::new();
+    let mut followed = HashSet::new();
     let mut names = Vec::new();
     let mut own = HashMap::new();
     for expr in formula {
         names_in(at.0, expr, &mut own, &mut names, steps);
     }
     while let Some((sheet, name, is_call)) = names.pop() {
-        let name = without_outside(&name);
-        let name = match name.strip_prefix("_XLUDF.") {
-            Some(name) if is_call => name,
-            _ => name,
-        };
+        let written = without_outside(&name);
+        let mut name = written;
+        if is_call {
+            name = without_user_defined(written);
+        }
         let key = (sheet, spelling(wb, sheet, name), is_call);
         if looked_up.contains(&key) {
             continue;
         }
+        let mut definition = wb.resolve_name(sheet, name);
+        if definition.is_none() && is_call && name == written {
+            // Only the name of a callback still has small letters.
+            if let Some(rest) = in_small_letters(name) {
+                name = rest;
+                definition = wb.resolve_name(sheet, name);
+            }
+        }
         // One that is used as a value and called, or reached from two sheets, is still one.
-        let meant = match wb.resolve_name(sheet, name) {
+        let meant = match definition {
             Some((_, text)) => Ok(text.as_ptr()),
             None => Err(name.to_lowercase()),
         };
@@ -783,34 +820,61 @@ fn called_by<'a>(
         }
         looked_up.insert(key);
         if is_new {
-            counted.insert(meant);
+            counted.insert(meant.clone());
+        }
+        // Written in another way, it is still the same for the same sheet.
+        if !followed.insert((sheet, meant, is_call)) {
+            continue;
         }
         let from = (sheet, at.1, at.2);
         if is_call {
             // A function is worked out for the sheet where it is called.
-            if let Some((_, body)) = named_lambda(wb, from, name) {
+            if let Some((_, body)) = defined_lambda(wb, from, name) {
                 names_in(sheet, &body, &mut own, &mut names, steps);
                 found.push((from, body));
             }
         } else if let Some((scope, value)) = tables::definition(wb, from, name, NAME_PARSE_DEPTH) {
             // The cells that it means are found where it is used.
-            names_in(scope, &value, &mut own, &mut names, steps);
+            if !is_function(&value) {
+                names_in(scope, &value, &mut own, &mut names, steps);
+            }
         }
     }
     Some(found)
 }
 
-/// One way to write a name for all that mean the same. A file can have two names that only differ in
-/// their case, and then each of them means itself.
-fn spelling(wb: &Workbook, sheet: usize, name: &str) -> String {
+/// The rest of a name that starts like one that is not of Excel, in small letters.
+fn in_small_letters(name: &str) -> Option<&str> {
+    let (start, rest) = name.split_at_checked("_xludf.".len())?;
+    start.eq_ignore_ascii_case("_xludf.").then_some(rest)
+}
+
+/// One way to write a name for all that mean the same, and the sheet where it is looked for. A file
+/// can have two names that only differ in their case, and then each of them means itself. The last
+/// part says so: written in a third way, it is one of them, and nobody can tell which.
+fn spelling(wb: &Workbook, sheet: usize, name: &str) -> (usize, String, bool) {
+    let (sheet, name) = match name.rsplit_once('!') {
+        Some((on, key)) => match wb.sheet_index_by_name(on) {
+            Some(sheet) => (sheet, key),
+            // There is no such name.
+            None => return (usize::MAX, name.to_lowercase(), false),
+        },
+        None => (sheet, name),
+    };
     let on_sheet = wb.sheets.get(sheet);
     let is_there = on_sheet.is_some_and(|sheet| sheet.local_names.contains_key(name))
         || wb.defined_names.contains_key(name);
     if is_there {
-        name.to_owned()
+        (sheet, name.to_owned(), true)
     } else {
-        name.to_lowercase()
+        (sheet, name.to_lowercase(), false)
     }
+}
+
+/// Whether a `LET` or `LAMBDA` around this part of a formula gives this name.
+fn is_given(own: &HashMap<String, usize>, name: &str) -> bool {
+    name.ends_with(INSIDE)
+        || !own.is_empty() && own.contains_key(&tables::plain(name).to_lowercase())
 }
 
 /// The names in a formula, and the functions that it calls, which the last part says. `own` has how
@@ -825,9 +889,8 @@ fn names_in(
 ) {
     *steps += 1;
     match expr {
-        Expr::Name(name) if !name.ends_with(INSIDE) => {
-            let is_own = !own.is_empty() && own.contains_key(&tables::plain(name).to_lowercase());
-            if !is_own {
+        Expr::Name(name) => {
+            if !is_given(own, name) {
                 names.push((sheet, name.clone(), false));
             }
         }
@@ -843,6 +906,7 @@ fn names_in(
                 names.push((sheet, name.clone(), true));
             }
             let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let callback = callback(name, args);
             let mut given = Vec::new();
             let mut next = None;
             for (index, arg) in args.iter().enumerate() {
@@ -853,6 +917,12 @@ fn names_in(
                         *steps += 1;
                         if !name.ends_with(INSIDE) {
                             next = Some(tables::plain(name).to_lowercase());
+                        }
+                    }
+                    Expr::Name(function) if callback == Some(index) => {
+                        *steps += 1;
+                        if !is_given(own, function) {
+                            names.push((sheet, callback_name(function).to_owned(), true));
                         }
                     }
                     _ => names_in(sheet, arg, own, names, steps),
@@ -878,7 +948,8 @@ fn names_in(
     }
 }
 
-/// Whether an argument is nothing but such cells. The formula can be in one of them.
+/// Whether an argument is nothing but such cells, or no value at all. The formula can be in one of
+/// them.
 fn is_only_located(
     wb: &Workbook,
     at: CellCoord,
@@ -886,6 +957,9 @@ fn is_only_located(
     args: &[Expr],
     index: usize,
 ) -> bool {
+    if callback(function, args) == Some(index) {
+        return true;
+    }
     asks_where(function, args, index)
         && match &args[index] {
             Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
@@ -1049,6 +1123,9 @@ fn collect_expr_deps_budgeted(
             let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return false;
             };
+            if is_function(&sub) {
+                return false;
+            }
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
@@ -1218,6 +1295,9 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
+            if is_function(&sub) {
+                return Ok(false);
+            }
             collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,

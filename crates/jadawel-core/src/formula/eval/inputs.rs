@@ -4,7 +4,7 @@
 //! are others.
 use std::collections::{BTreeMap, HashMap};
 
-use crate::formula::ast::{asks_where, CellCoord, Expr};
+use crate::formula::ast::{asks_where, callback, callback_name, CellCoord, Expr};
 use crate::formula::cells::RangeKey;
 use crate::formula::excel_names::plain_function;
 use crate::formula::tables;
@@ -110,6 +110,26 @@ impl Reads {
         is_marked || !self.given.is_empty() && self.given.contains(&plain.to_lowercase())
     }
 
+    /// A function that is called, and what it reads if it is one of the workbook.
+    fn called(&mut self, wb: &Workbook, at: CellCoord, name: &str, names: usize) {
+        self.function(name);
+        if names < MAX_NAMES
+            && (!wb.defined_names.is_empty()
+                || wb
+                    .sheets
+                    .get(at.0)
+                    .is_some_and(|s| !s.local_names.is_empty()))
+            && !self.functions.contains(&(at.0, name.to_owned()))
+        {
+            if let Some((_, def)) = super::arrays::named_lambda(wb, at, name) {
+                self.functions.insert((at.0, name.to_owned()));
+                let given = std::mem::take(&mut self.given);
+                self.walk(wb, at, &def, names + 1);
+                self.given = given;
+            }
+        }
+    }
+
     fn walk(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) {
         match expr {
             Expr::CellRef { sheet, row, col } => {
@@ -153,22 +173,7 @@ impl Reads {
                 }
             }
             Expr::Call { name, args } => {
-                self.function(name);
-                if names < MAX_NAMES
-                    && (!wb.defined_names.is_empty()
-                        || wb
-                            .sheets
-                            .get(at.0)
-                            .is_some_and(|s| !s.local_names.is_empty()))
-                    && !self.functions.contains(&(at.0, name.clone()))
-                {
-                    if let Some((_, def)) = super::arrays::named_lambda(wb, at, name) {
-                        self.functions.insert((at.0, name.clone()));
-                        let given = std::mem::take(&mut self.given);
-                        self.walk(wb, at, &def, names + 1);
-                        self.given = given;
-                    }
-                }
+                self.called(wb, at, name, names);
                 let outside = self.given.len();
                 let last = args.len().saturating_sub(1);
                 let step = match &**name {
@@ -183,7 +188,15 @@ impl Reads {
                         _ => None,
                     }));
                 }
+                let callback = callback(name, args);
                 for (index, arg) in args.iter().enumerate() {
+                    // It is worked out for the sheet of the formula, like one that is called.
+                    if let (Expr::Name(function), true) = (arg, callback == Some(index)) {
+                        if !self.is_given(function) {
+                            self.called(wb, at, callback_name(function), names);
+                        }
+                        continue;
+                    }
                     let is_place = matches!(arg, Expr::CellRef { .. } | Expr::RangeRef { .. })
                         && asks_where(name, args, index);
                     if !is_place {

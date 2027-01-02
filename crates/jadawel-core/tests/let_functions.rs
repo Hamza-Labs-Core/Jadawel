@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Functions that `LET` gives a name, such as `LET(f,LAMBDA(x,x*2),f(3))`.
 use jadawel_core::formula::{parse_formula, shown_formula, DependencyGraph};
-use jadawel_core::model::{Cell, CellValue};
-use jadawel_core::EditSession;
+use jadawel_core::model::{Cell, CellError, CellValue, MergedRange};
+use jadawel_core::{recalculate_workbook, EditSession, EvalLimits, Workbook};
 
 mod cells;
 use cells::*;
@@ -3292,6 +3292,267 @@ fn a_formula_with_too_many_names_to_follow_has_no_result() {
         let found = graph.map(|graph| graph.deps[&(0, 0, 0)].clone());
         assert_eq!(found, is_all.then(|| vec![(0, 0, 25)]), "{formula}");
     }
+}
+
+/// A workbook with two sheets that are the same but for their names, and with these names.
+fn with_two_sheets(names: &[(&str, &str)]) -> Workbook {
+    let mut wb = session(&[("Y1", "5"), ("Z1", "6")]).workbook().clone();
+    let mut other = wb.sheets[0].clone();
+    other.name = "Other".into();
+    wb.sheets[0].name = "First".into();
+    wb.sheets.push(other);
+    for (name, text) in names {
+        wb.defined_names.insert((*name).into(), (*text).into());
+    }
+    wb
+}
+
+fn set_formula(wb: &mut Workbook, sheet: usize, cell: &str, formula: &str) {
+    let place = at(cell);
+    let cell = Cell {
+        formula: Some(formula.into()),
+        ..Cell::default()
+    };
+    wb.sheets[sheet].set_cell(place.start_row, place.start_col, cell);
+}
+
+/// What the cells of a formula in A1 of a sheet are, or `None` if nobody can tell.
+fn cells_read(wb: &Workbook, sheet: usize, formula: &str) -> Option<Vec<(usize, u32, u32)>> {
+    let parsed = [((sheet, 0, 0), parse_formula(formula, 64).unwrap())].into();
+    let graph = DependencyGraph::try_build(wb, &parsed)?;
+    Some(graph.deps[&(sheet, 0, 0)].clone())
+}
+
+fn result(wb: &Workbook, sheet: usize, cell: &str) -> CellValue {
+    let place = at(cell);
+    let cell = wb.sheets[sheet].get_cell(place.start_row, place.start_col);
+    cell.map_or(CellValue::Empty, |cell| cell.value.clone())
+}
+
+/// A file can have two names that only differ in their case, also with the sheet before them. Each
+/// of them is followed, whichever comes first.
+#[test]
+fn names_that_only_differ_in_their_case_are_two_names() {
+    let names = [
+        ("Foo", "ReadZ(1)"),
+        ("foo", "0"),
+        ("ReadZ", "LAMBDA(x,$Z$1)"),
+    ];
+    for formula in [
+        "First!Foo+First!foo",
+        "First!foo+First!Foo",
+        "Foo+foo",
+        "foo+Foo",
+        "First!foo+Foo",
+        "foo+First!Foo",
+        "first!Foo+FIRST!foo",
+    ] {
+        let mut wb = with_two_sheets(&names);
+        let read = cells_read(&wb, 0, formula);
+        assert_eq!(read, Some(vec![(0, 0, 25)]), "{formula}");
+        set_formula(&mut wb, 0, "A1", formula);
+        let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        assert!(!report.incomplete(), "{formula}");
+        assert_eq!(result(&wb, 0, "A1"), CellValue::Number(6.), "{formula}");
+
+        set_formula(&mut wb, 0, "Z1", formula);
+        let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        let circle = CellValue::Error(CellError::Circular);
+        assert_eq!(result(&wb, 0, "Z1"), circle, "{formula}");
+        assert!(report.circular_coords.contains(&(0, 0, 25)), "{formula}");
+    }
+}
+
+/// What a file puts before a function that is not of Excel is there once. After it comes the name,
+/// which can start the same way.
+#[test]
+fn a_function_can_have_a_name_that_starts_like_one_of_a_file() {
+    let names = [("_XLUDF.READZ", "LAMBDA(x,$Z$1)")];
+    for formula in ["_xludf._xludf.ReadZ(1)", "0+_xludf._xludf.ReadZ(1)"] {
+        let mut wb = with_two_sheets(&names);
+        let read = cells_read(&wb, 0, formula);
+        assert_eq!(read, Some(vec![(0, 0, 25)]), "{formula}");
+        set_formula(&mut wb, 0, "A1", formula);
+        recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        assert_eq!(result(&wb, 0, "A1"), CellValue::Number(6.), "{formula}");
+        set_formula(&mut wb, 0, "Z1", formula);
+        recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        let circle = CellValue::Error(CellError::Circular);
+        assert_eq!(result(&wb, 0, "Z1"), circle, "{formula}");
+    }
+    // The other one is not there.
+    let wb = with_two_sheets(&names);
+    assert_eq!(cells_read(&wb, 0, "_xludf.ReadZ(1)"), Some(Vec::new()));
+    // With a plain name once is enough, and twice is too much.
+    let wb = with_two_sheets(&[("ReadZ", "LAMBDA(x,$Z$1)")]);
+    for (formula, wanted) in [
+        ("ReadZ(1)", vec![(0, 0, 25)]),
+        ("_xludf.ReadZ(1)", vec![(0, 0, 25)]),
+        ("_xludf._xludf.ReadZ(1)", Vec::new()),
+        ("MAP(1,_xludf.ReadZ)", vec![(0, 0, 25)]),
+    ] {
+        assert_eq!(cells_read(&wb, 0, formula), Some(wanted), "{formula}");
+    }
+}
+
+/// A function that another one calls for each value is worked out for the sheet of the formula, also
+/// if its name is one of the whole workbook. Other names have the cells of their own sheet.
+#[test]
+fn a_function_that_is_handed_over_reads_the_sheet_of_the_formula() {
+    let names = [
+        ("ReadZ", "LAMBDA(x,$Z$1)"),
+        ("ReadTwo", "LAMBDA(x,y,$Z$1)"),
+        ("Outer", "LAMBDA(x,ReadZ(x))"),
+        ("Place", "First!$Y$1"),
+        ("Mapped", "MAP(1,ReadZ)"),
+    ];
+    let wb = with_two_sheets(&names);
+    let own = vec![(1, 0, 25)];
+    let with_place = vec![(0, 0, 24), (1, 0, 25)];
+    for (formula, wanted) in [
+        ("MAP(1,ReadZ)", own.clone()),
+        ("MAP(1,_xleta.ReadZ)", own.clone()),
+        ("MAP(1,First!ReadZ)", own.clone()),
+        ("MAP(1,Outer)", own.clone()),
+        ("REDUCE(0,1,ReadTwo)", own.clone()),
+        ("SCAN(0,1,ReadTwo)", own.clone()),
+        ("BYROW(1,ReadZ)", own.clone()),
+        ("BYCOL(1,ReadZ)", own.clone()),
+        ("MAKEARRAY(1,1,ReadTwo)", own.clone()),
+        ("GROUPBY(1,1,ReadZ)", own.clone()),
+        ("PIVOTBY(1,1,1,ReadZ)", own),
+        ("MAP(Place,ReadZ)", with_place.clone()),
+        ("ReadZ(1)+Place", with_place),
+        // In a name for the whole workbook, that is the first sheet.
+        ("Mapped", vec![(0, 0, 25)]),
+        // Without a call nothing is read.
+        ("IF(TRUE,0,ReadZ)", Vec::new()),
+        ("IF(TRUE,0,Outer)", Vec::new()),
+        ("LAMBDA(ReadZ,MAP(1,ReadZ))(1)", Vec::new()),
+        ("LET(ReadZ,1,ReadZ+1)", Vec::new()),
+    ] {
+        assert_eq!(cells_read(&wb, 1, formula), Some(wanted), "{formula}");
+    }
+    for formula in [
+        "MAP(1,ReadZ)",
+        "0+MAP(1,ReadZ)",
+        "REDUCE(0,1,ReadTwo)",
+        "BYROW(1,ReadZ)",
+    ] {
+        // It comes after the cell of its own sheet, and the one of the first sheet can read it.
+        let mut wb = wb.clone();
+        set_formula(&mut wb, 1, "A1", formula);
+        set_formula(&mut wb, 1, "Z1", "Y1+2");
+        set_formula(&mut wb, 0, "Z1", "Other!A1+1");
+        let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        assert_eq!(report.circular_cells, 0, "{formula}");
+        assert_eq!(result(&wb, 1, "A1"), CellValue::Number(7.), "{formula}");
+        assert_eq!(result(&wb, 0, "Z1"), CellValue::Number(8.), "{formula}");
+        // In the cell that it reads, it is a circle.
+        set_formula(&mut wb, 1, "Z1", formula);
+        let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+        let circle = CellValue::Error(CellError::Circular);
+        assert_eq!(result(&wb, 1, "Z1"), circle, "{formula}");
+        assert!(report.circular_coords.contains(&(1, 0, 25)), "{formula}");
+    }
+}
+
+/// D1 has too many names to follow, and its results of the file stay in all of their cells. What
+/// reads any of them has no result, also if it is a cell that is not there.
+#[test]
+fn what_reads_a_kept_result_of_several_cells_has_none() {
+    let of_formula = |last: u32, is_dynamic: bool, formula: &str| {
+        let mut wb = with_many_names().workbook().clone();
+        let area = MergedRange::clamped(0, 3, last, 3);
+        let first = Cell {
+            value: CellValue::Number(42.),
+            formula: Some(formula.into()),
+            array_range: Some(area),
+            spill: is_dynamic.then(Default::default),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 3, first);
+        let second = Cell {
+            value: CellValue::Number(43.),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(1, 3, second);
+        set_formula(&mut wb, 0, "G1", "D2+1");
+        set_formula(&mut wb, 0, "G2", "SUM(D1:D2)");
+        set_formula(&mut wb, 0, "G3", "G1+1");
+        set_formula(&mut wb, 0, "G4", "INDIRECT(\"D2\")+1");
+        // This one has nothing to do with it.
+        set_formula(&mut wb, 0, "G9", "Y1+1");
+        wb
+    };
+    let recalculate = |wb: &mut Workbook| {
+        let report = recalculate_workbook(wb, &EvalLimits::default()).unwrap();
+        assert!(!report.timed_out);
+        report
+    };
+    let limit = CellValue::Error(CellError::Limit);
+    let (most, too_many) = (pads(255), pads(256));
+    for (last, is_dynamic) in [(1, true), (1, false), (4_999, false)] {
+        for formula in [
+            format!("ReadZ(1)+{{0;1}}{too_many}"),
+            format!("0{too_many}+ReadZ(1)+{{0;1}}"),
+        ] {
+            let what = format!("{last}, {is_dynamic}: {formula}");
+            let mut wb = of_formula(last, is_dynamic, &formula);
+            if last > 1 {
+                // Most of its cells are not in the file.
+                set_formula(&mut wb, 0, "G5", "D4000+1");
+                set_formula(&mut wb, 0, "G6", "SUBTOTAL(9,D3:D9)");
+                set_formula(&mut wb, 0, "G7", "SUMIF(N1:N9,\"<>x\",D1:D9)");
+                // Another one that is too large reads the first one.
+                set_formula(&mut wb, 0, "H1", "G1*1");
+                let area = MergedRange::clamped(0, 7, last, 7);
+                wb.sheets[0].get_cell_mut(0, 7).unwrap().array_range = Some(area);
+                set_formula(&mut wb, 0, "G8", "H3000+1");
+            }
+            for _ in 0..2 {
+                let report = recalculate(&mut wb);
+                assert!(report.incomplete() && report.circular_cells == 0, "{what}");
+                assert_eq!(result(&wb, 0, "D1"), CellValue::Number(42.), "{what}");
+                assert_eq!(result(&wb, 0, "D2"), CellValue::Number(43.), "{what}");
+                for row in 1..=if last > 1 { 8 } else { 4 } {
+                    let cell = format!("G{row}");
+                    assert_eq!(result(&wb, 0, &cell), limit, "{what}: {cell}");
+                }
+                assert_eq!(result(&wb, 0, "G9"), CellValue::Number(6.), "{what}");
+            }
+        }
+        if last > 1 {
+            continue;
+        }
+        // With one name less there are new results, and everybody has them.
+        for formula in [
+            format!("ReadZ(1)+{{0;1}}{most}"),
+            format!("0{most}+ReadZ(1)+{{0;1}}"),
+        ] {
+            let mut wb = of_formula(last, is_dynamic, &formula);
+            for _ in 0..2 {
+                assert!(!recalculate(&mut wb).incomplete(), "{formula}");
+                for (cell, number) in [
+                    ("D1", 6.),
+                    ("D2", 7.),
+                    ("G1", 8.),
+                    ("G2", 13.),
+                    ("G3", 9.),
+                    ("G4", 8.),
+                    ("G9", 6.),
+                ] {
+                    let found = result(&wb, 0, cell);
+                    assert_eq!(found, CellValue::Number(number), "{formula}: {cell}");
+                }
+            }
+        }
+    }
+    // One that is too large and has a new first result leaves the others to the file, as before.
+    let mut wb = of_formula(4_999, false, &format!("ReadZ(1)+{{0;1}}{most}"));
+    assert!(recalculate(&mut wb).incomplete());
+    assert_eq!(result(&wb, 0, "D1"), CellValue::Number(6.));
+    assert_eq!(result(&wb, 0, "G1"), CellValue::Number(44.));
 }
 
 /// What a function with a name in the workbook reads is worked out before the formula that calls it,
