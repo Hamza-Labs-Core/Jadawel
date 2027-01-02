@@ -1699,6 +1699,76 @@ fn a_long_header_keeps_its_last_letter_after_many_others() {
     check_files(&long_header_after_many());
 }
 
+/// So many names could mean others that not all of them can be followed. Columns that are there
+/// twice get a plain name then, and every formula keeps its column.
+#[test]
+fn formulas_keep_their_columns_when_names_in_a_file_are_too_many_to_follow() {
+    let (pairs, letter) = (1_000, "_X0041_");
+    let own = |bits: usize| -> String {
+        let end = (0..10).map(|bit| [letter, "A"][(bits >> bit) & 1]);
+        letter.repeat(20) + &end.collect::<String>()
+    };
+    let others = (2..2_048).map(|number| format!("{}{number}", "A".repeat(30)));
+    let headers: Vec<String> = (0..pairs)
+        .flat_map(|bits| vec![own(bits); 2])
+        .chain(others)
+        .chain(["Price", "Price"].map(String::from))
+        .collect();
+    let (first, last) = (2 * pairs, headers.len() - 1);
+    let small = |bits: usize, more: &str| own(bits).replace("_X", "_x") + more;
+    let refs = [
+        (own(0), 0),
+        (own(pairs - 1), 2 * pairs - 2),
+        (small(pairs - 1, ""), 2 * pairs - 2),
+        // These mean names of other columns, and a number after this one would take them.
+        (small(0, "2"), first),
+        (small(1, "7"), first + 5),
+        (small(pairs - 1, "2047"), last - 2),
+        (headers[first + 97].clone(), first + 97),
+        ("price".to_owned(), last - 1),
+    ];
+    let refs: Vec<_> = refs.iter().map(|(name, at)| (&**name, *at)).collect();
+    let meant = sums_of(&refs);
+    let check = |mut s: EditSession| {
+        let now: Vec<String> = names(s.workbook()).into_iter().map(String::from).collect();
+        let mut plain = 0;
+        for (at, (name, header)) in now.iter().zip(&headers).enumerate() {
+            if at == last {
+                assert_eq!(name, "Price2");
+            } else if at >= first || at % 2 == 0 {
+                assert_eq!(name, header);
+            } else if name.starts_with("Column") {
+                plain += 1;
+            } else {
+                assert_eq!(*name, format!("{header}2048"));
+            }
+        }
+        // Only the first ones were followed.
+        assert!(plain > 900 && plain < pairs, "{plain}");
+        s.recalculate_with_date(None).unwrap();
+        for (row, (formula, col)) in (4..).zip(&meant) {
+            let sum = CellValue::Number(first_value(*col));
+            assert_eq!(value(s.workbook(), row, 0), sum, "{formula}");
+        }
+        (now, s)
+    };
+
+    let wb = opened_xlsx(&strs(&headers), &meant);
+    let (now, s) = check(EditSession::from_workbook(wb));
+    let (again, _) = check(EditSession::from_workbook(reopened(s.workbook())));
+    assert_eq!(again, now);
+
+    let bytes = ods_file(&strs(&headers));
+    let wb = parse_bytes(&bytes, Some("book.ods"), &SecurityLimits::default()).unwrap();
+    let mut s = EditSession::from_workbook(wb);
+    for (row, (formula, _)) in (4..).zip(&meant) {
+        s.set_cell_input(0, row, 0, &format!("={formula}")).unwrap();
+    }
+    let (ods, s) = check(s);
+    assert_eq!(ods, now);
+    check(EditSession::from_workbook(reopened(s.workbook())));
+}
+
 /// A name in ASCII moves to another number for a later one, and then the sign for Kelvin may not
 /// share the number that it had before.
 #[test]

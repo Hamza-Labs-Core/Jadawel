@@ -527,11 +527,14 @@ struct Assigned {
     is_cut: bool,
     /// How many names, and parts of names, were looked at.
     looks: u64,
+    /// How much work it was to read names with letters such as `_x0041_` before that.
+    prepared: u64,
 }
 
 fn assign(used: &HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<Vec<String>> {
     let found = assign_all(used, wanted, whole);
-    tracing::trace!(looks = found.looks, "named the columns of a table");
+    let (looks, prepared) = (found.looks, found.prepared);
+    tracing::trace!(looks, prepared, "named the columns of a table");
     found.names
 }
 
@@ -544,6 +547,7 @@ fn assign_all(used: &HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Ass
     // A column without a name must not take the room of one that has one.
     let mut again = assign_in_order(used, wanted, whole, true);
     again.looks += found.looks;
+    again.prepared += found.prepared;
     again
 }
 
@@ -560,7 +564,8 @@ fn assign_in_order(
     Assigned {
         names: found,
         is_cut,
-        looks: names.looks + names.followed,
+        looks: names.looks + names.followed - names.prepared,
+        prepared: names.prepared,
     }
 }
 
@@ -644,8 +649,8 @@ fn assign_names(
         let text = text_of(at).unwrap_or_default();
         let name = column_name(text, MAX_COLUMN_NAME);
         // A shorter name was not in the table, and a reference could mean another column with it.
-        let is_meant = units(text) > MAX_COLUMN_NAME && names.is_meant(&column_key(&name), false);
-        out[at] = Some(if !is_meant && names.add(at, &name) {
+        let is_cut_free = units(text) <= MAX_COLUMN_NAME || names.is_cut_free(&column_key(&name));
+        out[at] = Some(if is_cut_free && names.add(at, &name) {
             name
         } else if let Some(name) = names.number_cut(at, &name) {
             name
@@ -736,6 +741,12 @@ struct Letter {
     means: char,
     /// The same in small letters.
     small: String,
+}
+
+/// Whether there are [`letters`] in a [`column_key`].
+fn is_written(key: &str) -> bool {
+    let mut starts = key.match_indices("_x");
+    starts.any(|(at, _)| written_letter(&key[at..]).is_some())
 }
 
 /// Two of them can share a `_`, and then only one of both is a letter.
@@ -937,9 +948,14 @@ fn readings(key: &str) -> (String, Option<String>) {
 }
 
 /// How many parts of names are followed for the names of one table. Names are made that have
-/// thousands of others to go along with. After that, each name with letters such as `_x0041_`
-/// counts as one that means another column, so it gets another name and no reference goes astray.
+/// thousands of others to go along with. To read a new name for that counts as well, whether any
+/// other one is like it or not. After that, each new name with letters such as `_x0041_` counts as
+/// one that means another column, so it gets another name and no reference goes astray.
 const MOST_FOLLOWED: u64 = 2_000_000;
+
+/// How many names are looked at before columns stop to give their numbers to others. A name only
+/// gets a number that is free then, or it is cut.
+const MOST_LOOKS: u64 = 2_000_000;
 
 /// How many pairs of [`Marks`] take as long as one part of a name.
 const MARKS_PER_LOOK: usize = 64;
@@ -1152,7 +1168,7 @@ impl Numbers {
                     self.later.insert((after, number));
                 }
                 Place::Taken => {}
-                Place::Never => return None,
+                Place::Never => return self.close(),
             }
         }
         while self.next < self.end {
@@ -1164,9 +1180,17 @@ impl Numbers {
                     self.later.insert((after, number));
                 }
                 Place::Taken => {}
-                Place::Never => return None,
+                Place::Never => return self.close(),
             }
         }
+        None
+    }
+
+    /// Nothing looks for a number here again.
+    fn close(&mut self) -> Option<u32> {
+        self.next = self.end;
+        self.later.clear();
+        self.free.clear();
         None
     }
 }
@@ -1230,11 +1254,24 @@ struct Names {
     /// The numbers that are of no use for a search, by the key before them and whether it is
     /// ASCII.
     seen: HashMap<(String, bool), Seen>,
+    /// The same for all later searches, and up to how many digits. Every column that a search
+    /// without any number went to has all its numbers taken by others of these. No number of
+    /// theirs gets free as long as none of them moves, and another name that wants one of them
+    /// has to move one.
+    stuck: HashMap<(String, bool), u32>,
+    /// Whether this search saw a name in ASCII and one with other letters that have the same key.
+    /// What is free depends on the order of the columns then.
+    has_order: bool,
     /// Some names [`is_like_ascii`]. Two columns can share a key then.
     is_mixed: bool,
     looks: u64,
-    /// The same for what [`Index`] looks at, up to [`MOST_FOLLOWED`].
+    /// The same for what [`Index`] looks at, and for what was `prepared` for it, up to
+    /// [`MOST_FOLLOWED`].
     followed: u64,
+    prepared: u64,
+    /// Whether a formula with this [`column_key`] before this number can mean another column, and
+    /// the same next to a twin. Each one is followed once.
+    meant: HashMap<String, HashMap<(u32, bool), bool>>,
     next_blank: u32,
 }
 
@@ -1251,9 +1288,13 @@ impl Names {
             given: BTreeMap::new(),
             moving: BTreeSet::new(),
             seen: HashMap::new(),
+            stuck: HashMap::new(),
+            has_order: false,
             is_mixed: false,
             looks: 0,
             followed: 0,
+            prepared: 0,
+            meant: HashMap::new(),
             next_blank: 1,
         }
     }
@@ -1302,14 +1343,44 @@ impl Names {
     /// now. If it `has_twin`, which is an earlier one in ASCII with the same key, then that one
     /// keeps everything that is written in ASCII.
     fn is_meant(&mut self, key: &str, has_twin: bool) -> bool {
-        let Some(written) = Written::new(key) else {
+        // To read it takes long as well, so that is not for nothing.
+        if !is_written(key) {
             return false;
-        };
+        }
         if self.is_spent() {
             return true;
         }
+        let Some(written) = Written::new(key) else {
+            return false;
+        };
+        let work = 1 + written.letters.len() + key.len() / 64;
+        self.prepared += work as u64;
+        self.followed += work as u64;
         let index = self.index.get_or_insert_with(|| Index::new(&self.others));
         index.has(&written, !has_twin, &mut self.followed)
+    }
+
+    /// The same for the key of a name with a number after it. All its letters are before that.
+    fn is_number_meant(&mut self, start: &str, number: u32, has_twin: bool) -> bool {
+        if !is_written(start) {
+            return false;
+        }
+        let known = self.meant.get(start);
+        if let Some(is_meant) = known.and_then(|known| known.get(&(number, has_twin))) {
+            return *is_meant;
+        }
+        if self.is_spent() {
+            return true;
+        }
+        let is_meant = self.is_meant(&format!("{start}{number}"), has_twin);
+        let known = self.meant.entry(start.to_owned()).or_default();
+        known.insert((number, has_twin), is_meant);
+        is_meant
+    }
+
+    /// Whether a name that was cut is a new one, and no formula means another column with it.
+    fn is_cut_free(&mut self, key: &str) -> bool {
+        !self.used.contains_key(key) && !self.is_meant(key, false)
     }
 
     /// Whether names with letters such as `_x0041_` are not followed any more.
@@ -1317,18 +1388,22 @@ impl Names {
         self.followed > MOST_FOLLOWED
     }
 
-    /// Whether the column at `at` can get this new name, so that every reference still finds the
-    /// column that it finds now.
-    fn place(&mut self, at: usize, name: &str) -> Place {
+    /// Whether numbers do not move from one column to another any more.
+    fn is_tired(&self) -> bool {
+        self.looks > MOST_LOOKS
+    }
+
+    /// Whether the column at `at` can get the name with this key and number, so that every
+    /// reference still finds the column that it finds now.
+    fn place(&mut self, at: usize, start: &str, is_ascii: bool, number: u32) -> Place {
         self.looks += 1;
-        let (key, is_ascii) = (column_key(name), column_text(name).is_ascii());
-        let twins = self.used.get(&key);
+        let twins = self.used.get(&format!("{start}{number}"));
         // Only after a name in ASCII, one with other letters is another name.
         if twins.is_some_and(|twins| is_ascii || twins.iter().any(|(_, is_ascii)| !is_ascii)) {
             return Place::Taken;
         }
         let after = twins.and_then(|twins| twins.iter().map(|(at, _)| *at).max());
-        if self.is_meant(&key, after.is_some()) {
+        if self.is_number_meant(start, number, after.is_some()) {
             return if self.is_spent() {
                 Place::Never
             } else {
@@ -1341,13 +1416,12 @@ impl Names {
         }
     }
 
-    /// The first number with so many digits that is free after this name.
-    fn next_number(&mut self, at: usize, start: &str, digits: u32) -> Option<u32> {
-        let is_ascii = column_text(start).is_ascii();
-        let tried = (column_key(start), is_ascii, digits);
+    /// The first number with so many digits that is free after the name with this key.
+    fn next_number(&mut self, at: usize, key: &str, is_ascii: bool, digits: u32) -> Option<u32> {
+        let tried = (key.to_owned(), is_ascii, digits);
         let numbers = self.numbers.remove(&tried);
         let mut numbers = numbers.unwrap_or_else(|| Numbers::new(digits));
-        let number = numbers.take(at, |number| self.place(at, &format!("{start}{number}")));
+        let number = numbers.take(at, |number| self.place(at, key, is_ascii, number));
         self.numbers.insert(tried, numbers);
         number
     }
@@ -1358,7 +1432,8 @@ impl Names {
         // With fewer digits it would be whole, and there is no such number.
         for digits in (1..=9).filter(|digits| length + *digits as usize > MAX_COLUMN_NAME) {
             let start = column_name(name, MAX_COLUMN_NAME - digits as usize);
-            if let Some(number) = self.next_number(at, &start, digits) {
+            let (key, is_ascii) = (column_key(&start), column_text(&start).is_ascii());
+            if let Some(number) = self.next_number(at, &key, is_ascii, digits) {
                 let name = format!("{start}{number}");
                 self.take(column_key(&name), at, column_text(&name).is_ascii());
                 return Some(name);
@@ -1379,7 +1454,7 @@ impl Names {
         let stem = Rc::new(Stem {
             name: name.to_owned(),
             is_ascii: column_text(name).is_ascii(),
-            is_written: Written::new(&key).is_some(),
+            is_written: is_written(&key),
             key,
             digits: MAX_COLUMN_NAME.saturating_sub(units(name)).min(9) as u32,
         });
@@ -1387,13 +1462,23 @@ impl Names {
             // What was of no use can be free by now.
             self.seen.clear();
         }
+        self.has_order = false;
         self.moving.insert(at);
         let mut steps = vec![Step { at, stem, old: 0 }];
         while let Some(step) = steps.last() {
             let (at, stem) = (step.at, step.stem.clone());
-            let free =
-                (1..=stem.digits).find_map(|digits| self.next_number(at, &stem.name, digits));
-            let way = free.map_or_else(|| self.next_given(at, &stem), |number| (number, Way::Free));
+            let is_search = steps.len() > 1;
+            let way = if is_search && self.is_tired() {
+                // All of them go back to where they were.
+                (0, Way::Taken)
+            } else {
+                if is_search {
+                    self.looks += u64::from(stem.digits);
+                }
+                let free = (1..=stem.digits)
+                    .find_map(|digits| self.next_number(at, &stem.key, stem.is_ascii, digits));
+                free.map_or_else(|| self.next_given(at, &stem), |number| (number, Way::Free))
+            };
             match way {
                 (number, Way::Free) => {
                     self.hold(at, stem, number);
@@ -1422,7 +1507,19 @@ impl Names {
                 }
             }
         }
+        // All that it went to was looked at to the end, and nothing can change that.
+        if self.is_mixed && !self.has_order && !self.is_tired() && !self.is_spent() {
+            for (class, seen) in self.seen.drain() {
+                let digits = self.stuck.entry(class).or_default();
+                *digits = (*digits).max(seen.digits.saturating_sub(1));
+            }
+        }
         false
+    }
+
+    /// Whether no search finds a number for this name.
+    fn is_stuck(&self, class: &(String, bool), digits: u32) -> bool {
+        self.stuck.get(class).is_some_and(|stuck| digits <= *stuck)
     }
 
     /// Give a column this number.
@@ -1448,6 +1545,9 @@ impl Names {
     /// none left if it is taken.
     fn next_given(&mut self, at: usize, stem: &Stem) -> (u32, Way) {
         let class = (stem.key.clone(), stem.is_ascii);
+        if self.is_tired() || self.is_stuck(&class, stem.digits) {
+            return (0, Way::Taken);
+        }
         let start = Seen {
             at,
             digits: 1,
@@ -1459,7 +1559,10 @@ impl Names {
             seen = start;
         }
         let mut found = (0, Way::Taken);
-        while seen.digits <= stem.digits && !(stem.is_written && self.is_spent()) {
+        while seen.digits <= stem.digits
+            && !self.is_tired()
+            && !(stem.is_written && self.is_spent())
+        {
             if seen.number == 10_u32.pow(seen.digits) {
                 seen.digits += 1;
                 continue;
@@ -1493,6 +1596,7 @@ impl Names {
                 _ => Way::Taken,
             };
         }
+        self.has_order |= twins.iter().any(|(_, is_ascii)| *is_ascii != stem.is_ascii);
         let (mut given, mut has_twin) = (None, false);
         for &(other, is_ascii) in twins {
             let is_new = self.given.contains_key(&other);
@@ -1506,19 +1610,21 @@ impl Names {
                 return Way::Taken;
             }
         }
-        if self.is_meant(&key, has_twin) {
+        if let Some(other) = given {
+            // Each name is followed once.
+            let stem = &self.given[&other].stem;
+            let class = (stem.key.clone(), stem.is_ascii);
+            let seen = self.seen.get(&class);
+            if seen.is_some_and(|seen| stem.is_ascii || other <= seen.at)
+                || self.is_stuck(&class, stem.digits)
+            {
+                return Way::Taken;
+            }
+        }
+        if self.is_number_meant(&stem.key, number, has_twin) {
             return Way::Taken;
         }
-        let Some(other) = given else {
-            return Way::Free;
-        };
-        // Each name is followed once.
-        let stem = &self.given[&other].stem;
-        let class = (stem.key.clone(), stem.is_ascii);
-        match self.seen.get(&class) {
-            Some(seen) if stem.is_ascii || other <= seen.at => Way::Taken,
-            _ => Way::Given(other),
-        }
+        given.map_or(Way::Free, Way::Given)
     }
 
     /// Take a name for a column that has none.
@@ -3980,7 +4086,106 @@ mod tests {
         let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
         assert_eq!(keys.len(), names.len());
         assert!(names.iter().all(|name| units(name) <= MAX_COLUMN_NAME));
-        assert!(found.looks < 2 * MOST_FOLLOWED, "{}", found.looks);
+        let work = found.looks + found.prepared;
+        assert!(work > MOST_FOLLOWED && work < 2 * MOST_FOLLOWED, "{work}");
+
+        // Every formula that is there already keeps its column, and each new name has its own.
+        let (own, others) = texts.split_at(8_192);
+        for (names, texts) in names.chunks(2).zip(own.chunks(2)) {
+            assert_eq!(names[0], texts[0]);
+        }
+        assert_eq!(names[8_192..], *others);
+        for at in (1..texts.len()).step_by(498) {
+            for text in [texts[at].clone(), texts[at].replace("_X", "_x")] {
+                let before = find(&texts, &text);
+                assert!(before.is_some());
+                assert_eq!(find(&names, &text), before, "{text}");
+            }
+            assert_eq!(find(&names, &names[at]), Some(at));
+        }
+    }
+
+    /// The column that a formula with this name means.
+    fn find(names: &[String], text: &str) -> Option<usize> {
+        crate::formula::tables::column_named(names.iter().map(String::as_str), text)
+    }
+
+    /// Thousands of columns with one name and the sign for Kelvin, which all numbers that leave it
+    /// whole are not enough for. That is found out once, and each name is read once.
+    #[test]
+    fn many_names_with_a_letter_like_another_one_are_read_once() {
+        // How many there are, how many letters end the name, and the first number without a place.
+        for (count, end, first) in [(4_096, 6, 1_000), (16_384, 5, 10_000)] {
+            let start = format!("\u{212a}{}{}", "_X0041_".repeat(35), "n".repeat(end));
+            assert_eq!(units(&start), 246 + end);
+            for has_others in [false, true] {
+                // Others get their numbers in between.
+                let is_price = |at: usize| has_others && at % 4 == 3;
+                let text = |at: usize| if is_price(at) { "Price" } else { &*start };
+                let texts: Vec<&str> = (0..count).map(text).collect();
+                let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+                let found = assign_all(&HashSet::new(), &wanted, false);
+                let names = found.names.unwrap();
+                let (mut own, mut prices) = (0, 0);
+                for (at, name) in names.iter().enumerate() {
+                    let (text, number) = if is_price(at) {
+                        prices += 1;
+                        ("Price", prices)
+                    } else {
+                        own += 1;
+                        let is_whole = own < first;
+                        let cut = start.len() - usize::from(!is_whole);
+                        (&start[..cut], own)
+                    };
+                    let number = if number == 1 {
+                        String::new()
+                    } else {
+                        number.to_string()
+                    };
+                    assert_eq!(*name, format!("{text}{number}"));
+                }
+                // Less than 50 for each column, and none of it again for the ones without a place.
+                let work = found.looks + found.prepared;
+                assert!(work < 50 * count as u64, "{work}");
+                assert!(found.looks < 4 * count as u64, "{}", found.looks);
+                let whole = assign_all(&HashSet::new(), &wanted, true);
+                assert!(whole.names.is_none());
+                assert!(whole.looks + whole.prepared < 50 * count as u64);
+            }
+        }
+    }
+
+    /// Names in ASCII after those with the sign for Kelvin could leave a number to a later one, so
+    /// each column has to look again. That has an end, and names without any trouble still get
+    /// their numbers.
+    #[test]
+    fn a_search_that_has_to_start_again_has_an_end() {
+        let end = "n".repeat(251);
+        let own = format!("\u{212a}{end}");
+        let ascii = (2..1_000).map(|number| format!("K{end}{number}"));
+        let texts: Vec<String> = vec![own.clone(); 3_090]
+            .into_iter()
+            .chain(ascii)
+            .chain(["Price", "_X0041_", "Price", "_X0041_"].map(String::from))
+            .collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        let found = assign_all(&HashSet::new(), &wanted, false);
+        let names = found.names.unwrap();
+        assert!(found.looks > MOST_LOOKS, "{}", found.looks);
+        assert!(found.looks < MOST_LOOKS + 20_000, "{}", found.looks);
+        assert_eq!(names[0], own);
+        let cut = &own[..own.len() - 1];
+        for (number, name) in (1_000..).zip(&names[1..3_090]) {
+            assert_eq!(*name, format!("{cut}{number}"));
+        }
+        assert_eq!(names[3_090..4_090], texts[3_090..4_090]);
+        assert_eq!(names[4_090..], ["Price2", "_X0041_2"]);
+        for at in (0..texts.len()).step_by(97) {
+            assert_eq!(find(&names, &names[at]), Some(at));
+            assert_eq!(find(&names, &texts[at]), find(&texts, &texts[at]));
+        }
+        // An edit does not cut any of them.
+        assert_eq!(whole_column_names(&wanted), None);
     }
 
     /// Hundreds of names each need a number that another one has.
