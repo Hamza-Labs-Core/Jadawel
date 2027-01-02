@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that fill more than their own cell only for some values of the cells that they read,
 //! such as `INDEX(B2:B4,A1)`, which gives all rows for a zero.
+use jadawel_core::clock::{CalcClock, CivilDate, ClockError};
 use jadawel_core::edit::ReplaceIn;
+use jadawel_core::formula::recalculate_workbook_with_clock;
 use jadawel_core::losses::ods_gaps;
 use jadawel_core::model::{Cell, CellValue, FindOptions};
-use jadawel_core::{parse_bytes, write_ods, EditSession, OldResult, SecurityLimits};
+use jadawel_core::{parse_bytes, recalculate_workbook, write_ods, write_xlsx, EditSession};
+use jadawel_core::{EvalLimits, OldResult, SecurityLimits, Workbook};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod cells;
 mod package;
@@ -2458,6 +2462,109 @@ fn a_fixed_array_keeps_its_size() {
         let cell = s.workbook().sheets[0].get_cell(0, 5).unwrap();
         assert_eq!(cell.array_range, Some(at("F1:F2")), "{value}");
         assert!(cell.spill.is_none(), "{value}");
+    }
+}
+
+/// A clock that goes back in time once.
+struct BrokenClock {
+    breaks: usize,
+    asked: AtomicUsize,
+}
+
+impl CalcClock for BrokenClock {
+    fn monotonic_ms(&self) -> Result<f64, ClockError> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(if asked == self.breaks { 1. } else { 2. })
+    }
+
+    fn local_date(&self) -> Result<CivilDate, ClockError> {
+        Err(ClockError::Unavailable)
+    }
+}
+
+/// F1 gets another size, which takes two passes, and the first one gives the older array formula
+/// in D1:D2 new values and a cell for D2. Wherever the clock breaks, the workbook is
+/// as it was. Without the steps for both passes there is no part of a result, and no more cells than
+/// there may be.
+#[test]
+fn a_pass_that_does_not_end_leaves_nothing_of_the_one_before_it() {
+    for (old_number, number) in [("0", "2"), ("2", "0")] {
+        let cells = [("A1", old_number), ("B2", "3"), ("B3", "9"), ("B4", "5")];
+        let mut s = session(&cells);
+        put(&mut s, "F1", "=INDEX(B2:B4,A1)");
+        let mut wb = s.workbook().clone();
+        let array = Cell {
+            value: CellValue::Number(7.),
+            formula: Some("1+1".into()),
+            array_range: Some(at("D1:D2")),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 3, array);
+        wb.sheets[0].get_cell_mut(0, 0).unwrap().value = CellValue::Number(number.parse().unwrap());
+        let limits = SecurityLimits {
+            max_materialized_cells: 9,
+            ..Default::default()
+        };
+        let file = write_xlsx(&wb).unwrap();
+        let before = parse_bytes(&file, Some("a.xlsx"), &limits).unwrap();
+        let look = |wb: &Workbook| {
+            let sheet = &wb.sheets[0];
+            let s = EditSession::from_workbook(wb.clone());
+            let columns = [column(&s, "D", 1..=3), column(&s, "F", 1..=4)];
+            let size = (sheet.cells.len(), sheet.max_row, sheet.max_col);
+            (columns, sheet.get_cell(1, 3).is_some(), size)
+        };
+        let old = look(&before);
+        assert_eq!(old.0[0], ["7", "", ""]);
+        assert!(!old.1);
+        let calculate = |breaks: usize| {
+            let mut wb = before.clone();
+            let clock = BrokenClock {
+                breaks,
+                asked: AtomicUsize::new(0),
+            };
+            let result = recalculate_workbook_with_clock(&mut wb, &EvalLimits::default(), &clock);
+            (wb, result.is_ok(), clock.asked.into_inner())
+        };
+        let (done, is_done, asked) = calculate(usize::MAX);
+        assert!(is_done);
+        let new = look(&done);
+        assert_eq!(new.0[0], ["2", "2", ""]);
+        let mut broken = 0;
+        for breaks in 1..asked {
+            let (mut wb, is_ok, _) = calculate(breaks);
+            if is_ok {
+                continue;
+            }
+            broken += 1;
+            assert_eq!(look(&wb), old, "{number}: {breaks}");
+            recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert_eq!(look(&wb), new, "{number}: {breaks}");
+        }
+        assert!(broken > 0, "{number}");
+
+        let with_steps = |max_steps: usize| {
+            let mut wb = before.clone();
+            let limits = EvalLimits {
+                max_steps,
+                ..Default::default()
+            };
+            let report = recalculate_workbook(&mut wb, &limits).unwrap();
+            (wb, report)
+        };
+        let steps = with_steps(100_000).1.steps_used;
+        assert_eq!(look(&with_steps(steps).0), new);
+        for most in 1..steps {
+            let (mut wb, report) = with_steps(most);
+            assert!(report.timed_out, "{number}: {most} of {steps}");
+            let (found, _, size) = look(&wb);
+            assert!(size.0 <= 9, "{number}: {most}");
+            // All of one result or all of the other.
+            let is_whole = found[1] == old.0[1] || found[1] == new.0[1];
+            assert!(is_whole, "{number}: {most}: {found:?}");
+            recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert_eq!(look(&wb).0, new.0, "{number}: {most}");
+        }
     }
 }
 
