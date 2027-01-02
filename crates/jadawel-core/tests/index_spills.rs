@@ -95,6 +95,10 @@ fn a_place_that_is_a_sum_of_several_values_can_be_a_zero() {
         "AVERAGE(2^53,ABS(i),-(2^53),4)",
         "SUM(2,-(i^0))",
         "SUM(2,-(i/i))",
+        // One TRUE is a one, and a block of them is left out.
+        "SUM(ISERROR(i/0))",
+        "PRODUCT(ISERROR(i/0))",
+        "LET(t,ISERROR(i/0),SUM(t))",
     ] {
         let formula = format!("=LET(i,INDEX(C2:C3,A1),INDEX(B2:B4,{place}))");
         for first in ["1", "0"] {
@@ -118,6 +122,42 @@ fn a_place_that_is_a_sum_of_several_values_can_be_a_zero() {
         let mut s = book("1", "", &formula);
         assert!(!is_marked(&s, "F1"), "{formula}");
         follow(&mut s, &formula, &[("2", "3"), ("1", "3")]);
+    }
+}
+
+/// The same with a name for what is made of the values, and a place that is a zero however many of
+/// them there are.
+#[test]
+fn what_is_made_of_several_values_decides_how_many_rows_there_are() {
+    let (one, all) = ("3", "3|9|5");
+    for (formula, for_one) in [
+        (
+            "=LET(i,INDEX(C2:C3,A1),t,ISERROR(i/0),INDEX(B2:B4,SUM(t)))",
+            one,
+        ),
+        (
+            "=LET(i,INDEX(C2:C3,A1),t,ISERROR(i/0),INDEX(B2:B4,PRODUCT(t)))",
+            one,
+        ),
+        (
+            "=LET(i,INDEX(C2:C3,A1),INDEX(B2:B4,AVERAGE(IFERROR(i/0,0))))",
+            all,
+        ),
+        (
+            "=LET(i,INDEX(C2:C3,A1),INDEX(B2:B4,AVERAGE(IFERROR(i/0,IFS(TRUE,0)))))",
+            all,
+        ),
+    ] {
+        for first in ["1", "0"] {
+            let mut s = book(first, "", "");
+            put(&mut s, "C2", "1");
+            put(&mut s, "C3", "1");
+            put(&mut s, "F1", formula);
+            let wanted = if first == "0" { all } else { for_one };
+            assert_eq!(filled(&s), wanted, "{formula} for {first}");
+            let steps = [("1", for_one), ("0", all), ("2", for_one), ("0", all)];
+            follow(&mut s, formula, &steps);
+        }
     }
 }
 
