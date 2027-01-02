@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A trial uses the same clock, random seed, spill logic and remaining budget
 //! as the parent calculation. Never recurse into another table from a trial.
-use super::inputs::{has_changed, Inputs};
+use super::inputs::Past;
 use super::old_results::{has_result, OldResult, OldResults};
 use super::{
     recalculate_once, spill, CellCoord, CellError, CellValue, EvalLimits, MonotonicDeadline,
     NaiveDateTime, RecalcReport, Result, Workbook,
 };
+use crate::model::Cell;
 use crate::what_if::{set_value, DataTable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,14 +29,24 @@ fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
     found.collect()
 }
 
+/// Whether the cell of a table shows an older result of a file, or an error that could be one, and
+/// has no new one. Then what the table reads now does not belong to it.
+pub(crate) fn shows_unresolved(cell: &Cell) -> bool {
+    let has_mark = cell.worked_out.1 && !cell.worked_out.0;
+    has_mark && !cell.value.is_empty() && !says_so(&cell.value)
+}
+
 /// The cells of tables without a result. While the tables are not worked out, nothing else tells
-/// what reads them that there is none.
-pub(super) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
+/// what reads them that there is none. A result is never empty, so a cell that is not there has
+/// none.
+pub(crate) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
     let mut found = BTreeSet::new();
     for (index, table) in tables(wb) {
         let cells = table.positions().filter(|at| {
             let cell = wb.sheets[index].cells.get(at);
-            cell.is_some_and(|cell| cell.unresolved || says_so(&cell.value))
+            cell.is_none_or(|cell| {
+                cell.worked_out.1 || cell.value.is_empty() || says_so(&cell.value)
+            })
         });
         found.extend(cells.map(|(row, col)| (index, row, col)));
     }
@@ -43,7 +54,7 @@ pub(super) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
 }
 
 /// Mark the cells of tables that show an older result and have no new one. `told` has all cells
-/// of tables without a result, and `reasons` what was missing for them.
+/// of tables without a result, and `reasons` what was missing for those without a new value.
 pub(super) fn mark_kept(
     wb: &Workbook,
     told: &BTreeSet<CellCoord>,
@@ -61,11 +72,12 @@ pub(super) fn mark_kept(
                 continue;
             }
             let value = wb.sheets[index].get_cell(at.0, at.1).map(|c| &c.value);
-            if value == Some(&CellValue::Error(CellError::Name)) {
+            let why = reasons.get(&cell).cloned();
+            // A new one comes from a name that is not known. An older one can be a result.
+            if why.is_none() && value == Some(&CellValue::Error(CellError::Name)) {
                 continue;
             }
             let (row, col) = table.source(at);
-            let why = reasons.get(&cell).cloned();
             kept.insert(cell, why.unwrap_or(OldResult::Reads((index, row, col))));
         }
     }
@@ -75,19 +87,20 @@ pub(super) fn mark_kept(
     }
 }
 
-/// Keep with each cell of a table whether it has a result, for a calculation without tables.
+/// Keep with each cell of a table whether it has a result, for a calculation without tables. One
+/// that is not there says so by that.
 fn note_unresolved(wb: &mut Workbook, told: &BTreeSet<CellCoord>) {
     for (index, table) in tables(wb) {
         let cells = &mut wb.sheets[index].cells;
         for at in table.positions() {
             let unresolved = told.contains(&(index, at.0, at.1));
             // Most cells stay as they are, in pages that copies share.
-            let is_same = |cell: &crate::model::Cell| cell.unresolved == unresolved;
+            let is_same = |cell: &Cell| cell.worked_out.1 == unresolved;
             if cells.get(&at).is_none_or(is_same) {
                 continue;
             }
             if let Some(cell) = cells.get_mut(&at) {
-                cell.unresolved = unresolved;
+                cell.worked_out.1 = unresolved;
             }
         }
     }
@@ -95,10 +108,10 @@ fn note_unresolved(wb: &mut Workbook, told: &BTreeSet<CellCoord>) {
 
 /// Whether the cell of a table that gets no new result still has the one of its file, and that of
 /// the same numbers and formulas. Then it counts like that of any formula that is not known here.
-fn is_still_true(inputs: &mut Inputs<'_>, wb: &Workbook, table: CellCoord, at: CellCoord) -> bool {
+fn is_still_true(past: &mut Past<'_>, wb: &Workbook, table: CellCoord, at: CellCoord) -> bool {
     let cell = wb.sheets[at.0].cells.get(&(at.1, at.2));
     cell.is_some_and(|cell| !cell.value.is_empty() && !cell.worked_out.0 && !says_so(&cell.value))
-        && !has_changed(inputs, table)
+        && past.has_same_headers(table)
 }
 
 pub(super) fn calculate(
@@ -159,7 +172,9 @@ pub(super) fn calculate(
             let mut trial = staged.clone();
             let mut values = Vec::new();
             // What counts if there is no new value, and whether that is so for each formula.
-            let mut inputs = Inputs::new(&staged);
+            // A trial can read what the formula does not read otherwise, so each cell without a
+            // result counts for it.
+            let mut past = None;
             let mut same_sources = BTreeMap::new();
             let table = (index, t.body.start_row, t.body.start_col);
             for at in t.positions() {
@@ -210,12 +225,19 @@ pub(super) fn calculate(
                     reasons.insert((index, at.0, at.1), why.unwrap_or(OldResult::Reads(coord)));
                     // A header or the formula can show the same as in the file, and still not have
                     // it from what the other cells are now.
+                    let past = past.get_or_insert_with(|| {
+                        let old = report.old_results.keys();
+                        let without = told.iter().chain(&unknown).chain(old).copied();
+                        let replaced = [t.across, t.down].into_iter().flatten();
+                        let replaced = replaced.map(|(row, col)| (index, row, col)).collect();
+                        Past::new(&staged, without.collect(), replaced)
+                    });
                     let is_known = has_headers
                         && !report.old_results.contains_key(&coord)
-                        && is_still_true(&mut inputs, &staged, table, (index, at.0, at.1))
+                        && is_still_true(past, &staged, table, (index, at.0, at.1))
                         && *same_sources
                             .entry(coord)
-                            .or_insert_with(|| !has_changed(&mut inputs, coord));
+                            .or_insert_with(|| past.is_same(coord));
                     values.push((at, None, is_known));
                     continue;
                 }
@@ -223,6 +245,7 @@ pub(super) fn calculate(
                     // The cell says that there is no result.
                     unresolved.insert((index, at.0, at.1));
                 }
+                reasons.remove(&(index, at.0, at.1));
                 let value = trial.sheets[index].cells[&(r, c)].value.clone();
                 values.push((at, Some(value), !without.contains(&coord)));
             }

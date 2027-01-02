@@ -439,10 +439,13 @@ impl EditSession {
             if report.timed_out {
                 return Err(invalid());
             }
+            // A table can also show an error that is no result, and no formula reads it there.
+            let without = crate::formula::without_result(&trial.wb);
             for &(r, at) in &rows {
                 let coord = (index, at.0, at.1);
                 if report.old_results.contains_key(&coord)
                     || report.unsupported_coords.contains(&coord)
+                    || without.contains(&coord)
                 {
                     return Err(invalid());
                 }

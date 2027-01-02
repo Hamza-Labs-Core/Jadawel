@@ -17,7 +17,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use super::package::TYPES;
 use super::xml::{elements, escape, raw, tag_name, Edits};
-use crate::model::{CellError, CellValue, Workbook, WorkedOut};
+use crate::model::{CellError, CellValue, Workbook};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::what_if::DataTable;
 use crate::write::{cell_ref_a1, write_drawing_part};
@@ -148,7 +148,7 @@ fn sheets(wb: &Workbook) -> String {
 fn unresolved(wb: &Workbook) -> String {
     let mut out = String::new();
     for sheet in &wb.sheets {
-        let cells = sheet.cells.busy().filter(|(_, cell)| cell.unresolved);
+        let cells = sheet.cells.busy().filter(|(_, cell)| cell.worked_out.1);
         let cells: Vec<String> = cells.map(|(at, _)| cell_ref_a1(at.0, at.1)).collect();
         if !cells.is_empty() {
             let name = escape(&sheet.name);
@@ -167,17 +167,28 @@ fn read_unresolved(wb: &mut Workbook, root: roxmltree::Node<'_, '_>) {
             continue;
         };
         let tables = sheet.cells.busy().filter_map(|(_, c)| DataTable::of(c));
-        let areas: Vec<_> = tables.map(|table| table.body).collect();
+        let tables: Vec<_> = tables.collect();
         let places = node.attribute("ref").unwrap_or_default();
         // No cell is in the list twice.
         for place in places.split_ascii_whitespace().take(sheet.cells.len()) {
             let Some((row, col)) = crate::model::parse_cell_ref(place) else {
                 continue;
             };
-            if areas.iter().any(|area| area.contains(row, col)) {
+            if tables.iter().any(|table| table.body.contains(row, col)) {
                 if let Some(cell) = sheet.cells.get_mut(&(row, col)) {
-                    cell.unresolved = true;
+                    cell.worked_out.1 = true;
                 }
+            }
+        }
+        // What the table reads now would say that an older result in it belongs to that.
+        for table in tables {
+            let is_old = table.positions().any(|at| {
+                let cell = sheet.cells.get(&at);
+                cell.is_some_and(crate::formula::shows_unresolved)
+            });
+            let first = (table.body.start_row, table.body.start_col);
+            if let Some(cell) = sheet.cells.get_mut(&first).filter(|_| is_old) {
+                cell.inputs.0 = crate::formula::WAS_OLD;
             }
         }
     }
@@ -391,7 +402,12 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
     if print.is_none() || root.attribute("print") != print.as_deref() {
         return;
     }
+    read_worked_out(wb, root);
     read_unresolved(wb, root);
+}
+
+/// Mark the results that were worked out here.
+fn read_worked_out(wb: &mut Workbook, root: roxmltree::Node<'_, '_>) {
     for node in elements(root) {
         let name = node.attribute("name");
         let sheet = wb
@@ -420,7 +436,7 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
                     let Some(cell) = sheet.cells.get_mut(&(row, run.start_col)) else {
                         continue;
                     };
-                    cell.worked_out = WorkedOut(true);
+                    cell.worked_out.0 = true;
                     if let Some(error) = error {
                         if cell.value == CellValue::Error(CellError::Value) {
                             cell.value = CellValue::Error(error);

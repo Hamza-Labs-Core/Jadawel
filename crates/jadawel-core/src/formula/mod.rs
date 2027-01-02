@@ -20,8 +20,8 @@ pub use ast::{CellCoord, DependencyGraph, Expr, Grid};
 pub(crate) use caret::reference_spans;
 pub use caret::{help, insert_function, references, Help, Names, Offer, Reference};
 pub(crate) use eval::{
-    can_give_block, is_newer, month_named, names_month, note_inputs, spill, text_number, MonthName,
-    WAS_OLD,
+    can_give_block, is_newer, month_named, names_month, note_inputs, shows_unresolved, spill,
+    text_number, without_result, MonthName, WAS_OLD,
 };
 pub use eval::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,

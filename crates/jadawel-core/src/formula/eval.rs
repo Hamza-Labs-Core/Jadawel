@@ -53,6 +53,7 @@ use lines::{array_cells, settle_lines};
 pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
+pub(crate) use what_if::{shows_unresolved, without_result};
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
@@ -944,7 +945,7 @@ fn recalculate_once(
                                             c,
                                             Cell {
                                                 value: val,
-                                                worked_out: WorkedOut(true),
+                                                worked_out: WorkedOut(true, false),
                                                 ..Default::default()
                                             },
                                         );
@@ -1329,7 +1330,7 @@ impl Original {
 
     /// Put it back in the cell, and say whether there was something else.
     fn put_back(&self, cell: &mut Cell) -> bool {
-        cell.worked_out = self.worked_out;
+        cell.worked_out.0 = self.worked_out.0;
         let changed = cell.value != self.value;
         if changed {
             cell.value = self.value.clone();

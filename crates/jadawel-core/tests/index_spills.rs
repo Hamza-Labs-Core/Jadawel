@@ -1985,6 +1985,26 @@ fn a_cell_of_a_list_can_read_the_size_of_all_of_it() {
             "INDEX(INDEX(B2:D4,{1;2},{1,2}),A1)",
             "INDEX(#,A1)",
         ),
+        // Another list takes as many values as it has itself.
+        ("ROWS", "INDEX(#,{2;1})", "INDEX(#,1)"),
+        ("ROWS", "INDEX(#,{2;1},1)", "INDEX(#,1,{1})"),
+        (
+            "ROWS",
+            "INDEX(INDEX(#,{2;1}),{2;1})",
+            "INDEX(INDEX(#,{2;1}),2)",
+        ),
+        ("COLUMNS", "INDEX(#,{2,1})", "INDEX(#,1)"),
+        ("COLUMNS", "INDEX(#,1,{2,1})", "INDEX(#,{1},1)"),
+        (
+            "COLUMNS",
+            "INDEX(INDEX(#,{2,1}),{2,1})",
+            "INDEX(INDEX(#,{2,1}),2)",
+        ),
+        (
+            "COLUMNS",
+            "INDEX(INDEX(INDEX(B2:D4,{1;2},{1,2}),A1,0),{2,1})",
+            "INDEX(#,A1)",
+        ),
     ] {
         let list = match name {
             "ROWS" => "INDEX(B2:B4,{1;2})",
@@ -2013,6 +2033,26 @@ fn a_cell_of_a_list_can_read_the_size_of_all_of_it() {
             assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["2", "2"]);
             assert_eq!(s.recalc_report().unsupported_cells, 0, "{whole}");
         }
+    }
+}
+
+/// A list cannot take several values from one that is an error, so that one is read first.
+#[test]
+fn a_list_out_of_one_value_can_still_be_its_error() {
+    for (name, from, list) in [
+        ("ROWS", "INDEX(B2:B4,{1;2})", "{1;1}"),
+        ("COLUMNS", "INDEX(B2:D2,{1,2})", "{1,1}"),
+    ] {
+        let formula = format!("={name}(INDEX(INDEX({from},1),{list}))");
+        let mut s = book("0", "", &formula);
+        put(&mut s, "B2", "=1/A1");
+        for (value, wanted) in [("0", "#DIV/0!"), ("1", "2"), ("0", "#DIV/0!")] {
+            put(&mut s, "A1", value);
+            assert_eq!(shown(&s, "F1"), wanted, "{formula} for {value}");
+            assert_eq!(s.recalc_report().circular_cells, 0, "{formula}");
+        }
+        put(&mut s, "B2", "=F1");
+        assert!(s.recalc_report().circular_cells > 0, "{formula}");
     }
 }
 
