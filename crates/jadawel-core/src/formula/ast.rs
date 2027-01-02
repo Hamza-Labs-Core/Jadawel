@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
-use crate::formula::eval::is_always_one;
+use crate::formula::eval::{is_always_one, keeps_list};
 use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
@@ -717,7 +717,7 @@ fn is_place(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
 fn read_parts<'a>(wb: &Workbook, at: CellCoord, function: &str, args: &'a [Expr]) -> Vec<&'a Expr> {
     if let ("ROWS" | "COLUMNS", [arg]) = (function, args) {
         let mut places = Vec::new();
-        if only_told(wb, at, arg, &mut places) {
+        if only_told(wb, at, arg, true, &mut places) {
             return places;
         }
     }
@@ -728,8 +728,15 @@ fn read_parts<'a>(wb: &Workbook, at: CellCoord, function: &str, args: &'a [Expr]
 
 /// Whether this is an `INDEX` of cells, or of another such one. Then `places` gets the rows and
 /// columns that it is told. One inside that is told several rows or columns gives their values and
-/// not where they are, and an error that is taken out of those is the result.
-fn only_told<'a>(wb: &Workbook, at: CellCoord, expr: &'a Expr, places: &mut Vec<&'a Expr>) -> bool {
+/// not where they are, and an error that is taken out of those is the result. That cannot be if
+/// this one is only counted and keeps several of them, as the evaluator does it in `indexed`.
+fn only_told<'a>(
+    wb: &Workbook,
+    at: CellCoord,
+    expr: &'a Expr,
+    is_counted: bool,
+    places: &mut Vec<&'a Expr>,
+) -> bool {
     let Expr::Call { name, args } = expr else {
         return false;
     };
@@ -740,11 +747,15 @@ fn only_told<'a>(wb: &Workbook, at: CellCoord, expr: &'a Expr, places: &mut Vec<
         return false;
     }
     places.extend(told);
+    if is_place(wb, at, from) {
+        return true;
+    }
+    let is_counted = is_counted && keeps_list(wb, at, from, told);
     let is_one = |expr: &Expr| {
         matches!(expr, Expr::Call { args, .. }
             if args.iter().skip(1).all(|arg| is_always_one(wb, at, arg)))
     };
-    is_place(wb, at, from) || is_one(from) && only_told(wb, at, from, places)
+    (is_counted || is_one(from)) && only_told(wb, at, from, is_counted, places)
 }
 
 #[allow(clippy::too_many_arguments)]

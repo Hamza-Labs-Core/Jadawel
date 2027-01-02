@@ -456,6 +456,50 @@ pub(super) fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
 }
 
+/// How many rows and columns an `INDEX` gives that is told a list of them in the formula.
+fn told_size(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(usize, usize)> {
+    let Expr::Call { name, args } = expr else {
+        return None;
+    };
+    let ([from, told @ ..], "INDEX") = (args.as_slice(), name.as_str()) else {
+        return None;
+    };
+    if !matches!(told.len(), 1 | 2) {
+        return None;
+    }
+    if told.iter().all(is_all) {
+        return told_size(wb, at, from);
+    }
+    let mut size = (1, 1);
+    for arg in told {
+        match arg {
+            Expr::Array(grid) => size = (size.0.max(grid.rows), size.1.max(grid.cols)),
+            _ if is_always_one(wb, at, arg) => {}
+            _ => return None,
+        }
+    }
+    (size != (1, 1)).then_some(size)
+}
+
+/// Whether an `INDEX` of `from` that is `told` these rows and columns gives all of it, or certainly
+/// several values. Then none of them can be an error of the whole, and only their number matters.
+pub(crate) fn keeps_list(wb: &Workbook, at: CellCoord, from: &Expr, told: &[Expr]) -> bool {
+    if told.iter().all(is_all) {
+        return true;
+    }
+    let Some((rows, cols)) = told_size(wb, at, from) else {
+        return false;
+    };
+    let one = |arg: &Expr| is_always_one(wb, at, arg);
+    match told {
+        // One number for a single row counts its columns.
+        [row] => rows > 1 && cols > 1 && one(row),
+        [row, col] if is_all(row) => rows > 1 && one(col),
+        [row, col] if is_all(col) => cols > 1 && one(row),
+        _ => false,
+    }
+}
+
 /// Whether an argument has to be worked out as a block even where one value is expected.
 pub(super) fn has_blocks(expr: &Expr) -> bool {
     needs_grid(expr, false)
@@ -2278,9 +2322,9 @@ impl EvalCtx<'_, '_> {
     }
 
     /// Which cells, or part of a block, `INDEX` means. If they are only counted, no cell of a range
-    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`. That is
-    /// only so for the last one: another `INDEX` can take a single value out of a list, and if that is
-    /// an error it has no rows.
+    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`. For an
+    /// `INDEX` inside that is only so if this one keeps several of its values: a single one that is
+    /// taken out of a list can be an error, and that has no rows.
     fn indexed(
         &mut self,
         wb: &Workbook,
@@ -2293,7 +2337,8 @@ impl EvalCtx<'_, '_> {
             self.unsupported = true;
             return Err(CellError::Value);
         };
-        let source = self.source(wb, at, from);
+        let is_list_counted = is_counted && keeps_list(wb, at, from, &args[1..]);
+        let source = self.source_for(wb, at, from, is_list_counted);
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return Err(*error);

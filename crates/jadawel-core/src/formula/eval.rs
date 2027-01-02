@@ -46,7 +46,7 @@ use arrays::{
     can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal, unknown,
     Goal,
 };
-pub(crate) use arrays::{can_give_block, gives_block, is_always_one, is_newer};
+pub(crate) use arrays::{can_give_block, gives_block, is_always_one, is_newer, keeps_list};
 pub(crate) use dates::{month_named, names_month, MonthName};
 pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
@@ -303,14 +303,17 @@ fn recalculate_workbook_inner(
         what_if::calculate(target, limits, now, seed, &mut deadline)?
     } else {
         let told = what_if::without_result(target);
-        spill::settle(
+        let before = target.old_results.clone();
+        let mut report = spill::settle(
             target,
             limits,
             &mut deadline,
             |wb, limits, deadline, spills| {
                 recalculate_once(wb, limits, now, seed, deadline, spills, &mut told.clone())
             },
-        )?
+        )?;
+        what_if::mark_kept(target, &told, &before, &mut report);
+        report
     };
     if let Some(rounded) = rounded {
         *wb = rounded;
@@ -1091,6 +1094,7 @@ fn recalculate_once(
         order: &order,
         without: &unsupported_coords,
         late: &unsettled,
+        told: unknown,
         areas: &areas,
     };
     let old_results = ctx.old_results(wb, &pass);

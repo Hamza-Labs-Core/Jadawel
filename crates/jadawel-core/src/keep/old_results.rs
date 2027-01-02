@@ -14,6 +14,7 @@ use super::xml::{child, elements, escape, is_on};
 use crate::formula::{text_number, OldResult, WAS_OLD};
 use crate::model::{Cell, CellValue, Workbook};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
+use crate::what_if::DataTable;
 use crate::write::cell_ref_a1;
 
 const BOOK: &str = "xl/workbook.xml";
@@ -172,6 +173,19 @@ pub(super) fn read(
                 });
             if is_old {
                 cell.inputs.0 = WAS_OLD;
+            }
+        }
+    }
+    // An older result in a data table is there because it has no new one.
+    for (index, sheet) in wb.sheets.iter_mut().enumerate() {
+        let tables = sheet.cells.busy().filter_map(|(_, c)| DataTable::of(c));
+        let cells: Vec<_> = tables
+            .flat_map(DataTable::positions)
+            .filter(|at| old.contains_key(&(index, at.0, at.1)))
+            .collect();
+        for at in cells {
+            if let Some(cell) = sheet.cells.get_mut(&at) {
+                cell.unresolved = true;
             }
         }
     }

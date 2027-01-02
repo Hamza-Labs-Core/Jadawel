@@ -544,6 +544,164 @@ fn a_table_of_a_file_counts_until_its_numbers_change() {
     }
 }
 
+/// Something beside a table can also have its result from the file. That result belongs to one of
+/// the table that is out of date, although the table shows the same number as before.
+#[test]
+fn a_result_of_a_file_beside_an_old_table_is_old_as_well() {
+    let later = |e: &mut EditSession| {
+        e.set_cell_input(0, 0, 6, "=F1+1").unwrap();
+        for (at, text) in [("K1", "=F1+A1"), ("J2", "3"), ("J3", "4")] {
+            let (r, c) = parse_cell_ref(at).unwrap();
+            e.set_cell_input(0, r, c, text).unwrap();
+        }
+        let area = parse_range_ref("J1:K3").unwrap();
+        e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+        e.set_cell_input(0, 0, 11, "=K2+1").unwrap();
+    };
+    let marked = |e: &EditSession, at: &str| {
+        let (r, c) = parse_cell_ref(at).unwrap();
+        e.old_result(0, r, c).is_some()
+    };
+    let place = |at: &str| parse_cell_ref(at).unwrap();
+    for is_saved in [true, false] {
+        let mut e = book(&[
+            ("A1", "1"),
+            ("A2", "7"),
+            ("C1", "=A1"),
+            ("B2", "2"),
+            ("B3", "5"),
+            ("M1", "=A2"),
+            ("O1", "=M1+1"),
+        ]);
+        let area = parse_range_ref("B1:C3").unwrap();
+        e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+        e.set_cell_input(0, 0, 5, "=C2*10").unwrap();
+        if is_saved {
+            later(&mut e);
+        }
+        let file = Package::read_all(&write_xlsx(e.workbook()).unwrap())
+            .replace(SALES, "<f>A1</f>", "<f>NOSUCHTHING(A1)</f>")
+            .replace(SALES, "<f>A2</f>", "<f>NOSUCHTHING(A2)</f>");
+        let mut e = open(&file.bytes(), "beside.xlsx");
+        if !is_saved {
+            later(&mut e);
+        }
+        let all = [("C2", 2.), ("F1", 20.), ("G1", 21.), ("K2", 23.)];
+        let is_good = |e: &EditSession| {
+            for (at, wanted) in all.into_iter().chain([("L1", 24.), ("O1", 8.)]) {
+                assert_eq!(number(e, 0, at), wanted, "{at}, {is_saved}");
+                assert!(!marked(e, at), "{at}, {is_saved}");
+            }
+        };
+        let is_old = |e: &mut EditSession, what: &str| {
+            for (at, kept) in all {
+                assert_eq!(number(e, 0, at), kept, "{at}: {what}, {is_saved}");
+                assert!(marked(e, at), "{at}: {what}, {is_saved}");
+            }
+            let has_none = error(e, "L1") == Some(CellError::Unknown);
+            assert!(has_none || marked(e, "L1"), "{what}, {is_saved}");
+            for at in ["C2", "F1", "G1", "K2", "L1"] {
+                let refused = e.scenario_summary(0, &[place(at)], false).is_err();
+                assert!(refused, "{at}: {what}, {is_saved}");
+            }
+            // The formula of this one is not known either, but nothing changed for it.
+            assert!(!marked(e, "M1") && !marked(e, "O1"), "{what}, {is_saved}");
+            let summary = e.scenario_summary(0, &[place("O1")], false).unwrap();
+            assert_eq!(number(e, summary, "C6"), 8.);
+            assert!(e.undo());
+        };
+        for _ in 0..2 {
+            is_good(&e);
+            e.save_scenario(0, None, plan("B2", "4")).unwrap();
+            for at in ["F1", "G1", "K2", "L1"] {
+                let refused = e.scenario_summary(0, &[place(at)], false).is_err();
+                assert!(refused, "{at}, {is_saved}");
+            }
+            e.apply_scenario(0, 0).unwrap();
+            is_old(&mut e, "applied");
+            e.set_cell_input(0, 8, 8, "1").unwrap();
+            is_old(&mut e, "after another edit");
+            // The file says so as well.
+            let mut again = open(&write_xlsx(e.workbook()).unwrap(), "again.xlsx");
+            is_old(&mut again, "opened again");
+            again.set_cell_input(0, 8, 8, "2").unwrap();
+            is_old(&mut again, "edited after that");
+            again.set_cell_input(0, 0, 2, "=A1").unwrap();
+            for (at, wanted) in [("C2", 4.), ("F1", 40.), ("G1", 41.), ("K2", 43.)] {
+                assert_eq!(number(&again, 0, at), wanted, "{at}, {is_saved}");
+                assert!(!marked(&again, at), "{at}, {is_saved}");
+            }
+            assert_eq!(number(&again, 0, "L1"), 44., "{is_saved}");
+            // And while tables wait.
+            for mode in [Mode::AutoNoTable, Mode::Automatic] {
+                let options = Calculation {
+                    mode,
+                    ..Default::default()
+                };
+                e.set_calculation(options).unwrap();
+                e.set_cell_input(0, 8, 8, "3").unwrap();
+                is_old(&mut e, "while tables wait");
+            }
+            e.set_cell_input(0, 1, 1, "2").unwrap();
+            e.delete_scenario(0, 0).unwrap();
+        }
+        is_good(&e);
+    }
+}
+
+/// `#NAME?` can be the result of a formula with that error in it. Only the calculation knows
+/// whether it is, so the cell remembers that for the time when tables wait.
+#[test]
+fn a_name_error_in_a_table_can_be_its_result() {
+    let waiting = |e: &mut EditSession, is_waiting: bool| {
+        let mode = if is_waiting {
+            Mode::AutoNoTable
+        } else {
+            Mode::Automatic
+        };
+        let options = Calculation {
+            mode,
+            ..Default::default()
+        };
+        e.set_calculation(options).unwrap();
+        e.set_cell_input(0, 8, 8, "1").unwrap();
+    };
+    let mut e = book(&[("A1", "1"), ("C1", "=A1"), ("B2", "4"), ("B3", "5")]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    e.set_cell_input(0, 0, 5, "=IFERROR(C2,1)").unwrap();
+    for _ in 0..2 {
+        e.set_cell_input(0, 0, 2, "=IF(A1=4,#NAME?,A1)").unwrap();
+        for is_waiting in [false, true] {
+            waiting(&mut e, is_waiting);
+            let mut again = open(&write_xlsx(e.workbook()).unwrap(), "name.xlsx");
+            again.set_cell_input(0, 8, 8, "2").unwrap();
+            for e in [&e, &again] {
+                assert_eq!(error(e, "C2"), Some(CellError::Name), "{is_waiting}");
+                assert_eq!(number(e, 0, "F1"), 1., "{is_waiting}");
+                assert!(e.recalc_report().unsupported_coords.is_empty());
+            }
+        }
+        waiting(&mut e, false);
+        e.set_cell_input(0, 0, 2, "=IF(A1=4,NOSUCHTHING(1),A1)")
+            .unwrap();
+        for is_waiting in [false, true] {
+            waiting(&mut e, is_waiting);
+            let mut again = open(&write_xlsx(e.workbook()).unwrap(), "name.xlsx");
+            again.set_cell_input(0, 8, 8, "2").unwrap();
+            for e in [&mut e, &mut again] {
+                assert_eq!(error(e, "C2"), Some(CellError::Name), "{is_waiting}");
+                have_no_result(e, &["F1"], "an unknown function");
+            }
+        }
+        waiting(&mut e, false);
+        e.set_cell_input(0, 1, 1, "2").unwrap();
+        assert_eq!(number(&e, 0, "F1"), 2.);
+        assert!(e.recalc_report().unsupported_coords.is_empty());
+        e.set_cell_input(0, 1, 1, "4").unwrap();
+    }
+}
+
 #[test]
 fn forecast_creates_live_bounds_and_line_chart_in_one_edit() {
     for seasonality in [Some(2), None] {

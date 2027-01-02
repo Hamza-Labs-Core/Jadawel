@@ -113,7 +113,7 @@ impl EvalCtx<'_, '_> {
             let known = kept.entry(*owner).or_insert(None);
             *known = known.take().or(why);
         }
-        let mut inputs = Inputs::new(wb);
+        let mut inputs = Inputs::new(wb).without(pass.told);
         let worked_out = |at| value_of(wb, at).is_some_and(|(_, worked_out)| worked_out);
         let is_own = |at: &CellCoord| {
             // What was worked out before belongs to nobody knows which numbers.
@@ -147,7 +147,7 @@ impl EvalCtx<'_, '_> {
             .collect();
         for at in left.into_iter().chain(in_order) {
             if marks.seen.insert(at) {
-                let unknown = pass.unknown_for(at);
+                let unknown = pass.unknown_for(at).or_else(|| inputs.unresolved_for(at));
                 marks.mark(at, unknown.map_or(OldResult::Formula, OldResult::Reads));
                 marks.spread(at);
             }
@@ -164,6 +164,8 @@ pub(super) struct Pass<'a> {
     /// The cells that have no new result, or only one that says so.
     pub(super) without: &'a BTreeSet<CellCoord>,
     pub(super) late: &'a BTreeSet<CellCoord>,
+    /// The cells of tables that had no result before the pass.
+    pub(super) told: &'a BTreeSet<CellCoord>,
     /// The older array formulas, and what they fill.
     pub(super) areas: &'a [(CellCoord, MergedRange)],
 }
@@ -250,7 +252,7 @@ fn value_of(wb: &Workbook, at: CellCoord) -> Option<(&CellValue, bool)> {
 }
 
 /// Whether there is a result in the cell. One that says itself that there is none is not.
-fn has_result(wb: &Workbook, at: CellCoord) -> bool {
+pub(super) fn has_result(wb: &Workbook, at: CellCoord) -> bool {
     value_of(wb, at).is_some_and(|(value, _)| match value {
         CellValue::Empty => false,
         CellValue::Error(error) => !error.is_ours(),
