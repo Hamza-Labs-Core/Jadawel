@@ -644,11 +644,22 @@ fn a_count_by_size_leaves_out_text_and_blank_cells() {
 #[test]
 fn a_condition_that_is_not_known_keeps_the_result() {
     let s = session(&[&["3"], &["1"]]);
-    for formula in [
-        "SUMPRODUCT(COUNTIFS(A1:A2,INDEX(ROW(A:A),5000)))",
-        "SUMPRODUCT(MONTH(INDEX(ROW(A:A),5000)))",
+    let typed = |formula: &str| {
+        let mut s = EditSession::from_workbook(s.workbook().clone());
+        s.set_cell_input(0, 9, 9, &format!("={formula}")).unwrap();
+        s.workbook().sheets[0].get_cell(9, 9).unwrap().value.clone()
+    };
+    for (formula, number) in [
+        // No cell has 5000 in it, and it is a day in September 1913.
+        ("SUMPRODUCT(COUNTIFS(A1:A2,INDEX(ROW(A:A),5000)))", 0.),
+        ("SUMPRODUCT(MONTH(INDEX(ROW(A:A),5000)))", 9.),
     ] {
+        // Without Ctrl+Shift+Enter in the file it is not certain what an older Excel does.
         assert!(is_left(s.workbook(), formula), "{formula}");
+        assert_eq!(typed(formula), CellValue::Number(number), "{formula}");
+        let open = formula.replace("ROW(A:A)", "MOD(ROW(A:A),999999)");
+        assert!(is_left(s.workbook(), &open), "{open}");
+        assert_eq!(typed(&open), CellValue::Error(CellError::Unknown), "{open}");
     }
 }
 

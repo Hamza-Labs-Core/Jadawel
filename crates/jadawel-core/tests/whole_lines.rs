@@ -298,17 +298,46 @@ const BLOCKS: &[(&str, &str, &str)] = &[
     // One total for each cell of the column.
     ("SUM(SUMIF(A:A,A:A,B:B))", "12", SUMIF),
     ("MIN(IF(A:A=\"\",ROW(A:A)))", KEPT, ARRAYS),
-    ("ROUND(INDEX(ROW(A:A),5000),0)", KEPT, ARRAYS),
-    ("IFERROR(ROUND(INDEX(ROW(A:A),5000),0),0)", KEPT, ARRAYS),
-    ("POWER(INDEX(ROW(A:A),5000),2)", KEPT, ARRAYS),
-    ("INDEX(ROW(A:A),5000)+1", KEPT, ARRAYS),
-    ("IF(INDEX(ROW(A:A),5000)>3,1,2)", KEPT, ARRAYS),
-    ("CHOOSE(INDEX(ROW(A:A),5000),1,2)", KEPT, CHOOSE),
-    ("MAX(INDEX(ROW(A:A),{2;5000}))", KEPT, ARRAYS),
-    ("MAX(IF(D1:D4>2,D1:D4,INDEX(ROW(A:A),5000)))", KEPT, ARRAYS),
-    ("MAX(INDEX(ROW(A:A),5000),1)", KEPT, ARRAYS),
-    ("LEN(INDEX(ROW(A:A),5000))", KEPT, ARRAYS),
-    ("SUM(SEQUENCE(INDEX(ROW(A:A),5000)))", KEPT, ARRAYS),
+    // The number of a row after the data is known as well.
+    ("ROUND(INDEX(ROW(A:A),5000),0)", "5000", ARRAYS),
+    ("IFERROR(ROUND(INDEX(ROW(A:A),5000),0),0)", "5000", ARRAYS),
+    ("POWER(INDEX(ROW(A:A),5000),2)", "25000000", ARRAYS),
+    ("INDEX(ROW(A:A),5000)+1", "5001", ARRAYS),
+    ("IF(INDEX(ROW(A:A),5000)>3,1,2)", "1", ARRAYS),
+    ("CHOOSE(INDEX(ROW(A:A),5000),1,2)", "#VALUE!", CHOOSE),
+    ("MAX(INDEX(ROW(A:A),{2;5000}))", "5000", ARRAYS),
+    (
+        "MAX(IF(D1:D4>2,D1:D4,INDEX(ROW(A:A),5000)))",
+        "5000",
+        ARRAYS,
+    ),
+    ("MAX(INDEX(ROW(A:A),5000),1)", "5000", ARRAYS),
+    ("LEN(INDEX(ROW(A:A),5000))", "4", ARRAYS),
+    ("SUM(SEQUENCE(INDEX(ROW(A:A),5000)))", "12502500", ARRAYS),
+    // What was worked out with the numbers is only kept as far as the data goes.
+    ("ROUND(INDEX(MOD(ROW(A:A),999999),5000),0)", KEPT, ARRAYS),
+    (
+        "IFERROR(ROUND(INDEX(MOD(ROW(A:A),999999),5000),0),0)",
+        KEPT,
+        ARRAYS,
+    ),
+    ("POWER(INDEX(MOD(ROW(A:A),999999),5000),2)", KEPT, ARRAYS),
+    ("INDEX(MOD(ROW(A:A),999999),5000)+1", KEPT, ARRAYS),
+    ("IF(INDEX(MOD(ROW(A:A),999999),5000)>3,1,2)", KEPT, ARRAYS),
+    ("CHOOSE(INDEX(MOD(ROW(A:A),999999),5000),1,2)", KEPT, CHOOSE),
+    ("MAX(INDEX(MOD(ROW(A:A),999999),{2;5000}))", KEPT, ARRAYS),
+    (
+        "MAX(IF(D1:D4>2,D1:D4,INDEX(MOD(ROW(A:A),999999),5000)))",
+        KEPT,
+        ARRAYS,
+    ),
+    ("MAX(INDEX(MOD(ROW(A:A),999999),5000),1)", KEPT, ARRAYS),
+    ("LEN(INDEX(MOD(ROW(A:A),999999),5000))", KEPT, ARRAYS),
+    (
+        "SUM(SEQUENCE(INDEX(MOD(ROW(A:A),999999),5000)))",
+        KEPT,
+        ARRAYS,
+    ),
     ("IF(D1>0,7,INDEX(ROW(A:A),5000))", "7", IF),
     ("ROUND(INDEX(ROW(A:A),2)/3,1)", "0.7", ARRAYS),
     // This is too large in every row.
@@ -733,6 +762,9 @@ fn a_limit_counts_all_that_a_function_would_make() {
         // The numbers of the rows are kept as far as there is room.
         ("SUM((D:D>1)*ROW(D:D))", 100, "9"),
         ("MAX((D:D<>\"\")*ROW(D:D))", 7, "4"),
+        // One of them is one value, wherever it is.
+        ("INDEX(ROW(A:A),5000)", 7, "5000"),
+        ("SUM(INDEX(ROW(A:A),{2;5000}))", 7, "5002"),
         // Eleven rows of three columns.
         ("SUM(FILTER(A:C,Two!A:A>0))", 40, "72"),
         ("SUM(FILTER(A:C,Two!A:A>0))", 30, KEPT),
@@ -869,7 +901,7 @@ fn formulas_of_a_file_read_past_a_cell_far_down() {
     }
 }
 
-/// `INDEX` only knows the numbers that are kept. See `BLOCKS`.
+/// Also those that are not kept. `INDEX` has its own test.
 #[test]
 fn a_lookup_finds_the_number_of_any_row_or_column() {
     let mut s = with_two();
@@ -900,6 +932,97 @@ fn a_lookup_finds_the_number_of_any_row_or_column() {
         assert_eq!(shown(&s, cell), "2500", "{cell}");
     }
     assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+/// `INDEX` has the number of each row and column, and nothing after the last one.
+#[test]
+fn index_has_the_number_of_any_row_or_column() {
+    let cases = [
+        // These are before, around and after the last ones that are kept.
+        ("=INDEX(ROW(A:A),1)", "1"),
+        ("=INDEX(ROW(A:A),8)", "8"),
+        ("=INDEX(ROW(A:A),9)", "9"),
+        ("=INDEX(ROW(A:A),10)", "10"),
+        ("=INDEX(ROW(A:A),11)", "11"),
+        ("=INDEX(ROW(A:A),1001)", "1001"),
+        ("=INDEX(ROW(A:A),1002)", "1002"),
+        ("=INDEX(ROW(A:A),5000.9)", "5000"),
+        ("=INDEX(ROW(A:A),5000,1)", "5000"),
+        ("=INDEX(ROW(A:A),1048576)", "1048576"),
+        ("=INDEX(ROW(A:A),1048577)", "#REF!"),
+        ("=INDEX(ROW(A:A),5000,2)", "#REF!"),
+        ("=INDEX(ROW(A:A),-1)", "#VALUE!"),
+        ("=INDEX(COLUMN(1:1),5000)", "5000"),
+        ("=INDEX(COLUMN(1:1),1,5000)", "5000"),
+        ("=INDEX(COLUMN(1:1),16384)", "16384"),
+        ("=INDEX(COLUMN(1:1),16385)", "#REF!"),
+        ("=INDEX(COLUMN(1:1),2,5000)", "#REF!"),
+        // They start with the number of the first row or column.
+        ("=INDEX(ROW(A5:A1048576),1)", "5"),
+        ("=INDEX(ROW(A5:A1048576),5000)", "5004"),
+        ("=INDEX(ROW(A5:A1048576),1048572)", "1048576"),
+        ("=INDEX(ROW(A5:A1048576),1048573)", "#REF!"),
+        ("=INDEX(ROW(A3000:A9000),2001)", "5000"),
+        ("=INDEX(ROW(A3000:A9000),6002)", "#REF!"),
+        ("=INDEX(COLUMN(C1:XFD1),5000)", "5002"),
+        ("=INDEX(COLUMN(C1:XFD1),16382)", "16384"),
+        ("=INDEX(COLUMN(C1:XFD1),16383)", "#REF!"),
+        // On its side, and one in the other.
+        ("=INDEX(TRANSPOSE(ROW(A:A)),5000)", "5000"),
+        ("=INDEX(TRANSPOSE(ROW(A:A)),1,1048576)", "1048576"),
+        ("=INDEX(TRANSPOSE(ROW(A:A)),2,1)", "#REF!"),
+        ("=INDEX(TRANSPOSE(COLUMN(C1:XFD1)),5000)", "5002"),
+        ("=INDEX(INDEX(ROW(A:A),0),5000)", "5000"),
+        ("=INDEX(INDEX(ROW(A5:A1048576),0,1),5000,1)", "5004"),
+        ("=INDEX(INDEX(COLUMN(1:1),1,0),5000)", "5000"),
+        ("=INDEX(ROW(A:A),INDEX(ROW(A:A),5000))", "5000"),
+        ("=LET(v,ROW(A:A),INDEX(v,5000)-INDEX(v,4000))", "1000"),
+        ("=LAMBDA(v,i,INDEX(v,i))(COLUMN(1:1),5000)", "5000"),
+        // Several places.
+        ("=SUM(INDEX(ROW(A:A),{2;5000}))", "5002"),
+        ("=SUM(INDEX(ROW(A5:A1048576),{2,5000}))", "5010"),
+        ("=SUM(INDEX(COLUMN(1:1),{2,5000}))", "5002"),
+        ("=SUM(INDEX(TRANSPOSE(ROW(A:A)),1,{2,5000}))", "5002"),
+        ("=MAX(INDEX(ROW(A:A),{2;1048577}))", "#REF!"),
+        (
+            "=IFERROR(INDEX(ROW(A:A),1048577),INDEX(ROW(A:A),5000))",
+            "5000",
+        ),
+        // All of them are as many as before.
+        ("=ROWS(INDEX(ROW(A:A),0))", "1048576"),
+        ("=COLUMNS(INDEX(COLUMN(1:1),0))", "16384"),
+        ("=SUM(TAKE(INDEX(ROW(A:A),0),30))", "465"),
+        ("=SUM(TAKE(INDEX(ROW(A5:A1048576),0),-1))", "1048576"),
+    ];
+    let mut near = EditSession::from_workbook(book());
+    put(&mut near, "B9", "1");
+    // With one cell far down only the first 1,001 are kept.
+    let mut far = far();
+    for s in [&mut near, &mut far] {
+        for (input, expected) in cases {
+            put(s, "N1", input);
+            assert_eq!(shown(s, "N1"), expected, "{input}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{input}");
+        }
+        // These would need each one of a million, or are what was made of the numbers.
+        for (input, expected) in [
+            ("=SUM(INDEX(ROW(A:A),0))", "#UNKNOWN!"),
+            ("=INDEX(MOD(ROW(A:A),999999),5000)", "#UNKNOWN!"),
+            ("=INDEX(ROW(A:A)*1,5000)", "#UNKNOWN!"),
+            ("=SUM(INDEX(-COLUMN(1:1),{2,15000}))", "#UNKNOWN!"),
+            ("=INDEX(MOD(ROW(A:A),999999),2)", "2"),
+        ] {
+            put(s, "N1", input);
+            assert_eq!(shown(s, "N1"), expected, "{input}");
+        }
+        put(s, "N1", "=INDEX(ROW(A:A),0)");
+        assert_eq!(shown(s, "N1"), "#LIMIT!");
+        put(s, "N1", "");
+        // There is no place for all of them.
+        put(s, "N2", "=INDEX(ROW(A:A),0)");
+        assert_eq!(shown(s, "N2"), "#SPILL!");
+        put(s, "N2", "");
+    }
 }
 
 /// The workbook with a longer list, from 2 to 12, on another sheet.

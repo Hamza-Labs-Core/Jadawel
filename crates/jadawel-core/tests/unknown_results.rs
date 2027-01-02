@@ -43,7 +43,7 @@ fn a_typed_formula_never_shows_a_guess() {
     for formula in [
         SUM,
         "=IFERROR(CUBEVALUE(\"Sales\",5),-1)",
-        "=ROUND(INDEX(ROW(A:A),5000),0)",
+        "=ROUND(INDEX(MOD(ROW(A:A),999999),5000),0)",
         "=IF(CUBEVALUE(\"Sales\",5)>1,1,2)&\"\"",
     ] {
         put(&mut s, "E1", formula);

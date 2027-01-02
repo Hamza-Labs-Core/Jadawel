@@ -359,12 +359,21 @@ fn a_place_without_a_cell_counts_as_before_beside_a_value_with_a_cell() {
     }
 }
 
+/// What is worked out with the numbers of all rows is only known as far as the data goes. Of the
+/// numbers themselves each one is known.
+const OPEN: &str = "MOD(ROW(A:A),999999)";
+
+/// Both functions, with numbers that are not all known and with the same ones that are.
+fn with_numbers() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let names = ["IFERROR", "IFNA"].into_iter();
+    names.flat_map(|name| [OPEN, "ROW(A:A)"].map(|numbers| (name, numbers)))
+}
+
 /// A fallback that cannot be worked out changes no value that is there, also not one from a file.
 #[test]
 fn values_stay_beside_a_fallback_that_is_not_known() {
-    for name in ["IFERROR", "IFNA"] {
-        // Only the first rows of a whole column of numbers are kept.
-        let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),INDEX(v,B2)))");
+    for (name, numbers) in with_numbers() {
+        let formula = format!("={name}(B2:B3,LET(v,{numbers},INDEX(v,B2)))");
         let s = book("", "", &formula);
         let again = EditSession::from_workbook(reopened(s.workbook()));
         for mut s in [s, again] {
@@ -392,7 +401,7 @@ fn values_stay_beside_a_fallback_that_is_not_known() {
 /// that it cannot be worked out. Here that is so for a number far down in a whole column.
 #[test]
 fn values_stay_beside_one_value_that_is_not_known() {
-    for name in ["IFERROR", "IFNA"] {
+    for (name, numbers) in with_numbers() {
         // The fallback, and what it gives for the second number.
         for (fallback, second) in [
             ("SUM(LET(v,ROW(A:A),INDEX(v,B2)))", "2"),
@@ -408,6 +417,7 @@ fn values_stay_beside_one_value_that_is_not_known() {
             ("PRODUCT(LET(v,ROW(A:A),INDEX(v,B2)))", "2"),
             ("AVERAGE(LET(v,ROW(A:A),INDEX(v,B2)))", "2"),
         ] {
+            let fallback = fallback.replace("ROW(A:A)", numbers);
             let formula = format!("={name}(B2:B3,{fallback})");
             let used = format!("2|{second}");
             let divided = match name {
@@ -446,8 +456,8 @@ fn values_stay_beside_one_value_that_is_not_known() {
 /// The same as it comes from a file, where the first change is the one that matters.
 #[test]
 fn a_file_has_no_old_values_beside_one_value_that_is_not_known() {
-    for name in ["IFERROR", "IFNA"] {
-        let formula = format!("={name}(B2:B3,SUM(LET(v,ROW(A:A),INDEX(v,B2))))");
+    for (name, numbers) in with_numbers() {
+        let formula = format!("={name}(B2:B3,SUM(LET(v,{numbers},INDEX(v,B2))))");
         let mut s = book("", "", &formula);
         put(&mut s, "B2", "1");
         let mut s = EditSession::from_workbook(reopened(s.workbook()));
@@ -467,7 +477,7 @@ fn a_file_has_no_old_values_beside_one_value_that_is_not_known() {
 #[test]
 fn one_value_that_is_needed_and_not_known_makes_no_result() {
     for name in ["IFERROR", "IFNA"] {
-        let formula = format!("={name}(LET(v,ROW(A:A),INDEX(v,B2:B3)),SUM(B4))");
+        let formula = format!("={name}(LET(v,{OPEN},INDEX(v,B2:B3)),SUM(B4))");
         let mut s = book("", "", "");
         put(&mut s, "B3", "2");
         put(&mut s, "F1", &formula);
@@ -476,7 +486,7 @@ fn one_value_that_is_needed_and_not_known_makes_no_result() {
         put(&mut s, "B2", "5000");
         assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
 
-        let formula = format!("={name}(B3:B4,SUM(LET(v,ROW(A:A),INDEX(v,B2))))");
+        let formula = format!("={name}(B3:B4,SUM(LET(v,{OPEN},INDEX(v,B2))))");
         let mut s = book("", "", &formula);
         put(&mut s, "B2", "5000");
         assert_eq!(filled(&s), "9|5", "{formula}");
@@ -593,7 +603,7 @@ fn values_stay_beside_a_fallback_of_which_only_the_size_is_known() {
             "IFERROR(INDEX(v,B2)/1,2)+#",
         ] {
             let fallback = fallback.replace('#', sum);
-            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let formula = format!("={name}(B2:B3,LET(v,{OPEN},{fallback}))");
             let mut s = book("", "", &formula);
             put(&mut s, "B2", "1");
             assert_eq!(filled(&s), "1|9", "{formula}");
@@ -621,7 +631,7 @@ fn values_stay_beside_a_fallback_of_which_only_the_size_is_known() {
             }
         }
         // The value is repeated for the rows of the fallback, and that needs none of its values.
-        let formula = format!("={name}(B2:C2,LET(v,ROW(A:A),{{1;2}}+SUM(INDEX(v,B3))))");
+        let formula = format!("={name}(B2:C2,LET(v,{OPEN},{{1;2}}+SUM(INDEX(v,B3))))");
         let mut s = book("", "", &formula);
         put(&mut s, "B3", "5000");
         put(&mut s, "C2", "40");
@@ -643,7 +653,7 @@ fn a_fallback_that_is_needed_or_has_no_certain_size_makes_no_result() {
             ("x,SUM(INDEX(v,B2)),INDEX(C2:C4,x-3)", "3", "3|9|50"),
             ("IF(SUM(INDEX(v,B2))>9,C2:C4,{1;2})", "3", "3|9"),
         ] {
-            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let formula = format!("={name}(B2:B3,LET(v,{OPEN},{fallback}))");
             let mut s = book("", "", &formula);
             put(&mut s, "B2", first);
             assert_eq!(filled(&s), wanted, "{formula}");
@@ -658,7 +668,7 @@ fn a_fallback_that_is_needed_or_has_no_certain_size_makes_no_result() {
         let formula = format!("={name}(B2:B3,NOSUCHTHING(1))");
         let s = book("", "", &formula);
         assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
-        let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{{1;2}}+SUM(INDEX(v,B2))))");
+        let formula = format!("={name}(B2:B3,LET(v,{OPEN},{{1;2}}+SUM(INDEX(v,B2))))");
         let mut s = book("", "", &formula);
         put(&mut s, "B2", "5000");
         assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
@@ -702,12 +712,12 @@ fn a_named_cell_in_a_used_fallback_gives_all_rows_or_one() {
 fn a_place_that_is_not_known_is_not_taken_for_an_error() {
     for name in ["IFERROR", "IFNA"] {
         for formula in [
-            "=#(B2:B3,LET(v,ROW(A:A),x,INDEX(v,B2),INDEX(C2:C4,x-5000)))",
-            "=LET(v,ROW(A:A),x,INDEX(v,B2),#(B2:B3,INDEX(C2:C4,x-5000)))",
-            "=#(B2:B3,LET(v,ROW(A:A),INDEX(C2:C4,INDEX(v,B2)-5000)))",
-            "=#(B2:B3,LET(v,ROW(A:A),f,LAMBDA(x,INDEX(C2:C4,x-5000)),f(INDEX(v,B2))))",
+            "=#(B2:B3,LET(v,@,x,INDEX(v,B2),INDEX(C2:C4,x-5000)))",
+            "=LET(v,@,x,INDEX(v,B2),#(B2:B3,INDEX(C2:C4,x-5000)))",
+            "=#(B2:B3,LET(v,@,INDEX(C2:C4,INDEX(v,B2)-5000)))",
+            "=#(B2:B3,LET(v,@,f,LAMBDA(x,INDEX(C2:C4,x-5000)),f(INDEX(v,B2))))",
         ] {
-            let formula = formula.replace('#', name);
+            let formula = formula.replace('#', name).replace('@', OPEN);
             let new = book("", "", &formula);
             // The place is -4997 here, which is certainly an error and one value.
             assert_eq!(filled(&new), "3|9", "{formula}");
@@ -757,7 +767,7 @@ fn a_size_that_something_unknown_decides_makes_no_result() {
             "TOCOL({1,2}+#,0,INDEX(v,B2))",
         ] {
             let fallback = fallback.replace('#', sum);
-            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let formula = format!("={name}(B2:B3,LET(v,{OPEN},{fallback}))");
             let mut new = book("", "", &formula);
             put(&mut new, "B2", "1");
             let first = filled(&new);
@@ -828,7 +838,7 @@ fn a_value_of_a_fallback_that_is_not_used_can_stay_open() {
             ("INDEX(SORT(HSTACK({8;77},{1;2}+#)),0,1)", "77"),
         ] {
             let fallback = fallback.replace('#', sum);
-            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let formula = format!("={name}(B2:B3,LET(v,{OPEN},{fallback}))");
             let mut new = book("", "", &formula);
             put(&mut new, "B2", "1");
             put(&mut new, "B3", "=NA()");
@@ -851,7 +861,7 @@ fn a_value_of_a_fallback_that_is_not_used_can_stay_open() {
             }
         }
         // A row that only the fallback has is used as well.
-        let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),VSTACK({sum},{sum},77)))");
+        let formula = format!("={name}(B2:B3,LET(v,{OPEN},VSTACK({sum},{sum},77)))");
         let mut s = book("", "", &formula);
         put(&mut s, "B2", "5000");
         assert_eq!(filled(&s), "5000|9|77", "{formula}");
@@ -880,7 +890,7 @@ fn an_open_value_that_is_used_makes_no_result() {
             ("TOCOL({1,2}+#,2)", "9"),
         ] {
             let fallback = fallback.replace('#', sum);
-            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let formula = format!("={name}(B2:B3,LET(v,{OPEN},{fallback}))");
             let mut new = book("", "", &formula);
             put(&mut new, "B2", "1");
             put(&mut new, "B3", second);
@@ -902,7 +912,8 @@ fn a_cell_without_a_result_counts_only_where_it_is_used() {
     for name in ["IFERROR", "IFNA"] {
         let formula = format!("={name}(B2:B3,C2:C3)");
         let mut s = book("5000", "", &formula);
-        put(&mut s, "C2", "=LET(v,ROW(A:A),SUM(INDEX(v,A1)))");
+        let open = format!("=LET(v,{OPEN},SUM(INDEX(v,A1)))");
+        put(&mut s, "C2", &open);
         put(&mut s, "B3", "=NA()");
         assert_eq!(filled(&s), "3|90", "{formula}");
         assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
@@ -911,6 +922,136 @@ fn a_cell_without_a_result_counts_only_where_it_is_used() {
         put(&mut s, "A1", "2");
         assert_eq!(filled(&s), "2|90", "{formula}");
         assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+    }
+}
+
+/// The number of a row or column after the data is known, so the place that is made of it is as well.
+#[test]
+fn a_place_made_of_a_number_far_down_gives_all_rows_or_one() {
+    let mut formulas: Vec<String> = [
+        "=#(B2:B3,LET(v,ROW(A:A),x,INDEX(v,B2),INDEX(C2:C4,x-5000)))",
+        "=LET(v,ROW(A:A),x,INDEX(v,B2),#(B2:B3,INDEX(C2:C4,x-5000)))",
+        "=#(B2:B3,LET(v,ROW(A:A),INDEX(C2:C4,INDEX(v,B2)-5000)))",
+        "=#(B2:B3,LET(v,ROW(A:A),f,LAMBDA(x,INDEX(C2:C4,x-5000)),f(INDEX(v,B2))))",
+        "=#(B2:B3,LET(v,ROW(A:A),f,LAMBDA(w,INDEX(C2:C4,INDEX(w,B2)-5000)),f(v)))",
+    ]
+    .map(str::to_owned)
+    .into();
+    for place in [
+        "INDEX(ROW(A:A),B2)-5000",
+        "INDEX(ROW(A:A),B2,1)-5000",
+        "SUM(INDEX(ROW(A:A),B2))-5000",
+        "INDEX(COLUMN(1:1),B2)-5000",
+        "INDEX(COLUMN(1:1),1,B2)-5000",
+        "INDEX(TRANSPOSE(ROW(A:A)),B2)-5000",
+        "INDEX(TRANSPOSE(COLUMN(1:1)),B2,1)-5000",
+        "INDEX(INDEX(ROW(A:A),0),B2)-5000",
+        "INDEX(ROW(A11:A1048576),B2)-5010",
+        "INDEX(COLUMN(K1:XFD1),B2)-5010",
+    ] {
+        formulas.push(format!("=#(B2:B3,INDEX(C2:C4,{place}))"));
+    }
+    for name in ["IFERROR", "IFNA"] {
+        for formula in &formulas {
+            let formula = formula.replace('#', name);
+            let new = book("", "", &formula);
+            assert_eq!(filled(&new), "3|9", "{formula}");
+            let again = EditSession::from_workbook(reopened(new.workbook()));
+            for mut s in [new, again] {
+                for (value, wanted) in [
+                    ("2", "2|9"),
+                    ("5000", "5000|9|50"),
+                    ("5002", "5002|9"),
+                    ("5000", "5000|9|50"),
+                    ("2", "2|9"),
+                ] {
+                    put(&mut s, "B2", value);
+                    for again in ["", " again"] {
+                        assert_eq!(filled(&s), wanted, "{formula} for {value}{again}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
+                    }
+                    let mut next = EditSession::from_workbook(reopened(s.workbook()));
+                    assert_eq!(filled(&next), wanted, "{formula} for {value}");
+                    next.recalculate_in_place_with_date(None).unwrap();
+                    assert_eq!(filled(&next), wanted, "{formula} for {value}");
+                    assert_eq!(next.recalc_report().unsupported_cells, 0, "{formula}");
+                }
+            }
+        }
+    }
+}
+
+/// Some of the formulas from above that have no result with a number that is not known.
+#[test]
+fn a_number_far_down_decides_about_a_size_and_is_used() {
+    let sum = "SUM(INDEX(v,B2))";
+    for name in ["IFERROR", "IFNA"] {
+        for (fallback, second, wanted) in [
+            ("{1;2;3}+#", "9", "5000|9|5003"),
+            ("INDEX(C2:C4,#-3)", "9", "5000|9"),
+            ("IF(#>9,C2:C4,{1;2})", "9", "5000|9|50"),
+            ("IF(INDEX(v,B2)=5000,C2:C4,0)+#", "9", "5000|9|5050"),
+            ("x,INDEX(v,B2),IF(x=5000,C2:C4,0)+#", "9", "5000|9|5050"),
+            (
+                "g,LAMBDA(x,IF(x=5000,C2:C4,0)),g(INDEX(v,B2))+#",
+                "9",
+                "5000|9|5050",
+            ),
+            (
+                "VSTACK(IF(INDEX(v,B2)=5000,C2:C4,0),#)",
+                "9",
+                "5000|9|50|5000",
+            ),
+            ("CHOOSE(1+(INDEX(v,B2)=5000),0,C2:C4)", "9", "5000|9|50"),
+            ("TOCOL({1,2}+#,1)", "9", "5000|9"),
+            ("TAKE({1;2;3},#)", "9", "5000|9|3"),
+            ("SORT({2;1}+#)", "=NA()", "5000|5002"),
+            ("VSTACK(77,#)", "=NA()", "5000|5000"),
+            ("IF({FALSE;TRUE},#,77)", "=NA()", "5000|5000"),
+        ] {
+            let fallback = fallback.replace('#', sum);
+            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let mut s = book("", "", &formula);
+            put(&mut s, "B3", second);
+            put(&mut s, "B2", "5000");
+            assert_eq!(filled(&s), wanted, "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            let mut s = EditSession::from_workbook(reopened(s.workbook()));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(filled(&s), wanted, "{formula} again");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+        let formula = format!("={name}(LET(v,ROW(A:A),INDEX(v,B2:B3)),SUM(B4))");
+        let mut s = book("", "", &formula);
+        put(&mut s, "B3", "2");
+        put(&mut s, "B2", "5000");
+        assert_eq!(filled(&s), "5000|2", "{formula}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+    }
+}
+
+/// A zero takes the whole column or row of numbers, if there is room for it and no limit in the way.
+#[test]
+fn a_zero_for_the_numbers_of_all_rows_or_columns_takes_all_of_them() {
+    let mut s = book("0", "", "=INDEX(ROW(A:A),A1)");
+    assert_eq!(filled(&s), "#LIMIT!");
+    put(&mut s, "A1", "5000");
+    assert_eq!(filled(&s), "5000");
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+
+    let mut s = session(NUMBERS);
+    put(&mut s, "A8", "5000");
+    put(&mut s, "A9", "=INDEX(COLUMN(1:1),A8)");
+    for (value, first, last) in [
+        ("0", "1", "16384"),
+        ("5002", "5002", ""),
+        ("0", "1", "16384"),
+    ] {
+        put(&mut s, "A8", value);
+        assert_eq!(shown(&s, "A9"), first, "{value}");
+        assert_eq!(shown(&s, "XFD9"), last, "{value}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{value}");
     }
 }
 
