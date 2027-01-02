@@ -156,22 +156,16 @@ fn every_name_of_a_function_goes_before_a_value() {
 #[test]
 fn functions_can_keep_long_texts() {
     let long = "text,REPT(\"ab\",16000)";
-    check(&[
+    for (rest, wanted) in [
+        ("f,LAMBDA(x,LEN(text)+x),f(1)+f(2)", "64003"),
         (
-            &format!("=LET({long},f,LAMBDA(x,LEN(text)+x),f(1)+f(2))"),
-            "64003",
-        ),
-        (
-            &format!(
-                "=LET({long},f,LAMBDA(x,LEN(text)+x),g,LAMBDA(x,f(f(x))),h,LAMBDA(x,g(x)+g(x)),h(1))"
-            ),
+            "f,LAMBDA(x,LEN(text)+x),g,LAMBDA(x,f(f(x))),h,LAMBDA(x,g(x)+g(x)),h(1)",
             "128002",
         ),
-        (
-            &format!("=LET({long},f,LAMBDA(x,x&LEFT(text,3)),MAP(B2:B4,f))"),
-            "3aba|9aba|5aba",
-        ),
-    ]);
+        ("f,LAMBDA(x,x&LEFT(text,3)),MAP(B2:B4,f)", "3aba|9aba|5aba"),
+    ] {
+        assert_eq!(results(&format!("=LET({long},{rest})")), wanted, "{rest}");
+    }
     // Each function has the one before it twice, and the first one has the text twice.
     let mut formula = format!("=LET({long},qa,LAMBDA(x,LEN(text)+LEN(text)+x)");
     let mut last = 'a';
