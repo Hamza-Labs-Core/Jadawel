@@ -261,6 +261,27 @@ fn a_calculation_without_time_keeps_them_too() {
     }
 }
 
+/// A formula that cannot be read is late as well if something that it reads has changed.
+#[test]
+fn a_calculation_without_time_marks_what_cannot_be_read() {
+    let mut s = file(UNREAD, true);
+    s.set_eval_limits(EvalLimits {
+        max_duration: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    put(&mut s, "A1", "7");
+    assert!(s.recalc_report().timed_out);
+    stays(&s, "no time");
+    let old = s.recalc_report().old_results.iter();
+    let old: Vec<_> = old.map(|(&at, why)| (at, why.clone())).collect();
+    let late = [(0, 0, 5), (0, 0, 9), (0, 0, 10)].map(|at| (at, OldResult::TooLarge));
+    assert_eq!(old, late);
+    assert_eq!(s.old_result(0, 2, 5).unwrap().0, (0, 0, 5));
+    s.set_eval_limits(EvalLimits::default());
+    put(&mut s, "Z9", "1");
+    check(&s, true, "with time");
+}
+
 #[test]
 fn a_formula_that_cannot_be_read_keeps_them_too() {
     let mut s = file(UNREAD, true);

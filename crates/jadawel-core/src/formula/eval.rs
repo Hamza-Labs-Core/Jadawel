@@ -324,6 +324,18 @@ fn random_seed() -> u64 {
     hasher.finish() ^ clock.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// The formulas that cannot be read and have a result, in their own cell or around it.
+fn with_result<'a>(
+    wb: &'a Workbook,
+    unread: &'a [(CellCoord, CellError)],
+) -> impl Iterator<Item = CellCoord> + 'a {
+    let cells = unread.iter().map(|&(at, _)| at);
+    cells.filter(|&(sheet, row, col)| {
+        let cell = wb.sheets.get(sheet).and_then(|s| s.get_cell(row, col));
+        cell.is_some_and(|cell| !cell.value.is_empty() || cell.lacks_first_result())
+    })
+}
+
 fn recalculate_once(
     wb: &mut Workbook,
     limits: &EvalLimits,
@@ -397,7 +409,8 @@ fn recalculate_once(
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
     if !preflight_array_cell_budget(wb, &array_anchors, limits, deadline, &mut preflight_steps)? {
-        let late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
+        let mut late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
+        late.extend(with_result(wb, &parse_errors));
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
@@ -442,17 +455,7 @@ fn recalculate_once(
         true,
     )?;
     if graph_timed_out {
-        let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
-        for ((s, r, c), _) in &parse_errors {
-            if wb
-                .sheets
-                .get(*s)
-                .and_then(|sh| sh.get_cell(*r, *c))
-                .is_some_and(|cell| !cell.value.is_empty() || cell.lacks_first_result())
-            {
-                unsupported_coords.insert((*s, *r, *c));
-            }
-        }
+        let unsupported_coords: BTreeSet<CellCoord> = with_result(wb, &parse_errors).collect();
         let mut late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
         late.extend(&unsupported_coords);
         let report = RecalcReport {
