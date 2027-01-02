@@ -312,6 +312,16 @@ fn function(name: &str) -> Result<u8> {
         _ => Err(bad()),
     }
 }
+/// Deleting rows leaves out those that a filter hides, and a part of a report would be left.
+fn check_shown(sh: &Sheet, row: u32) -> Result<()> {
+    if sh.filtered_out(row) {
+        tracing::debug!("refused to remove subtotals that a filter hides");
+        return Err(JadawelError::MalformedContent(
+            "Clear the current filter first.".into(),
+        ));
+    }
+    Ok(())
+}
 fn among_results() -> JadawelError {
     tracing::debug!("refused subtotals among the results of a formula");
     JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into())
@@ -535,15 +545,13 @@ impl EditSession {
                 }
             }
             sh.excel_view.depths[0] = 0;
-            // The groups are open now. A row that still does not show stays when rows are deleted
-            // in a list with a filter, and a part of the report would be left.
-            if delete.iter().any(|&row| sh.filtered_out(row)) {
-                return Err(JadawelError::MalformedContent(
-                    "Clear the current filter first.".into(),
-                ));
-            }
+            // The groups are open now, so a row that does not show is hidden for another reason.
+            delete.iter().try_for_each(|&row| check_shown(sh, row))?;
             let delete: Vec<u32> = delete.into_iter().collect();
             for &row in delete.iter().rev() {
+                // The filter looks at all rows again after each one that goes, also at those
+                // that were folded when it was applied.
+                check_shown(&e.wb.sheets[sheet], row)?;
                 e.delete_rows(sheet, row, 1)?;
             }
             // Cells that come up can be in the way, and a formula can have more results.

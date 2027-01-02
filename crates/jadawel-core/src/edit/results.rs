@@ -2011,6 +2011,16 @@ mod tests {
     /// A report of one row with its two totals in rows 3 and 4, and more inputs. The filter
     /// shows only the rows with these labels.
     fn filtered_report(labels: &[&str], others: &[(&str, &str)], mode: Mode) -> EditSession {
+        report_with_filter(labels, others, mode, false)
+    }
+
+    /// The same, and all groups can be folded before the filter is applied.
+    fn report_with_filter(
+        labels: &[&str],
+        others: &[(&str, &str)],
+        mode: Mode,
+        folded: bool,
+    ) -> EditSession {
         use super::outline::Outline;
         let own = [
             ("A1", "Group"),
@@ -2025,6 +2035,9 @@ mod tests {
         let mut s = typed(&[&own[..], others].concat());
         s.outline(0, false, 1, 2, Outline::Group).unwrap();
         s.outline(0, false, 1, 1, Outline::Group).unwrap();
+        if folded {
+            s.outline(0, false, 3, 3, Outline::Detail(false)).unwrap();
+        }
         if !labels.is_empty() {
             let shown = labels.iter().map(|label| label.to_string()).collect();
             s.filter_values(0, KEY_AND_SUM, 0, shown).unwrap();
@@ -2090,6 +2103,40 @@ mod tests {
     }
 
     #[test]
+    fn totals_that_a_filter_hides_on_the_way_are_not_removed_in_part() {
+        // Without one of the rows, G5 loses its room where G6 had none.
+        let others = [
+            ("G5", "=SEQUENCE(1,IF(ROWS(A2:A5)<4,3,2))"),
+            ("I5", "x"),
+            ("G6", "=SEQUENCE(IF(ROWS(A2:A5)<4,1,2))"),
+            ("G7", "x"),
+        ];
+        for mode in [Mode::Manual, Mode::Automatic] {
+            let mut s = report_with_filter(&["a", "Grand Total"], &others, mode, true);
+            let shown = |s: &EditSession| {
+                let sheet = &s.wb.sheets[0];
+                // The rows are folded, and the filter did not look at them.
+                assert!(sheet.is_row_hidden(1) && sheet.is_row_hidden(2));
+                assert!(!sheet.is_row_hidden(3) && sheet.filter_hidden_rows.is_empty());
+                assert_eq!(sheet.outline_line(false, 3), (0, true));
+                assert_eq!(sheet.outline_depths(), [2, 0]);
+                ["A3", "A4", "G5", "H5", "I5", "G6", "G7"].map(|name| text_at(s, name))
+            };
+            let before = shown(&s);
+            let wanted = ["a Total", "Grand Total", "1", "2", "x", "#SPILL!", "x"];
+            assert_eq!(before, wanted);
+            totals_stay(&mut s, "Clear the current filter first.");
+            assert_eq!(shown(&s), before);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(shown(&s), before);
+            // With all rows there, the formula is what stands in the way.
+            s.clear_filter(0).unwrap();
+            type_in(&mut s, &[]);
+            totals_stay(&mut s, INPUT_SPILL_MESSAGE);
+        }
+    }
+
+    #[test]
     fn totals_that_show_or_are_only_folded_are_removed() {
         use super::outline::Outline;
         let all = ["a", "a Total", "Grand Total"];
@@ -2103,6 +2150,9 @@ mod tests {
                 .outline(0, false, 3, 3, Outline::Detail(false))
                 .unwrap();
             assert!(folded.wb.sheets[0].filtered_out(2));
+            // The same the other way round.
+            let folded_first = report_with_filter(&all, &[], mode, true);
+            assert!(folded_first.wb.sheets[0].filtered_out(2));
             // Without a filter, a hidden row goes like any other.
             let mut by_hand = filtered_report(&[], &[], mode);
             by_hand.hide_rows(0, 2..=2).unwrap();
@@ -2110,6 +2160,7 @@ mod tests {
                 (visible, false),
                 (detail, true),
                 (folded, false),
+                (folded_first, false),
                 (by_hand, false),
             ] {
                 s.remove_subtotals(0, KEY_AND_SUM).unwrap();
