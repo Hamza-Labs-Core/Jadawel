@@ -1299,6 +1299,118 @@ fn what_is_made_of_an_answer_about_an_error_can_be_a_zero() {
     check_fallbacks(&cases);
 }
 
+/// What an answer about an error chooses, and what a function makes of a number, is known. What is
+/// made of that in turn can be a zero.
+#[test]
+fn what_an_answer_chooses_or_a_function_converts_can_become_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let wrong = "1,2";
+    let cases = [
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IF(NOT(ISERROR(f(#))),0,1)=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IF(NOT(ISERROR(f(#))),0,1)))",
+            wrong,
+            first,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,CHOOSE(ISERROR(f(#))+1,0,1)=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,CHOOSE(ISERROR(f(#))+1,0,1)))",
+            wrong,
+            first,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFS(ISERROR(f(#)),1)=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFS(ISERROR(f(#)),1)))",
+            wrong,
+            first,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,SWITCH(ISERROR(f(#)),TRUE,1)=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,INDEX({1;0},ISERROR(f(#)))=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,INDEX({0;1},ISERROR(f(#)))))",
+            wrong,
+            all,
+            false,
+        ),
+        // The cell that is chosen stays one that is not known.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IF(ISERROR(f(#)),B2,0)+0=\"x\"))",
+            wrong,
+            all,
+            false,
+        ),
+        // The function converts a number that it has itself.
+        (
+            "LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,ISEVEN(f(1))))",
+            "1",
+            all,
+            false,
+        ),
+        // `ISEVEN` is not looked at.
+        (
+            "LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,ISEVEN(f(1))))",
+            "2",
+            first,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,f(1)=\"x\"))",
+            "1",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,IF(NOT(#),1,2)),@INDEX(B2:B4,ISEVEN(f(1))))",
+            "FALSE",
+            all,
+            false,
+        ),
+        ("LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,f(1)))", "1", first, true),
+        (
+            "LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,f(1)))",
+            "2",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,N(#)),@INDEX(B2:B4,f(1)+1))",
+            "1",
+            second,
+            true,
+        ),
+    ];
+    check_fallbacks(&cases);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
