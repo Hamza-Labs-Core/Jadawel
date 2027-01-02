@@ -20,6 +20,7 @@ pub(super) use lambda::{is_lambda, parts, plain};
 use open::Outcome;
 pub(super) use open::{can_be_blank, can_be_error, is_error, is_open_truth};
 pub(crate) use seen::is_always_one;
+pub(super) use seen::may_fill_array;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -453,8 +454,27 @@ fn is_table(expr: &Expr) -> bool {
 }
 
 /// A row or column of `INDEX` that means all of them.
-pub(super) fn is_all(arg: &Expr) -> bool {
+fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
+}
+
+/// The same for a list of one value as well, as in `INDEX(A1:A3,{0})`. What counts as a zero there is
+/// what [`EvalCtx::indexed`] takes for one.
+pub(super) fn means_all(wb: &Workbook, arg: &Expr) -> bool {
+    let Expr::Array(grid) = arg else {
+        return is_all(arg);
+    };
+    grid.is_one()
+        && match grid.first() {
+            CellValue::Empty => true,
+            CellValue::Number(number) => number.trunc() == 0.,
+            CellValue::Bool(is_true) => !is_true,
+            CellValue::Error(_) => false,
+            text => matches!(
+                texts::regional_number(wb, &text.to_plain_string()),
+                Some(Ok(number)) if number.trunc() == 0.
+            ),
+        }
 }
 
 /// How many values an `INDEX` has that is told these rows and columns, if one of them is a list in
@@ -484,7 +504,7 @@ fn told_size(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(usize, usize)
     if !matches!(told.len(), 1 | 2) {
         return None;
     }
-    if told.iter().all(is_all) {
+    if told.iter().all(|arg| means_all(wb, arg)) {
         return told_size(wb, at, from);
     }
     list_size(wb, at, told).or_else(|| line_size(wb, at, told_size(wb, at, from)?, told))
@@ -498,11 +518,12 @@ fn line_size(
     told: &[Expr],
 ) -> Option<(usize, usize)> {
     let one = |arg: &Expr| is_always_one(wb, at, arg);
+    let all = |arg: &Expr| means_all(wb, arg);
     match told {
         // One number for a single row counts its columns.
         [row] if rows > 1 && cols > 1 && one(row) => Some((1, cols)),
-        [row, col] if is_all(row) && rows > 1 && one(col) => Some((rows, 1)),
-        [row, col] if is_all(col) && cols > 1 && one(row) => Some((1, cols)),
+        [row, col] if all(row) && rows > 1 && one(col) => Some((rows, 1)),
+        [row, col] if all(col) && cols > 1 && one(row) => Some((1, cols)),
         _ => None,
     }
 }
@@ -510,7 +531,7 @@ fn line_size(
 /// Whether an `INDEX` of `from` that is `told` these rows and columns gives all of it, or certainly
 /// several values. Then none of them can be an error of the whole, and only their number matters.
 pub(crate) fn keeps_list(wb: &Workbook, at: CellCoord, from: &Expr, told: &[Expr]) -> bool {
-    if told.iter().all(is_all) {
+    if told.iter().all(|arg| means_all(wb, arg)) {
         return true;
     }
     let Some(size) = told_size(wb, at, from) else {
@@ -568,13 +589,10 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
 /// some values of the cells that it reads, as `INDEX(B2:B4,A1)` does for a zero. One in a file
 /// that does not say so keeps its one value.
 pub(crate) fn can_give_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
-    resolved(wb, at, formula)
-        .is_some_and(|expr| is_block(wb, at, &expr) || may_give_block(wb, at, &expr))
-}
-
-/// Whether a part of a formula has several values for some values of the cells that it reads.
-pub(super) fn may_give_block(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
-    seen::may_fill(wb, at, expr) && !has_whole_line(wb, at, expr, 0)
+    resolved(wb, at, formula).is_some_and(|expr| {
+        is_block(wb, at, &expr)
+            || (seen::may_fill(wb, at, &expr) && !has_whole_line(wb, at, &expr, 0))
+    })
 }
 
 /// Whether a formula that has the mark keeps its one value while a fallback in it is not used,
@@ -712,7 +730,7 @@ fn block(
             }
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
-            "INDEX" if args.iter().skip(1).any(is_all) => true,
+            "INDEX" if args.iter().skip(1).any(|arg| means_all(wb, arg)) => true,
             // The whole row of a table.
             "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], names)) => {
                 true

@@ -2,7 +2,7 @@
 //! A trial uses the same clock, random seed, spill logic and remaining budget
 //! as the parent calculation. Never recurse into another table from a trial.
 use super::inputs::Past;
-use super::old_results::{has_result, OldResult, OldResults};
+use super::old_results::{all_late, has_result, OldResult, OldResults};
 use super::{
     recalculate_once, spill, CellCoord, CellError, CellValue, EvalLimits, MonotonicDeadline,
     NaiveDateTime, RecalcReport, Result, Workbook,
@@ -19,7 +19,7 @@ fn says_so(value: &CellValue) -> bool {
 }
 
 /// The tables of a workbook, each with the number of its sheet.
-fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
+pub(super) fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
     let sheets = wb.sheets.iter().enumerate();
     let found = sheets.flat_map(|(index, sheet)| {
         let cells = sheet.cells.busy();
@@ -38,19 +38,63 @@ pub(crate) fn shows_unresolved(cell: &Cell) -> bool {
 
 /// The cells of tables without a result. While the tables are not worked out, nothing else tells
 /// what reads them that there is none. A result is never empty, so a cell that is not there has
-/// none.
-pub(crate) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
+/// none. Also how many are not there, since a small file can leave out any number of them. `None` if
+/// all tables together have more than `most` cells.
+pub(super) fn without_result(wb: &Workbook, most: usize) -> Option<(BTreeSet<CellCoord>, usize)> {
     let mut found = BTreeSet::new();
+    let (mut looked, mut missing) = (0, 0);
     for (index, table) in tables(wb) {
-        let cells = table.positions().filter(|at| {
-            let cell = wb.sheets[index].cells.get(at);
-            cell.is_none_or(|cell| {
-                cell.worked_out.1 || cell.value.is_empty() || says_so(&cell.value)
-            })
-        });
-        found.extend(cells.map(|(row, col)| (index, row, col)));
+        for at in table.positions() {
+            looked += 1;
+            if looked > most {
+                return None;
+            }
+            let cell = wb.sheets[index].cells.get(&at);
+            missing += usize::from(cell.is_none());
+            if has_none(cell) {
+                found.insert((index, at.0, at.1));
+            }
+        }
     }
-    found
+    Some((found, missing))
+}
+
+/// Whether the cell of a table has no result.
+fn has_none(cell: Option<&Cell>) -> bool {
+    cell.is_none_or(|cell| cell.worked_out.1 || cell.value.is_empty() || says_so(&cell.value))
+}
+
+/// Whether one of these cells of a sheet belongs to a table and has no result there.
+pub(crate) fn lacks_result(wb: &Workbook, sheet: usize, cells: &[(u32, u32)]) -> bool {
+    let has_it = |table: &DataTable, at: &(u32, u32)| {
+        table.body.contains(at.0, at.1) && has_none(wb.sheets[sheet].cells.get(at))
+    };
+    let tables = tables(wb);
+    let mut tables = tables.iter().filter(|(index, _)| *index == sheet);
+    tables.any(|(_, table)| cells.iter().any(|at| has_it(table, at)))
+}
+
+/// A calculation that had no room for the cells of the tables. Everything stays as it is, and what
+/// was out of date before still is.
+pub(super) fn not_begun(wb: &Workbook, limits: &EvalLimits) -> RecalcReport {
+    let sheets = wb.sheets.iter().enumerate();
+    let formulas = sheets.flat_map(|(index, sheet)| {
+        let cells = sheet.cells.busy();
+        cells
+            .filter(|(_, cell)| cell.formula.is_some() && DataTable::of(cell).is_none())
+            .map(move |(&(row, col), _)| (index, row, col))
+    });
+    let late: BTreeSet<CellCoord> = formulas.collect();
+    let mut old_results = all_late(wb, &late);
+    let before = wb.old_results.iter().filter(|(&at, _)| has_result(wb, at));
+    Arc::make_mut(&mut old_results).extend(before.map(|(&at, why)| (at, why.clone())));
+    RecalcReport {
+        timed_out: true,
+        steps_used: limits.max_steps,
+        old_results,
+        timed_out_coords: late,
+        ..Default::default()
+    }
 }
 
 /// Mark the cells of tables that show an older result and have no new one. `told` has all cells

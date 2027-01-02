@@ -540,10 +540,89 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
             }
         }
     }
+    let fresh: BTreeSet<CellCoord> = found.iter().map(|&(at, _)| at).collect();
     for ((sheet, row, col), number) in found {
         if let Some(cell) = wb.sheets[sheet].cells.get_mut(&(row, col)) {
             cell.inputs.0 = number;
         }
+    }
+    let tables = if fresh.is_empty() {
+        Vec::new()
+    } else {
+        super::what_if::tables(wb)
+    };
+    if tables.is_empty() {
+        return;
+    }
+    let past = Past::new(wb, BTreeSet::new(), Vec::new());
+    for (at, number) in past.sources_read(&tables) {
+        let cell = wb.sheets[at.0].cells.get_mut(&(at.1, at.2));
+        if let Some(cell) = cell.filter(|_| fresh.contains(&at)) {
+            cell.inputs.1 = number;
+        }
+    }
+}
+
+/// The cells that have their values from formulas. Each column has the first rows of what these
+/// fill there, and the last rows, both in order.
+#[derive(Default)]
+struct Sources {
+    columns: BTreeMap<(usize, u32), (Vec<u32>, Vec<u32>)>,
+    left: usize,
+}
+
+impl Sources {
+    fn new(wb: &Workbook) -> Self {
+        let mut found = Self {
+            columns: BTreeMap::new(),
+            left: MAX_WORK,
+        };
+        for (index, sheet) in wb.sheets.iter().enumerate() {
+            for (&(row, col), cell) in sheet.cells.busy() {
+                // What a table shows is a value for the others.
+                if cell.formula.is_none() || DataTable::of(cell).is_some() {
+                    continue;
+                }
+                let one = MergedRange::clamped(row, col, row, col);
+                let area = cell.array_range.unwrap_or(one);
+                if !found.spend(area.end_col.saturating_sub(area.start_col) as usize + 1) {
+                    return found;
+                }
+                for col in area.start_col..=area.end_col {
+                    let (starts, ends) = found.columns.entry((index, col)).or_default();
+                    starts.push(area.start_row);
+                    ends.push(area.end_row);
+                }
+            }
+        }
+        for (starts, ends) in found.columns.values_mut() {
+            starts.sort_unstable();
+            ends.sort_unstable();
+        }
+        found
+    }
+
+    fn spend(&mut self, work: usize) -> bool {
+        self.left = self.left.saturating_sub(work);
+        self.left > 0
+    }
+
+    /// How many of them there are in these ranges, and one more, or 0 if that takes too much work.
+    fn number(&mut self, ranges: &[RangeKey]) -> u32 {
+        let mut number = 1;
+        for &(sheet, r1, c1, r2, c2) in ranges {
+            let mut work = 1;
+            for (starts, ends) in self.columns.range((sheet, c1)..=(sheet, c2)).map(|c| c.1) {
+                work += 1;
+                let above = ends.partition_point(|&row| row < r1);
+                let begun = starts.partition_point(|&row| row <= r2);
+                number += begun.saturating_sub(above);
+            }
+            if !self.spend(work) {
+                return 0;
+            }
+        }
+        u32::try_from(number).unwrap_or(0)
     }
 }
 
@@ -570,6 +649,8 @@ pub(super) struct Past<'a> {
     formulas: Option<BTreeMap<(usize, u32), BTreeSet<u32>>>,
     /// The formulas that fill several cells.
     areas: Vec<(CellCoord, MergedRange)>,
+    /// A value in the place of a formula stays as it is while the table tries others.
+    sources: Sources,
 }
 
 impl<'a> Past<'a> {
@@ -587,7 +668,47 @@ impl<'a> Past<'a> {
             replaced,
             formulas: None,
             areas: Vec::new(),
+            sources: Sources::default(),
         }
+    }
+
+    /// For each formula that one of the tables can read, also through others, how many of the cells
+    /// that it reads have their value from a formula. See [`Sources::number`].
+    fn sources_read(mut self, tables: &[(usize, DataTable)]) -> Vec<(CellCoord, u32)> {
+        let mut found = Vec::new();
+        let mut reached = Vec::new();
+        if !self.find_formulas() {
+            return found;
+        }
+        for &(sheet, table) in tables {
+            let body = table.body;
+            let first = table.source((body.start_row, body.start_col));
+            let last = table.source((body.end_row, body.end_col));
+            self.take((sheet, first.0, first.1, last.0, last.1), &mut reached);
+        }
+        let wb = self.inputs.wb;
+        let mut next = 0;
+        while let Some(&at) = reached.get(next) {
+            next += 1;
+            let cell = wb.sheets.get(at.0).and_then(|s| s.get_cell(at.1, at.2));
+            let Some(formula) = cell.and_then(|cell| cell.formula.as_deref()) else {
+                continue;
+            };
+            let ranges = Reads::of(wb, at, formula).ranges;
+            found.push((at, self.sources.number(&ranges)));
+            let is_done = self.inputs.spend(4 + formula.len() / 4)
+                && ranges.into_iter().all(|range| {
+                    let before = reached.len();
+                    let columns = self.take(range, &mut reached);
+                    let work = columns + self.areas.len() + reached.len() - before;
+                    self.inputs.spend(1 + work)
+                });
+            // Those that are left have no number, so they count as changed.
+            if !is_done {
+                break;
+            }
+        }
+        found
     }
 
     /// Whether the numbers and formulas around a table are those of the file. Whether one of them
@@ -630,13 +751,18 @@ impl<'a> Past<'a> {
         }
         let wb = self.inputs.wb;
         let cell = wb.sheets.get(at.0).and_then(|s| s.get_cell(at.1, at.2));
-        let Some(formula) = cell.and_then(|cell| cell.formula.as_deref()) else {
+        let Some((cell, formula)) = cell.and_then(|cell| Some((cell, cell.formula.as_deref()?)))
+        else {
             return false;
         };
         if !self.inputs.spend(4 + formula.len() / 4) {
             return false;
         }
         let ranges = Reads::of(wb, at, formula).ranges;
+        let sources = self.sources.number(&ranges);
+        if sources == 0 || sources != cell.inputs.1 {
+            return false;
+        }
         ranges.into_iter().all(|range| {
             let before = found.len();
             let columns = self.take(range, found);
@@ -696,6 +822,7 @@ impl<'a> Past<'a> {
             }
         }
         self.formulas = Some(formulas);
+        self.sources = Sources::new(wb);
         self.inputs.spend(count / 4)
     }
 }

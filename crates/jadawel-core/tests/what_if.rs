@@ -3,7 +3,7 @@ mod package;
 use jadawel_core::{
     calculation::{Calculation, Mode},
     edit::Forecast,
-    model::{parse_cell_ref, parse_range_ref, CellError, CellValue, ChartKind},
+    model::{parse_cell_ref, parse_range_ref, Cell, CellError, CellValue, ChartKind, MergedRange},
     what_if::Scenario,
     write_ods, write_xlsx, EditSession, EvalLimits,
 };
@@ -805,6 +805,54 @@ fn a_table_reads_an_old_one_only_while_it_tries_a_number() {
     }
 }
 
+/// A value in the place of a formula is the same for every number that a table tries, also if it is
+/// the one that the formula had.
+#[test]
+fn a_table_of_a_file_is_old_once_a_formula_that_it_needs_is_gone() {
+    for (source, between) in [("M1", "1"), ("N1", "=M1")] {
+        let mut e = book(&[
+            ("A1", "1"),
+            ("M1", "=A1"),
+            ("N1", between),
+            ("K9", "=A1"),
+            ("C1", &*format!("={source}*10")),
+            ("B2", "2"),
+        ]);
+        let area = parse_range_ref("B1:C2").unwrap();
+        e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+        e.set_cell_input(0, 0, 5, "=C2+1").unwrap();
+        let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+        let old = format!("<f>{source}*10</f>");
+        assert_eq!(file.text(SALES).matches(&*old).count(), 1);
+        let new = format!("<f>NOSUCHTHING({source})</f>");
+        let mut e = open(&file.replace(SALES, &old, &new).bytes(), "gone.xlsx");
+        let counts = |e: &EditSession, what: &str| {
+            for (at, wanted) in [("C2", 20.), ("F1", 21.)] {
+                assert_eq!(number(e, 0, at), wanted, "{at}: {source}, {what}");
+                assert!(!is_marked(e, at), "{at}: {source}, {what}");
+            }
+        };
+        edit_beside(&mut e, Mode::Automatic);
+        counts(&e, "untouched");
+        // The table does not read this one.
+        e.set_cell_input(0, 8, 10, "1").unwrap();
+        counts(&e, "another formula");
+        e.set_cell_input(0, 0, 12, "1").unwrap();
+        assert_eq!(number(&e, 0, "C1"), 10.);
+        do_not_count(&mut e, &["C2", "F1"], source);
+        assert!(e.undo());
+        counts(&e, "undone");
+        e.set_cell_input(0, 0, 12, "1").unwrap();
+        for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+            edit_beside(&mut e, mode);
+            do_not_count(&mut e, &["C2", "F1"], source);
+            let mut again = save_and_open(&e);
+            edit_beside(&mut again, mode);
+            do_not_count(&mut again, &["C2", "F1"], source);
+        }
+    }
+}
+
 /// A file can leave out a cell of a table. Then there is no result either, and none of the others
 /// is less known for it.
 #[test]
@@ -841,6 +889,55 @@ fn a_cell_that_a_table_does_not_have_is_no_result() {
         assert_eq!(number(&e, 0, at), wanted, "{at}");
     }
     assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
+/// A small file can leave out most cells of many tables. Together they take no more room than the
+/// work of a calculation allows, and without that everything stays as it is.
+#[test]
+fn many_cells_that_tables_do_not_have_take_their_share_of_the_work() {
+    for (tables, is_late) in [(2, false), (128, true)] {
+        let mut wb = book(&[("A1", "1")]).workbook().clone();
+        wb.calculation.mode = Mode::AutoNoTable;
+        for table in 0..tables {
+            let col = 2 * table + 3;
+            let body = MergedRange {
+                start_row: 1,
+                start_col: col,
+                end_row: 4096,
+                end_col: col,
+            };
+            let cells = [("A1*10", 0, None), ("TABLE(,A1)", 1, Some(body))];
+            for (formula, row, array_range) in cells {
+                let cell = Cell {
+                    value: CellValue::Number(10.),
+                    formula: Some(formula.into()),
+                    array_range,
+                    ..Cell::default()
+                };
+                wb.sheets[0].set_cell(row, col, cell);
+            }
+        }
+        // Nothing is in the second row of the first table.
+        let reader = Cell {
+            value: CellValue::Number(7.),
+            formula: Some("D3+A1".into()),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 1, reader);
+        let cells = wb.sheets[0].cells.len();
+        let limits = EvalLimits::default();
+        let report = jadawel_core::recalculate_workbook(&mut wb, &limits).unwrap();
+        assert_eq!(report.timed_out, is_late, "{tables}");
+        assert!(report.steps_used >= 2 * 4095, "{tables}");
+        assert!(report.steps_used <= limits.max_steps, "{tables}");
+        assert_eq!(wb.sheets[0].cells.len(), cells, "{tables}");
+        // It keeps the value of the file, and is no result.
+        let at = (0, 0, 1);
+        let value = &wb.sheets[0].cells[&(0, 1)].value;
+        assert_eq!(value, &CellValue::Number(7.), "{tables}");
+        assert!(report.old_results.contains_key(&at), "{tables}");
+        assert_eq!(report.timed_out_coords.contains(&at), is_late, "{tables}");
+    }
 }
 
 /// A file can have `#NAME?` as the result of a table. It goes out of date like any other result,

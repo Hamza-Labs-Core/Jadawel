@@ -67,6 +67,16 @@ pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     found.may_fill && !look.is_barred && look.seen <= MOST_SEEN
 }
 
+/// The same for a formula that fills cells which somebody chose. These are there for any number of
+/// values, so whole rows and columns count as well, and so does what is worked out twice.
+pub(in crate::formula::eval) fn may_fill_array(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_array: true,
+        ..Look::new(wb)
+    };
+    look.part(at, expr, 0).may_fill && look.seen <= MOST_SEEN
+}
+
 /// Whether this part of a formula certainly has one value, whatever is in the cells that it reads.
 /// Every number that is not known can be a zero for an `INDEX` in it, unless it is certain that it
 /// is none. Something such as `SUM` still makes one value out of all rows. A function or a name
@@ -1475,6 +1485,8 @@ struct Look<'a> {
     is_grid: bool,
     /// See [`may_fill`].
     is_barred: bool,
+    /// See [`may_fill_array`].
+    is_array: bool,
     /// The parts that were looked at.
     seen: u64,
     /// The values of names and cells that are not known. See [`Line`].
@@ -1502,6 +1514,7 @@ impl<'a> Look<'a> {
             is_strict: false,
             is_grid: false,
             is_barred: false,
+            is_array: false,
             seen: 0,
             lines: 0,
             made: 0,
@@ -1808,7 +1821,7 @@ impl Look<'_> {
                 end_row,
                 end_col,
             } => Seen {
-                is_line: is_whole_line(expr),
+                is_line: !self.is_array && is_whole_line(expr),
                 number: if (start_row, start_col) == (end_row, end_col) {
                     self.cell(at, sheet.as_deref(), *start_row, *start_col)
                 } else {
