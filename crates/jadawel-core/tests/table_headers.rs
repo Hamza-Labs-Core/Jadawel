@@ -1699,6 +1699,55 @@ fn a_long_header_keeps_its_last_letter_after_many_others() {
     check_files(&long_header_after_many());
 }
 
+/// A name in ASCII moves to another number for a later one, and then the sign for Kelvin may not
+/// share the number that it had before.
+#[test]
+fn a_formula_keeps_its_column_when_the_names_of_others_move() {
+    let end = "n".repeat(252);
+    let (short, kelvin) = (format!("K{end}"), format!("{KELVIN}{end}"));
+    let long = format!("{short}1");
+    let first = [&short, &long, &long, &kelvin, &kelvin, &short, &long].map(String::clone);
+    let others = (3..100).filter(|number| !(12..14).contains(number));
+    let others = others.map(|number| format!("{short}{number}"));
+    let headers: Vec<String> = first.into_iter().chain(others).collect();
+
+    let mut s = EditSession::new_blank(false);
+    for (col, header) in (0..).zip(&headers) {
+        let value = first_value(col as usize).to_string();
+        s.set_cell_input(0, 0, col, header).unwrap();
+        s.set_cell_input(0, 1, col, &value).unwrap();
+    }
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        header_row: false,
+        ..TableCreateOptions::default()
+    };
+    let last = headers.len() as u32 - 1;
+    let id = s.create_table(0, 0, 0, 1, last, options).unwrap();
+    let rows = 4..11;
+    for (col, row) in (1..).zip(rows.clone()) {
+        let formula = format!("=SUM(Tbl[Column{col}])");
+        s.set_cell_input(0, row, 0, &formula).unwrap();
+    }
+    s.update_table_options(0, id, &ON).unwrap();
+    let check = |s: &EditSession| {
+        for (col, row) in (0..).zip(rows.clone()) {
+            let sum = CellValue::Number(first_value(col));
+            assert_eq!(value(s.workbook(), row, 0), sum, "{col}");
+        }
+        for (name, header) in names(s.workbook()).iter().zip(&headers) {
+            assert!(name.starts_with(header.as_str()), "{name}");
+        }
+    };
+    check(&s);
+    s.recalculate_in_place_with_date(None).unwrap();
+    check(&s);
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    check(&again);
+    again.recalculate_in_place_with_date(None).unwrap();
+    check(&again);
+}
+
 /// A new table, and typing and pasting the long header next to itself.
 fn check_edits(long: &Long) {
     let (shown, at) = (strs(&long.shown), long.at);
