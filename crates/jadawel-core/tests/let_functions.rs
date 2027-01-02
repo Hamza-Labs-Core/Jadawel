@@ -2428,6 +2428,176 @@ fn a_name_for_something_rounded_is_still_one_value() {
     ]);
 }
 
+/// The places for a name `j` that is made of the cell D1, both given outside of the function. Nothing
+/// is certain in the second way, as `i` is there in the place of an error.
+fn captured<'a>(j: &str, place: &str, wanted: [&'a str; 3], is_one: bool) -> Vec<Case<'a>> {
+    let with = |cell: &str| format!("LET(i,{cell},j,{j},f,LAMBDA(v,INDEX(v,{place})),f(B2:B4))");
+    let mut cases = vec![(with("D1"), wanted, is_one)];
+    if !is_one {
+        cases.push((with("IFNA(NA(),D1)"), wanted, false));
+    }
+    cases
+}
+
+/// A fallback, what it gives when it is used, and whether that is certain to be one value.
+type Case<'a> = (String, [&'a str; 3], bool);
+
+/// `SUM` rounds as `+` does, so what it adds to a large number can be lost.
+#[test]
+fn a_sum_with_a_large_number_can_be_that_number() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let sums = [
+        "SUM(i,1)",
+        "SUM(1,i)",
+        "SUM(SUM(i,1),0)",
+        "SUM(0,SUM(1,i))",
+        "SUM(i,1)*1",
+        "SUM(i,1)^1",
+        "POWER(SUM(i,1),1)",
+        "SUM(i+1)",
+    ];
+    let lost = [
+        "j-i",
+        "i-j",
+        "-i+j",
+        "(j-i)*2",
+        "j*1-i/1",
+        "SUM(j,-i)",
+        "SUM(-i,j)",
+    ];
+    let mut cases = Vec::new();
+    for sum in sums {
+        for place in lost {
+            cases.extend(captured(sum, place, all, false));
+        }
+    }
+    cases.extend(captured("SUM(i,1)-i", "j", all, false));
+    cases.extend(captured("SUM(i,1)-SUM(1,i)", "j", all, false));
+    cases.extend(captured("SUM(i,1,-i)", "j", all, false));
+    for cell in ["=2^53", "9007199254740992"] {
+        check_with_cell(cell, &cases);
+        check_with_cell(cell, &in_all_ways(&[("SUM(i,1)-i", all, false, false)]));
+    }
+    // With a place in the cell there is a 1, and the formula is no more certain than before.
+    let mut cases = Vec::new();
+    for sum in sums {
+        cases.extend(captured(sum, "j-i", first, false));
+        cases.extend(captured(sum, "j-i+1", second, false));
+        // These take nothing away that is in the sum.
+        cases.extend(captured(sum, "j", third, true));
+        cases.extend(captured(sum, "j-1", second, true));
+        cases.extend(captured(sum, "j-j+1", first, true));
+        cases.extend(captured(sum, "j-B2+1", first, true));
+    }
+    cases.extend(captured("SUM(i,1)+i", "j-3", second, true));
+    cases.extend(captured("SUM(B2:B4)", "j-16", first, true));
+    check_with_cell("2", &cases);
+}
+
+/// The first power of a value is the value.
+#[test]
+fn a_first_power_that_is_taken_away_from_its_value_is_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        ("i^1-i", all, false, false),
+        ("i-i^1", all, false, false),
+        ("POWER(i,1)-i", all, false, false),
+        ("i^(3-2)-i", all, false, false),
+        ("i^(i/i)-i", all, false, false),
+        ("(i^1)^1-i", all, false, false),
+        ("i*i^0-i", all, false, false),
+        ("i^0-1", all, false, false),
+        // Something is left here, whatever the value is.
+        ("i^1-i+1", first, true, true),
+        ("POWER(i,1)-i+1", first, true, true),
+        ("i^1/i", first, true, true),
+        ("i^0", first, true, true),
+        // These are as ordinary as the cell.
+        ("i^1", second, true, false),
+        ("i^2-3", first, true, false),
+    ];
+    check_with_cell("2", &in_all_ways(&places));
+    let mut cases = Vec::new();
+    for power in ["i^1", "POWER(i,1)", "i^1*1", "+i^1", "i*i^0"] {
+        cases.extend(captured(power, "j-i", all, false));
+        cases.extend(captured(power, "j-i+1", first, true));
+        cases.extend(captured(power, "j-1", first, true));
+    }
+    check_with_cell("2", &cases);
+}
+
+/// Many steps and functions can give back what they got, or the same number for every value.
+#[test]
+fn what_can_be_the_same_value_again_can_be_taken_away() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let mut cases = Vec::new();
+    for same in [
+        "SUM(i)",
+        "SUM(i,0)",
+        "SUM(0,i)",
+        "ABS(i)",
+        "INT(i)",
+        "ROUND(i,0)",
+        "MAX(i,1)",
+        "MIN(i,9)",
+        "PRODUCT(i)",
+        "PRODUCT(1,i)",
+        "AVERAGE(i)",
+        "MOD(i,9)",
+        "SQRT(i*i)",
+        "(i*i)^0.5",
+        "i*i/i",
+        "i*B2/B2",
+        "i*SIGN(i)",
+        "i*(i>0)",
+        "i&\"\"",
+        "IF(i>1,i,1)",
+        "INDEX(D1:D3,1)",
+    ] {
+        cases.extend(captured(same, "j-i", all, false));
+        cases.extend(captured(same, "j*1-i", all, false));
+        cases.extend(captured(same, "j-i+1", first, false));
+    }
+    for nothing in [
+        "-SUM(-i)-i",
+        "SUM(-i)+i",
+        "SUM(i,-i)",
+        "SUM(-i,B2,i)-B2",
+        "AVERAGE(i,-i)",
+        "MOD(i,i)",
+        "i*i/i/i-1",
+        "i*B2/(i*B2)-1",
+        "1-i*B2/(i*B2)",
+        "-(i*B2/(i*B2))+1",
+        "i*(1/i)-1",
+        "PRODUCT(i,1/i)-1",
+        "SUM(i*B2/(i*B2),-1)",
+        "MAX(B2:B4)-MAX(B2:B4)",
+    ] {
+        cases.extend(captured(nothing, "j", all, false));
+    }
+    // Here nothing is taken away that can be in both, or it is as ordinary as `i-1`.
+    for (ordinary, wanted) in [
+        ("ABS(i)", second),
+        ("ABS(i)-1", first),
+        ("ABS(i)+i-3", first),
+        ("SUM(i,B2)-4", first),
+        ("PRODUCT(i,B2)-5", first),
+        ("ROUND(i*1.5,0)-2", first),
+        ("i*i-i", second),
+        ("i*B2-i-3", first),
+        ("i*i/i", second),
+        ("MAX(B2:B4)-MIN(B2:B4)-5", first),
+        ("i+MATCH(9,B2:B4,0)-3", first),
+    ] {
+        cases.extend(captured(ordinary, "j", wanted, true));
+    }
+    check_with_cell("2", &cases);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
