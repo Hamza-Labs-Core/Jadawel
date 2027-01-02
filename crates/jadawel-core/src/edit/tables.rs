@@ -187,8 +187,8 @@ pub(super) fn check_letters(text: &str) -> Result<()> {
 }
 
 /// [`whole_column_names`] for these columns, or the error that says why there are none.
-pub(super) fn whole_names(used: HashSet<String>, wanted: &[Wanted<'_>]) -> Result<Vec<String>> {
-    whole_column_names(used, wanted).ok_or_else(|| {
+pub(super) fn whole_names(wanted: &[Wanted<'_>]) -> Result<Vec<String>> {
+    whole_column_names(wanted).ok_or_else(|| {
         tracing::debug!("refused a header that is too long");
         JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
     })
@@ -240,7 +240,7 @@ pub(super) fn header_cells<'a>(
         }
     });
     let wanted: Vec<Wanted<'_>> = wanted.collect();
-    let all = whole_names(HashSet::new(), &wanted)?;
+    let all = whole_names(&wanted)?;
     let mut out = Vec::new();
     for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
         let old = wb.sheets[sheet].get_cell(row, col);

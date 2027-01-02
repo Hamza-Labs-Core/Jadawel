@@ -1074,3 +1074,80 @@ fn headers_that_are_pasted_together_take_no_name_from_a_later_one() {
         }
     }
 }
+
+/// A number only has to be free where a reference could mean the other name, so a long header
+/// keeps its last letter beside names with numbers.
+#[test]
+fn a_long_header_has_room_for_the_number_that_it_needs() {
+    let long = format!("_X0041_{}Z", "n".repeat(246));
+    let second = format!("{long}2");
+    let typed: fn(&mut EditSession, &str) = |s, text| put(s, "B1", text);
+    let pasted: fn(&mut EditSession, &str) = |s, text| {
+        paste(s, "B1", &Clip::from_text(text).unwrap());
+    };
+    for edit in [typed, pasted] {
+        let mut cells = vec![("A1".to_owned(), long.clone()), ("B1".into(), "Two".into())];
+        for (col, number) in ('C'..='J').zip(2..) {
+            cells.push((format!("{col}1"), format!("Price{number}")));
+        }
+        for (col, number) in ('A'..='J').zip(1..) {
+            cells.push((format!("{col}2"), number.to_string()));
+        }
+        let cells: Vec<(&str, &str)> = cells.iter().map(|(at, text)| (&**at, &**text)).collect();
+        let mut s = session(&cells);
+        let options = TableCreateOptions {
+            name: Some("Tbl".into()),
+            ..TableCreateOptions::default()
+        };
+        s.create_table(0, 0, 0, 1, 9, options).unwrap();
+        put(&mut s, "L1", "=SUM(Tbl[Two])");
+        put(&mut s, "L2", "=SUM(Tbl[Price2])");
+        edit(&mut s, &long);
+        for round in 1..=3 {
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!([shown(&s, "A1"), shown(&s, "B1")], [&*long, &*second]);
+            assert_eq!(formula(&s, "L1"), format!("SUM(Tbl[{second}])"));
+            assert_eq!([shown(&s, "L1"), shown(&s, "L2")], ["2", "3"]);
+            put(&mut s, "B2", &(round * 10).to_string());
+            assert_eq!(shown(&s, "L1"), (round * 10).to_string());
+            put(&mut s, "B2", "2");
+            s = EditSession::from_workbook(reopened(s.workbook()));
+        }
+    }
+}
+
+/// The sign for Kelvin is a K in any case, but a reference with it finds no name in ASCII.
+#[test]
+fn a_header_with_a_letter_like_an_ascii_one_keeps_its_references() {
+    let second = "\u{212a}_X0041_";
+    let mut s = session(&[
+        ("A1", "K_X0041_"),
+        ("B1", "Two"),
+        ("C1", "\u{212a}A"),
+        ("A2", "3"),
+        ("B2", "5"),
+        ("C2", "7"),
+    ]);
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        ..TableCreateOptions::default()
+    };
+    s.create_table(0, 0, 0, 1, 2, options).unwrap();
+    put(&mut s, "H1", "=SUM(Tbl[Two])");
+    put(&mut s, "B1", second);
+    put(&mut s, "H2", "=SUM(Tbl[\u{212a}_x0041_])");
+    put(&mut s, "H3", "=SUM(Tbl[K_x0041_])");
+    for _ in 0..3 {
+        // The same headers again, one after the other and at once.
+        put(&mut s, "A1", "K_X0041_");
+        put(&mut s, "B1", second);
+        let all = ["K_X0041_", second, "\u{212a}A"].join("\t");
+        paste(&mut s, "A1", &Clip::from_text(&all).unwrap());
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(names(&s, 0), ["K_X0041_", second, "\u{212a}A"]);
+        for (cell, wanted) in [("H1", "5"), ("H2", "5"), ("H3", "3")] {
+            assert_eq!(shown(&s, cell), wanted, "{cell}");
+        }
+        s = EditSession::from_workbook(reopened(s.workbook()));
+    }
+}

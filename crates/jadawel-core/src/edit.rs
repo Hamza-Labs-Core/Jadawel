@@ -72,9 +72,8 @@ use crate::parser::parse_bytes;
 use crate::rules::SheetRules;
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_key, column_text, validate_table_name, whole_column_names, OpaqueTablePart, Table,
-    TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch, Wanted,
-    MAX_TABLE_NAME_CHARS,
+    column_text, validate_table_name, whole_column_names, OpaqueTablePart, Table, TableAutoFilter,
+    TableColumn, TableCreateOptions, TableOptionsPatch, Wanted, MAX_TABLE_NAME_CHARS,
 };
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,

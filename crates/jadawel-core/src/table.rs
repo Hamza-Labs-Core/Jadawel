@@ -3,7 +3,7 @@
 //! WCAG contrast helpers, and effective cell style resolution.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{JadawelError, Result};
@@ -372,15 +372,19 @@ impl Table {
     /// Returns a unique non-empty column name within this table (case-insensitive),
     /// optionally ignoring `skip_idx` when renaming an existing column.
     pub fn unique_column_name(&self, preferred: Option<&str>, skip_idx: Option<usize>) -> String {
-        let used: HashSet<String> = self
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| skip_idx != Some(i))
-            .map(|(_, c)| column_key(&c.name))
+        let columns = self.columns.iter().enumerate();
+        let mut wanted: Vec<Wanted<'_>> = columns
+            .map(|(i, c)| match preferred {
+                _ if skip_idx != Some(i) => Wanted::Kept(&c.name),
+                Some(text) => Wanted::Own(text),
+                None => Wanted::New(None),
+            })
             .collect();
-        let mut names = column_names(used, &[Wanted::New(preferred)]);
-        names.pop().unwrap_or_default()
+        let at = skip_idx.filter(|&i| i < wanted.len()).unwrap_or_else(|| {
+            wanted.push(Wanted::New(preferred));
+            wanted.len() - 1
+        });
+        column_names(&wanted).swap_remove(at)
     }
 
     /// Drops any `*DxfId` fields referencing indices `>= dxf_count`.
@@ -413,6 +417,16 @@ impl Table {
 /// The longest column name that Excel opens, in units of UTF-16.
 pub const MAX_COLUMN_NAME: usize = 255;
 
+/// How long a letter such as `_x0041_` is.
+const WRITTEN_LETTER: usize = 7;
+
+/// The letter that a text means with the `_x0041_` that it starts with.
+fn written_letter(text: &str) -> Option<char> {
+    let hex = text.strip_prefix("_x")?.get(..4)?;
+    let is_hex = text[6..].starts_with('_') && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    char::from_u32(u32::from_str_radix(hex, 16).ok().filter(|_| is_hex)?)
+}
+
 /// The name of a column as its header cell shows it, with real line breaks.
 pub fn column_text(name: &str) -> std::borrow::Cow<'_, str> {
     if !name.contains("_x") {
@@ -423,10 +437,7 @@ pub fn column_text(name: &str) -> std::borrow::Cow<'_, str> {
     while let Some(at) = rest.find("_x") {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let hex = rest.get(2..6).filter(|_| rest[6..].starts_with('_'));
-        let hex = hex.filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        let ch = hex.and_then(|hex| char::from_u32(u32::from_str_radix(hex, 16).ok()?));
-        let (ch, len) = ch.map_or(('_', 1), |ch| (ch, 7));
+        let (ch, len) = written_letter(rest).map_or(('_', 1), |ch| (ch, WRITTEN_LETTER));
         out.push(ch);
         rest = &rest[len..];
     }
@@ -473,33 +484,32 @@ fn column_name(text: &str, longest: usize) -> String {
 /// The name is written as Excel files have it: at most [`MAX_COLUMN_NAME`] characters, and
 /// a line break as `_x000a_`. [`column_text`] gives what its header cell shows.
 pub fn unique_column_name_against(preferred: Option<&str>, used: &HashSet<String>) -> String {
-    let mut names = column_names(used.clone(), &[Wanted::New(preferred)]);
-    names.pop().unwrap_or_default()
+    let names = assign(used, &[Wanted::New(preferred)], false);
+    names.and_then(|mut names| names.pop()).unwrap_or_default()
 }
 
 /// What a column should be called.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Wanted<'a> {
+    /// The name that it has, whatever the others get.
+    Kept(&'a str),
     /// Its name, or what its header says. Formulas may use it already.
     Own(&'a str),
     /// It has no name. This would be a good one.
     New(Option<&'a str>),
 }
 
-/// Names for columns of one table, all worked out together. The first column that wants a name
-/// keeps it, and only then the others get numbers, so no number takes the name of a later column
-/// away. `used` has the [`column_key`] of each other column. Names that are too long are cut.
-pub(crate) fn column_names(used: HashSet<String>, wanted: &[Wanted<'_>]) -> Vec<String> {
+/// Names for all columns of one table in their order, worked out together. A column keeps its own
+/// name if a reference can find it there, and only then the others get numbers, so no number takes
+/// the name of a later column away. Names that are too long are cut.
+pub(crate) fn column_names(wanted: &[Wanted<'_>]) -> Vec<String> {
     // Without `whole` there is always a name.
-    assign(used, wanted, false).unwrap_or_default()
+    assign(&HashSet::new(), wanted, false).unwrap_or_default()
 }
 
 /// The same, but `None` if a name of a column would be cut, also to make room for its number.
-pub(crate) fn whole_column_names(
-    used: HashSet<String>,
-    wanted: &[Wanted<'_>],
-) -> Option<Vec<String>> {
-    assign(used, wanted, true)
+pub(crate) fn whole_column_names(wanted: &[Wanted<'_>]) -> Option<Vec<String>> {
+    assign(&HashSet::new(), wanted, true)
 }
 
 /// How long a name is where it is shown.
@@ -507,114 +517,244 @@ fn units(name: &str) -> usize {
     column_text(name).encode_utf16().count()
 }
 
-fn assign(used: HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<Vec<String>> {
+fn assign(used: &HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<Vec<String>> {
     let mut names = Names::new(used);
+    for (at, wanted) in wanted.iter().enumerate() {
+        if let Wanted::Kept(name) = wanted {
+            names.take(column_key(name), at, column_text(name).is_ascii());
+        }
+    }
     let filled = |text: &&str| !text.trim().is_empty();
     let own = |wanted: &Wanted<'_>| match wanted {
         Wanted::Own(text) => Some(*text)
             .filter(filled)
             .map(|text| column_name(text, usize::MAX)),
-        Wanted::New(_) => None,
+        Wanted::Kept(_) | Wanted::New(_) => None,
     };
     let own: Vec<Option<String>> = wanted.iter().map(own).collect();
     let mut out: Vec<Option<String>> = vec![None; wanted.len()];
-    for (out, name) in out.iter_mut().zip(&own) {
+    for (at, (out, name)) in out.iter_mut().zip(&own).enumerate() {
+        if let Wanted::Kept(name) = wanted[at] {
+            *out = Some(name.to_owned());
+        }
         let Some(name) = name else {
             continue;
         };
         if units(name) <= MAX_COLUMN_NAME {
-            *out = names.keep(name).then(|| name.clone());
+            *out = names.keep_at(at, name).then(|| name.clone());
         } else if whole {
             return None;
         }
     }
-    for (out, wanted) in out.iter_mut().zip(wanted) {
+    for (at, (out, wanted)) in out.iter_mut().zip(wanted).enumerate() {
         if let Wanted::New(Some(text)) = wanted {
             if filled(text) {
                 let name = column_name(text, MAX_COLUMN_NAME);
-                *out = names.keep(&name).then_some(name);
+                *out = names.add(at, &name).then_some(name);
             }
         }
     }
-    for ((out, own), wanted) in out.iter_mut().zip(&own).zip(wanted) {
+    names.others_are_known();
+    for (at, ((out, own), wanted)) in out.iter_mut().zip(&own).zip(wanted).enumerate() {
         if out.is_some() {
             continue;
         }
         let text = match wanted {
+            Wanted::Kept(name) => Some(*name),
             Wanted::Own(_) => own.as_deref(),
             Wanted::New(text) => text.filter(filled),
         };
         let Some(text) = text else {
-            *out = Some(names.blank());
+            *out = Some(names.blank(at));
             continue;
         };
         let name = column_name(text, MAX_COLUMN_NAME);
         // A shorter name was not in the table, and a reference could mean another column with it.
-        let is_new = units(text) > MAX_COLUMN_NAME && has_escape(&column_key(&name));
-        *out = if !is_new && names.keep(&name) {
+        let is_cut = units(text) > MAX_COLUMN_NAME;
+        let is_meant = is_cut && names.is_meant(&column_key(&name), None);
+        *out = if !is_meant && names.add(at, &name) {
             Some(name)
-        } else if let Some(name) = names.numbered(&name, whole && own.is_some()) {
+        } else if let Some(name) = names.numbered(at, &name, whole && own.is_some()) {
             Some(name)
         } else if whole && own.is_some() {
             return None;
         } else {
-            Some(names.blank())
+            Some(names.blank(at))
         };
     }
     out.into_iter().collect()
 }
 
-/// Whether a reference with this [`column_key`] can be written in the way of a file, with a letter
-/// such as `_x0041_`. It is one only with a small `x`, but names are found in any case: for the
-/// name `_X0041_2`, a formula can have `_x0041_2`, which means `A2` if there is no such name.
-fn has_escape(key: &str) -> bool {
-    column_text(key) != key
+/// A [`column_key`] with letters such as `_x0041_`. They are letters only with a small `x`, but
+/// names are found in any case: for the name `_X0041_2`, a formula can have `_x0041_2`, which means
+/// `A2` if there is no such name.
+struct Written {
+    text: String,
+    /// Where each one starts, and what it means. Two of them can share a `_`, and then only one
+    /// of both is a letter.
+    letters: Vec<(usize, String)>,
 }
+
+impl Written {
+    fn new(key: &str) -> Option<Self> {
+        let text = one_sigma(key);
+        let letter = |(at, _): (usize, &str)| {
+            let letter = written_letter(&text[at..])?.to_string().to_lowercase();
+            Some((at, one_sigma(&letter)))
+        };
+        let letters: Vec<_> = text.match_indices("_x").filter_map(letter).collect();
+        (!letters.is_empty()).then_some(Self { text, letters })
+    }
+
+    /// Whether a formula that writes this name in some way can mean `other` with it.
+    fn can_mean(&self, other: &str) -> bool {
+        let (text, other) = (self.text.as_bytes(), other.as_bytes());
+        let (Some((start, _)), Some((last, _))) = (self.letters.first(), self.letters.last())
+        else {
+            return false;
+        };
+        let end = last + WRITTEN_LETTER;
+        if !other.starts_with(&text[..*start]) || !other.ends_with(&text[end..]) {
+            return false;
+        }
+        // How far both are the same, with each letter as it is written or as what it means.
+        let mut same = BTreeSet::from([(*start, *start)]);
+        while let Some((at, to)) = same.pop_first() {
+            if at == end {
+                if other[to..] == text[end..] {
+                    return true;
+                }
+                continue;
+            }
+            if other.get(to) == Some(&text[at]) {
+                same.insert((at + 1, to + 1));
+            }
+            if let Ok(index) = self.letters.binary_search_by_key(&at, |(at, _)| *at) {
+                let letter = &self.letters[index].1;
+                if other[to..].starts_with(letter.as_bytes()) {
+                    same.insert((at + WRITTEN_LETTER, to + letter.len()));
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Which small sigma a word has depends on the letters after it, and a written one changes them.
+fn one_sigma(key: &str) -> String {
+    key.replace('ς', "σ")
+}
+
+/// How many names are compared for the numbers of one table. After that, a number at the end of
+/// any other name is taken.
+const MOST_COMPARED: usize = 1_000_000;
 
 /// The names of a table while its columns get theirs.
 struct Names {
-    used: HashSet<String>,
-    /// The numbers at the end of these, such as 2 and 12 for `Price12`.
-    ends: HashSet<u32>,
+    /// Each [`column_key`], with the columns that have it and whether their text is ASCII.
+    used: HashMap<String, Vec<(usize, bool)>>,
+    /// The names that references can mean already.
+    others: Vec<String>,
+    /// Which of them end with a number, such as 2 and 12 for `Price12`.
+    ends: HashMap<u32, Vec<usize>>,
+    /// How many names can still be compared.
+    compared: usize,
     /// The next number to try after a name with so many digits. The ones before it are taken, so
-    /// thousands of columns with one name do not each start again. All names with an escape share
-    /// one, without a name.
+    /// thousands of columns with one name do not each start again. If nothing is compared, all
+    /// names with a written letter share one, without a name.
     next: HashMap<(String, u32), u32>,
     next_blank: u32,
 }
 
 impl Names {
-    fn new(used: HashSet<String>) -> Self {
-        let mut names = Self {
-            ends: HashSet::new(),
+    fn new(used: &HashSet<String>) -> Self {
+        Self {
+            used: used
+                .iter()
+                .map(|key| (key.clone(), vec![(0, false)]))
+                .collect(),
+            others: Vec::new(),
+            ends: HashMap::new(),
+            compared: MOST_COMPARED,
             next: HashMap::new(),
             next_blank: 1,
-            used: HashSet::new(),
-        };
-        for key in used {
-            names.take(key);
         }
-        names
     }
 
-    /// Take a [`column_key`]. Returns whether it was free.
-    fn take(&mut self, key: String) -> bool {
-        let start = key.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        for at in start.max(key.len().saturating_sub(9))..key.len() {
-            if !key[at..].starts_with('0') {
-                self.ends.extend(key[at..].parse::<u32>());
+    fn take(&mut self, key: String, at: usize, is_ascii: bool) {
+        self.used.entry(key).or_default().push((at, is_ascii));
+    }
+
+    /// Take a name that nothing uses yet. Returns whether it was free.
+    fn add(&mut self, at: usize, name: &str) -> bool {
+        let key = column_key(name);
+        let is_free = !self.used.contains_key(&key);
+        if is_free {
+            self.take(key, at, column_text(name).is_ascii());
+        }
+        is_free
+    }
+
+    /// Take the name that the column at `at` has already, unless a reference with it finds another
+    /// column. As [`crate::formula::tables::column_named`] does it: the first column goes first,
+    /// but one in ASCII is not found by other letters, such as the sign for Kelvin for a K.
+    fn keep_at(&mut self, at: usize, name: &str) -> bool {
+        let (key, is_ascii) = (column_key(name), column_text(name).is_ascii());
+        let hides = |first: bool, later: bool| !first || later;
+        let mut same = self.used.get(&key).into_iter().flatten();
+        let is_hidden = same.any(|&(other, other_is_ascii)| match other < at {
+            true => hides(other_is_ascii, is_ascii),
+            false => hides(is_ascii, other_is_ascii),
+        });
+        if !is_hidden {
+            self.take(key, at, is_ascii);
+        }
+        !is_hidden
+    }
+
+    /// The names so far are those that no number may take a reference from.
+    fn others_are_known(&mut self) {
+        self.others = self.used.keys().map(|key| one_sigma(key)).collect();
+        for (index, key) in self.others.iter().enumerate() {
+            let start = key.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            for at in start.max(key.len().saturating_sub(9))..key.len() {
+                if let Some(number) = key[at..]
+                    .parse()
+                    .ok()
+                    .filter(|_| !key[at..].starts_with('0'))
+                {
+                    self.ends.entry(number).or_default().push(index);
+                }
             }
         }
-        self.used.insert(key)
     }
 
-    /// Take this name. Returns whether it was free.
-    fn keep(&mut self, name: &str) -> bool {
-        self.take(column_key(name))
+    /// Whether a formula can write this new [`column_key`] in a way that means another column
+    /// now. A `number` at its end is at the end of the other name as well.
+    fn is_meant(&mut self, key: &str, number: Option<u32>) -> bool {
+        let Some(written) = Written::new(key) else {
+            return false;
+        };
+        let count = match number {
+            Some(number) => self.ends.get(&number).map_or(0, Vec::len),
+            None => self.others.len(),
+        };
+        if count > self.compared {
+            self.compared = 0;
+            return true;
+        }
+        self.compared -= count;
+        match number {
+            Some(number) => self.ends.get(&number).is_some_and(|ends| {
+                let mut ends = ends.iter();
+                ends.any(|&index| written.can_mean(&self.others[index]))
+            }),
+            None => self.others.iter().any(|other| written.can_mean(other)),
+        }
     }
 
     /// Take a name with a number after it, which may cut the name unless it has to be `whole`.
-    fn numbered(&mut self, name: &str, whole: bool) -> Option<String> {
+    fn numbered(&mut self, at: usize, name: &str, whole: bool) -> Option<String> {
         let length = units(name);
         for digits in 1..=9 {
             let room = MAX_COLUMN_NAME - digits as usize;
@@ -622,35 +762,34 @@ impl Names {
                 return None;
             }
             let start = column_name(name, room);
-            let key = column_key(&start);
-            // Each way to write the name, with a small or a large `x` in each escape, can mean
-            // another column, and all of them end with the number. So no other name may.
-            let has_escape = has_escape(&key);
-            let next = (if has_escape { String::new() } else { key }, digits);
+            let mut key = column_key(&start);
+            if self.compared == 0 && Written::new(&key).is_some() {
+                key.clear();
+            }
+            let next = (key, digits);
             let end = 10_u32.pow(digits);
             let mut number = self.next.get(&next).copied().unwrap_or((end / 10).max(2));
             let mut found = None;
             while number < end && found.is_none() {
                 let name = format!("{start}{number}");
-                let is_taken = has_escape && self.ends.contains(&number);
-                found = (!is_taken && !self.used.contains(&column_key(&name))).then_some(name);
+                let is_meant = self.is_meant(&column_key(&name), Some(number));
+                found = (!is_meant && self.add(at, &name)).then_some(name);
                 number += 1;
             }
             self.next.insert(next, number);
-            if let Some(name) = found {
-                self.keep(&name);
-                return Some(name);
+            if found.is_some() {
+                return found;
             }
         }
         None
     }
 
     /// Take a name for a column that has none.
-    fn blank(&mut self) -> String {
+    fn blank(&mut self, at: usize) -> String {
         loop {
             let name = format!("Column{}", self.next_blank);
             self.next_blank = self.next_blank.saturating_add(1);
-            if self.keep(&name) {
+            if self.add(at, &name) {
                 return name;
             }
         }
@@ -2412,7 +2551,7 @@ mod tests {
             (&*long, format!("{}16384", "n".repeat(250))),
             ("", "Column16384".to_owned()),
         ] {
-            let names = column_names(HashSet::new(), &vec![Wanted::Own(text); 16_384]);
+            let names = column_names(&vec![Wanted::Own(text); 16_384]);
             assert_eq!(names.last(), Some(&last));
             let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
             assert_eq!(keys.len(), names.len());
@@ -2425,9 +2564,9 @@ mod tests {
     fn a_name_that_is_cut_leaves_a_whole_one_alone() {
         let (whole, long) = ("n".repeat(255), "n".repeat(256));
         let wanted = [Wanted::Own(&long), Wanted::Own(&whole)];
-        let names = column_names(HashSet::new(), &wanted);
+        let names = column_names(&wanted);
         assert_eq!(names, [format!("{}2", "n".repeat(254)), whole.clone()]);
-        assert_eq!(whole_column_names(HashSet::new(), &wanted), None);
+        assert_eq!(whole_column_names(&wanted), None);
     }
 
     #[test]
@@ -2439,10 +2578,31 @@ mod tests {
         });
         let texts: Vec<String> = texts.collect();
         let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
-        let names = column_names(HashSet::new(), &wanted);
-        assert_eq!(names.last().unwrap(), "_X0041_v8191q8193");
+        let names = column_names(&wanted);
+        assert_eq!(names.last().unwrap(), "_X0041_v8191q2");
         let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
         assert_eq!(keys.len(), names.len());
+
+        // All of these end with a number that others want.
+        let texts = (0..5_461).flat_map(|i| {
+            let end = format!("v{i}q");
+            let other = format!("Price{i}v2");
+            [
+                format!("_x005F_x0041_{end}"),
+                format!("_X0041_{end}"),
+                other,
+            ]
+        });
+        let texts: Vec<String> = texts.collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        let names = column_names(&wanted);
+        assert_eq!(names[1], "_X0041_v0q2");
+        let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
+        assert_eq!(keys.len(), names.len());
+        assert!(names
+            .iter()
+            .zip(&texts)
+            .all(|(name, text)| name.starts_with(text)));
         assert!(start.elapsed().as_secs() < 20);
     }
 
@@ -2486,7 +2646,7 @@ mod tests {
                     ];
                     let old = shown.map(|name| to_column(&name).into_owned());
                     let wanted = old.each_ref().map(|name| Wanted::Own(name));
-                    let new = column_names(HashSet::new(), &wanted);
+                    let new = column_names(&wanted);
                     assert_eq!([&new[0], &new[2], &new[3]], [&old[0], &old[2], &old[3]]);
                     assert_ne!(new[1], old[1]);
                     for written in &all {
@@ -2508,8 +2668,75 @@ mod tests {
         let end = "n".repeat(248);
         let long = format!("_x005F_x0041_{end}n");
         let whole = format!("A{end}");
-        let names = column_names(HashSet::new(), &[Wanted::Own(&long), Wanted::Own(&whole)]);
+        let names = column_names(&[Wanted::Own(&long), Wanted::Own(&whole)]);
         assert_eq!(names[0], format!("_x005F_x0041_{}2", &end[1..]));
         assert_eq!(names[1], whole);
+
+        // Without that one, no more is cut than has to be.
+        let other = format!("B{end}");
+        let names = column_names(&[Wanted::Own(&long), Wanted::Own(&other)]);
+        assert_eq!(names, [format!("_x005F_x0041_{end}"), other]);
+    }
+
+    /// Only a name that a reference could mean is in the way of a number.
+    #[test]
+    fn a_name_loses_no_text_for_numbers_of_other_columns() {
+        let middle = "n".repeat(246);
+        let own = format!("_X0041_{middle}Z");
+        let prices: Vec<String> = (2..10).map(|i| format!("Price{i}")).collect();
+        let others = prices.iter().map(|name| Wanted::Own(name));
+        let wanted: Vec<_> = [Wanted::Own(&own); 2].into_iter().chain(others).collect();
+        let names = whole_column_names(&wanted).unwrap();
+        assert_eq!(names[..2], [own.clone(), format!("{own}2")]);
+        assert_eq!(names[2..], prices);
+
+        // `_x0041_` is an A here.
+        let meant = format!("a{middle}z2");
+        let wanted = [&own, &own, &meant].map(|name| Wanted::Own(name));
+        let names = whole_column_names(&wanted).unwrap();
+        assert_eq!(names, [own.clone(), format!("{own}3"), meant]);
+    }
+
+    #[test]
+    fn a_name_stays_where_a_reference_finds_it() {
+        use Wanted::{Kept, Own};
+        let (k, kelvin) = ("K_X0041_", "\u{212a}_X0041_");
+        let second = |wanted: [Wanted<'_>; 2]| column_names(&wanted).pop().unwrap();
+        assert_eq!(second([Own(k), Own("_x212A__X0041_")]), "_x212A__X0041_");
+        assert_eq!(second([Kept(k), Own(kelvin)]), kelvin);
+        assert_eq!(second([Own(k), Kept(kelvin)]), kelvin);
+        assert_eq!(column_names(&[Own(k), Kept(kelvin)])[0], k);
+        // The first one is found with both letters.
+        assert_eq!(second([Own(kelvin), Own(k)]), format!("{k}2"));
+        assert_eq!(second([Own(kelvin), Own(kelvin)]), format!("{kelvin}2"));
+        assert_eq!(
+            column_names(&[Own(kelvin), Kept(k)])[0],
+            format!("{kelvin}2")
+        );
+        // Two letters that are not ASCII are the same in any case.
+        assert_eq!(
+            second([Own("\u{c9}K"), Own("\u{e9}\u{212a}")]),
+            "\u{e9}\u{212a}2"
+        );
+    }
+
+    #[test]
+    fn a_written_name_can_mean_others() {
+        for (key, other, can) in [
+            ("_x0041_2", "a2", true),
+            ("_x0041_2", "price2", false),
+            ("_x0041_2", "a3", false),
+            ("_x0041__x0042_2", "a_x0042_2", true),
+            ("_x0041__x0042_2", "ab2", true),
+            ("_x0041_x0042_2", "ax0042_2", true),
+            ("_x0041_x0042_2", "_x0041b2", true),
+            ("_x0041_x0042_2", "ab2", false),
+            ("_x212a_2", "k2", true),
+            ("\u{3b1}\u{3c2}_x0041_2", "\u{3b1}\u{3c3}a2", true),
+        ] {
+            let written = Written::new(key).unwrap();
+            assert_eq!(written.can_mean(&one_sigma(other)), can, "{key} {other}");
+        }
+        assert!(Written::new("price_x2").is_none());
     }
 }

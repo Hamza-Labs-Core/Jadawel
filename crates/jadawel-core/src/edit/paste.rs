@@ -1425,12 +1425,6 @@ impl NewHeaders {
             if !table.header_row || own().next().is_none() {
                 continue;
             }
-            // Only names that stay are in the way. The others give theirs up.
-            let used: HashSet<String> = (first..)
-                .zip(&table.columns)
-                .filter(|(col, _)| !written.contains_key(&(row, *col)))
-                .map(|(_, column)| column_key(&column.name))
-                .collect();
             let texts = own().map(|(_, cell)| {
                 let text = cell.value.to_plain_string();
                 // A blank one has no name of its own.
@@ -1441,9 +1435,22 @@ impl NewHeaders {
                 Ok((text, column))
             });
             let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
-            let wanted = texts.iter().map(|(_, column)| Wanted::Own(column));
+            // Only names that stay are in the way. The others give theirs up.
+            let is_new = |col: u32| written.contains_key(&(row, col));
+            let mut new = texts.iter();
+            let wanted = (first..=last).enumerate().map(|(i, col)| {
+                let text = if is_new(col) { new.next() } else { None };
+                let kept = || {
+                    table
+                        .columns
+                        .get(i)
+                        .map_or("", |column| column.name.as_str())
+                };
+                text.map_or_else(|| Wanted::Kept(kept()), |(_, text)| Wanted::Own(text))
+            });
             let wanted: Vec<Wanted<'_>> = wanted.collect();
-            let names = tables::whole_names(used, &wanted)?;
+            let names = (first..).zip(tables::whole_names(&wanted)?);
+            let names = names.filter(|(col, _)| is_new(*col)).map(|(_, name)| name);
             for (((&at, cell), (text, _)), name) in own().zip(&texts).zip(names) {
                 let value = if text.trim().is_empty() {
                     CellValue::text(column_text(&name))
