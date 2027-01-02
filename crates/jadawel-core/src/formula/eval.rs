@@ -111,8 +111,8 @@ pub struct RecalcReport {
     pub circular_cells: usize,
     pub steps_used: usize,
     pub timed_out: bool,
-    /// Formula cells that kept a cached value because their syntax, function
-    /// or name is unsupported.
+    /// Formula cells without a result of their own because something in them is
+    /// unsupported: they kept a cached value, or show `#UNKNOWN!` if there was none.
     pub unsupported_cells: usize,
     /// Formulas that an edit replaced by their results, because a table header only
     /// holds text.
@@ -131,7 +131,8 @@ pub struct RecalcReport {
     /// they would go over the edge of the sheet, or their size still changes after many
     /// passes. A formula that only passes on the error of another one is not among them.
     pub blocked_coords: BTreeSet<CellCoord>,
-    /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits.
+    /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits,
+    /// or that show `#UNKNOWN!` because there was none.
     pub unsupported_coords: BTreeSet<CellCoord>,
     /// Formula cells skipped or aborted after step or monotonic-deadline exhaustion.
     pub timed_out_coords: BTreeSet<CellCoord>,
@@ -141,7 +142,7 @@ pub struct RecalcReport {
 }
 
 impl RecalcReport {
-    /// Cached formula values may no longer match their inputs.
+    /// Cached formula values may no longer match their inputs, or there is none.
     pub fn incomplete(&self) -> bool {
         self.timed_out || self.unsupported_cells != 0
     }
@@ -712,6 +713,12 @@ fn recalculate_once(
                     }
                     ctx.mark_unknown(coord, used_unsupported);
                     let result = ctx.without_result(val);
+                    // Nothing is known about it, as about one that kept an older value.
+                    if used_unsupported && result == CellValue::Error(CellError::Unknown) {
+                        unsupported_coords.insert(coord);
+                    } else if !hit_limit {
+                        unsupported_coords.remove(&coord);
+                    }
                     if size.is_some() {
                         stable &= match (&cell.value, &result) {
                             (CellValue::Number(a), CellValue::Number(b)) => {
@@ -2541,8 +2548,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "ABS" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::abs),
             "INT" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::floor),
             "SQRT" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n < 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2553,8 +2561,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             "PI" => CellValue::Number(std::f64::consts::PI),
             "EXP" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::exp),
             "LN" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n <= 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2563,8 +2572,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "LOG10" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if n <= 0.0 {
                     CellValue::Error(CellError::Num)
@@ -2573,13 +2583,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "LOG" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let base = if args.len() >= 2 {
                     match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) {
-                        Some(b) => b,
-                        None => return CellValue::Error(CellError::Value),
+                        Ok(b) => b,
+                        Err(error) => return CellValue::Error(error),
                     }
                 } else {
                     10.0
@@ -2600,13 +2611,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }),
             "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let n = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(n) => n,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let digits = if args.len() >= 2 {
                     match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) {
-                        Some(d) => d.trunc() as i32,
-                        None => return CellValue::Error(CellError::Value),
+                        Ok(d) => d.trunc() as i32,
+                        Err(error) => return CellValue::Error(error),
                     }
                 } else {
                     0
@@ -2623,11 +2635,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Number(res)
             }
             "MOD" => {
-                let (Some(n), Some(d)) = (
+                let (n, d) = match (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                ) {
+                    (Ok(n), Ok(d)) => (n, d),
+                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
                 };
                 if d == 0.0 {
                     CellValue::Error(CellError::Div0)
@@ -2636,11 +2649,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "POWER" => {
-                let (Some(a), Some(b)) = (
+                let (a, b) = match (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                ) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
                 };
                 let r = a.powf(b);
                 if r.is_finite() {
@@ -2875,8 +2889,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if args.len() < 2 {
                     return CellValue::Error(CellError::Value);
                 }
-                let Some(idx) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let idx = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(idx) => idx,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let i = idx.trunc() as usize;
                 if i == 0 || i >= args.len() {
@@ -2904,6 +2919,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
+            }
+            "ROWS" | "COLUMNS"
+                if matches!(args, [Expr::Call { name, args }]
+                    if name == "INDEX" && matches!(args.len(), 2 | 3)) =>
+            {
+                self.line_count(wb, at, name, &args[0])
             }
             "ROWS" => {
                 if let Some((_, r1, _, r2, _)) =
@@ -3002,12 +3023,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === Gregorian Dates ===
             "DATE" => {
-                let (Some(y), Some(m), Some(d)) = (
+                let (y, m, d) = match (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                ) {
+                    (Ok(y), Ok(m), Ok(d)) => (y, m, d),
+                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                        return CellValue::Error(error)
+                    }
                 };
                 match hijri::serial_of_parts(y, m, d, wb.date_1904) {
                     Some(serial) => CellValue::Number(serial),
@@ -3048,12 +3072,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === First-class Umm al-Qura Hijri Functions ===
             "HIJRI.DATE" => {
-                let (Some(y), Some(m), Some(d)) = (
+                let (y, m, d) = match (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                ) {
+                    (Ok(y), Ok(m), Ok(d)) => (y, m, d),
+                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                        return CellValue::Error(error)
+                    }
                 };
                 let h = HijriDate {
                     year: y.trunc() as i32,
@@ -3066,8 +3093,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.YEAR" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.year as f64),
@@ -3075,8 +3103,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.MONTH" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.month as f64),
@@ -3084,8 +3113,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.DAY" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::excel_serial_to_hijri(s, wb.date_1904) {
                     Some(h) => CellValue::Number(h.day as f64),
@@ -3093,11 +3123,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.DAYS.IN.MONTH" => {
-                let (Some(y), Some(m)) = (
+                let (y, m) = match (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
+                ) {
+                    (Ok(y), Ok(m)) => (y, m),
+                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
                 };
                 match hijri::days_in_month(y.trunc() as i32, m.trunc().clamp(0.0, 255.0) as u8) {
                     Some(days) => CellValue::Number(days as f64),
@@ -3105,8 +3136,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.MONTH.NAME" => {
-                let Some(v) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let v = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(v) => v,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let lang_str = if args.len() >= 2 {
                     self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
@@ -3129,8 +3161,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Text(Arc::from(hijri::month_full(month, lang)))
             }
             "HIJRI.TEXT" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
+                let s = match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
+                    Ok(s) => s,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let Some(h) = hijri::excel_serial_to_hijri(s, wb.date_1904) else {
                     return CellValue::Error(CellError::Num);
@@ -3182,11 +3215,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         f: fn(f64) -> f64,
     ) -> CellValue {
         match self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) {
-            Some(n) => CellValue::Number(f(n)),
-            None => CellValue::Error(CellError::Value),
+            Ok(n) => CellValue::Number(f(n)),
+            Err(error) => CellValue::Error(error),
         }
     }
 
+    /// The one number that a function is told, or the error that it is instead. An argument that is
+    /// not there is #VALUE!.
     fn eval_num_arg(
         &mut self,
         wb: &Workbook,
@@ -3195,12 +3230,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         cur_col: u32,
         args: &[Expr],
         idx: usize,
-    ) -> Option<f64> {
-        let arg = args.get(idx)?;
+    ) -> lookup::Attempt<f64> {
+        let arg = args.get(idx).ok_or(CellError::Value)?;
         let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg);
         // It may come from a name. No function may take it for a number out of range.
         self.unsupported |= unknown(&val);
-        self.coerce_number(wb, &val).ok()
+        self.coerce_number(wb, &val)
     }
 
     fn eval_text_arg(

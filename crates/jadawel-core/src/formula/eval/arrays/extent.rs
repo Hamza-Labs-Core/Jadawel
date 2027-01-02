@@ -317,10 +317,13 @@ impl EvalCtx<'_, '_> {
                 if self.limit_hit {
                     return None;
                 }
-                if seen::is_always_one(wb, at, expr) {
-                    return Some(open_one());
+                let found = self.known_of_call(wb, at, name, args);
+                if !self.limit_hit && seen::is_always_one(wb, at, expr) {
+                    // What is not known about it says nothing about its size. It can still be
+                    // certain, as one value of a block that has open ones too.
+                    return Some(found.filter(Grid::is_one).unwrap_or_else(open_one));
                 }
-                self.known_of_call(wb, at, name, args)
+                found
             }
             _ => self.value_of(wb, at, expr),
         }

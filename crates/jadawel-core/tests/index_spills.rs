@@ -1271,6 +1271,65 @@ fn a_formula_of_an_older_file_stays_in_its_cell() {
     }
 }
 
+/// How many rows or columns an `INDEX` means is one number, whatever is in its cells.
+#[test]
+fn the_size_of_an_index_follows_its_place() {
+    for (formula, steps) in [
+        (
+            "=ROWS(INDEX(B2:B4,A1))",
+            [("1", "1"), ("0", "3"), ("3", "1"), ("4", "#REF!")],
+        ),
+        (
+            "=COLUMNS(INDEX(B2:D4,2,A1))",
+            [("1", "1"), ("0", "3"), ("2", "1"), ("4", "#REF!")],
+        ),
+        (
+            "=ROWS(INDEX(B2:D4,A1,1))+COLUMNS(INDEX(B2:D4,A1,1))",
+            [("2", "2"), ("0", "4"), ("-1", "#VALUE!"), ("1", "2")],
+        ),
+    ] {
+        let mut s = book("1", "", formula);
+        put(&mut s, "B2", "=NA()");
+        for (value, wanted) in steps {
+            put(&mut s, "A1", value);
+            assert_eq!(filled(&s), wanted, "{formula} for {value}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+        assert!(!is_marked(&s, "F1"), "{formula}");
+    }
+}
+
+/// One value of a fallback can be certain although something else in it is not known, and it is open
+/// where it is made of that.
+#[test]
+fn one_value_of_a_fallback_is_known_if_its_own_parts_are() {
+    for name in ["IFERROR", "IFNA"] {
+        for (fallback, second) in [
+            ("x,VSTACK(#,2),INDEX(x,2)", Some("2")),
+            ("x,VSTACK(#,2),ABS(INDEX(x,2)-9)", Some("7")),
+            ("x,VSTACK(#,2),IF(INDEX(x,2)=2,77,#)", Some("77")),
+            ("x,VSTACK(#,2),INDEX(x,1)", None),
+            ("x,VSTACK(#,2),INDEX(x,2)+INDEX(x,1)", None),
+            ("x,VSTACK(#,2),SUM(x)", None),
+        ] {
+            let fallback = fallback.replace('#', "SUM(INDEX(v,B2))");
+            // Here each number is that of its row too, but one far down is not known.
+            let numbers = "MOD(ROW(A:A),999999)";
+            let formula = format!("={name}(B2:B3,LET(v,{numbers},{fallback}))");
+            let mut s = book("", "", &formula);
+            put(&mut s, "B2", "5000");
+            assert_eq!(filled(&s), "5000|9", "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            put(&mut s, "B3", "=NA()");
+            // Without a result it fills no other cell.
+            let wanted = second.map_or("#UNKNOWN!".to_owned(), |it| format!("5000|{it}"));
+            assert_eq!(filled(&s), wanted, "{formula}");
+            let count = usize::from(second.is_none());
+            assert_eq!(s.recalc_report().unsupported_cells, count, "{formula}");
+        }
+    }
+}
+
 #[test]
 fn formulas_that_always_have_one_value_get_no_mark() {
     for (formula, wanted) in [
