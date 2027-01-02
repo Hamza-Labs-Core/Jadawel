@@ -3,6 +3,7 @@
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
 mod extent;
 mod lambda;
+mod open;
 mod seen;
 mod shape;
 use super::lookup::Attempt;
@@ -10,7 +11,7 @@ use super::moving::is_moving;
 use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
-use crate::formula::ast::Grid;
+use crate::formula::ast::{Grid, SOME_ROW};
 pub(super) use extent::Goal;
 use extent::PARTS;
 use lambda::MOST_COPIED;
@@ -771,7 +772,7 @@ pub(super) fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Exp
 const NUMBERS_KEPT: u32 = 1_000;
 
 /// The number that `ROW(A:A)` has in all the rows after the data, a different one in each.
-/// Only what does not depend on it is known.
+/// Only what does not depend on it is known. Whether it can be an error is told apart in [`open`].
 pub(super) fn unknown(value: &CellValue) -> bool {
     matches!(value, CellValue::Number(n) if n.is_nan())
 }
@@ -1042,13 +1043,18 @@ impl EvalCtx<'_, '_> {
     /// Two values of blocks with an operator between them.
     fn combined(&mut self, wb: &Workbook, op: BinaryOp, a: &CellValue, b: &CellValue) -> CellValue {
         match (a, b) {
-            (CellValue::Error(e), _) | (_, CellValue::Error(e)) => CellValue::Error(*e),
-            (a, b) if unknown(a) || unknown(b) => {
-                // Nothing times any number is nothing.
-                let mut nothing = |v: &CellValue| self.coerce_number(wb, v) == Ok(0.);
-                let is_nothing = op == BinaryOp::Mul && (nothing(a) || nothing(b));
-                CellValue::Number(if is_nothing { 0. } else { f64::NAN })
-            }
+            (CellValue::Error(e), _) => CellValue::Error(*e),
+            // The first error counts, and this can be another one.
+            (a, CellValue::Error(_)) if open::can_be_error(a) => open::anything(),
+            (_, CellValue::Error(e)) => CellValue::Error(*e),
+            (a, b) if unknown(a) || unknown(b) => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                    let (a, b) = (self.coerce_number(wb, a), self.coerce_number(wb, b));
+                    open::of_two(op, a, b)
+                }
+                BinaryOp::Concat => open::anything(),
+                _ => open::compared(a, b),
+            },
             (a, b) => self.eval_binary(wb, op, a.clone(), b.clone()),
         }
     }
@@ -1246,7 +1252,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_bool(&test.first()) {
-                    _ if unknown(&test.first()) => self.not_chosen(wb, at, test, &args[1..]),
+                    _ if unknown(&test.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
                         Some(arg) => self.chosen(wb, at, arg),
@@ -1261,7 +1267,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match self.coerce_number(wb, &which.first()) {
-                    _ if unknown(&which.first()) => self.not_chosen(wb, at, which, &args[1..]),
+                    _ if unknown(&which.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
                     }
@@ -1302,8 +1308,8 @@ impl EvalCtx<'_, '_> {
                     return self.grid(wb, at, &args[1]);
                 }
                 // What is made of one number for many can be an error for some of them.
-                if unknown(&value.first()) {
-                    let found = self.not_chosen(wb, at, value, &args[1..]);
+                if open::can_be_error(&value.first()) {
+                    let found = self.not_chosen(wb, at, &args[1..]);
                     return found.unwrap_or_else(Grid::error);
                 }
                 // Whether one value is repeated for a block here is not described. A formula that
@@ -1332,22 +1338,16 @@ impl EvalCtx<'_, '_> {
     }
 
     /// What there is instead of one of these parts if it is not known which one counts: a value that
-    /// is not known either. It is only one value if each of them is, and otherwise nobody knows how
-    /// many there are.
-    fn not_chosen(
-        &mut self,
-        wb: &Workbook,
-        at: CellCoord,
-        which: Grid,
-        choices: &[Expr],
-    ) -> Attempt<Grid> {
+    /// is not known either and can be an error. It is only one value if each of them is, and otherwise
+    /// nobody knows how many there are.
+    fn not_chosen(&mut self, wb: &Workbook, at: CellCoord, choices: &[Expr]) -> Attempt<Grid> {
         let work: u64 = choices.iter().map(parts).sum();
         if let Some(error) = self.charge_work(work) {
             return Err(error);
         }
         let is_one = |choice: &Expr| seen::is_always_one(wb, at, choice);
         self.unsupported |= !choices.iter().all(is_one);
-        Ok(which)
+        Ok(Grid::one(open::anything()))
     }
 
     /// A result that a function was told. One that is left out is zero.
@@ -1394,7 +1394,7 @@ impl EvalCtx<'_, '_> {
             .collect();
         if to < last {
             // One value for many different ones.
-            cells[len - 1] = CellValue::Number(f64::NAN);
+            cells[len - 1] = CellValue::Number(SOME_ROW);
         }
         let column = Grid {
             more_rows: (last - to) as usize,
@@ -1479,7 +1479,10 @@ impl EvalCtx<'_, '_> {
             let mut product = 1.;
             let mut nothing = false;
             for grid in &grids {
-                match grid.given(row, col, cut) {
+                let value = grid.given(row, col, cut);
+                // Also beside a zero an error is the result.
+                self.unsupported |= open::can_be_error(&value);
+                match value {
                     CellValue::Error(error) => return Err(error),
                     CellValue::Number(n) => {
                         nothing |= n == 0.;
@@ -1734,18 +1737,18 @@ impl EvalCtx<'_, '_> {
         let not_known = |arg: &Expr| matches!(arg, Expr::Number(n) if n.is_nan());
         if grids.is_empty() {
             if given.iter().any(not_known) {
-                return Grid::one(CellValue::Number(f64::NAN));
+                return Grid::one(open::of_call(name, &given));
             }
             return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, &given));
         }
         let grids: Vec<&Grid> = grids.iter().collect();
         self.each(&grids, |ctx, values| {
             let test = places.first() == Some(&0) && unknown(&values[0]);
-            if values.iter().any(unknown) && (name != "IF" || test) {
-                return CellValue::Number(f64::NAN);
-            }
             for (&place, value) in places.iter().zip(values) {
                 given[place] = literal(value);
+            }
+            if values.iter().any(unknown) && (name != "IF" || test) {
+                return open::of_call(name, &given);
             }
             ctx.eval_function(wb, at.0, at.1, at.2, name, &given)
         })
@@ -1788,6 +1791,8 @@ impl EvalCtx<'_, '_> {
         if let Some(value) = include.cells.last().filter(|_| include.is_cut()) {
             self.unsupported |= coerce_bool(value) != Ok(false);
         }
+        // With one that is not known nobody knows how many rows there are, or whether there are any.
+        self.unsupported |= include.cells.iter().any(unknown);
         let mut kept = Vec::new();
         for (i, value) in include.cells.iter().enumerate() {
             if coerce_bool(value)? {
