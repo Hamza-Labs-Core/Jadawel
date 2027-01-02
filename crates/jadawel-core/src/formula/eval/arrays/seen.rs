@@ -239,6 +239,92 @@ impl Fault {
     }
 }
 
+/// The least and the most that a number can be. Both are only as good as what is certain about it.
+#[derive(Clone, Copy)]
+struct Range {
+    least: f64,
+    most: f64,
+}
+
+impl Range {
+    const ANY: Self = Self {
+        least: f64::NEG_INFINITY,
+        most: f64::INFINITY,
+    };
+    /// There is no number, as for an error.
+    const NONE: Self = Self {
+        least: f64::INFINITY,
+        most: f64::NEG_INFINITY,
+    };
+
+    /// This number or more.
+    fn over(least: f64) -> Self {
+        Self { least, ..Self::ANY }
+    }
+
+    /// As far from zero as this, on both sides.
+    fn around(most: f64) -> Self {
+        Self { least: -most, most }
+    }
+
+    /// All numbers of both.
+    fn or(self, other: Self) -> Self {
+        Self {
+            least: self.least.min(other.least),
+            most: self.most.max(other.most),
+        }
+    }
+
+    fn negated(self) -> Self {
+        Self {
+            least: -self.most,
+            most: -self.least,
+        }
+    }
+
+    /// The same without the sign.
+    fn size(self) -> Self {
+        let most = self.least.abs().max(self.most.abs());
+        let least = if self.least > 0. {
+            self.least
+        } else if self.most < 0. {
+            -self.most
+        } else {
+            0.
+        };
+        Self { least, most }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let (least, most) = (self.least + other.least, self.most + other.most);
+        Self {
+            least: if least.is_nan() {
+                f64::NEG_INFINITY
+            } else {
+                least
+            },
+            most: if most.is_nan() { f64::INFINITY } else { most },
+        }
+    }
+
+    /// What is worked out with two numbers, if it only grows or only gets smaller with each of them.
+    /// Then it is between what their ends give. Where that is no number it can be near zero.
+    fn corners(self, other: Self, value: fn(f64, f64) -> f64) -> Self {
+        let mut all = Self::NONE;
+        for a in [self.least, self.most] {
+            for b in [other.least, other.most] {
+                let number = value(a, b);
+                let number = if number.is_nan() { 0. } else { number };
+                all = all.or(Self {
+                    least: number,
+                    most: number,
+                });
+            }
+        }
+        all
+    }
+}
+
 /// A number for a row or column, as far as it can be seen.
 #[derive(Clone, Copy)]
 struct Number {
@@ -248,8 +334,8 @@ struct Number {
     /// Which error it is, if [`Self::is_error`].
     fault: Fault,
     never_zero: bool,
-    /// It is one or more, or an error, and so it is never a zero either. See [`Self::is_over`].
-    at_least_one: bool,
+    /// What it can be, if it is not known. See [`Self::range`].
+    range: Range,
     /// It comes from something that a function was told, known or not. Somebody who writes
     /// `INDEX(A1:A9,B1)` wants one of the cells, but a function can be called with anything.
     is_told: bool,
@@ -274,7 +360,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
-            at_least_one: false,
+            range: Range::ANY,
             is_told: false,
             is_answer: false,
             is_cell: false,
@@ -317,7 +403,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
-            at_least_one: false,
+            range: Range::ANY,
             is_told,
             is_answer: false,
             is_cell: false,
@@ -348,9 +434,10 @@ impl Number {
 
     /// The same where it is used. One that is there because of an answer and was not looked at can
     /// be a zero, as if a function was told it. With a cell it is as ordinary as the cell, but not
-    /// if it was made smaller.
+    /// if it was made smaller, or is certainly less than one.
     fn settled(self) -> Self {
-        let is_open = !self.is_of_cells() || (self.is.is_none() && self.is_small);
+        let is_small = self.is_small || (self.range.least > -1. && self.range.most < 1.);
+        let is_open = !self.is_of_cells() || (self.is.is_none() && is_small);
         Self {
             is_told: self.is_told || (self.is_answer && is_open),
             ..self
@@ -366,7 +453,7 @@ impl Number {
     fn can_mean_all(self) -> bool {
         match self.is {
             Some(number) => number.trunc() == 0.,
-            None => self.is_told && !self.never_zero,
+            None => self.is_told && !self.is_never_zero(),
         }
     }
 
@@ -377,49 +464,79 @@ impl Number {
         }
     }
 
-    /// Whether it is certainly one or more, or an error.
-    fn is_over(self) -> bool {
+    /// The least and the most that it can be, if it is no error.
+    fn range(self) -> Range {
         match self.is {
-            Some(number) => !number.is_finite() || number >= 1.,
-            None => self.at_least_one,
+            Some(number) if number.is_finite() => Range {
+                least: number,
+                most: number,
+            },
+            Some(_) => Range::NONE,
+            None => self.range,
+        }
+    }
+
+    /// The same without its sign.
+    fn size(self) -> Range {
+        let size = self.range().size();
+        Range {
+            least: if self.is_never_zero() {
+                size.least.max(1.)
+            } else {
+                size.least
+            },
+            ..size
         }
     }
 
     /// The same for a number that is not known, with what is certain about its size.
-    fn sized(self, never_zero: bool, at_least_one: bool) -> Self {
+    fn sized(self, never_zero: bool, range: Range) -> Self {
         Self {
-            never_zero: never_zero || at_least_one,
-            at_least_one,
+            never_zero: never_zero || range.least >= 1. || range.most <= -1.,
+            range,
             ..self
         }
     }
 
-    /// Whether what is worked out with these two is never a zero, and whether it is one or more.
-    /// A number that is added to nothing or multiplied by one stays what it is.
-    fn size_of(self, op: BinaryOp, other: Self) -> (bool, bool) {
-        let is = |number: Self, test: fn(f64) -> bool| number.is.is_some_and(test);
-        let is_none = |number: Self| is(number, |n| n == 0.);
-        let is_not_less = |number: Self| number.is_over() || is(number, |n| n >= 0.);
-        // Dividing by one of these makes no number smaller.
-        let is_part = |number: Self| is(number, |n| n != 0. && n.abs() <= 1.);
-        let (a, b) = (self.is_never_zero(), other.is_never_zero());
-        let (over, other_over) = (self.is_over(), other.is_over());
+    /// Whether what is worked out with these two is never a zero, and what it can be.
+    fn size_of(self, op: BinaryOp, other: Self) -> (bool, Range) {
+        let is_none = |number: Self| number.is == Some(0.);
+        let (a, b) = (self.range(), other.range());
+        let (size, other_size) = (self.size(), other.size());
         match op {
-            BinaryOp::Add => (
-                (a && is_none(other)) || (b && is_none(self)),
-                (over && is_not_less(other)) || (other_over && is_not_less(self)),
+            BinaryOp::Add | BinaryOp::Sub => (
+                // A number that is added to nothing stays what it is.
+                (self.is_never_zero() && is_none(other))
+                    || (other.is_never_zero() && is_none(self)),
+                a.plus(if op == BinaryOp::Sub { b.negated() } else { b }),
             ),
-            BinaryOp::Sub => (
-                (a && is_none(other)) || (b && is_none(self)),
-                over && is(other, |n| n <= 0.),
+            BinaryOp::Mul => (
+                size.least * other_size.least >= 1.,
+                a.corners(b, |a, b| a * b),
             ),
-            BinaryOp::Mul => (a && b, over && other_over),
             BinaryOp::Div => (
-                a && is_part(other),
-                over && is_part(other) && is(other, |n| n > 0.),
+                size.least / other_size.most >= 1.,
+                // Nothing is divided by zero, so that is only where these numbers end.
+                if b.least >= 0. {
+                    a.corners(b.size(), |a, b| a / b)
+                } else if b.most <= 0. {
+                    a.negated().corners(b.size(), |a, b| a / b)
+                } else {
+                    let most = size.most / other_size.least;
+                    Range::around(if most.is_nan() { 0. } else { most })
+                },
             ),
-            BinaryOp::Pow => (a && is_not_less(other), over && is_not_less(other)),
-            _ => (false, false),
+            BinaryOp::Pow => {
+                let power = size.corners(b, f64::powf);
+                let is_even = other.is.is_some_and(|number| number % 2. == 0.);
+                let range = if a.least >= 0. || is_even {
+                    power
+                } else {
+                    Range::around(power.most)
+                };
+                (power.least >= 1., range)
+            }
+            _ => (false, Range::ANY),
         }
     }
 
@@ -452,7 +569,8 @@ impl Number {
         }
         .sized(
             all.iter().all(|number| number.is_never_zero()),
-            all.iter().all(|number| number.is_over()),
+            all.iter()
+                .fold(Range::NONE, |range, number| range.or(number.range())),
         )
     }
 
@@ -504,10 +622,12 @@ impl Number {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
         );
-        let (never_zero, at_least_one) = self.size_of(op, other);
+        let (never_zero, range) = self.size_of(op, other);
         // A sum with a place is as ordinary as the place, but a part of one can be too small.
         let is_scaled = matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
+        // With a place above it, it is no place any more, also where it can be no zero.
         let (stays, _) = self.with_places().size_of(op, other.with_places());
+        let stays = stays && (op != BinaryOp::Pow || other.is.is_some());
         match known {
             Some(number) => Self {
                 is_told,
@@ -520,7 +640,7 @@ impl Number {
                 is_small: self.is_small || other.is_small || (is_scaled && !stays),
                 ..Self::unknown(is_told || is_nothing)
             }
-            .sized(never_zero, at_least_one),
+            .sized(never_zero, range),
         }
     }
 }
@@ -689,9 +809,17 @@ impl Look<'_> {
                     self.seen = self
                         .seen
                         .saturating_add(values.len().min(MOST_VALUES) as u64);
+                    // Which of them it is can change, so no more than that is said about them.
+                    let range = if all_are(|n| n >= 1.) {
+                        Range::over(1.)
+                    } else if all_are(|n| n >= 0.) {
+                        Range::over(0.)
+                    } else {
+                        Range::ANY
+                    };
                     Seen {
                         number: Number::unknown(self.is_inside || has_error)
-                            .sized(all_are(|n| n.trunc() != 0.), all_are(|n| n >= 1.)),
+                            .sized(all_are(|n| n.trunc() != 0.), range),
                         ..Seen::sure(rows > 1, cols > 1)
                     }
                 }
@@ -735,8 +863,19 @@ impl Look<'_> {
                 });
                 number.kind = Kind::Number;
                 number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
-                number.never_zero &= *op != UnaryOp::Percent;
-                number.at_least_one &= *op == UnaryOp::Pos;
+                let range = number.range;
+                let never_zero = number.never_zero && *op != UnaryOp::Percent;
+                *number = number.sized(
+                    never_zero,
+                    match op {
+                        UnaryOp::Neg => range.negated(),
+                        UnaryOp::Pos => range,
+                        UnaryOp::Percent => Range {
+                            least: range.least / 100.,
+                            most: range.most / 100.,
+                        },
+                    },
+                );
                 value
             }
             Expr::Binary { left, rest } => {
@@ -1186,7 +1325,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
                 is_small: from.number.is_small,
                 ..Number::unknown(is_told)
             }
-            .sized(from.number.is_never_zero(), from.number.is_over())
+            .sized(from.number.is_never_zero(), from.number.range())
         },
         takes_all,
         ..Seen::block(rows, cols)
@@ -1398,8 +1537,13 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         name,
         "MATCH" | "XMATCH" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "TYPE" | "ERROR.TYPE"
     );
-    let is_over =
-        |value: &Seen| value.number.kind == Kind::Number && value.known().is_some_and(|n| n >= 1.);
+    // `MAX` and `MIN` also have those that are not known, which may not count.
+    let counted = || {
+        let numbers = seen
+            .iter()
+            .filter(|value| value.number.kind == Kind::Number);
+        numbers.filter_map(|value| value.known())
+    };
     // These leave out the sign or some of the digits, so what they make of cells depends on the
     // cells alone. A number that is not too small stays one if only what comes after the point is
     // left out.
@@ -1410,13 +1554,42 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         }
         _ => (false, false),
     };
-    let (never_zero, at_least_one) = match numbers.first() {
-        Some(number) if is_rounded => {
-            let never_zero = number.is_never_zero();
-            let is_over = number.is_over() || (name == "ABS" && never_zero);
-            (never_zero, is_over)
+    let (never_zero, range) = match (name, numbers) {
+        (_, [number, ..]) if is_digits => {
+            let Range { least, most } = number.range();
+            let sign = |n: f64| if n == 0. { 0. } else { n.signum() };
+            let range = match name {
+                "ABS" => number.size(),
+                "SIGN" => Range {
+                    least: sign(least),
+                    most: sign(most),
+                },
+                _ if is_rounded => Range {
+                    least: least.floor(),
+                    most: most.ceil(),
+                },
+                // It stays on its side of zero.
+                _ => Range {
+                    least: if least >= 0. { 0. } else { f64::NEG_INFINITY },
+                    most: if most <= 0. { 0. } else { f64::INFINITY },
+                },
+            };
+            (is_rounded && number.is_never_zero(), range)
         }
-        _ => (false, counts || (name == "MAX" && seen.iter().any(is_over))),
+        ("POWER", [number, power]) => number.size_of(BinaryOp::Pow, *power),
+        ("MAX", _) => (
+            false,
+            Range::over(counted().fold(f64::NEG_INFINITY, f64::max)),
+        ),
+        ("MIN", _) => (
+            false,
+            Range {
+                most: counted().fold(f64::INFINITY, f64::min),
+                ..Range::ANY
+            },
+        ),
+        _ if counts => (false, Range::over(1.)),
+        _ => (false, Range::ANY),
     };
     Number {
         is_told: found.is_told || is_unsure,
@@ -1424,5 +1597,5 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
         ..found
     }
-    .sized(never_zero, at_least_one)
+    .sized(never_zero, range)
 }
