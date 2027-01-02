@@ -1106,12 +1106,7 @@ impl EvalCtx<'_, '_> {
             },
             Expr::Unary { op, expr } => {
                 let grid = self.grid(wb, at, expr);
-                self.each(&[&grid], |ctx, values| {
-                    if unknown(&values[0]) {
-                        return open::of_one(*op, &values[0]);
-                    }
-                    ctx.eval_unary(wb, *op, &values[0])
-                })
+                self.each(&[&grid], |ctx, values| ctx.changed(wb, *op, &values[0]))
             }
             Expr::Binary { left, rest } => {
                 let mut left = self.grid(wb, at, left);
@@ -1128,8 +1123,22 @@ impl EvalCtx<'_, '_> {
         }
     }
 
-    /// Two values of blocks with an operator between them.
-    fn combined(&mut self, wb: &Workbook, op: BinaryOp, a: &CellValue, b: &CellValue) -> CellValue {
+    /// A value with an operator for it alone. What comes of one that is not known is not known.
+    pub(super) fn changed(&mut self, wb: &Workbook, op: UnaryOp, value: &CellValue) -> CellValue {
+        if unknown(value) {
+            return open::of_one(op, value);
+        }
+        self.eval_unary(wb, op, value)
+    }
+
+    /// Two values with an operator between them, each of which can be one that is not known.
+    pub(super) fn combined(
+        &mut self,
+        wb: &Workbook,
+        op: BinaryOp,
+        a: &CellValue,
+        b: &CellValue,
+    ) -> CellValue {
         if let Some(error) = open::first_error([a, b]) {
             return error;
         }

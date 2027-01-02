@@ -1712,7 +1712,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
-                self.eval_unary(wb, *op, &v)
+                self.changed(wb, *op, &v)
             }
             Expr::Binary { left, rest } => {
                 let mut lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
@@ -1721,12 +1721,19 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if matches!(lv, CellValue::Error(_)) {
                         return lv;
                     }
+                    if unknown(&lv) {
+                        // A number that is not known has no text.
+                        return self.one_of(wb, (sheet_idx, cur_row, cur_col), expr);
+                    }
                     let mut text = lv.to_plain_string();
                     let mut len = text.chars().count();
                     for (_, right) in rest {
                         let value = self.eval_expr(wb, sheet_idx, cur_row, cur_col, right);
                         if matches!(value, CellValue::Error(_)) {
                             return value;
+                        }
+                        if unknown(&value) {
+                            return self.one_of(wb, (sheet_idx, cur_row, cur_col), expr);
                         }
                         let next = value.to_plain_string();
                         len = len.saturating_add(next.chars().count());
@@ -1745,7 +1752,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     if let CellValue::Error(e) = rv {
                         return CellValue::Error(e);
                     }
-                    lv = self.eval_binary(wb, *op, lv, rv);
+                    lv = if unknown(&lv) || unknown(&rv) {
+                        self.combined(wb, *op, &lv, &rv)
+                    } else {
+                        self.eval_binary(wb, *op, lv, rv)
+                    };
                 }
                 lv
             }
