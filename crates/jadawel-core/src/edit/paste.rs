@@ -623,16 +623,17 @@ impl EditSession {
         let mut named = BTreeMap::new();
         if mode != PasteMode::Formats {
             for (at, next) in planned.iter().filter(|(at, _)| headers.contain(at.0, at.1)) {
-                let mut cell = next.as_ref().map_or_else(Cell::default, |(c, _)| c.clone());
-                if !formatted {
-                    // Only whole cells bring their own link, or none.
-                    let old = sheet.get_cell(at.0, at.1);
-                    cell.hyperlink = old.and_then(|old| old.hyperlink.clone());
-                }
+                let cell = next.as_ref().map_or_else(Cell::default, |(c, _)| c.clone());
                 named.insert(*at, cell);
             }
         }
-        let new_headers = NewHeaders::plan(sheet, &named)?;
+        // Only whole cells bring their own link, or none.
+        let links = if formatted {
+            Links::Written
+        } else {
+            Links::Kept
+        };
+        let new_headers = NewHeaders::plan(sheet, &named, links)?;
         // All other plans write what a cell has in it, also if that looks the same now. Cells
         // that are skipped are not in them.
         let old_results = if mode == PasteMode::Formats {
@@ -1434,16 +1435,25 @@ struct NewHeader {
     hyperlink: Option<Arc<Hyperlink>>,
 }
 
+/// Where the links of new headers come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Links {
+    /// Only the text is new. Each cell keeps its own link.
+    Kept,
+    /// The cells that are written bring theirs, or none.
+    Written,
+}
+
 /// Header cells name the columns of their table, so each needs a text that no other column
 /// has. An edit works this out before it changes anything, because a name can be refused.
 pub(super) struct NewHeaders(Vec<NewHeader>);
 
 impl NewHeaders {
     /// What the headers among these cells become, when all of them are written at once. A
-    /// blank one gets a new name, and a name that is taken gets a number. Links and fonts are
-    /// those of `written`. An error if a name would be cut, also to make room for the number, or
+    /// blank one gets a new name, and a name that is taken gets a number. Fonts are those
+    /// of `written`. An error if a name would be cut, also to make room for the number, or
     /// if formulas in a file cannot have it.
-    pub fn plan(sheet: &Sheet, written: &BTreeMap<(u32, u32), Cell>) -> Result<Self> {
+    pub fn plan(sheet: &Sheet, written: &BTreeMap<(u32, u32), Cell>, links: Links) -> Result<Self> {
         let mut out = Vec::new();
         for (t, table) in sheet.tables.iter().enumerate() {
             let MergedRange {
@@ -1475,16 +1485,17 @@ impl NewHeaders {
                     (name, value)
                 };
                 used.insert(name.to_lowercase());
-                let mut hyperlink = cell.hyperlink.clone();
-                if let Some(link) = &mut hyperlink {
-                    // A link that says what its cell says still does.
-                    let old = sheet.get_cell(at.0, at.1);
-                    let old = old.map(|old| old.value.to_plain_string());
+                let from = match links {
+                    Links::Kept => sheet.get_cell(at.0, at.1),
+                    Links::Written => Some(cell),
+                };
+                let mut hyperlink = from.and_then(|from| from.hyperlink.clone());
+                if let Some((from, link)) = from.zip(hyperlink.as_mut()) {
+                    // A link that says what its own cell says still does. Any other label stays,
+                    // also if it happens to be the text of another header.
+                    let said = from.value.to_plain_string();
                     let new = value.to_plain_string();
-                    let follows = link.display.as_deref().is_some_and(|label| {
-                        label != new && (label == text || Some(label) == old.as_deref())
-                    });
-                    if follows {
+                    if new != said && link.display.as_deref() == Some(said.as_str()) {
                         Arc::make_mut(link).display = Some(new.into());
                     }
                 }

@@ -1326,7 +1326,7 @@ fn rewrite_xml(raw: &str, is_copy: bool, transform: &impl Fn(&str) -> String) ->
             if new != link.value() {
                 edits.push((
                     link.range_value(),
-                    crate::table_xml::escape_xml_attr_formula(&new),
+                    crate::table_xml::escape_xml_attr_exact(&new),
                 ));
             }
         }

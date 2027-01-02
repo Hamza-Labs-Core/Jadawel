@@ -471,3 +471,218 @@ fn a_link_that_was_removed_does_not_come_back() {
     s.clear_areas(0, &[range]).unwrap();
     assert_eq!(target(&s, "B1").as_deref(), Some(OTHER));
 }
+
+fn with_formulas() -> FindOptions {
+    FindOptions {
+        formulas: true,
+        ..FindOptions::default()
+    }
+}
+
+/// One new name is the old one of the other column. Each formula keeps to its own column.
+#[test]
+fn formulas_that_are_replaced_too_keep_to_their_columns() {
+    for place in [ReplaceIn::Sheet(0), ReplaceIn::Workbook] {
+        let mut s = session(&[
+            ("A1", "a"),
+            ("B1", "aa"),
+            ("C1", "n"),
+            ("A2", "3"),
+            ("B2", "5"),
+        ]);
+        let options = TableCreateOptions {
+            name: Some("Tbl".into()),
+            ..TableCreateOptions::default()
+        };
+        s.create_table(0, 0, 0, 1, 2, options).unwrap();
+        for (cell, input) in [
+            ("C2", "=[@a]*2"),
+            ("H1", "=SUM(Tbl[a])"),
+            ("H2", "=SUM(Tbl[aa])"),
+            ("H3", "=SUM(Tbl[a])&\" a\""),
+            ("H4", "=SUM(Tbl[[a]:[aa]])"),
+        ] {
+            put(&mut s, cell, input);
+        }
+        let report = s.replace("a", "aa", with_formulas(), place).unwrap();
+        assert_eq!((report.cells, report.left), (7, 0));
+        let check = |s: &EditSession| {
+            assert_eq!(names(s, 0), ["aa", "aaaa", "n"]);
+            for (cell, wanted, result) in [
+                ("H1", "SUM(Tbl[aa])", "3"),
+                ("H2", "SUM(Tbl[aaaa])", "5"),
+                ("H3", "SUM(Tbl[aa])&\" aa\"", "3 aa"),
+                ("H4", "SUM(Tbl[[aa]:[aaaa]])", "8"),
+            ] {
+                assert_eq!(formula(s, cell), wanted);
+                assert_eq!(shown(s, cell), result);
+            }
+            assert_eq!(shown(s, "C2"), "6");
+        };
+        check(&s);
+        assert_eq!(formula(&s, "C2"), "[@aa]*2");
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        check(&again);
+        // The results are not only those of the file.
+        put(&mut again, "A2", "4");
+        let sums = ["H1", "H2", "H4", "C2"].map(|cell| shown(&again, cell));
+        assert_eq!(sums, ["4", "5", "9", "8"]);
+        assert!(s.undo());
+        assert_eq!(names(&s, 0), ["a", "aa", "n"]);
+        assert_eq!(formula(&s, "H1"), "SUM(Tbl[a])");
+        assert_eq!(formula(&s, "H3"), "SUM(Tbl[a])&\" a\"");
+        assert!(s.redo());
+        check(&s);
+    }
+}
+
+#[test]
+fn a_formula_that_is_replaced_too_gets_the_number_of_its_column() {
+    let mut s = sales();
+    put(&mut s, "H2", "=COUNTA(Sales[Item])");
+    s.replace("Price", "Item", with_formulas(), ReplaceIn::Sheet(0))
+        .unwrap();
+    assert_eq!(names(&s, 0), ["Item", "Item2"]);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[Item2])");
+    assert_eq!(shown(&s, "H1"), "3");
+    assert_eq!(formula(&s, "H2"), "COUNTA(Sales[Item])");
+
+    // Without its header, the text of a formula is replaced as it is.
+    let mut s = sales();
+    s.replace("Price", "Item", with_formulas(), ReplaceIn::Cell(0, 0, 7))
+        .unwrap();
+    assert_eq!(names(&s, 0), ["Item", "Price"]);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[Item])");
+
+    // All of it or nothing.
+    let long = "n".repeat(255);
+    let mut s = sales();
+    let parts = vec!["Sales[Price]"; 33].join(",");
+    put(&mut s, "H2", &format!("=SUM({parts})"));
+    refused(&mut s, FORMULA_LENGTH_MESSAGE, |s| {
+        s.replace("Price", &long, with_formulas(), ReplaceIn::Workbook)
+            .map(drop)
+    });
+}
+
+#[test]
+fn a_filled_header_is_checked_like_a_typed_one() {
+    let fill = |s: &mut EditSession| s.fill_range(0, 0, 0, 0, 1, FillDirection::Right).map(drop);
+    // The number takes the last place.
+    for (count, fits) in [(254, true), (255, false)] {
+        let mut s = sales();
+        let name = "n".repeat(count);
+        put(&mut s, "A1", &name);
+        if fits {
+            fill(&mut s).unwrap();
+            assert_eq!(names(&s, 0)[1], format!("{name}2"));
+        } else {
+            refused(&mut s, TABLE_NAME_MESSAGE, fill);
+        }
+    }
+    let start = "x".repeat(253);
+    let mut s = session(&[("B1", "Price"), ("A2", "x"), ("B2", "3")]);
+    put(&mut s, "A1", &format!("{start}1"));
+    for number in 12..=19 {
+        s.set_cell_input(0, 0, number - 10, &format!("{start}{number}"))
+            .unwrap();
+    }
+    s.create_table(0, 0, 0, 1, 9, TableCreateOptions::default())
+        .unwrap();
+    refused(&mut s, TABLE_NAME_MESSAGE, fill);
+
+    for (tables, fits) in [(4, true), (5, false)] {
+        let mut s = sales();
+        put(&mut s, "A1", &"n".repeat(254));
+        let mut parts = vec!["Sales[Price]"; 31];
+        parts.extend(vec!["Sales"; tables]);
+        put(&mut s, "H2", &format!("=SUM({})", parts.join(",")));
+        if fits {
+            fill(&mut s).unwrap();
+            assert_eq!(shown(&s, "H2"), "105");
+        } else {
+            refused(&mut s, FORMULA_LENGTH_MESSAGE, fill);
+        }
+    }
+
+    let mut wb = sales().workbook().clone();
+    wb.sheets[0].get_cell_mut(0, 0).unwrap().value = CellValue::text("Net\u{b}Item");
+    let mut s = EditSession::from_workbook(wb);
+    refused(&mut s, TABLE_CHARACTER_MESSAGE, fill);
+}
+
+#[test]
+fn the_label_of_a_link_keeps_the_line_breaks_of_its_header() {
+    for (way, edit) in WAYS {
+        // A text with these goes to several cells when it is pasted.
+        if way == "text" {
+            continue;
+        }
+        for name in ["Net\nPrice", "Net\tPrice", "Net \"&\" <Price>"] {
+            let mut s = sales();
+            edit(&mut s, name).unwrap();
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            for s in [&s, &again] {
+                assert_eq!(shown(s, "B1"), name, "{way}");
+                let link = link_of(s, "B1").unwrap();
+                assert_eq!(link.display.as_deref(), Some(name), "{way}");
+            }
+            // So it still follows the header.
+            put(&mut again, "B1", "Cost");
+            let last = EditSession::from_workbook(reopened(again.workbook()));
+            for s in [&again, &last] {
+                let link = link_of(s, "B1").unwrap();
+                assert_eq!(link.display.as_deref(), Some("Cost"), "{way}");
+            }
+        }
+    }
+}
+
+/// Give a cell a link with a label of its own.
+fn labelled(s: &EditSession, cell: &str, label: &str) -> EditSession {
+    let mut wb = s.workbook().clone();
+    let c = at(cell);
+    let cell = wb.sheets[0].get_cell_mut(c.start_row, c.start_col);
+    cell.unwrap().hyperlink = Some(std::sync::Arc::new(Hyperlink {
+        target: OTHER.into(),
+        display: Some(label.into()),
+        tooltip: None,
+        is_external: true,
+    }));
+    EditSession::from_workbook(wb)
+}
+
+#[test]
+fn only_a_label_that_is_the_text_of_its_own_cell_follows() {
+    let check = |s: &EditSession, name: &str, label: &str| {
+        for s in [s, &EditSession::from_workbook(reopened(s.workbook()))] {
+            assert_eq!(names(s, 0)[1], name);
+            let link = link_of(s, "B1").unwrap();
+            assert_eq!(&*link.target, OTHER);
+            assert_eq!(link.display.as_deref(), Some(label));
+        }
+    };
+    let mut plain = sales();
+    put(&mut plain, "D1", "Cost");
+    // The label of the copied cell is the text that B1 had, which is chance.
+    for (label, wanted) in [("Price", "Price"), ("Cost", "Cost"), ("More", "More")] {
+        let mut s = labelled(&plain, "D1", label);
+        let clip = copy(&s, "D1");
+        paste(&mut s, "B1", &clip);
+        check(&s, "Cost", wanted);
+    }
+    // Filled from A1, where the name needs a number.
+    for (label, wanted) in [("Price", "Price"), ("Item", "Item2"), ("More", "More")] {
+        let mut s = labelled(&plain, "A1", label);
+        s.fill_range(0, 0, 0, 0, 1, FillDirection::Right).unwrap();
+        check(&s, "Item2", wanted);
+        assert!(s.undo());
+        assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+    }
+    // Typed, where the link of B1 stays.
+    for (label, wanted) in [("Price", "Item2"), ("Item", "Item"), ("More", "More")] {
+        let mut s = labelled(&plain, "B1", label);
+        put(&mut s, "B1", "Item");
+        check(&s, "Item2", wanted);
+    }
+}

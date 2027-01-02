@@ -2,6 +2,8 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
+use std::ops::Range;
+
 use crate::formula::excel_names::{to_file, OwnFunctions};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{Table, TableAutoFilter, TableColumn};
@@ -284,6 +286,36 @@ pub(crate) fn rewrite_references(
     action: Option<&StructuredRefRewrite<'_>>,
     is_table: impl Fn(&str) -> bool,
 ) -> String {
+    walk_references(formula, action, is_table, |_, _| {})
+}
+
+/// The places in a formula of the brackets that `is_meant` picks. It gets the name of the table
+/// before them, if there is one, and the brackets with what is in them.
+pub(crate) fn find_brackets(
+    formula: &str,
+    is_meant: impl Fn(Option<&str>, &str) -> bool,
+) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    walk_references(
+        formula,
+        None,
+        |_| false,
+        |table, place| {
+            if is_meant(table, &formula[place.clone()]) {
+                found.push(place);
+            }
+        },
+    );
+    found
+}
+
+/// Does what [`rewrite_references`] says, and tells `seen` about all brackets of tables.
+fn walk_references(
+    formula: &str,
+    action: Option<&StructuredRefRewrite<'_>>,
+    is_table: impl Fn(&str) -> bool,
+    mut seen: impl FnMut(Option<&str>, Range<usize>),
+) -> String {
     let bytes = formula.as_bytes();
     let mut out = String::with_capacity(formula.len());
     let mut i = 0usize;
@@ -353,6 +385,7 @@ pub(crate) fn rewrite_references(
             if bytes.get(j) == Some(&b'[') {
                 if let Some(end) = scan_balanced_brackets(formula, j) {
                     let bracket_part = &formula[j..end];
+                    seen(Some(ident), j..end);
                     if let Some(action) = action {
                         out.push_str(&rewrite_one_sref(Some(ident), bracket_part, action));
                     } else {
@@ -404,6 +437,7 @@ pub(crate) fn rewrite_references(
                 let is_external_wb = is_external_workbook_ref(formula, end);
                 if !is_external_wb {
                     let bracket_part = &formula[i..end];
+                    seen(None, i..end);
                     if let Some(action) = action {
                         out.push_str(&rewrite_one_sref(None, bracket_part, action));
                     } else {
@@ -534,7 +568,7 @@ fn rewrite_one_sref(
 /// Checks whether a structured-reference bracket expression (`[Cost]`, `['#Data]`,
 /// `[A'[B']]`, `[@Cost]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[[#Data],[Qty]:[Cost]]`,
 /// etc.) references a literal column named `col_name`.
-fn bracket_references_column(bracket_part: &str, col_name: &str) -> bool {
+pub(crate) fn bracket_references_column(bracket_part: &str, col_name: &str) -> bool {
     let Some(items) = parse_sref_items(bracket_part) else {
         return false;
     };
@@ -739,11 +773,11 @@ pub fn escape_xml_attr(s: &str) -> String {
     out
 }
 
-/// The same for a formula in an attribute, where a tab or a line break can be in the name of a
-/// column. As they are, they would be read as spaces.
-pub(crate) fn escape_xml_attr_formula(formula: &str) -> String {
-    let mut out = String::with_capacity(formula.len());
-    for piece in formula.split_inclusive(['\t', '\n', '\r']) {
+/// The same for a text whose tabs and line breaks count, such as the name of a column in a
+/// formula. As they are, they would be read as spaces.
+pub(crate) fn escape_xml_attr_exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(['\t', '\n', '\r']) {
         let text = piece.trim_end_matches(['\t', '\n', '\r']);
         out.push_str(&escape_xml_attr(text));
         for ch in piece[text.len()..].chars() {

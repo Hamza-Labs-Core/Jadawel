@@ -581,17 +581,15 @@ impl EditSession {
         }
         let before = &old.sheets[sheet_idx];
         let named = typed.iter().map(|(&(row, col), &text)| {
-            let old = before.get_cell(row, col);
             let cell = Cell {
                 value: CellValue::text(text),
-                hyperlink: old.and_then(|old| old.hyperlink.clone()),
                 ..Cell::default()
             };
             ((row, col), cell)
         });
-        let sheet = &self.wb.sheets[sheet_idx];
         // Here only a number after a name that is taken can make it too long.
-        let headers = paste::NewHeaders::plan(sheet, &named.collect()).map_err(|_| refused())?;
+        let headers = paste::NewHeaders::plan(before, &named.collect(), paste::Links::Kept);
+        let headers = headers.map_err(|_| refused())?;
         let mut styles = InputStyles::default();
         for &(row, col) in typed.keys() {
             let style = format::base_style(old, before, row, col);

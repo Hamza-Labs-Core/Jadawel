@@ -1455,14 +1455,13 @@ impl EditSession {
         let header = match header_table_idx {
             Some(_) => {
                 let sheet = &self.wb.sheets[sheet_idx];
-                let old = sheet.get_cell(row, col);
                 let cell = Cell {
                     value: CellValue::text(raw.strip_prefix('\'').unwrap_or(raw)),
-                    hyperlink: old.and_then(|old| old.hyperlink.clone()),
                     ..Cell::default()
                 };
                 let typed = BTreeMap::from([((row, col), cell)]);
-                Some(paste::NewHeaders::plan(sheet, &typed)?)
+                let links = paste::Links::Kept;
+                Some(paste::NewHeaders::plan(sheet, &typed, links)?)
             }
             None => None,
         };
@@ -1762,7 +1761,7 @@ impl EditSession {
 
         let named = planned.iter().filter(|(at, _)| headers.contain(at.0, at.1));
         let named = named.map(|(at, next)| (*at, next.clone().unwrap_or_default()));
-        let new_headers = paste::NewHeaders::plan(sheet, &named.collect())?;
+        let new_headers = paste::NewHeaders::plan(sheet, &named.collect(), paste::Links::Written)?;
 
         let places = || planned.iter().map(|(at, _)| *at).collect();
         let old_results = self.check_results(sheet_idx, places)?;
