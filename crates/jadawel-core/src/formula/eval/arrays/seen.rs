@@ -103,6 +103,8 @@ struct Seen {
     takes_all: All,
     /// An `INDEX` in it gives all rows or columns if a number that is not known is a zero.
     may_fill: bool,
+    /// There can be more than one cell, whatever is in the cells that it reads.
+    is_fixed: bool,
     /// These are whole rows or columns of a sheet.
     is_line: bool,
     /// Its first value, which is the only one if there are no others. What is said about zeros
@@ -118,6 +120,7 @@ impl Seen {
             is_many: false,
             takes_all: All::No,
             may_fill: false,
+            is_fixed: false,
             is_line: false,
             number,
         }
@@ -134,6 +137,7 @@ impl Seen {
             is_many: false,
             takes_all: All::No,
             may_fill: false,
+            is_fixed: rows || cols,
             is_line: false,
             number: Number::unknown(false),
         }
@@ -156,8 +160,12 @@ impl Seen {
             Some(All::Yes) => All::Yes,
             _ => takes_all().max().unwrap_or(All::No).min(All::Maybe),
         };
+        let number = Number::either(&numbers, test.number.is_told || test.number.is_answer);
         Self {
-            number: Number::either(&numbers, test.number.is_told || test.number.is_answer),
+            number: Number {
+                has_cell: number.has_cell || test.number.has_cell,
+                ..number
+            },
             is_many: values.iter().all(|value| value.is_many),
             takes_all: test.takes_all.max(chosen),
             ..values.iter().copied().fold(test, Self::with)
@@ -184,6 +192,7 @@ impl Seen {
             is_many: self.is_many || other.is_many,
             takes_all: self.takes_all.max(other.takes_all),
             may_fill: self.may_fill || other.may_fill,
+            is_fixed: self.is_fixed || other.is_fixed,
             ..self
         }
     }
@@ -272,6 +281,8 @@ struct Number {
     /// It is not known, and that is only because of what is in cells. A number of the formula that
     /// a cell only chooses is not one.
     is_cell: bool,
+    /// It is not known, and what is in cells has a part in it, also if something else has.
+    has_cell: bool,
 }
 
 impl Number {
@@ -285,6 +296,7 @@ impl Number {
             is_told: false,
             is_answer: false,
             is_cell: false,
+            has_cell: false,
         }
     }
 
@@ -327,6 +339,7 @@ impl Number {
             is_told,
             is_answer: false,
             is_cell: false,
+            has_cell: false,
         }
     }
 
@@ -334,6 +347,7 @@ impl Number {
     fn cell() -> Self {
         Self {
             is_cell: true,
+            has_cell: true,
             ..Self::unknown(false)
         }
     }
@@ -442,6 +456,7 @@ impl Number {
         }
         Self {
             is_cell: !all.is_empty() && all.iter().all(|number| number.is_cell),
+            has_cell: all.iter().any(|number| number.has_cell),
             ..Self::unknown(is_told)
         }
         .sized(
@@ -452,7 +467,10 @@ impl Number {
 
     /// What is worked out with these in a way that is not looked at.
     fn from(all: &[Self]) -> Self {
-        Self::unknown(all.iter().any(|number| number.is_told))
+        Self {
+            has_cell: all.iter().any(|number| number.has_cell),
+            ..Self::unknown(all.iter().any(|number| number.is_told))
+        }
     }
 
     fn binary(self, op: BinaryOp, other: Self) -> Self {
@@ -505,6 +523,7 @@ impl Number {
             None => Self {
                 is_answer,
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
+                has_cell: self.has_cell || other.has_cell,
                 ..Self::unknown(is_told || is_nothing)
             }
             .sized(never_zero, at_least_one),
@@ -873,9 +892,10 @@ impl Look<'_> {
                 self.is_barred |= match (name, seen.as_slice()) {
                     // With blocks all of their parts are worked out.
                     ("IFS" | "SWITCH", _) => true,
-                    // Where blocks are worked out, one value with such a fallback is not certain.
+                    // Where blocks are worked out, one value with such a fallback is not certain,
+                    // unless it is only one for what is in the cells now.
                     ("IFERROR" | "IFNA", [value, fallback]) => {
-                        self.is_grid && fallback.fills() && value.known().is_none()
+                        self.is_grid && fallback.is_fixed && value.known().is_none()
                     }
                     _ => false,
                 };
@@ -1174,6 +1194,14 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         [place] => (all(place), from.cols),
         _ => (true, true),
     };
+    // Without a cell in it, a place that can mean all of them always can.
+    let is_always = |place: &Seen| all(place) && !place.number.has_cell;
+    let is_fixed = from.is_fixed
+        && match places {
+            [row, col] => (from.rows && is_always(row)) || (from.cols && is_always(col)),
+            [place] => (from.rows && from.cols) || is_always(place),
+            _ => true,
+        };
     // A zero that is certain, in what certainly has more rows or columns.
     let is_zero = |place: &Seen| place.known().is_some_and(|number| number.trunc() == 0.);
     let has_zero = match places {
@@ -1219,12 +1247,14 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             Number {
                 is_answer: from.number.is_answer,
                 is_cell: from.number.is_cell,
+                has_cell: from.number.has_cell || places.iter().any(|place| place.number.has_cell),
                 ..Number::unknown(is_told)
             }
             .sized(from.number.is_never_zero(), from.number.is_over())
         },
         takes_all,
         may_fill,
+        is_fixed,
         ..Seen::block(rows, cols)
     };
     // Several numbers give a value for each of them.

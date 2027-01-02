@@ -1294,11 +1294,11 @@ impl EvalCtx<'_, '_> {
                 if !value.is_one() {
                     // Its size counts as well, and where the value has no more rows or columns
                     // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
-                    // zero from a cell.
+                    // zero from a cell. Only the size is needed of a part that is not used, also if
+                    // nothing else is known about it.
                     let fallback = self.grid(wb, at, &args[1]);
                     return self.each(&[&value, &fallback], |_, values| {
-                        let is_other = unknown(&values[1]) || is_caught(&values[0]);
-                        values[usize::from(is_other)].clone()
+                        values[usize::from(is_caught(&values[0]))].clone()
                     });
                 }
                 if is_caught(&value.first()) {

@@ -237,6 +237,114 @@ fn several_values_get_the_rows_of_a_fallback_with_a_hidden_zero() {
     }
 }
 
+/// What is put in A1 and A2, and what the formula gives then, also after everything is worked out
+/// again.
+fn follow_both(s: &mut EditSession, formula: &str, steps: &[(&str, &str, &str)]) {
+    for (first, second, wanted) in steps {
+        put(s, "A1", first);
+        put(s, "A2", second);
+        for again in ["", " again"] {
+            assert_eq!(filled(s), *wanted, "{formula} for {first}, {second}{again}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            s.recalculate_with_date(None).unwrap();
+        }
+    }
+}
+
+/// Both parts get a zero from a cell. It stays one from a cell if it is there because of an error
+/// and something is worked out with it, so that the formula can fill other cells.
+#[test]
+fn a_cell_in_the_place_of_an_error_still_says_how_many_rows_a_fallback_has() {
+    for name in ["IFERROR", "IFNA"] {
+        for place in [
+            "#(NA(),A2)",
+            "#(NA(),A2)*1",
+            "#(NA(),A2)/1+0",
+            "ABS(#(NA(),A2))",
+            "ROUND(#(NA(),A2),0)",
+            "MOD(#(NA(),A2),3)",
+            "#(NA(),IF(A2>0,A2,0))*1",
+            "IF(#(NA(),A2)>0,2,0)",
+        ] {
+            let place = place.replace('#', name);
+            for formula in [
+                format!("=LET(i,{place},{name}(INDEX(B2:B3,A1),INDEX(C2:C4,i)))"),
+                format!("={name}(INDEX(B2:B3,A1),INDEX(C2:C4,{place}))"),
+            ] {
+                let steps = [
+                    ("0", "0", "3|9|50"),
+                    ("0", "2", "3|9"),
+                    ("0", "0", "3|9|50"),
+                    ("2", "0", "9"),
+                    ("2", "2", "9"),
+                    ("0", "2", "3|9"),
+                    ("0", "0", "3|9|50"),
+                ];
+                for (first, second) in [("0", "0"), ("0", "2"), ("2", "0")] {
+                    let mut s = book(first, second, &formula);
+                    assert!(is_marked(&s, "F1"), "{formula}");
+                    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                    assert_eq!(filled(&again), filled(&s), "{formula}");
+                    follow_both(&mut s, &formula, &steps);
+                    follow_both(&mut again, &formula, &steps);
+                }
+            }
+        }
+    }
+}
+
+/// A position is never a zero, so only the first part says how many rows there are. Something
+/// that is not looked at, and has no cell in it, can be one, and then one value is not certain.
+#[test]
+fn a_place_without_a_cell_counts_as_before_beside_a_value_with_a_cell() {
+    for name in ["IFERROR", "IFNA"] {
+        for place in ["m+0", "m*1", "--m"] {
+            let formula = format!(
+                "=LET(m,{name}(NA(),MATCH(9,B2:B4,0)),{name}(INDEX(B2:B3,A1),INDEX(C2:C4,{place})))"
+            );
+            let steps = [("0", "3|9"), ("2", "9"), ("0", "3|9")];
+            let mut s = book("2", "", &formula);
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            follow_and_repeat(&mut s, &formula, &steps);
+            follow_and_repeat(&mut again, &formula, &steps);
+        }
+        let formula =
+            format!("=LET(i,{name}(NA(),1)-LEN(\"x\"),{name}(INDEX(B2:B3,A1),INDEX(C2:C4,i)))");
+        let s = book("2", "", &formula);
+        assert!(filled(&s).starts_with("#UNKNOWN!"), "{formula}");
+        assert!(!is_marked(&s, "F1"), "{formula}");
+    }
+}
+
+/// A fallback that cannot be worked out changes no value that is there, also not one from a file.
+#[test]
+fn values_stay_beside_a_fallback_that_is_not_known() {
+    for name in ["IFERROR", "IFNA"] {
+        // Only the first rows of a whole column of numbers are kept.
+        let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),INDEX(v,B2)))");
+        let s = book("", "", &formula);
+        let again = EditSession::from_workbook(reopened(s.workbook()));
+        for mut s in [s, again] {
+            assert_eq!(filled(&s), "3|9", "{formula}");
+            for (cell, value, wanted) in [
+                ("B2", "1", "1|9"),
+                ("B2", "5000", "5000|9"),
+                ("B3", "8", "5000|8"),
+                ("B2", "2", "2|8"),
+                // Here it is used.
+                ("B3", "=NA()", "2|2"),
+            ] {
+                put(&mut s, cell, value);
+                for again in ["", " again"] {
+                    assert_eq!(filled(&s), wanted, "{formula}: {cell} is {value}{again}");
+                    assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                    s.recalculate_with_date(None).unwrap();
+                }
+            }
+        }
+    }
+}
+
 /// An array of an older Excel has #N/A where no part has a value.
 #[test]
 fn a_fixed_array_gets_the_rows_of_a_longer_fallback() {
