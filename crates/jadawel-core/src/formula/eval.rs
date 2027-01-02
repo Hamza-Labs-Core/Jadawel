@@ -584,6 +584,7 @@ fn recalculate_once(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
         unknown_coords,
         lacks: Default::default(),
@@ -1208,6 +1209,8 @@ pub(crate) fn evaluate_with_steps(
         return CellValue::Error(CellError::Limit);
     };
     let empty = HashSet::new();
+    // Each step of an audit has to read its cells itself to say what it found there.
+    let totals = audit.is_none().then(HashMap::new);
     let mut ctx = EvalCtx {
         audit,
         limits,
@@ -1223,10 +1226,11 @@ pub(crate) fn evaluate_with_steps(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: lacking.clone(),
         lacks: Default::default(),
-        totals: Some(HashMap::new()),
+        totals,
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
@@ -1290,6 +1294,7 @@ pub fn evaluate_formula_str_with_clock(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: spill::lacking_first(wb),
         lacks: Default::default(),
@@ -1383,6 +1388,8 @@ struct EvalCtx<'a, 'c> {
     /// Cells whose own formula is not supported and that have no saved result. What another
     /// formula makes of them, such as `ISERROR`, is not known either.
     unknown_coords: BTreeSet<CellCoord>,
+    /// Something that was worked out since this was last reset read one of them.
+    reads_unknown: bool,
     lacks: old_results::Lacks,
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
@@ -1444,10 +1451,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
-    /// What a formula gives that no cell has. In a workbook with cells that are known to have
-    /// no result it says so as a cell would.
+    /// What a formula gives that no cell has. If it read a cell that is known to have no result,
+    /// it says so as a cell would.
     fn result_of_no_cell(&self, value: CellValue) -> CellValue {
-        if self.unsupported && !self.unknown_coords.is_empty() {
+        if self.unsupported && self.reads_unknown {
             return self.without_result(value);
         }
         value
@@ -1465,13 +1472,17 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     /// Take note of a cell that a formula reads.
     fn reads(&mut self, at: CellCoord) {
         self.limit_hit |= self.limit_coords.contains(&at);
-        self.unsupported |= self.unknown_coords.contains(&at);
+        let is_unknown = self.unknown_coords.contains(&at);
+        self.unsupported |= is_unknown;
+        self.reads_unknown |= is_unknown;
     }
 
     /// Take note of a range that a formula reads.
     fn reads_range(&mut self, (s, r1, c1, r2, c2): RangeKey) {
         self.limit_hit |= self.range_has(true, s, r1, c1, r2, c2);
-        self.unsupported |= self.range_has(false, s, r1, c1, r2, c2);
+        let has_unknown = self.range_has(false, s, r1, c1, r2, c2);
+        self.unsupported |= has_unknown;
+        self.reads_unknown |= has_unknown;
     }
 
     /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
@@ -1636,14 +1647,18 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return CellValue::Error(self.hit_limit());
         }
         // Each step says for itself whether it has a result.
-        let before = self.audit.is_some() && std::mem::take(&mut self.unsupported);
+        let before = self.audit.is_some().then(|| {
+            let unsupported = std::mem::take(&mut self.unsupported);
+            (unsupported, std::mem::take(&mut self.reads_unknown))
+        });
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
-        if self.audit.is_some() {
+        if let Some((unsupported, reads_unknown)) = before {
             let told = self.result_of_no_cell(val.clone());
             if let Some(log) = self.audit.as_deref_mut() {
                 super::audit::record(log, expr, &told);
             }
-            self.unsupported |= before;
+            self.unsupported |= unsupported;
+            self.reads_unknown |= reads_unknown;
         }
         self.depth -= 1;
         val

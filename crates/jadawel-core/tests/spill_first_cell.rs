@@ -140,6 +140,22 @@ fn what_is_not_in_a_cell_does_not_take_it_for_an_empty_one() {
         let result = work_out(s.workbook(), text);
         assert_eq!(result, CellValue::Number(number), "{text}");
     }
+    // Other things that are not known here are as they are in a workbook without such a cell.
+    let other = session(&[("F2", "8"), ("F3", "9"), ("B2", "7")]);
+    for (text, wanted) in [
+        ("IFERROR(NOSUCHTHING(1),42)", CellValue::Number(42.)),
+        ("IFERROR(NOSUCHTHING(1),42)+F3", CellValue::Number(51.)),
+        (
+            "IF(B2>5,IFERROR(NOSUCHTHING(1),42),F1)",
+            CellValue::Number(42.),
+        ),
+        ("NOSUCHTHING(1)", CellValue::Error(CellError::Name)),
+    ] {
+        assert_eq!(work_out(other.workbook(), text), wanted, "{text}");
+        assert_eq!(work_out(s.workbook(), text), wanted, "{text}");
+    }
+    let both = "IFERROR(NOSUCHTHING(1),42)+F1";
+    assert_eq!(work_out(s.workbook(), both), unknown);
 
     put(&mut s, "L1", "=F1+1");
     put(&mut s, "L2", "=F3+1+F1");
@@ -148,6 +164,15 @@ fn what_is_not_in_a_cell_does_not_take_it_for_an_empty_one() {
     assert_eq!(steps(&s, 0), first);
     let second = ["F3 → 9", "F1 → #UNKNOWN!", "(F3 + 1 + F1) → #UNKNOWN!"];
     assert_eq!(steps(&s, 1), second);
+    // Each step says it for itself, also where a range was read before.
+    put(
+        &mut s,
+        "L3",
+        "=SUM(F1:F3)+SUM(F1:F3)+IFERROR(NOSUCHTHING(1),42)",
+    );
+    let third = steps(&s, 2);
+    let count = |end: &str| third.iter().filter(|step| step.ends_with(end)).count();
+    assert_eq!([count("→ #UNKNOWN!"), count("→ 42")], [3, 1], "{third:?}");
 
     // A rule that nobody can check refuses nothing, and one about the others does.
     for (row, text, fits) in [

@@ -247,6 +247,7 @@ pub(super) fn guess(
         unsupported: false,
         limit_hit: false,
         no_clock: false,
+        reads_unknown: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: BTreeSet::new(),
         lacks: Default::default(),

@@ -215,6 +215,7 @@ impl<'a> Checks<'a> {
             unsupported: false,
             limit_hit: false,
             no_clock: false,
+            reads_unknown: false,
             limit_coords: BTreeSet::new(),
             unknown_coords: self.shared.in_doubt.take().unwrap_or_default(),
             lacks: Default::default(),
