@@ -164,7 +164,12 @@ fn a_longer_number_does_not_cut_a_name() {
     for (way, edit) in WAYS {
         // Without 19 there is a free name with as many characters as Excel allows.
         for (last, fits) in [(18, true), (19, false)] {
-            let mut s = session(&[("A1", &name), ("B1", "Price"), ("A2", "x"), ("B2", "3")]);
+            let mut s = session(&[
+                ("A1", name.as_str()),
+                ("B1", "Price"),
+                ("A2", "x"),
+                ("B2", "3"),
+            ]);
             for number in 12..=last {
                 s.set_cell_input(0, 0, number - 10, &format!("{start}{number}"))
                     .unwrap();
@@ -207,10 +212,8 @@ fn a_name_does_not_make_a_formula_too_long_for_the_file() {
             edit(&mut s, &long).unwrap();
             let mut again = EditSession::from_workbook(reopened(s.workbook()));
             put(&mut again, "B2", "4");
-            assert_eq!(
-                (shown(&s, "H2"), shown(&again, "H2")),
-                ("105".into(), "140".into())
-            );
+            assert_eq!(shown(&s, "H2"), "105", "{way}");
+            assert_eq!(shown(&again, "H2"), "140", "{way}");
         }
     }
 }
