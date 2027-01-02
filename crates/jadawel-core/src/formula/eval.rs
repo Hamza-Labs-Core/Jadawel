@@ -44,8 +44,8 @@ mod texts;
 mod what_if;
 pub(super) use arrays::named_lambda;
 use arrays::{
-    can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal, unknown,
-    Goal,
+    can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal,
+    may_fill_array, unknown, Goal,
 };
 pub(crate) use arrays::{can_give_block, gives_block, is_always_one, is_newer, keeps_list};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -54,7 +54,7 @@ use lines::{array_cells, settle_lines};
 pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
-pub(crate) use what_if::{shows_unresolved, without_result};
+pub(crate) use what_if::{lacks_result, shows_unresolved};
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
@@ -303,19 +303,29 @@ fn recalculate_workbook_inner(
         });
     let report = if tables {
         what_if::calculate(target, limits, now, seed, &mut deadline)?
-    } else {
-        let told = what_if::without_result(target);
+    } else if let Some((told, missing)) = what_if::without_result(target, limits.max_steps) {
         let before = target.old_results.clone();
         let mut report = spill::settle(
             target,
             limits,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                recalculate_once(wb, limits, now, seed, deadline, spills, &mut told.clone())
+                // What a file leaves out takes its share of the work as well.
+                let limits = EvalLimits {
+                    max_steps: limits.max_steps.saturating_sub(missing),
+                    ..limits.clone()
+                };
+                let mut told = told.clone();
+                let mut report =
+                    recalculate_once(wb, &limits, now, seed, deadline, spills, &mut told)?;
+                report.steps_used = report.steps_used.saturating_add(missing);
+                Ok(report)
             },
         )?;
         what_if::mark_kept(target, &told, &before, &mut report);
         report
+    } else {
+        what_if::not_begun(target, limits)
     };
     if let Some(rounded) = rounded {
         *wb = rounded;
@@ -785,7 +795,8 @@ fn recalculate_once(
                 .sort_by_key(|&(coord, _, _)| topo_rank.get(&coord).copied().unwrap_or(usize::MAX));
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
-            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
+            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr, bool)> =
+                Vec::new();
             for (coord, range, _) in array_anchors {
                 let rows = range
                     .end_row
@@ -802,7 +813,9 @@ fn recalculate_once(
                 }
                 if let Some(mut expr) = blocks.remove(&coord) {
                     settle_lines(wb, coord, &mut expr, Some(rows as u64 * cols as u64));
-                    parsed_anchors.push((coord, range, expr));
+                    // `INDEX(B:B,A1)` is a block only for a zero.
+                    let may_fill = !has_blocks(&expr) && may_fill_array(wb, coord, &expr);
+                    parsed_anchors.push((coord, range, expr, may_fill));
                 } else {
                     // Skipping an unparseable multi-cell array leaves its follower range
                     // unevaluated, so cached followers can become stale even when the anchor
@@ -812,7 +825,7 @@ fn recalculate_once(
             }
 
             if !parsed_anchors.is_empty() {
-                for &((s, _, _), range, _) in &parsed_anchors {
+                for &((s, _, _), range, _, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
                             pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
@@ -840,7 +853,7 @@ fn recalculate_once(
                         break;
                     }
                     let mut any_array_changed = false;
-                    for &((s, ar_r, ar_c), range, ref base_expr) in &parsed_anchors {
+                    for &((s, ar_r, ar_c), range, ref base_expr, may_fill) in &parsed_anchors {
                         if ctx.is_exhausted() {
                             ctx.timed_out = true;
                             break;
@@ -850,8 +863,15 @@ fn recalculate_once(
                         let placed =
                             ctx.placed(wb, (s, ar_r, ar_c), spills, cells_of(wb, (s, ar_r, ar_c)));
                         let base_expr = placed.as_ref().unwrap_or(base_expr);
-                        let whole =
-                            has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        let has_grid = has_blocks(base_expr);
+                        let is_sure = !ctx.unsupported && !ctx.limit_hit;
+                        let mut whole = (has_grid || may_fill)
+                            .then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        if !has_grid && is_sure && (ctx.unsupported || ctx.limit_hit) {
+                            // Each cell can still have the one value that it has for a number.
+                            whole = None;
+                            ctx.begin();
+                        }
                         let whole_missing = (ctx.unsupported, ctx.limit_hit);
                         let whole_lack = ctx.lacks.clone_now();
                         for r in range.start_row..=range.end_row {
