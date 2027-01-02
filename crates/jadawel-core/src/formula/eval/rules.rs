@@ -212,6 +212,7 @@ impl<'a> Checks<'a> {
             timed_out: false,
             unsupported: false,
             filling: None,
+            goal: Goal::Result,
             limit_hit: false,
             no_clock: false,
             limit_coords: BTreeSet::new(),
