@@ -3,7 +3,7 @@ mod package;
 use jadawel_core::{
     calculation::{Calculation, Mode},
     edit::Forecast,
-    model::{parse_cell_ref, parse_range_ref, CellError, CellValue, ChartKind},
+    model::{parse_cell_ref, parse_range_ref, Cell, CellError, CellValue, ChartKind, MergedRange},
     what_if::Scenario,
     write_ods, write_xlsx, EditSession, EvalLimits,
 };
@@ -889,6 +889,55 @@ fn a_cell_that_a_table_does_not_have_is_no_result() {
         assert_eq!(number(&e, 0, at), wanted, "{at}");
     }
     assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
+/// A small file can leave out most cells of many tables. Together they take no more room than the
+/// work of a calculation allows, and without that everything stays as it is.
+#[test]
+fn many_cells_that_tables_do_not_have_take_their_share_of_the_work() {
+    for (tables, is_late) in [(2, false), (128, true)] {
+        let mut wb = book(&[("A1", "1")]).workbook().clone();
+        wb.calculation.mode = Mode::AutoNoTable;
+        for table in 0..tables {
+            let col = 2 * table + 3;
+            let body = MergedRange {
+                start_row: 1,
+                start_col: col,
+                end_row: 4096,
+                end_col: col,
+            };
+            let cells = [("A1*10", 0, None), ("TABLE(,A1)", 1, Some(body))];
+            for (formula, row, array_range) in cells {
+                let cell = Cell {
+                    value: CellValue::Number(10.),
+                    formula: Some(formula.into()),
+                    array_range,
+                    ..Cell::default()
+                };
+                wb.sheets[0].set_cell(row, col, cell);
+            }
+        }
+        // Nothing is in the second row of the first table.
+        let reader = Cell {
+            value: CellValue::Number(7.),
+            formula: Some("D3+A1".into()),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 1, reader);
+        let cells = wb.sheets[0].cells.len();
+        let limits = EvalLimits::default();
+        let report = jadawel_core::recalculate_workbook(&mut wb, &limits).unwrap();
+        assert_eq!(report.timed_out, is_late, "{tables}");
+        assert!(report.steps_used >= 2 * 4095, "{tables}");
+        assert!(report.steps_used <= limits.max_steps, "{tables}");
+        assert_eq!(wb.sheets[0].cells.len(), cells, "{tables}");
+        // It keeps the value of the file, and is no result.
+        let at = (0, 0, 1);
+        let value = &wb.sheets[0].cells[&(0, 1)].value;
+        assert_eq!(value, &CellValue::Number(7.), "{tables}");
+        assert!(report.old_results.contains_key(&at), "{tables}");
+        assert_eq!(report.timed_out_coords.contains(&at), is_late, "{tables}");
+    }
 }
 
 /// A file can have `#NAME?` as the result of a table. It goes out of date like any other result,

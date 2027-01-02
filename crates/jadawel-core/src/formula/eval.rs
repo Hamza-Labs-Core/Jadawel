@@ -54,7 +54,7 @@ use lines::{array_cells, settle_lines};
 pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
-pub(crate) use what_if::{shows_unresolved, without_result};
+pub(crate) use what_if::{lacks_result, shows_unresolved};
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
@@ -303,19 +303,29 @@ fn recalculate_workbook_inner(
         });
     let report = if tables {
         what_if::calculate(target, limits, now, seed, &mut deadline)?
-    } else {
-        let told = what_if::without_result(target);
+    } else if let Some((told, missing)) = what_if::without_result(target, limits.max_steps) {
         let before = target.old_results.clone();
         let mut report = spill::settle(
             target,
             limits,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                recalculate_once(wb, limits, now, seed, deadline, spills, &mut told.clone())
+                // What a file leaves out takes its share of the work as well.
+                let limits = EvalLimits {
+                    max_steps: limits.max_steps.saturating_sub(missing),
+                    ..limits.clone()
+                };
+                let mut told = told.clone();
+                let mut report =
+                    recalculate_once(wb, &limits, now, seed, deadline, spills, &mut told)?;
+                report.steps_used = report.steps_used.saturating_add(missing);
+                Ok(report)
             },
         )?;
         what_if::mark_kept(target, &told, &before, &mut report);
         report
+    } else {
+        what_if::not_begun(target, limits)
     };
     if let Some(rounded) = rounded {
         *wb = rounded;

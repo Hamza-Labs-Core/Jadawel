@@ -440,12 +440,14 @@ impl EditSession {
                 return Err(invalid());
             }
             // A table can also show an error that is no result, and no formula reads it there.
-            let without = crate::formula::without_result(&trial.wb);
+            let cells: Vec<Address> = rows.iter().map(|&(_, at)| at).collect();
+            if crate::formula::lacks_result(&trial.wb, index, &cells) {
+                return Err(invalid());
+            }
             for &(r, at) in &rows {
                 let coord = (index, at.0, at.1);
                 if report.old_results.contains_key(&coord)
                     || report.unsupported_coords.contains(&coord)
-                    || without.contains(&coord)
                 {
                     return Err(invalid());
                 }
