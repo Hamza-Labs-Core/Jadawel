@@ -435,10 +435,10 @@ impl Look<'_> {
             return Seen::one(Number::unknown(false));
         };
         let outside = self.names.clone();
-        for pair in names.chunks_exact(2) {
+        for [name, value] in names.as_chunks::<2>().0 {
             // The value does not know its own name.
-            let value = self.given(at, &pair[1], depth);
-            if let Expr::Name(name) = &pair[0] {
+            let value = self.given(at, value, depth);
+            if let Expr::Name(name) = name {
                 self.give(name, value);
             }
         }

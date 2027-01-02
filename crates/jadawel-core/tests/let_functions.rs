@@ -505,14 +505,97 @@ type Fallback = (&'static str, &'static str, [&'static str; 3], bool);
 
 /// The fallbacks when they are used, and when they are not.
 fn check_fallbacks(cases: &[Fallback]) {
-    check_fallbacks(&cases);
     for name in ["IFERROR", "IFNA"] {
+        for &(formula, told, wanted, is_one) in cases {
+            let with = |value: &str| {
+                let (before, fallback) = formula.split_once('@').unwrap();
+                // The fallback ends before the brackets of what is around it.
+                let open = before.matches('(').count() - before.matches(')').count();
+                let end = fallback.len() - open;
+                let (fallback, after) = fallback.split_at(end);
+                let input = format!("={before}{name}({value},{fallback}){after}");
+                input.replace('#', told)
+            };
+            let used = with("NA()");
+            assert_eq!(filled(&used), wanted, "{used}");
+            let unused = with("7");
+            let found = filled(&unused);
+            if is_one {
+                assert_eq!(found, ["7", "", ""], "{unused}");
+            } else {
+                assert!(found[0].starts_with("#UNKNOWN!"), "{unused}: {found:?}");
+            }
+        }
         // Nobody calls a function here, and one of these cells is what is wanted.
         assert_eq!(results(&format!("={name}(7,INDEX(B2:B4,B2))")), "7");
         let with = |x: &str| results(&format!("={name}(7,LET(x,{x},INDEX(B2:B4,x)))"));
         assert_eq!([with("2"), with("B2")], ["7", "7"]);
         assert!(with("0").starts_with("#UNKNOWN!"));
     }
+}
+
+/// The size of a fallback is known from what its functions were told, and from the names that
+/// they knew where they were written. Without it, the one value has no certain result.
+#[test]
+fn a_fallback_that_is_not_used_has_the_size_that_it_would_have() {
+    let pick = "LET(f,LAMBDA(x,INDEX(B2:B4,x)),@f(#))";
+    let first = "LET(f,LAMBDA(p,INDEX(p,1)),@f(#))";
+    let all = ["3", "9", "5"];
+    let sums = ["6", "12", "8"];
+    // The formula, what the function is told, what it gives, and whether that is one value.
+    let cases = [
+        (pick, "0", all, false),
+        (pick, "1-1", all, false),
+        (pick, "FALSE", all, false),
+        (pick, "2", ["9", "", ""], true),
+        (pick, "3-1", ["9", "", ""], true),
+        (pick, "MATCH(9,B2:B4,0)", ["9", "", ""], true),
+        (pick, "1/0", ["#DIV/0!", "", ""], true),
+        // It could be a zero.
+        (pick, "B2", ["5", "", ""], false),
+        (pick, "B2-3", all, false),
+        (first, "B2:C4", ["3 30", "", ""], false),
+        (first, "B2:B4", ["3", "", ""], true),
+        (
+            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,5,f(0)))",
+            "0",
+            all,
+            false,
+        ),
+        (
+            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,0,f(0)))",
+            "2",
+            ["9", "", ""],
+            true,
+        ),
+        // Both have an `x`, and the function knows the first one.
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,B2:B4,f(3)))",
+            "1",
+            ["4", "", ""],
+            true,
+        ),
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,1,f(3)))",
+            "B2:B4",
+            sums,
+            false,
+        ),
+        // It is handed to another one that has an `x`, too.
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,h(x)),g(f,3))",
+            "B2:B4",
+            sums,
+            false,
+        ),
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,SUM(x)+h(3)),g(f,B2:B4))",
+            "1",
+            ["21", "", ""],
+            true,
+        ),
+    ];
+    check_fallbacks(&cases);
 }
 
 /// What is worked out with something that a function was told can be a zero as well, for which
