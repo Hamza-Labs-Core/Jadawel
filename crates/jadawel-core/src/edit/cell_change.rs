@@ -179,6 +179,18 @@ pub(super) struct Pending {
     next_revision: u64,
 }
 
+impl Pending {
+    /// Whether nothing happened since the edit that waits.
+    pub(super) fn is_current(&self, edit: &EditSession) -> bool {
+        self.revision == edit.revision && self.next_revision == edit.next_revision
+    }
+
+    /// The same after edits that were all taken back.
+    pub(super) fn follow(&mut self, edit: &EditSession) {
+        self.next_revision = edit.next_revision;
+    }
+}
+
 impl CellChange {
     pub(super) fn originals(
         &self,
@@ -199,10 +211,7 @@ impl EditSession {
         let Some(mut pending) = self.pending_range.take() else {
             return Ok(false);
         };
-        if !accept
-            || pending.revision != self.revision
-            || pending.next_revision != self.next_revision
-        {
+        if !accept || !pending.is_current(self) {
             return Ok(false);
         }
         self.ensure_editable()?;

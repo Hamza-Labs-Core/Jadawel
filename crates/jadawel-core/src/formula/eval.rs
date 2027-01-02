@@ -127,6 +127,10 @@ pub struct RecalcReport {
     pub evaluated_coords: BTreeSet<CellCoord>,
     /// Formula cells participating in a circular reference cycle.
     pub circular_coords: BTreeSet<CellCoord>,
+    /// Formulas with a `#SPILL!` of their own: other content is in the way of their results,
+    /// they would go over the edge of the sheet, or their size still changes after many
+    /// passes. A formula that only passes on the error of another one is not among them.
+    pub blocked_coords: BTreeSet<CellCoord>,
     /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits.
     pub unsupported_coords: BTreeSet<CellCoord>,
     /// Formula cells skipped or aborted after step or monotonic-deadline exhaustion.
@@ -406,6 +410,7 @@ fn recalculate_once(
             unsupported_cells: 0,
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
+            blocked_coords: BTreeSet::new(),
             unsupported_coords: BTreeSet::new(),
             old_results: old_results::all_late(wb, &late),
             timed_out_coords: late,
@@ -462,6 +467,7 @@ fn recalculate_once(
             unsupported_cells: unsupported_coords.len(),
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
+            blocked_coords: BTreeSet::new(),
             unsupported_coords,
             old_results: old_results::all_late(wb, &late),
             timed_out_coords: late,
@@ -1084,6 +1090,7 @@ fn recalculate_once(
         unsupported_cells: unsupported_coords.len(),
         evaluated_coords,
         circular_coords: circular.into_iter().collect(),
+        blocked_coords: BTreeSet::new(),
         unsupported_coords,
         timed_out_coords,
         old_results,

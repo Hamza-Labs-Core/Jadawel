@@ -294,13 +294,16 @@ fn release(wb: &mut Workbook, home: usize, table: &Table) {
 }
 
 impl EditSession {
-    /// Run several edits as one step. Nothing changes when one of them fails.
+    /// Run several edits as one step. Nothing changes when one of them fails, and an edit that
+    /// waits for an answer still does.
     pub fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = (self.wb.clone(), self.recalc.clone(), self.revision);
         let undo = std::mem::take(&mut self.undo_stack);
         let redo = std::mem::take(&mut self.redo_stack);
         let bytes = std::mem::take(&mut self.history_bytes);
         let watch = self.watch.clone();
+        let pending = self.pending_range.take();
+        let pending = pending.filter(|pending| pending.is_current(self));
         let result = run(self);
         let (wb, recalc, revision) = before;
         if result.is_err() || self.revision == revision {
@@ -309,6 +312,14 @@ impl EditSession {
                 self.recalc = recalc;
                 self.revision = revision;
                 self.watch = watch;
+            }
+            // Otherwise the question is about one of these edits.
+            let asks = |error: &JadawelError| matches!(error, JadawelError::SecurityLimit(why) if why == UNDO_WARNING);
+            if !result.as_ref().err().is_some_and(asks) {
+                self.pending_range = pending.map(|mut pending| {
+                    pending.follow(self);
+                    pending
+                });
             }
             self.undo_stack = undo;
             self.redo_stack = redo;
@@ -350,7 +361,7 @@ impl EditSession {
             .ok_or_else(not_found)
     }
 
-    /// Make a table of a range. Its id comes back.
+    /// Make a table of a range, whichever of its corners come first. Its id comes back.
     pub fn format_as_table(
         &mut self,
         sheet: usize,
@@ -359,22 +370,29 @@ impl EditSession {
     ) -> Result<u32> {
         self.require_unprotected(sheet)?;
         self.ensure_editable()?;
+        self.check_coords(sheet, range.start_row, range.start_col)?;
         self.check_coords(sheet, range.end_row, range.end_col)?;
+        let range = MergedRange {
+            start_row: range.start_row.min(range.end_row),
+            start_col: range.start_col.min(range.end_col),
+            end_row: range.start_row.max(range.end_row),
+            end_col: range.start_col.max(range.end_col),
+        };
         if setup.header_row && range.start_row == range.end_row {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
+        // Without the filter, a formula can have more results, which nobody selected.
+        let before = self.snapshot();
         self.as_one_step(|edit| {
             let filter = edit.wb.sheets[sheet].auto_filter.as_ref();
             if filter.is_some_and(|f| ranges_intersect(f.range, range)) {
                 // The table brings a filter of its own.
                 edit.clear_filter(sheet)?;
             }
-            let id = edit.create_table(
+            let id = edit.create_table_since(
+                Some(&before),
                 sheet,
-                range.start_row,
-                range.start_col,
-                range.end_row,
-                range.end_col,
+                range,
                 TableCreateOptions {
                     name: (!setup.name.trim().is_empty()).then(|| setup.name.clone()),
                     header_row: setup.header_row,
@@ -478,9 +496,42 @@ impl EditSession {
         Ok(())
     }
 
-    /// Whether a row above or under a table has room for a header or a total.
-    fn is_free(&self, sheet: usize, row: u32, table: &Table) -> bool {
-        let sheet = &self.wb.sheets[sheet];
+    /// Before a header or a total is written. One among results that stay would go away with
+    /// them in a later calculation, and it would stand in the way of others. They can be there
+    /// only since the row was made, which changes what formulas such as `ROW(A4)` give.
+    fn check_line(&self, sheet: usize, row: u32, table: &Table) -> Result<()> {
+        let line = MergedRange {
+            start_row: row,
+            end_row: row,
+            ..table.range
+        };
+        results::check_no_results(&self.wb.sheets[sheet], line, |_| false)
+    }
+
+    /// Before a header or a total goes away with its cells. An array formula goes as a whole or
+    /// not at all. The results of another formula in the row, which stay during an edit, go
+    /// together with it.
+    fn results_of_line(
+        &self,
+        sheet: usize,
+        row: u32,
+        table: &Table,
+    ) -> Result<results::OldResults> {
+        let line = MergedRange {
+            start_row: row,
+            end_row: row,
+            ..table.range
+        };
+        self.check_content_edit(sheet, line)?;
+        let cols = line.start_col..=line.end_col;
+        let cells: HashSet<(u32, u32)> = cols.map(|col| (row, col)).collect();
+        self.old_results(sheet, &self.results_to_keep(sheet), &cells)
+    }
+
+    /// Whether a row above or under a table has room for a header or a total. Results of a
+    /// formula take their room also where somebody cleared them.
+    fn is_free(&self, index: usize, row: u32, table: &Table) -> bool {
+        let sheet = &self.wb.sheets[index];
         let line = MergedRange {
             start_row: row,
             end_row: row,
@@ -502,11 +553,43 @@ impl EditSession {
                 .any(|m| ranges_intersect(*m, line))
             && !sheet.filtered_out(row)
             && !sheet.is_row_hidden(row)
+            && !results::filled_areas(sheet)
+                .iter()
+                .any(|area| ranges_intersect(*area, line))
+    }
+
+    /// After a header or a total is there, with a new row at `row` if that was `inserted` (see
+    /// [`Self::insert_line`]). An error if a formula has no room for its results any more: the
+    /// row, or what was written in it, can give it more of them.
+    fn check_line_left_room(
+        &self,
+        sheet: usize,
+        before: &Workbook,
+        (row, inserted): (u32, Option<bool>),
+        table: &Table,
+    ) -> Result<()> {
+        let cols = table.range.start_col..=table.range.end_col;
+        self.check_room(sheet, before, &self.recalc, &HashSet::new(), |(r, c)| {
+            let goes = inserted.is_some_and(|alone| r >= row && (!alone || cols.contains(&c)));
+            (r + u32::from(goes), c)
+        })
     }
 
     /// Make `row` free for a header or a total. Cells under the table move down alone when
-    /// there are others beside them. Nothing beside the table is split.
-    fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
+    /// there are others beside them, and then `true` comes back. Nothing beside the table is
+    /// split.
+    fn insert_line(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<bool> {
+        // A new row among the results of a formula is one of them.
+        let crosses = |area: MergedRange| {
+            area.start_row < row
+                && row <= area.end_row
+                && area.start_col <= table.range.end_col
+                && area.end_col >= table.range.start_col
+        };
+        let results = results::filled_areas(&self.wb.sheets[sheet]);
+        if results.into_iter().any(crosses) {
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
         let page = &self.wb.sheets[sheet];
         let cols = table.range.start_col..=table.range.end_col;
         let filled = |cell: &Cell| !cell.value.is_empty() || cell.formula.is_some();
@@ -524,29 +607,41 @@ impl EditSession {
             let below = || page.cells.scan_range((row, 0)..);
             let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(&cell));
             if others && self.insert_cells(sheet, row, cols).is_ok() {
-                return Ok(());
+                return Ok(true);
             }
         }
         if split {
             return Err(JadawelError::MalformedContent(TABLE_ROOM_MESSAGE.into()));
         }
-        self.insert_rows(sheet, row, 1).map(|_| ())
+        self.insert_rows(sheet, row, 1).map(|_| false)
     }
 
     /// Without its header a table keeps the names of its columns, so the header can come
     /// back. No row of data is taken for one.
     fn set_header_row(&mut self, sheet: usize, id: u32, on: bool) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
+        let before = self.snapshot();
+        let mut inserted = None;
         if on {
             let above = table.range.start_row.checked_sub(1);
             if !above.is_some_and(|row| self.is_free(sheet, row, &table)) {
-                self.make_room(sheet, table.range.start_row, &table, false)?;
+                inserted = Some(self.insert_line(sheet, table.range.start_row, &table, false)?);
             }
+            let row = self.table(sheet, id)?.range.start_row - 1;
+            self.check_line(sheet, row, &table)?;
         } else if table.data_row_bounds().is_none() {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
+        let old_results = if on {
+            results::OldResults::default()
+        } else {
+            self.results_of_line(sheet, table.range.start_row, &table)?
+        };
         let pass = self.filter_pass(Pass::AFTER_EDIT);
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            if !old_results.is_empty() {
+                old_results.take_away(wb);
+            }
             let page = &mut wb.sheets[sheet];
             let Some(at) = page.tables.iter().position(|t| t.id == id) else {
                 return;
@@ -590,6 +685,10 @@ impl EditSession {
             recompute_sheet_extents(page);
             sort_filter::refresh_visibility(wb, sheet, pass);
         })?;
+        if on {
+            let row = table.range.start_row;
+            self.check_line_left_room(sheet, &before, (row, inserted), &table)?;
+        }
         Ok(())
     }
 
@@ -605,28 +704,33 @@ impl EditSession {
         sums: &[u32],
     ) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
+        let before = self.snapshot();
+        let mut inserted = None;
+        let mut old_results = results::OldResults::default();
         let row = if on {
             let row = table.range.end_row + 1;
             if row >= MAX_EXCEL_ROWS {
                 return Err(JadawelError::MalformedContent(SHEET_END_MESSAGE.into()));
             }
             if !self.is_free(sheet, row, &table) {
-                self.make_room(sheet, row, &table, true)?;
+                inserted = Some(self.insert_line(sheet, row, &table, true)?);
             }
+            self.check_line(sheet, row, &table)?;
             row
         } else {
+            old_results = self.results_of_line(sheet, table.range.end_row, &table)?;
             table.range.end_row
         };
-        self.update_table_options(
-            sheet,
-            id,
-            &TableOptionsPatch {
-                total_row: Some(on),
-                ..Default::default()
-            },
-        )?;
+        let total = TableOptionsPatch {
+            total_row: Some(on),
+            ..Default::default()
+        };
+        self.set_table_options(sheet, id, &total, false)?;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             if !on {
+                if !old_results.is_empty() {
+                    old_results.take_away(wb);
+                }
                 let page = &mut wb.sheets[sheet];
                 for col in table.range.start_col..=table.range.end_col {
                     page.cells.remove(&(row, col));
@@ -711,6 +815,9 @@ impl EditSession {
                 );
             }
         })?;
+        if on {
+            self.check_line_left_room(sheet, &before, (row, inserted), &table)?;
+        }
         Ok(())
     }
 

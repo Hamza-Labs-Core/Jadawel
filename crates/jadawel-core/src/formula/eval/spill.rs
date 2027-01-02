@@ -265,6 +265,8 @@ struct Held {
     expected: (u32, u32),
     /// The size that it had in this pass.
     found: Option<(u32, u32)>,
+    /// Whether it has a `#SPILL!` of its own in this pass.
+    blocked: bool,
     /// The cells that it fills now.
     now: Option<MergedRange>,
     /// What it was before, for a formula that cannot be worked out here.
@@ -318,6 +320,7 @@ impl Spills {
                             Held {
                                 expected: (saved.rows.max(1), saved.cols.max(1)),
                                 found: None,
+                                blocked: false,
                                 now: None,
                                 saved: saved.clone(),
                                 worked_out: cell.worked_out.0,
@@ -568,6 +571,7 @@ pub(super) fn settle(
             restore(wb);
             for held in spills.held.values_mut() {
                 held.found = None;
+                held.blocked = false;
             }
             report = nothing_new(wb, report, formulas.iter().map(|&(at, _)| at));
         }
@@ -584,6 +588,8 @@ pub(super) fn settle(
             );
             report.circular_cells = report.circular_coords.len();
             spills.leave_the_rest(wb);
+            let blocked = spills.held.iter().filter(|(_, held)| held.blocked);
+            report.blocked_coords = blocked.map(|(&at, _)| at).collect();
             spills.finish(wb);
             return Ok(report);
         }
@@ -591,6 +597,7 @@ pub(super) fn settle(
         restore(wb);
         for held in spills.held.values_mut() {
             held.found = None;
+            held.blocked = false;
             held.unseen = false;
             held.in_doubt.clear();
         }
@@ -612,14 +619,15 @@ impl Spills {
             if saved.values.is_empty() {
                 continue;
             }
-            if self
-                .blocked(wb, at, (saved.rows, saved.cols), &mut |_| false)
-                .is_none()
-            {
-                self.fill(wb, at, (saved.rows, saved.cols), &saved.values);
-                self.restored(at);
-            } else {
+            let size = (saved.rows, saved.cols);
+            if let Some(error) = self.blocked(wb, at, size, &mut |_| false) {
                 self.keep(at);
+                if let Some(held) = self.held.get_mut(&at) {
+                    held.blocked = error == CellError::Spill;
+                }
+            } else {
+                self.fill(wb, at, size, &saved.values);
+                self.restored(at);
             }
         }
     }
@@ -969,6 +977,7 @@ impl EvalCtx<'_, '_> {
         let Some(held) = spills.held.get_mut(&at) else {
             return CellValue::Empty;
         };
+        held.blocked = held.forced == Some(CellError::Spill);
         if let Some(error) = held.forced {
             held.found = Some((1, 1));
             self.unsupported |= error == CellError::Unknown;
@@ -1025,6 +1034,7 @@ impl EvalCtx<'_, '_> {
             }
             if let Some(held) = spills.held.get_mut(&at) {
                 held.found = Some((1, 1));
+                held.blocked = error == CellError::Spill;
             }
             spills.touched = before.len() > 1 || !doubted.is_empty();
             return self.own(wb, at, CellValue::Error(error), is_saved);

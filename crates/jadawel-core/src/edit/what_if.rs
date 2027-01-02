@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::{ChartKind, Color, MergedRange};
 use crate::what_if::{a1, set_value, Address, DataTable, Scenario};
-use crate::{Cell, CellStyle, CellValue as V, JadawelError, Result, Sheet};
+use crate::{Cell, CellStyle, CellValue as V, JadawelError, Result, Sheet, Workbook};
 use std::collections::BTreeSet;
 
 fn invalid() -> JadawelError {
@@ -36,7 +36,12 @@ pub struct Forecast {
 
 impl EditSession {
     fn simulation(&self) -> Self {
-        let mut trial = Self::from_workbook(self.wb.clone());
+        self.simulation_of(&self.wb)
+    }
+
+    /// A workbook to calculate with the limits and the clock of this one.
+    pub(super) fn simulation_of(&self, wb: &Workbook) -> Self {
+        let mut trial = Self::from_workbook(wb.clone());
         trial.eval_limits = self.eval_limits.clone();
         trial.clock = self.clock.clone();
         trial.eval_time = self.eval_time;
