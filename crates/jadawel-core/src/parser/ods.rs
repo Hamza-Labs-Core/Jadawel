@@ -13,6 +13,7 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::ods_arrays::{self, Array, Arrays};
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
@@ -51,6 +52,7 @@ enum ParsedOdsCellItem {
         note: Option<(Arc<str>, Arc<str>)>,
         span_cols: u32,
         span_rows: u32,
+        array: Option<Array>,
         frames: Vec<ParsedOdsFrame>,
     },
 }
@@ -557,6 +559,7 @@ fn parse_odf_document(
     let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
 
     let mut filter_runs = Vec::new();
+    let mut sheet_arrays = Vec::new();
     let mut total_cells: usize = 0;
     let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
@@ -594,6 +597,7 @@ fn parse_odf_document(
 
         let mut places = crate::validation::Places::default();
         let mut filtered = Vec::new();
+        let mut arrays = Vec::new();
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
@@ -723,6 +727,7 @@ fn parse_odf_document(
                     row,
                     &mut row_cursor,
                     &mut filtered,
+                    &mut arrays,
                     &mut sheet,
                     &style_map,
                     &row_styles,
@@ -777,6 +782,7 @@ fn parse_odf_document(
         }
         crate::what_if::read_operations(&mut sheet);
         filter_runs.push(filtered);
+        sheet_arrays.push(arrays);
         entry_places.push(places);
         wb.sheets.push(sheet);
     }
@@ -792,6 +798,12 @@ fn parse_odf_document(
     }
 
     parse_ods_database_ranges(content_root, &mut wb, &mut total_bytes, limits)?;
+
+    // Merged cells, tables and the values of all rows are there now.
+    let mut arrays = Arrays::new(limits);
+    for (sheet, found) in wb.sheets.iter_mut().zip(&sheet_arrays) {
+        arrays.apply(sheet, found);
+    }
 
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
         own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
@@ -1429,6 +1441,9 @@ fn read_ods_cells(
             .unwrap_or(1)
             .clamp(1, MAX_EXCEL_ROWS);
 
+        // Without a formula it means nothing.
+        let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
+
         if !value.is_empty()
             || formula.is_some()
             || note.is_some()
@@ -1451,6 +1466,7 @@ fn read_ods_cells(
             note,
             span_cols,
             span_rows,
+            array,
             frames,
         });
     }
@@ -1521,6 +1537,7 @@ fn parse_ods_row(
     row_node: Node<'_, '_>,
     row_cursor: &mut u32,
     filtered: &mut Vec<(u32, u32)>,
+    arrays: &mut Vec<((u32, u32), Array)>,
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
@@ -1703,6 +1720,7 @@ fn parse_ods_row(
                     note,
                     span_cols,
                     span_rows,
+                    array,
                     frames,
                 } => {
                     for f in frames {
@@ -1772,6 +1790,10 @@ fn parse_ods_row(
                             if *total_cells > limits.max_materialized_cells {
                                 return Err(too_many_cells(limits));
                             }
+                        }
+                        // Copies of a formula do not say which cells belong to each of them.
+                        if let Some(array) = array.filter(|_| (repeat_rows, *repeat) == (1, 1)) {
+                            arrays.push(((r, c), array));
                         }
                         if let Some((text, author)) = note {
                             sheet.comments.insert((r, c), text.clone());

@@ -41,13 +41,28 @@ pub(crate) fn escape(s: &str) -> String {
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
-            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
-                out.push('\u{fffd}')
-            }
+            _ if is_lost(c) => out.push('\u{fffd}'),
             _ => out.push(c),
         }
     }
     out
+}
+
+/// Whether XML has no way to write this.
+fn is_lost(c: char) -> bool {
+    matches!(
+        c,
+        '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+    )
+}
+
+/// A text as it comes back after [`escape`].
+pub(crate) fn without_lost(text: &str) -> Cow<'_, str> {
+    if text.contains(is_lost) {
+        text.replace(is_lost, "\u{fffd}").into()
+    } else {
+        text.into()
+    }
 }
 
 fn formula(text: &str) -> String {
@@ -150,7 +165,7 @@ fn write_names<'a>(
     Ok(())
 }
 
-fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
+pub(crate) fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
     if !crate::numfmt::is_calendar_date(wb.format_code_for(cell.style_id)?) {
         return None;
     }
@@ -448,6 +463,7 @@ fn cell_xml(
     operation: Option<&str>,
     span: Option<(u32, u32)>,
     entry: Option<usize>,
+    array: &str,
 ) {
     out.push_str("<table:table-cell");
     out.push_str(&entry_mark(entry));
@@ -463,6 +479,7 @@ fn cell_xml(
         write!(out, r#" table:formula="{operation}""#).unwrap();
     } else if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
+        out.push_str(array);
     }
     let direction = match wb.style(cell.style_id).alignment.reading_order {
         1 => "Left",
@@ -1017,7 +1034,9 @@ fn write_spreadsheet_body(
     let (rules, entries) = crate::validation::write_ods(wb);
     out.push_str(&rules);
     drain.pass(out)?;
+    let mut arrays = crate::ods_arrays::Arrays::new(&wb.limits);
     for (index, sheet) in wb.sheets.iter().enumerate() {
+        arrays.start(sheet);
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
         let (absolute, pictures) = frames(sheet, paths, embed_binary)?;
@@ -1205,6 +1224,7 @@ fn write_spreadsheet_body(
                 emit_gap(out, next_col, col, covered_here, entries[index].row(row));
             }
             let start = out.len();
+            let array = arrays.attributes(wb, sheet, pos, &cell);
             cell_xml(
                 out,
                 wb,
@@ -1212,6 +1232,7 @@ fn write_spreadsheet_body(
                 operations.get(&pos).map(String::as_str),
                 merge_anchors.get(&pos).copied(),
                 entries[index].at(row, col),
+                &array,
             );
             if note.is_some() || cell.hyperlink.is_some() {
                 let tag = start + out[start..].find('>').unwrap();

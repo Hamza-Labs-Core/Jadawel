@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Formulas with results in several cells, in OpenDocument files: those that fill the cells that
+//! they need, those with a fixed size, and files that another program changed or damaged.
+use jadawel_core::edit::StylePatch;
+use jadawel_core::model::{Cell, MergedRange, Workbook};
+use jadawel_core::{parse_bytes, write_fods, write_ods, write_ots, EditSession, SecurityLimits};
+
+mod cells;
+use cells::*;
+
+const FORMATS: [&str; 3] = ["ods", "ots", "fods"];
+/// The mark of a formula that fills the cells that it needs, and the attributes of any array.
+const MARK: &str = "jadawel:spill";
+const ROWS: &str = "table:number-matrix-rows-spanned";
+const COLS: &str = "table:number-matrix-columns-spanned";
+
+/// 3, 9 and 5 in B2:B4 and ten times as much beside them, and a formula in F1.
+fn book(first: &str, formula: &str) -> EditSession {
+    let mut s = session(&[
+        ("B2", "3"),
+        ("C2", "30"),
+        ("B3", "9"),
+        ("C3", "90"),
+        ("B4", "5"),
+        ("C4", "50"),
+    ]);
+    put(&mut s, "A1", first);
+    put(&mut s, "F1", formula);
+    s
+}
+
+fn opened(bytes: &[u8], format: &str, limits: &SecurityLimits) -> EditSession {
+    let name = format!("again.{format}");
+    EditSession::from_workbook(parse_bytes(bytes, Some(&name), limits).unwrap())
+}
+
+fn again(wb: &Workbook, format: &str) -> EditSession {
+    let bytes = match format {
+        "ods" => write_ods(wb),
+        "ots" => write_ots(wb),
+        _ => write_fods(wb),
+    };
+    opened(&bytes.unwrap(), format, &SecurityLimits::default())
+}
+
+/// A file that somebody can change here.
+fn flat(s: &EditSession) -> String {
+    String::from_utf8(write_fods(s.workbook()).unwrap()).unwrap()
+}
+
+fn open_flat(xml: &str) -> EditSession {
+    opened(xml.as_bytes(), "fods", &SecurityLimits::default())
+}
+
+/// What F1:H4 shows, without the empty edges.
+fn filled(s: &EditSession) -> String {
+    let rows = (1..=4).map(|row| {
+        let cells = ["F", "G", "H"].map(|col| shown(s, &format!("{col}{row}")));
+        cells.join(",").trim_end_matches(',').to_owned()
+    });
+    let rows: Vec<String> = rows.collect();
+    rows.join("|").trim_end_matches('|').to_owned()
+}
+
+fn cell_of<'a>(s: &'a EditSession, cell: &str) -> &'a Cell {
+    let c = at(cell);
+    let cell = s.workbook().sheets[0].get_cell(c.start_row, c.start_col);
+    cell.unwrap()
+}
+
+/// Whether a formula fills the cells that it needs, and the cells that it has now.
+fn state(s: &EditSession, cell: &str) -> (bool, Option<MergedRange>) {
+    let cell = cell_of(s, cell);
+    (cell.spill.is_some(), cell.array_range)
+}
+
+/// Where the value of the first attribute with this name is.
+fn attribute(xml: &str, name: &str) -> std::ops::Range<usize> {
+    let start = xml.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+    start..start + xml[start..].find('"').unwrap()
+}
+
+fn with(xml: &str, name: &str, value: &str) -> String {
+    let mut xml = xml.to_owned();
+    xml.replace_range(attribute(&xml, name), value);
+    xml
+}
+
+fn without(xml: &str, name: &str) -> String {
+    let value = attribute(xml, name);
+    let start = value.start - name.len() - 3;
+    format!("{}{}", &xml[..start], &xml[value.end + 1..])
+}
+
+/// Put something in the place of the first `old` after the formula in F1.
+fn after_formula(xml: &str, old: &str, new: &str) -> String {
+    let start = attribute(xml, MARK).end;
+    let start = start + xml[start..].find("</table:table-row>").unwrap();
+    format!("{}{}", &xml[..start], xml[start..].replacen(old, new, 1))
+}
+
+#[test]
+fn a_result_grows_and_shrinks_after_each_format() {
+    for (formula, one, all) in [
+        ("=INDEX(B2:B4,A1)", "9", "3|9|5"),
+        ("=INDEX(B2:C4,2,A1)", "90", "9,90"),
+        ("=INDEX(B2:C4,A1,A1)", "90", "3,30|9,90|5,50"),
+        ("=LET(r,B2:B4,i,A1+0,INDEX(r,i)*2)", "18", "6|18|10"),
+        ("=IFERROR(INDEX(B2:B4,A1),\"none; [x]\")", "9", "3|9|5"),
+    ] {
+        for format in FORMATS {
+            for (first, begin) in [("2", one), ("0", all)] {
+                let mut s = again(book(first, formula).workbook(), format);
+                let what = format!("{formula} in {format} from {first}");
+                assert_eq!(filled(&s), begin, "{what}");
+                assert!(state(&s, "F1").0, "{what}");
+                for (value, wanted) in [("0", all), ("2", one), ("0", all), ("2", one)] {
+                    put(&mut s, "A1", value);
+                    assert_eq!(filled(&s), wanted, "{what} for {value}");
+                    assert_eq!(s.recalc_report().unsupported_cells, 0, "{what}");
+                    // And once more from each state.
+                    s = again(s.workbook(), format);
+                    assert_eq!(filled(&s), wanted, "{what} for {value} again");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_formula_without_room_fills_its_cells_when_it_gets_some() {
+    for format in FORMATS {
+        for first in ["0", "2"] {
+            let mut s = book(first, "=INDEX(B2:B4,A1)");
+            put(&mut s, "A1", "2");
+            put(&mut s, "F2", "keep");
+            put(&mut s, "A1", first);
+            let before = filled(&s);
+            let mut s = again(s.workbook(), format);
+            assert_eq!(filled(&s), before, "{format}");
+            assert_eq!(state(&s, "F1"), (true, None), "{format}");
+            put(&mut s, "A1", "0");
+            assert_eq!(filled(&s), "#SPILL!|keep", "{format}");
+            put(&mut s, "F2", "");
+            assert_eq!(filled(&s), "3|9|5", "{format}");
+        }
+    }
+}
+
+/// All kinds of values come back as the ones that were there.
+#[test]
+fn every_kind_of_result_is_known_again() {
+    for values in [
+        [
+            "  two  spaces ",
+            "=\"a\"&CHAR(10)&\"b\"&CHAR(9)&\"c\"",
+            "TRUE",
+        ],
+        ["=NA()", "=1/0", "=\"#n/a\""],
+        ["=\"\"", "=1/3", "-1E-9"],
+        ["=\"<&>\"&CHAR(1)", "نص", "1E+300"],
+    ] {
+        for format in FORMATS {
+            let mut s = book("0", "=INDEX(B2:B4,A1)");
+            for (cell, value) in ["B2", "B3", "B4"].into_iter().zip(values) {
+                put(&mut s, cell, value);
+            }
+            let mut s = again(s.workbook(), format);
+            let what = format!("{values:?} in {format}");
+            assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{what}");
+            put(&mut s, "A1", "2");
+            assert_eq!(column(&s, "F", 2..=3), ["", ""], "{what}");
+        }
+    }
+    // A date is another number in the file if it has parts of a microsecond.
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    let date = StylePatch {
+        num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+        ..StylePatch::default()
+    };
+    restyle(&mut s, "F1:F3", date);
+    for (cell, value) in [("B2", "46000"), ("B3", "46000.123456789"), ("B4", "0.3")] {
+        put(&mut s, cell, value);
+    }
+    for format in FORMATS {
+        let mut s = again(s.workbook(), format);
+        assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{format}");
+        put(&mut s, "A1", "1");
+        assert_eq!(column(&s, "F", 2..=3), ["", ""], "{format}");
+    }
+}
+
+/// A note beside a result is no part of it.
+#[test]
+fn a_note_stays_when_a_result_goes() {
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    s.set_comment(0, 1, 5, Some("mine")).unwrap();
+    let mut s = again(s.workbook(), "ods");
+    put(&mut s, "A1", "2");
+    assert_eq!(filled(&s), "9");
+    let note = s.workbook().sheets[0].comments.get(&(1, 5));
+    assert_eq!(note.map(|note| &**note), Some("mine"));
+}
+
+/// An array with a size that somebody chose keeps it, and has no mark of ours.
+#[test]
+fn a_fixed_array_keeps_its_size() {
+    for (formula, range) in [
+        ("INDEX(B2:B4,A1)", "F1:F3"),
+        ("B2:C3*A1", "F1:G2"),
+        ("SUM(B2:B4*C2:C4)", "F1"),
+    ] {
+        let mut wb = book("0", "").workbook().clone();
+        let cell = Cell {
+            formula: Some(formula.into()),
+            array_range: Some(at(range)),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 5, cell);
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "A1", "1");
+        let xml = flat(&s);
+        assert!(!xml.contains(MARK), "{formula}");
+        assert!(xml.contains(ROWS) && xml.contains(COLS), "{formula}");
+        for format in FORMATS {
+            // The same as with a file of Excel.
+            let mut excel = EditSession::from_workbook(reopened(s.workbook()));
+            let mut open = again(s.workbook(), format);
+            for value in ["2", "0", "1"] {
+                put(&mut excel, "A1", value);
+                put(&mut open, "A1", value);
+                let what = format!("{formula} in {format} for {value}");
+                assert_eq!(filled(&open), filled(&excel), "{what}");
+                assert_eq!(state(&open, "F1"), (false, Some(at(range))), "{what}");
+            }
+        }
+    }
+}
+
+/// An ordinary formula gets nothing, whatever its value is.
+#[test]
+fn an_ordinary_formula_has_no_marks() {
+    for formula in ["=SUM(B2:B4)", "=INDEX(B2:B4,2)"] {
+        let xml = flat(&book("0", formula));
+        for name in [MARK, ROWS, COLS] {
+            assert!(!xml.contains(name), "{formula}: {name}");
+        }
+        assert_eq!(state(&open_flat(&xml), "F1"), (false, None), "{formula}");
+    }
+}
+
+/// What another program put in the cells stays, whatever the formula does.
+#[test]
+fn a_changed_result_belongs_to_the_one_who_changed_it() {
+    let xml = flat(&book("0", "=INDEX(B2:B4,A1)"));
+    let value = "office:value=\"9\"";
+    for (new, text) in [
+        ("office:value=\"77\"", "77"),
+        ("office:value=\"9\" table:formula=\"of:=4+5\"", "9"),
+    ] {
+        let mut s = open_flat(&after_formula(&xml, value, new));
+        assert_eq!(state(&s, "F1"), (true, None), "{new}");
+        assert_eq!(filled(&s), format!("3|{text}|5"), "{new}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), format!("9|{text}|5"), "{new}");
+        put(&mut s, "A1", "0");
+        assert_eq!(filled(&s), format!("#SPILL!|{text}|5"), "{new}");
+        put(&mut s, "F2", "");
+        put(&mut s, "F3", "");
+        assert_eq!(filled(&s), "3|9|5", "{new}");
+    }
+    // A cell that was emptied is a change as well.
+    let empty = after_formula(&xml, "office:value-type=\"float\" office:value=\"9\"", "");
+    let mut s = open_flat(&empty);
+    assert_eq!(state(&s, "F1"), (true, None));
+    put(&mut s, "A1", "2");
+    assert_eq!(filled(&s), "9||5");
+}
+
+/// The formula is another one now, so its mark says nothing.
+#[test]
+fn a_changed_formula_is_an_ordinary_one() {
+    let xml = flat(&book("0", "=INDEX(B2:B4,A1)"));
+    let changed = xml.replacen(":.B4];[.A1]", ":.B4];[.A2]", 1);
+    assert_ne!(changed, xml);
+    let mut s = open_flat(&changed);
+    assert_eq!(formula(&s, "F1"), "INDEX(B2:B4,A2)");
+    assert_eq!(state(&s, "F1"), (false, None));
+    put(&mut s, "A2", "2");
+    assert_eq!(filled(&s), "9|9|5");
+}
+
+/// A mark that moved with its formula does not fit the cells there.
+#[test]
+fn results_in_another_place_are_not_taken() {
+    let xml = flat(&book("0", "=INDEX($B$2:$B$4,$A$1)"));
+    let row = "<table:table-row><table:table-cell/></table:table-row>";
+    let first = xml.find("<table:table-row").unwrap();
+    let mut s = open_flat(&format!("{}{row}{}", &xml[..first], &xml[first..]));
+    assert_eq!(state(&s, "F2"), (true, None));
+    assert_eq!(column(&s, "F", 2..=4), ["3", "9", "5"]);
+    put(&mut s, "A1", "1");
+    assert_eq!(column(&s, "F", 3..=4), ["9", "5"]);
+}
+
+#[test]
+fn a_program_can_leave_out_what_it_does_not_know() {
+    let xml = flat(&book("0", "=INDEX(B2:B4,A1)"));
+    // Without our mark it is an array of a fixed size, as other programs have it.
+    let mut s = open_flat(&without(&xml, MARK));
+    assert_eq!(state(&s, "F1"), (false, Some(at("F1:F3"))));
+    assert_eq!(filled(&s), "3|9|5");
+    put(&mut s, "B3", "8");
+    assert_eq!(filled(&s), "3|8|5");
+    assert_eq!(state(&s, "F1"), (false, Some(at("F1:F3"))));
+    // Our mark says enough on its own.
+    let mine = without(&without(&xml, ROWS), COLS);
+    let mut s = open_flat(&mine);
+    assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))));
+    put(&mut s, "A1", "2");
+    assert_eq!(filled(&s), "9");
+    // With nothing at all the numbers are as good as typed.
+    let mut s = open_flat(&without(&mine, MARK));
+    assert_eq!(state(&s, "F1"), (false, None));
+    put(&mut s, "A1", "2");
+    assert_eq!(filled(&s), "9|9|5");
+}
+
+#[test]
+fn a_damaged_mark_takes_no_cells() {
+    let xml = flat(&book("0", "=INDEX(B2:B4,A1)"));
+    let mark = &xml[attribute(&xml, MARK)];
+    let [version, rows, cols, formula, results] =
+        mark.split(' ').collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!([version, rows, cols], ["1", "3", "1"]);
+    let long = "1".repeat(200);
+    let marks = [
+        String::new(),
+        "1".to_owned(),
+        long.clone(),
+        format!("2 3 1 {formula} {results}"),
+        format!("1 0 1 {formula} {results}"),
+        format!("1 +3 1 {formula} {results}"),
+        format!("1 -3 1 {formula} {results}"),
+        format!("1 4294967299 1 {formula} {results}"),
+        format!("1 2 1 {formula} {results}"),
+        format!("1 3 1 {formula}"),
+        format!("1 3 1 {formula} -"),
+        format!("1 1 1 {formula} {results}"),
+        format!("1 3 1 {formula} {results} 1"),
+        format!("1  3 1 {formula} {results}"),
+        format!("1 3 1 {results} {formula}"),
+        format!("1 3 1 {} {results}", &formula[1..]),
+        format!("1 3 1 ع{} {results}", &formula[2..]),
+        mark.to_uppercase() + "G",
+    ];
+    for mark in &marks {
+        let mut s = open_flat(&with(&xml, MARK, mark));
+        assert_eq!(state(&s, "F1"), (false, None), "{mark}");
+        assert_eq!(filled(&s), "3|9|5", "{mark}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), "9|9|5", "{mark}");
+    }
+    // The results are not the ones that it was made for.
+    let other = format!("1 3 1 {formula} {formula}");
+    assert_eq!(
+        state(&open_flat(&with(&xml, MARK, &other)), "F1"),
+        (true, None)
+    );
+    // Its size has to be the one of the array.
+    for value in ["2", "0", "-3", "", "x", "4294967299", long.as_str()] {
+        let s = open_flat(&with(&xml, ROWS, value));
+        assert_eq!(state(&s, "F1"), (false, None), "{value}");
+        let s = open_flat(&without(&with(&xml, ROWS, value), MARK));
+        let fixed = (value == "2").then(|| at("F1:F2"));
+        assert_eq!(state(&s, "F1"), (false, fixed), "{value}");
+    }
+    let s = open_flat(&without(&without(&xml, ROWS), MARK));
+    assert_eq!(state(&s, "F1"), (false, None));
+}
+
+/// Rows with these cells, as another program writes them.
+fn foreign(rows: &str) -> String {
+    format!(
+        r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet><table:table table:name="One">{rows}</table:table></office:spreadsheet></office:body></office:document>"#
+    )
+}
+
+fn array(rows: u32, cols: u32) -> String {
+    format!(
+        r#"<table:table-cell table:formula="of:=[.H1]*2" {COLS}="{cols}" {ROWS}="{rows}" office:value-type="float" office:value="1"/>"#
+    )
+}
+
+fn row(cells: &str) -> String {
+    format!("<table:table-row>{cells}</table:table-row>")
+}
+
+const NOTHING: &str = "<table:table-cell/>";
+const ONE: &str = r#"<table:table-cell office:value-type="float" office:value="1"/>"#;
+
+#[test]
+fn arrays_that_meet_something_else_take_no_cells() {
+    let arrays = |rows: String, limits: &SecurityLimits| {
+        let s = opened(foreign(&rows).as_bytes(), "fods", limits);
+        let cells = s.workbook().sheets[0].cells.busy();
+        let cells = cells.filter(|(_, cell)| cell.formula.is_some());
+        cells
+            .map(|(_, cell)| cell.array_range)
+            .collect::<Vec<Option<MergedRange>>>()
+    };
+    let limits = SecurityLimits::default();
+    let three = array(3, 1);
+    // Alone it has them.
+    let alone = row(&three) + &row(ONE) + &row(ONE);
+    assert_eq!(arrays(alone, &limits), [Some(at("A1:A3"))]);
+    // The first one of two that cross each other has them.
+    let crossing = row(&format!("{NOTHING}{three}")) + &row(&format!("{}{ONE}{ONE}", array(1, 3)));
+    assert_eq!(arrays(crossing, &limits), [Some(at("B1:B3")), None]);
+    // Two beside each other do not meet.
+    let beside = row(&format!("{three}{three}")) + &row(&format!("{ONE}{ONE}"));
+    assert_eq!(
+        arrays(beside, &limits),
+        [Some(at("A1:A3")), Some(at("B1:B3"))]
+    );
+    // Another formula is in the way, and that one has nobody in its own.
+    let inside = row(&three) + &row(ONE) + &row(&array(2, 1));
+    assert_eq!(arrays(inside, &limits), [None, Some(at("A3:A4"))]);
+    let merged = r#"<table:table-cell table:number-columns-spanned="2"/>"#;
+    assert_eq!(arrays(row(&three) + &row(merged), &limits), [None]);
+    // Copies, and one that leaves the sheet.
+    let twice = r#"<table:table-cell table:number-columns-repeated="2""#;
+    let copies = three.replace("<table:table-cell", twice);
+    assert_eq!(arrays(row(&copies), &limits), [None, None]);
+    let twice = r#"<table:table-row table:number-rows-repeated="2""#;
+    let rows = row(&three).replace("<table:table-row", twice);
+    assert_eq!(arrays(rows, &limits), [None, None]);
+    assert_eq!(arrays(row(&array(1_048_577, 1)), &limits), [None]);
+    assert_eq!(arrays(row(&array(1_000, 1_000)), &limits), [None]);
+
+    // What was looked at in vain counts as well.
+    let few = SecurityLimits {
+        max_materialized_cells: 2_500,
+        ..SecurityLimits::default()
+    };
+    let big = array(1_000, 1);
+    let free = row(&format!("{big}{three}"));
+    let ranges = [Some(at("A1:A1000")), Some(at("B1:B3"))];
+    assert_eq!(arrays(free, &few), ranges);
+    let blocked =
+        row(&format!("{big}{big}{big}")) + &row(&format!("{}{}", array(1, 1), array(1, 1)));
+    let one = |cell: &str| Some(at(cell));
+    assert_eq!(
+        arrays(blocked, &few),
+        [None, None, None, one("A2"), one("B2")]
+    );
+}
+
+/// A mark of ours is checked with the same limit.
+#[test]
+fn a_mark_without_room_to_check_it_takes_no_cells() {
+    let mut s = session(&[]);
+    for cell in ["F1", "G1", "H1"] {
+        put(&mut s, cell, "=SEQUENCE(100)");
+    }
+    let xml = flat(&s);
+    let ranges = ["F1:F100", "G1:G100", "H1:H100"].map(|range| Some(at(range)));
+    // There are 300 cells, and the last one of these has no room left.
+    let few = SecurityLimits {
+        max_materialized_cells: 350,
+        ..SecurityLimits::default()
+    };
+    for (limits, last) in [(SecurityLimits::default(), ranges[2]), (few, None)] {
+        let s = opened(xml.as_bytes(), "fods", &limits);
+        assert_eq!(state(&s, "F1"), (true, ranges[0]));
+        assert_eq!(state(&s, "G1"), (true, ranges[1]));
+        assert_eq!(state(&s, "H1"), (true, last));
+        assert_eq!(shown(&s, "H100"), "100");
+    }
+}

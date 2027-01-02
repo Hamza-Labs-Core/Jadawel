@@ -41,9 +41,9 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
         ),
         (
             gaps.filled_cells,
-            "Formulas that fill several cells: only the first cell keeps the formula, and the \
-             others become fixed values that no longer change with it",
-            "الصيغ التي تملأ عدة خلايا: تبقى الصيغة في الخلية الأولى فقط، وتصبح بقية الخلايا قيمًا ثابتة لا تتغير معها",
+            "Formulas that fill several cells: in other programs, the number of cells that they \
+             fill no longer changes",
+            "الصيغ التي تملأ عدة خلايا: في البرامج الأخرى لا يتغير عدد الخلايا التي تملؤها",
         ),
         (
             gaps.covered_cells,
@@ -648,8 +648,8 @@ mod tests {
                 |s| {
                     s.set_cell_input(0, 0, 3, "=INDEX(B2:B3,E1)").unwrap();
                 },
-                "the others become fixed values that no longer change with it",
-                "وتصبح بقية الخلايا قيمًا ثابتة لا تتغير معها",
+                "in other programs, the number of cells that they fill no longer changes",
+                "في البرامج الأخرى لا يتغير عدد الخلايا التي تملؤها",
             ),
             (
                 |s| {

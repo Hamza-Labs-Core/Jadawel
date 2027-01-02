@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Formulas with results in several cells, in OpenDocument files.
+//!
+//! The format has a fixed size for an array formula, and nothing for a result that changes its
+//! size. A formula that fills as many cells as it needs also gets a mark that only Jadawel reads.
+//! It has the size, and short hashes of the formula and of the results in the other cells. Those
+//! cells are emptied when the result gets smaller, so they only belong to the formula again if all
+//! of this is still true. What another program changed in them stays, as if somebody typed it.
+use std::collections::BTreeMap;
+
+use roxmltree::Node;
+use sha2::{Digest, Sha256};
+
+use crate::edit::MAX_RANGE_EDIT_CELLS;
+use crate::model::{
+    Cell, CellError, CellValue, MergedRange, Sheet, Spill, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+};
+use crate::parser::ods::convert_ods_formula;
+use crate::security::SecurityLimits;
+use crate::what_if::DataTable;
+use crate::write_ods::{expression, iso_date, without_lost, EXTRA};
+
+const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const ROWS: &str = "number-matrix-rows-spanned";
+const COLS: &str = "number-matrix-columns-spanned";
+const MARK: &str = "spill";
+/// The first part of the mark. One with another number says something else.
+const VERSION: &str = "1";
+/// No mark is longer.
+const MOST_BYTES: usize = 128;
+/// So many bytes of a text are as much work as one cell.
+const BYTES_PER_CELL: usize = 32;
+
+type At = (u32, u32);
+type Hash = [u8; 16];
+
+/// What a file says about a formula with results in several cells.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Array {
+    /// Somebody chose its rows and columns.
+    Fixed(u32, u32),
+    /// It fills the cells that it needs.
+    Filling(Claim),
+}
+
+/// The mark of a formula that fills the cells that it needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Claim {
+    rows: u32,
+    cols: u32,
+    formula: Hash,
+    /// What is in the other cells, if there are any.
+    results: Option<Hash>,
+}
+
+impl Claim {
+    fn read(text: &str) -> Option<Self> {
+        if text.len() > MOST_BYTES {
+            return None;
+        }
+        let mut parts = text.split(' ');
+        if parts.next()? != VERSION {
+            return None;
+        }
+        let claim = Self {
+            rows: size(parts.next()?)?,
+            cols: size(parts.next()?)?,
+            formula: unhex(parts.next()?)?,
+            results: match parts.next()? {
+                "-" => None,
+                results => Some(unhex(results)?),
+            },
+        };
+        let is_one = (claim.rows, claim.cols) == (1, 1);
+        (parts.next().is_none() && is_one == claim.results.is_none()).then_some(claim)
+    }
+
+    fn text(&self) -> String {
+        let results = self.results.map_or("-".to_owned(), |hash| hex(&hash));
+        let (rows, cols) = (self.rows, self.cols);
+        format!("{VERSION} {rows} {cols} {} {results}", hex(&self.formula))
+    }
+}
+
+fn hex(hash: &Hash) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Hash> {
+    let mut hash = Hash::default();
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != hash.len() || !rest.is_empty() {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    for (byte, &[high, low]) in hash.iter_mut().zip(pairs) {
+        *byte = digit(high)? * 16 + digit(low)?;
+    }
+    Some(hash)
+}
+
+/// A number of rows or columns. No sheet has one with more digits.
+fn size(text: &str) -> Option<u32> {
+    let is_short = (1..=7).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    let number = text.parse::<u32>().ok().filter(|_| is_short)?;
+    (number > 0).then_some(number)
+}
+
+/// What a cell with a formula says about several cells. Nothing if it is damaged, or if its parts
+/// do not go together: then it is a formula like any other.
+pub(crate) fn read(node: Node<'_, '_>) -> Option<Array> {
+    let given = |name: &str| node.attribute((TABLE, name)).map(size);
+    let spans = match (given(ROWS), given(COLS)) {
+        (None, None) => None,
+        (Some(rows), Some(cols)) => Some((rows?, cols?)),
+        _ => return None,
+    };
+    let Some(mark) = node.attribute((EXTRA, MARK)) else {
+        return spans.map(|(rows, cols)| Array::Fixed(rows, cols));
+    };
+    let claim = Claim::read(mark)?;
+    let is_same = spans.is_none_or(|spans| spans == (claim.rows, claim.cols));
+    is_same.then_some(Array::Filling(claim))
+}
+
+fn finish(hash: Sha256) -> Hash {
+    let mut short = Hash::default();
+    short.copy_from_slice(&hash.finalize()[..16]);
+    short
+}
+
+/// The hash of a formula as it is after reading it.
+fn hash_of(formula: &str) -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"formula\0");
+    hash.update(formula.as_bytes());
+    finish(hash)
+}
+
+fn size_of(range: MergedRange) -> (u32, u32) {
+    (
+        range.end_row - range.start_row + 1,
+        range.end_col - range.start_col + 1,
+    )
+}
+
+fn meet(a: MergedRange, b: MergedRange) -> bool {
+    a.start_row <= b.end_row
+        && a.end_row >= b.start_row
+        && a.start_col <= b.end_col
+        && a.end_col >= b.start_col
+}
+
+/// Goes through the formulas with several cells, sheet by sheet and from the top, when a file is
+/// saved and when it is read. Both come to the same answers.
+pub(crate) struct Arrays {
+    /// How many cells may still be looked at. It also counts those that were looked at in vain.
+    room: usize,
+    /// The last row and column that a cell can have.
+    last: At,
+    /// The first and last column of each row that belongs to a formula on this sheet.
+    taken: BTreeMap<At, u32>,
+    /// There was no room to take down what is taken.
+    is_full: bool,
+}
+
+impl Arrays {
+    pub(crate) fn new(limits: &SecurityLimits) -> Self {
+        Self {
+            room: limits.max_materialized_cells,
+            last: (
+                limits.max_row_index.min(MAX_EXCEL_ROWS - 1),
+                limits.max_col_index.min(MAX_EXCEL_COLS - 1),
+            ),
+            taken: BTreeMap::new(),
+            is_full: false,
+        }
+    }
+
+    /// Go on with this sheet.
+    pub(crate) fn start(&mut self, sheet: &Sheet) {
+        self.taken.clear();
+        self.is_full = false;
+        for (_, cell) in sheet.cells.busy() {
+            if let Some(table) = DataTable::of(cell) {
+                self.take(table.body);
+            }
+        }
+    }
+
+    fn spend(&mut self, work: usize) -> bool {
+        let left = self.room.checked_sub(work);
+        self.room = left.unwrap_or(self.room);
+        left.is_some()
+    }
+
+    fn take(&mut self, range: MergedRange) {
+        if !self.spend(size_of(range).0 as usize) {
+            self.is_full = true;
+            return;
+        }
+        for row in range.start_row..=range.end_row {
+            self.taken.insert((row, range.start_col), range.end_col);
+        }
+    }
+
+    /// The cells of a formula, if nothing else is there. Values can be in them.
+    fn free(&mut self, sheet: &Sheet, at: At, (rows, cols): (u32, u32)) -> Option<MergedRange> {
+        let range = MergedRange {
+            start_row: at.0,
+            start_col: at.1,
+            end_row: at.0.checked_add(rows.checked_sub(1)?)?,
+            end_col: at.1.checked_add(cols.checked_sub(1)?)?,
+        };
+        if range.end_row > self.last.0 || range.end_col > self.last.1 {
+            return None;
+        }
+        if (rows, cols) == (1, 1) {
+            // Another one that has this cell in it finds its formula.
+            return Some(range);
+        }
+        let cells = (rows as usize).checked_mul(cols as usize)?;
+        let others = sheet.merged_cells.len() + sheet.tables.len();
+        if cells > MAX_RANGE_EDIT_CELLS || !self.spend(cells + others) || self.is_full {
+            return None;
+        }
+        let has_others = sheet.merged_cells.iter().any(|&other| meet(other, range))
+            || sheet.tables.iter().any(|table| meet(table.range, range));
+        let is_taken = |row: u32| {
+            // Those in one row do not meet, so the last one that begins in time is enough.
+            let mut before = self.taken.range((row, 0)..=(row, range.end_col));
+            before.next_back().is_some_and(|(_, &end)| end >= at.1)
+        };
+        if has_others || (range.start_row..=range.end_row).any(is_taken) {
+            return None;
+        }
+        let has_formula = |row: u32, col: u32| {
+            let cell = sheet.cells.look(&(row, col));
+            (row, col) != at && cell.is_some_and(|cell| cell.formula.is_some())
+        };
+        let has_formula = (range.start_row..=range.end_row)
+            .any(|row| (range.start_col..=range.end_col).any(|col| has_formula(row, col)));
+        (!has_formula).then_some(range)
+    }
+
+    /// The hash of the results in the other cells. `kept` is the number that a file gives back.
+    fn results(
+        &mut self,
+        sheet: &Sheet,
+        range: MergedRange,
+        kept: &dyn Fn(&Cell, f64) -> Option<f64>,
+    ) -> Option<Hash> {
+        let mut hash = Sha256::new();
+        hash.update(b"results\0");
+        let (rows, cols) = size_of(range);
+        for number in [range.start_row, range.start_col, rows, cols] {
+            hash.update(number.to_le_bytes());
+        }
+        let mut add = |kind: u8, text: &str| {
+            hash.update([kind]);
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        };
+        for row in range.start_row..=range.end_row {
+            for col in range.start_col..=range.end_col {
+                if range.is_anchor(row, col) {
+                    continue;
+                }
+                let Some(cell) = sheet.cells.look(&(row, col)) else {
+                    add(0, "");
+                    continue;
+                };
+                // The text of a link is all that a file has of its value.
+                if cell.hyperlink.is_some() {
+                    return None;
+                }
+                match &cell.value {
+                    CellValue::Empty => add(0, ""),
+                    CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
+                    CellValue::Number(number) => {
+                        add(2, &crate::write::number(kept(&cell, *number)?));
+                    }
+                    value => {
+                        let text = value.to_plain_string();
+                        if !self.spend(text.len() / BYTES_PER_CELL) {
+                            return None;
+                        }
+                        // An error is a text in the file, and a text like one is an error then.
+                        match CellError::from_code(&text) {
+                            Some(error) => add(3, error.as_str()),
+                            None => add(3, &without_lost(&text)),
+                        }
+                    }
+                }
+            }
+        }
+        Some(finish(hash))
+    }
+
+    /// What is written about a formula with several cells, as attributes of its cell.
+    pub(crate) fn attributes(
+        &mut self,
+        wb: &Workbook,
+        sheet: &Sheet,
+        at: At,
+        cell: &Cell,
+    ) -> String {
+        let has_several = cell.spill.is_some() || cell.array_range.is_some();
+        let Some(formula) = cell.formula.as_deref().filter(|_| has_several) else {
+            return String::new();
+        };
+        if DataTable::of(cell).is_some() {
+            return String::new();
+        }
+        let range = cell.array_range.filter(|range| {
+            range.is_anchor(at.0, at.1) && range.end_row >= at.0 && range.end_col >= at.1
+        });
+        let range = range.and_then(|range| self.free(sheet, at, size_of(range)));
+        let spans = |range: MergedRange| {
+            let (rows, cols) = size_of(range);
+            format!(r#" table:{COLS}="{cols}" table:{ROWS}="{rows}""#)
+        };
+        if cell.spill.is_none() {
+            let Some(range) = range else {
+                return String::new();
+            };
+            self.take(range);
+            return spans(range);
+        }
+        let kept = |cell: &Cell, number: f64| match iso_date(wb, cell, number) {
+            Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, wb.date_1904),
+            None => Some(number),
+        };
+        let range = range.filter(|&range| size_of(range) != (1, 1));
+        let found = range.and_then(|range| Some((range, self.results(sheet, range, &kept)?)));
+        let written = expression(formula, false);
+        let mut claim = Claim {
+            rows: 1,
+            cols: 1,
+            formula: hash_of(&convert_ods_formula(&without_lost(&written))),
+            results: None,
+        };
+        let mut out = String::new();
+        if let Some((range, results)) = found {
+            self.take(range);
+            (claim.rows, claim.cols) = size_of(range);
+            claim.results = Some(results);
+            // Other programs work it out as an array of this size.
+            out = spans(range);
+        }
+        out.push_str(&format!(r#" jadawel:{MARK}="{}""#, claim.text()));
+        out
+    }
+
+    /// Give the formulas of a sheet their cells back. All of its cells are there.
+    pub(crate) fn apply(&mut self, sheet: &mut Sheet, found: &[(At, Array)]) {
+        if found.is_empty() {
+            return;
+        }
+        self.start(sheet);
+        let (mut fixed, mut filling, mut without_cells) = (0_usize, 0_usize, 0_usize);
+        for &(at, array) in found {
+            let cell = sheet.cells.get(&at);
+            let Some(cell) = cell.filter(|cell| cell.array_range.is_none()) else {
+                continue;
+            };
+            let Some(formula) = &cell.formula else {
+                continue;
+            };
+            let (range, spill) = match array {
+                Array::Fixed(rows, cols) => {
+                    let Some(range) = self.free(sheet, at, (rows, cols)) else {
+                        continue;
+                    };
+                    fixed += 1;
+                    (Some(range), None)
+                }
+                Array::Filling(claim) => {
+                    if hash_of(formula) != claim.formula {
+                        continue;
+                    }
+                    let range = claim.results.and_then(|results| {
+                        let range = self.free(sheet, at, (claim.rows, claim.cols))?;
+                        let now = self.results(sheet, range, &|_, number| Some(number))?;
+                        (now == results).then_some(range)
+                    });
+                    filling += 1;
+                    without_cells += usize::from(claim.results.is_some() && range.is_none());
+                    (range, Some(Spill::default().into()))
+                }
+            };
+            if let Some(range) = range {
+                self.take(range);
+            }
+            if let Some(cell) = sheet.cells.get_mut(&at) {
+                cell.array_range = range;
+                cell.spill = spill;
+            }
+        }
+        tracing::debug!(
+            found = found.len(),
+            fixed,
+            filling,
+            without_cells,
+            "read formulas with several cells"
+        );
+    }
+}
