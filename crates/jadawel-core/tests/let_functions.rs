@@ -1719,14 +1719,7 @@ fn a_part_of_a_cell_in_the_place_of_an_error_can_be_a_zero() {
 #[test]
 fn a_test_of_a_cell_in_the_place_of_an_error_can_be_a_zero() {
     let all = ["3", "9", "5"];
-    let same = [
-        "i",
-        "ABS(i)",
-        "ROUND(i,0)",
-        "SIGN(i)",
-        "(-i)",
-        "(i*1)",
-    ];
+    let same = ["i", "ABS(i)", "ROUND(i,0)", "SIGN(i)", "(-i)", "(i*1)"];
     let tests = [
         "#=\"x\"",
         "#=0",
