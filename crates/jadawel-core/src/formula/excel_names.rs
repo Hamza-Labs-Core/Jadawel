@@ -207,6 +207,16 @@ fn without<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &name[prefix.len()..])
 }
 
+/// Whether a call of this name is one of Excel, also if `LET` or `LAMBDA` has it for a value.
+fn is_function(name: &str) -> bool {
+    is_prefixed(name) || super::functions::function(name).is_some()
+}
+
+/// Whether a call starts here. There can be spaces before the parenthesis.
+fn starts_call(rest: &str) -> bool {
+    rest.trim_start().starts_with('(')
+}
+
 /// A function name without the prefixes of the file.
 pub(super) fn plain_function(name: &str) -> &str {
     let name = without(name, FUNCTION).unwrap_or(name);
@@ -454,8 +464,7 @@ fn for_each_call(formula: &str, mut found: impl FnMut(usize, &str)) {
     let mut before = None;
     while let Some((piece, len)) = piece(&formula[i..]) {
         if let Piece::Name(name) = piece {
-            let called = formula[i + len..].starts_with('(');
-            if called && before != Some('!') {
+            if starts_call(&formula[i + len..]) && before != Some('!') {
                 found(i, name);
             }
         }
@@ -626,7 +635,7 @@ fn prefixed<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
                         matches!(before, Some('(' | ',')) && matches!(after, Some(',' | ')'));
                     if before == Some('!') || matches!(after, Some('!' | '[')) {
                         // A name of a sheet, the sheet itself or a table.
-                    } else if is_given(name) {
+                    } else if is_given(name) && !(called && is_function(name)) {
                         change = Some((PARAMETER, name));
                     } else if called && plain == name && own.has(name) {
                         // The function of the macros.
@@ -688,9 +697,10 @@ pub(crate) fn shown<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
     let (mut i, mut done) = (0, 0);
     while let Some((piece, len)) = piece(&formula[i..]) {
         if let Piece::Name(name) = piece {
-            let called = formula[i + len..].starts_with('(');
+            let called = starts_call(&formula[i + len..]);
             let plain = plain_function(name);
-            if called && plain != name && same(plain, "ANCHORARRAY") {
+            let is_result = plain != name && same(plain, "ANCHORARRAY");
+            if is_result && formula[i + len..].starts_with('(') {
                 if let Some((cell, all)) = only_cell(&formula[i + len..]) {
                     out.push_str(&formula[done..i]);
                     out.push_str(cell);
@@ -704,7 +714,9 @@ pub(crate) fn shown<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
                 ("", name, "")
             } else if called && plain != name && is_prefixed(plain) {
                 ("", plain, "")
-            } else if let Some(name) = without(name, PARAMETER) {
+            } else if let Some(name) =
+                without(name, PARAMETER).filter(|name| !called || !is_function(name))
+            {
                 ("", name, "")
             } else if let Some(name) = without(name, HANDED_OVER) {
                 ("", name, "")
@@ -796,7 +808,7 @@ mod tests {
         assert_eq!(formula, before);
     }
 
-    /// Each `T` that is the table is marked, and no other one.
+    /// Each `T` that is the table is marked, and no other one. With brackets it always is.
     #[test]
     fn names_are_known_where_they_are_calculated() {
         for marked in [
@@ -813,9 +825,9 @@ mod tests {
             "LET(T,<T>,'T,'!A1+T",
             // In parentheses it is a name just the same.
             "LET((T),<T>,(T))+(<T>)",
-            "LET( ( (T) ) ,1,a,<T [x]>,T)",
+            "LET( ( (T) ) ,1,a,<T> [x],T+<T>[x])",
             "LAMBDA(((T)),a,T)(<T>,1)+LAMBDA(a,([T]),T)(<T>)",
-            "LET((<T>)+1,2,<T>)+LET(a,(<T>),(<T>))+LET(((<T>)),1)",
+            "LET((<T>)+1,2,<T>)+LET(a,(<T>),(<T>))+LET(((T)),1)",
             "LET((<T>,1),2,<T>)+LAMBDA(a,(<T>))(1)+LET(SUM(<T>),1,<T>)",
             "f((<T>),1)+(LET)((<T>),1,<T>)",
         ] {
@@ -826,7 +838,8 @@ mod tests {
             while let Some((piece, len)) = piece(&formula[i..]) {
                 let text = &formula[i..i + len];
                 let is_word = matches!(piece, Piece::Name(name) if same(name, "T"));
-                if is_word && !given.iter().any(|name| name.is(text, i)) {
+                let has_brackets = formula[i + len..].trim_start().starts_with('[');
+                if is_word && (has_brackets || !given.iter().any(|name| name.is(text, i))) {
                     out.push_str(&format!("<{text}>"));
                 } else {
                     out.push_str(text);
@@ -860,6 +873,17 @@ mod tests {
             "_xludf.TEXTJOIN(XLOOKUP(1),_xlfn.TEXTJOIN(2),\"TEXTJOIN(\")+_xludf.Unique(B1)"
         );
         assert_eq!(OwnFunctions::default().marked(text), text);
+
+        // With a space it is called just the same.
+        let own = OwnFunctions::in_formulas(["TextJoin (A1)"].into_iter());
+        let text = "TEXTJOIN (1)+XOR (1)+_xlfn.TEXTJOIN (2)";
+        let file = "TEXTJOIN (1)+_xlfn.XOR (1)+_xlfn.TEXTJOIN (2)";
+        assert_eq!(super::to_file(text, &own), file);
+        assert_eq!(shown(file, &own), text);
+        assert_eq!(
+            own.marked(text),
+            "_xludf.TEXTJOIN (1)+XOR (1)+_xlfn.TEXTJOIN (2)"
+        );
     }
 
     #[test]
@@ -1023,6 +1047,25 @@ mod tests {
                 "LET (T,1,SUM(T [a])+T)",
                 "_xlfn.LET (_xlpm.T,1,SUM(T [a])+_xlpm.T)",
             ),
+            // A function of Excel is called by its name, whatever else has that name.
+            (
+                "LET((SUM),42,SUM(Sales)+SUM)",
+                "_xlfn.LET((_xlpm.SUM),42,SUM(Sales)+_xlpm.SUM)",
+            ),
+            (
+                "LAMBDA(xor,XOR (xor,0)+xor)(1)",
+                "_xlfn.LAMBDA(_xlpm.xor,_xlfn.XOR (_xlpm.xor,0)+_xlpm.xor)(1)",
+            ),
+            (
+                "LET(f,LAMBDA(x,x*2),f(3)+f (4))",
+                "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f(3)+_xlpm.f (4))",
+            ),
+            // A file can call a value with such a name, and that is another thing.
+            (
+                "LET(SUM,LAMBDA(x,x),_xlpm.SUM(3)+SUM(4))",
+                "_xlfn.LET(_xlpm.SUM,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlpm.SUM(3)+SUM(4))",
+            ),
+            ("BYROW (A1:B2,SUM)", "_xlfn.BYROW (A1:B2,_xleta.SUM)"),
             ("BYROW(A1:B2,SUM)", "_xlfn.BYROW(A1:B2,_xleta.SUM)"),
             (
                 "GROUPBY(A1:A2,B1:B2,SUM,,0)",

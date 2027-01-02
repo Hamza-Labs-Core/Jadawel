@@ -310,6 +310,27 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
             (1., 1.),
         ),
         ("SUM(Sales [Amount])", "SUM(Sales3[Amount])", (0., 1.)),
+        // A call is one of the function, also where a value has its name.
+        (
+            "LET((SUM),42,SUM(Sales)+SUM)",
+            "LET((SUM),42,SUM(Sales3)+SUM)",
+            (42., 1.),
+        ),
+        (
+            "LET (SUM,42,SUM (Sales)+SUM)",
+            "LET (SUM,42,SUM (Sales3)+SUM)",
+            (42., 1.),
+        ),
+        (
+            "LAMBDA((SUM),SUM(Sales)+SUM)(42)",
+            "LAMBDA((SUM),SUM(Sales3)+SUM)(42)",
+            (42., 1.),
+        ),
+        (
+            "LET(XOR,42,Sales3,1,SUM(Sales)+XOR+XOR (Sales3,1))",
+            "LET(XOR,42,Sales3,1,SUM(Sales3[])+XOR+XOR (Sales3,1))",
+            (42., 1.),
+        ),
         // No table at all.
         ("LET(Sales,42,Sales+1)", "LET(Sales,42,Sales+1)", (43., 0.)),
     ];
@@ -365,10 +386,17 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
     let file = EditSession::from_workbook(reopened(s.workbook()));
     for mut s in [s, file] {
         check(s.workbook(), at, "Sales3", 3.);
+        // Not only what the file says.
+        s.recalculate_in_place_with_date(None).unwrap();
+        check(s.workbook(), at, "Sales3", 3.);
         all_here(s.workbook(), 43.);
         s.set_cell_input(at, 1, 0, "5").unwrap();
         check(s.workbook(), at, "Sales3", 7.);
-        check(&reopened(s.workbook()), at, "Sales3", 7.);
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_in_place_with_date(None).unwrap();
+        check(again.workbook(), at, "Sales3", 7.);
+        again.set_cell_input(at, 1, 0, "1").unwrap();
+        check(again.workbook(), at, "Sales3", 3.);
         assert!(s.undo());
         check(s.workbook(), at, "Sales3", 3.);
         assert!(s.redo());
