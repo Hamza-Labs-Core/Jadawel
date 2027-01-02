@@ -3,7 +3,7 @@ mod package;
 use jadawel_core::{
     calculation::{Calculation, Mode},
     edit::Forecast,
-    model::{parse_cell_ref, parse_range_ref, ChartKind},
+    model::{parse_cell_ref, parse_range_ref, CellError, CellValue, ChartKind},
     what_if::Scenario,
     write_ods, write_xlsx, EditSession, EvalLimits,
 };
@@ -351,6 +351,197 @@ fn a_cell_of_a_table_without_a_result_is_counted() {
     e.set_cell_input(0, 2, 1, "6").unwrap();
     assert_eq!(number(&e, 0, "C3"), 6.);
     assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
+/// What a cell shows if that is an error.
+fn error(e: &EditSession, at: &str) -> Option<CellError> {
+    let cell = e.workbook().sheets[0]
+        .cells
+        .get(&parse_cell_ref(at).unwrap());
+    match cell.map(|cell| &cell.value) {
+        Some(CellValue::Error(error)) => Some(*error),
+        _ => None,
+    }
+}
+
+/// Each of these cells has no result, and a summary of any of them is refused.
+fn have_no_result(e: &mut EditSession, cells: &[&str], what: &str) {
+    for at in cells {
+        assert_eq!(error(e, at), Some(CellError::Unknown), "{at}: {what}");
+        let at = parse_cell_ref(at).unwrap();
+        let report = e.recalc_report();
+        assert!(
+            report.unsupported_coords.contains(&(0, at.0, at.1)),
+            "{at:?}: {what}"
+        );
+        assert!(
+            e.scenario_summary(0, &[at], false).is_err(),
+            "{at:?}: {what}"
+        );
+    }
+}
+
+/// A formula that reads a cell of a table without a result has none either, also if it would be
+/// content with an error there.
+#[test]
+fn what_reads_a_table_without_a_result_has_none() {
+    let mut e = book(&[
+        ("A1", "1"),
+        ("C1", "=IF(A1=4,IFERROR(NOSUCHTHING(1),0),A1)"),
+        ("B2", "2"),
+        ("B3", "5"),
+    ]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    for (row, text) in [
+        (0, "=IF(IFERROR(C2,B2)=B2,77,IFERROR(NOSUCHTHING(1),0))"),
+        (1, "=IFERROR(F1,1)"),
+        (2, "=IFERROR(SUM(C2:C3),1)"),
+        (3, "=IFERROR(C3,1)"),
+    ] {
+        e.set_cell_input(0, row, 5, text).unwrap();
+    }
+    assert_eq!(number(&e, 0, "F1"), 77.);
+    assert_eq!(number(&e, 0, "F3"), 7.);
+    e.save_scenario(0, None, plan("B2", "4")).unwrap();
+    for at in [(1, 2), (0, 5), (1, 5), (2, 5)] {
+        assert!(e.scenario_summary(0, &[at], false).is_err(), "{at:?}");
+    }
+    // Nothing of this one comes from that cell.
+    let summary = e.scenario_summary(0, &[(3, 5)], false).unwrap();
+    assert_eq!(number(&e, summary, "C6"), 5.);
+    assert!(e.undo());
+    e.apply_scenario(0, 0).unwrap();
+    // The second time the cell shows the same as before.
+    for round in ["first", "again", "once more"] {
+        have_no_result(&mut e, &["C2", "F1", "F2", "F3"], round);
+        assert_eq!(e.recalc_report().unsupported_cells, 4, "{round}");
+        assert_eq!(number(&e, 0, "F4"), 5., "{round}");
+        e.recalculate_with_date(None).unwrap();
+    }
+    // With another number all of them have a result.
+    e.save_scenario(0, Some(0), plan("B2", "6")).unwrap();
+    assert!(e.scenario_summary(0, &[(0, 5)], false).is_err());
+    e.apply_scenario(0, 0).unwrap();
+    for (cell, wanted) in [("C2", 6.), ("F1", 77.), ("F2", 77.), ("F3", 11.)] {
+        assert_eq!(number(&e, 0, cell), wanted, "{cell}");
+    }
+    assert!(e.recalc_report().unsupported_coords.is_empty());
+    let summary = e.scenario_summary(0, &[(0, 5), (2, 5)], false).unwrap();
+    assert_eq!(number(&e, summary, "C6"), 77.);
+    assert_eq!(number(&e, summary, "C7"), 11.);
+}
+
+/// The same for a table that reads another one, whichever of them comes first.
+#[test]
+fn a_table_that_reads_one_without_a_result_has_none() {
+    // Where the first table is, and the second one.
+    for (one, two) in [(["B", "C"], ["E", "F"]), (["E", "F"], ["B", "C"])] {
+        for (source, header) in [
+            // It reads a cell of the first table, its headers come from there, or both.
+            ("=IFERROR(#2,0)+G1", "10"),
+            ("=IFERROR(G1,0)", "=#2"),
+            ("=IFERROR(G1,0)", "=IFERROR(#2,0)"),
+            ("=IFERROR(#2,0)+IFERROR(G1,0)", "=#2"),
+        ] {
+            let what = format!("{one:?}, {source}, {header}");
+            let place = |text: &str| text.replace('#', one[1]);
+            let mut e = book(&[
+                ("A1", "1"),
+                ("G1", "1"),
+                (
+                    &*format!("{}1", one[1]),
+                    "=IF(A1=4,IFERROR(NOSUCHTHING(1),0),A1)",
+                ),
+                (&*format!("{}2", one[0]), "2"),
+                (&*format!("{}3", one[0]), "5"),
+            ]);
+            let area = parse_range_ref(&format!("{}1:{}3", one[0], one[1])).unwrap();
+            e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+            let (r, c) = parse_cell_ref(&format!("{}1", two[1])).unwrap();
+            e.set_cell_input(0, r, c, &place(source)).unwrap();
+            e.set_cell_input(0, 1, c - 1, &place(header)).unwrap();
+            e.set_cell_input(0, 2, c - 1, "20").unwrap();
+            let area = parse_range_ref(&format!("{}1:{}3", two[0], two[1])).unwrap();
+            e.create_data_table(0, area, None, Some((0, 6))).unwrap();
+            let result = format!("{}2", two[1]);
+            e.set_cell_input(0, 0, 7, &format!("=IFERROR({result},1)"))
+                .unwrap();
+            let before = number(&e, 0, &result);
+            assert_eq!(number(&e, 0, "H1"), before, "{what}");
+            assert!(e.recalc_report().unsupported_coords.is_empty(), "{what}");
+            let changing = format!("{}2", one[0]);
+            e.save_scenario(0, None, plan(&changing, "4")).unwrap();
+            assert!(e.scenario_summary(0, &[(1, c)], false).is_err(), "{what}");
+            assert!(e.scenario_summary(0, &[(0, 7)], false).is_err(), "{what}");
+            e.apply_scenario(0, 0).unwrap();
+            let first = format!("{}2", one[1]);
+            for _ in 0..2 {
+                have_no_result(&mut e, &[&first, &result, "H1"], &what);
+                e.recalculate_with_date(None).unwrap();
+            }
+            let (r, col) = parse_cell_ref(&changing).unwrap();
+            e.set_cell_input(0, r, col, "2").unwrap();
+            assert_eq!(number(&e, 0, &result), before, "{what}");
+            assert_eq!(number(&e, 0, "H1"), before, "{what}");
+            assert!(e.recalc_report().unsupported_coords.is_empty(), "{what}");
+        }
+    }
+}
+
+/// A function that is not there gives an error that says so, which is no result for the others.
+#[test]
+fn a_table_with_an_unknown_name_has_no_result_for_others() {
+    let mut e = book(&[
+        ("A1", "1"),
+        ("C1", "=IF(A1=4,NOSUCHTHING(1),A1)"),
+        ("B2", "2"),
+        ("B3", "5"),
+    ]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    e.set_cell_input(0, 0, 5, "=IFERROR(C2,1)").unwrap();
+    assert_eq!(number(&e, 0, "F1"), 2.);
+    e.set_cell_input(0, 1, 1, "4").unwrap();
+    assert_eq!(error(&e, "C2"), Some(CellError::Name));
+    have_no_result(&mut e, &["F1"], "another name");
+    // While tables wait, what reads them still knows that there is no result.
+    e.set_calculation(Calculation {
+        mode: Mode::AutoNoTable,
+        ..Default::default()
+    })
+    .unwrap();
+    e.set_cell_input(0, 8, 8, "1").unwrap();
+    assert_eq!(error(&e, "C2"), Some(CellError::Name));
+    assert_eq!(error(&e, "F1"), Some(CellError::Unknown));
+    assert!(e.recalc_report().unsupported_coords.contains(&(0, 0, 5)));
+}
+
+/// The results of a file count for a formula that is not known here, as long as nothing changed
+/// for them.
+#[test]
+fn a_table_of_a_file_counts_until_its_numbers_change() {
+    let mut e = book(&[("A1", "1"), ("C1", "=A1"), ("B2", "2"), ("B3", "5")]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+    assert_eq!(file.text(SALES).matches("<f>A1</f>").count(), 1);
+    let file = file.replace(SALES, "<f>A1</f>", "<f>NOSUCHTHING(A1)</f>");
+    let mut e = open(&file.bytes(), "table.xlsx");
+    e.set_cell_input(0, 0, 5, "=C2*10").unwrap();
+    for _ in 0..2 {
+        assert_eq!(number(&e, 0, "F1"), 20.);
+        assert_eq!(number(&e, 0, "C2"), 2.);
+        assert!(!e.recalc_report().unsupported_coords.contains(&(0, 0, 5)));
+        e.save_scenario(0, None, plan("B2", "4")).unwrap();
+        assert!(e.scenario_summary(0, &[(0, 5)], false).is_err());
+        e.apply_scenario(0, 0).unwrap();
+        // It keeps its number, which is that of another header.
+        assert_eq!(number(&e, 0, "C2"), 2.);
+        have_no_result(&mut e, &["F1"], "another header");
+        e.set_cell_input(0, 1, 1, "2").unwrap();
+        e.delete_scenario(0, 0).unwrap();
+    }
 }
 
 #[test]

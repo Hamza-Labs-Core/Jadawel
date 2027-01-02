@@ -1583,6 +1583,56 @@ fn a_cell_of_an_index_can_read_its_size() {
     assert_eq!(s.recalc_report().circular_cells, 0);
 }
 
+/// An `INDEX` can take one value out of the list that another one gives. If that is an error it has
+/// no rows, and in the list itself it counts like any value.
+#[test]
+fn an_error_out_of_a_list_has_no_size() {
+    for name in ["ROWS", "COLUMNS"] {
+        for (list, place, wanted) in [
+            ("1/{0;1}", "{1;2}", "#DIV/0!"),
+            ("1/{0,1}", "{1,2}", "#DIV/0!"),
+            ("1/{1;0}", "{1;2}", "1"),
+            ("1/{1;0}", "{2;1}", "#DIV/0!"),
+            ("B2:B4", "{1;2}", "#DIV/0!"),
+            ("B2:B4", "{2;1}", "1"),
+            ("B2:D2", "{1,2}", "#DIV/0!"),
+            ("B2:D4", "{1;2},1", "#DIV/0!"),
+        ] {
+            let list = format!("INDEX({list},{place})");
+            let formula = format!("={name}(INDEX({list},1))");
+            let mut s = book("0", "", &formula);
+            put(&mut s, "B2", "=1/A1");
+            assert_eq!(filled(&s), wanted, "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            // The cell is worked out before the formula counts.
+            if list.contains("B2") {
+                put(&mut s, "A1", "1");
+                assert_eq!(filled(&s), "1", "{formula}");
+                put(&mut s, "A1", "0");
+                assert_eq!(filled(&s), wanted, "{formula}");
+            }
+            // All of the list has its size, also with an error in it.
+            let is_row = place == "{1,2}";
+            let long = if is_row == (name == "COLUMNS") {
+                "2"
+            } else {
+                "1"
+            };
+            for formula in [
+                format!("={name}({list})"),
+                format!("={name}(INDEX({list},0))"),
+            ] {
+                put(&mut s, "F1", &formula);
+                assert_eq!(filled(&s), long, "{formula}");
+            }
+        }
+    }
+    // Without a list there is only a place, and nobody reads the value there.
+    let mut s = book("0", "", "=ROWS(INDEX(INDEX(B2:D4,1,0),1))");
+    put(&mut s, "B2", "=1/A1");
+    assert_eq!(filled(&s), "1");
+}
+
 /// Where the size does depend on these cells, or a value in them is read, the formulas still wait
 /// for each other.
 #[test]
@@ -1594,6 +1644,7 @@ fn an_index_that_needs_its_own_size_is_circular() {
         "=ROWS(INDEX(INDEX(B2:D4,B2,0),1))",
         // The values are read.
         "=SUM(INDEX(B2:B4,A1))",
+        "=ROWS(INDEX(INDEX(B2:B4,{1;2}),1))",
         "=ROWS(INDEX(B2:B4,A1))+INDEX(B2:B4,A1)",
         "=ROWS(INDEX(FILTER(B2:B4,B2:B4>0),0))",
         // A list as long as the number in a cell.
