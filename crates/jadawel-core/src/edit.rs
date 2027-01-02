@@ -3315,19 +3315,18 @@ impl EditSession {
             dup.entry_rules = own(crate::keep::Family::Entries);
 
             let mut next_id = wb.next_table_id();
-            let mut used_names: HashSet<String> =
-                wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
-            for s in &wb.sheets {
-                for k in s.local_names.keys() {
-                    used_names.insert(k.to_lowercase());
+            // Also the names of the workbook that the sheet comes from. Its formulas use them, and
+            // some come along. A table with one of them would take its formulas, or lose its own.
+            let mut used_names = HashSet::new();
+            for book in [Some(&*wb), foreign].into_iter().flatten() {
+                used_names.extend(book.defined_names.keys().map(|k| k.to_lowercase()));
+                for sheet in &book.sheets {
+                    used_names.extend(sheet.local_names.keys().map(|k| k.to_lowercase()));
+                    for table in &sheet.tables {
+                        used_names.insert(table.name.to_lowercase());
+                        used_names.insert(table.display_name.to_lowercase());
+                    }
                 }
-            }
-            // Also those on a sheet of another workbook: its tables get their names one by one,
-            // and formulas would follow two of them.
-            let tables = wb.sheets.iter().flat_map(|s| &s.tables);
-            for t in tables.chain(&dup.tables) {
-                used_names.insert(t.name.to_lowercase());
-                used_names.insert(t.display_name.to_lowercase());
             }
             let mut renames: Vec<(String, String, String)> = Vec::new();
             for tbl in &mut dup.tables {
@@ -3363,7 +3362,9 @@ impl EditSession {
                 }
                 renames.push((old_disp, old_internal, new_tname));
             }
-            let shadowed: HashSet<_> = wb
+            // A defined name goes before a table, where the formulas were written.
+            let shadowed: HashSet<_> = foreign
+                .unwrap_or(wb)
                 .defined_names
                 .keys()
                 .chain(dup.local_names.keys())
@@ -4199,7 +4200,9 @@ fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> S
         });
         fits.collect::<String>() + &end
     };
-    let mut n = 2u32;
+    // Numbers of the same length give different names, and only so many names are in use. So one
+    // is free long before the numbers end.
+    let mut n = 2u64;
     loop {
         // With a number at its end, a name such as `AB` would be a cell. This one never is.
         let plain = with_end(n.to_string());
@@ -4210,7 +4213,7 @@ fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> S
         if !used_lower.contains(&name.to_lowercase()) {
             return name;
         }
-        n = n.saturating_add(1);
+        n += 1;
     }
 }
 

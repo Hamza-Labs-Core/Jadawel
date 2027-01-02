@@ -28,12 +28,12 @@ fn book(names: &[&str]) -> EditSession {
     s
 }
 
-fn names(wb: &Workbook, sheet: usize) -> Vec<String> {
+fn names(wb: &Workbook, sheet: usize) -> Vec<&str> {
     let tables = wb.sheets[sheet].tables.iter();
     tables
         .map(|table| {
             assert_eq!(table.name, table.display_name);
-            table.name.clone()
+            table.name.as_str()
         })
         .collect()
 }
@@ -64,7 +64,7 @@ fn a_sheet_with_a_long_table_name_is_copied() {
 
             let check = |wb: &Workbook| {
                 for (sheet, name) in [(0, &name), (2, &first), (3, &second)] {
-                    assert_eq!(names(wb, sheet), [name.clone()]);
+                    assert_eq!(names(wb, sheet), [name.as_str()]);
                     let wanted = format!("SUM({name}[Amount])");
                     assert_eq!(sum(wb, sheet, 0), (wanted, CellValue::Number(3.)));
                 }
@@ -78,7 +78,7 @@ fn a_sheet_with_a_long_table_name_is_copied() {
             check(&reopened(s.workbook()));
             assert!(s.undo() && s.undo());
             assert_eq!(s.workbook().sheets.len(), 2);
-            assert_eq!(names(s.workbook(), 0), [name.clone()]);
+            assert_eq!(names(s.workbook(), 0), [name.as_str()]);
             assert!(s.redo() && s.redo());
             check(s.workbook());
 
@@ -117,6 +117,109 @@ fn formulas_of_an_imported_sheet_follow_one_table_only() {
     for (col, name, value) in [(0, &names[0], 3.), (2, &names[1], 23.)] {
         let formula = format!("SUM({name}[Amount])");
         assert_eq!(sum(wb, at, col), (formula, CellValue::Number(value)));
+    }
+}
+
+/// `Sales3` is the next free name for a table, if only the tables count.
+#[test]
+fn a_table_does_not_take_a_name_that_formulas_use() {
+    let on_sheet = |sheet: &str| format!("'{sheet}'!$C$2");
+    for is_import in [true, false] {
+        // The name, and its value before and after C2 gets another number.
+        for (is_local, is_cell, before, after) in [
+            (true, false, Some(42.), Some(42.)),
+            (true, true, Some(11.), Some(21.)),
+            (false, true, Some(11.), Some(21.)),
+            // This one stays in its workbook.
+            (false, false, Some(42.), Some(42.)),
+        ] {
+            let stays = is_import && !is_local && !is_cell;
+            let (before, after) = if stays { (None, None) } else { (before, after) };
+            let case = format!("{is_import} {is_local} {is_cell}");
+            let mut source = book(&["Sales2", "Sales"]);
+            let formula = match is_cell {
+                true => on_sheet(&source.workbook().sheets[0].name),
+                false => "42".into(),
+            };
+            let scope = is_local.then_some(0);
+            source
+                .set_name(scope, None, "Sales3", &formula, "")
+                .unwrap();
+            for (col, formula) in [(0, "=SUM(Sales2)"), (2, "=SUM(Sales)"), (4, "=Sales3")] {
+                source.set_cell_input(0, 6, col, formula).unwrap();
+            }
+
+            let check = |wb: &Workbook, sheet: usize, sales: f64, own: Option<f64>| {
+                assert_eq!(names(wb, sheet), ["Sales22", "Sales4"], "{case}");
+                for (col, wanted, value) in [
+                    (0, "SUM(Sales22)", Some(3.)),
+                    (2, "SUM(Sales4)", Some(sales)),
+                    (4, "Sales3", own),
+                ] {
+                    let cell = wb.sheets[sheet].get_cell(6, col).unwrap();
+                    // A file has `Sales4[]` for the whole table.
+                    let formula = cell.formula.as_deref().unwrap().replace("[]", "");
+                    assert_eq!(formula, wanted, "{case}");
+                    // A formula with an unknown name can keep the result that it had.
+                    if let Some(value) = value {
+                        assert_eq!(cell.value, CellValue::Number(value), "{case}");
+                    }
+                }
+            };
+            let (mut s, at) = if is_import {
+                let mut s = EditSession::new_blank(false);
+                let at = s.import_sheet(source.workbook(), 0).unwrap();
+                (s, at)
+            } else {
+                let at = source.copy_sheet(0, None).unwrap();
+                (source, at)
+            };
+            check(s.workbook(), at, 23., before);
+            let file = reopened(s.workbook());
+            check(&file, at, 23., before);
+            // The values above can come from the file. These do not.
+            let mut file = EditSession::from_workbook(file);
+            file.set_cell_input(at, 1, 2, "21").unwrap();
+            check(file.workbook(), at, 33., after);
+
+            assert!(s.undo());
+            assert_eq!(s.workbook().sheets.len(), at, "{case}");
+            assert!(s.redo());
+            check(s.workbook(), at, 23., before);
+            s.set_cell_input(at, 1, 2, "21").unwrap();
+            check(s.workbook(), at, 33., after);
+        }
+    }
+}
+
+/// What `Sales` means to a formula is up to the workbook that it was written in.
+#[test]
+fn an_imported_formula_keeps_the_meaning_of_a_name() {
+    for is_name in [false, true] {
+        let mut source = book(&["Sales"]).workbook().clone();
+        if is_name {
+            // A file can have both. The name goes first.
+            let cell = format!("'{}'!$A$3", source.sheets[0].name);
+            source.defined_names.insert("Sales".into(), cell);
+        }
+        let mut source = EditSession::from_workbook(source);
+        source.set_cell_input(0, 6, 0, "=SUM(Sales)").unwrap();
+        let mut s = EditSession::new_blank(false);
+        s.set_name(None, None, "Sales", "7", "").unwrap();
+        let at = s.import_sheet(source.workbook(), 0).unwrap();
+        // So that it is calculated here.
+        s.set_cell_input(at, 2, 0, "20").unwrap();
+        let wb = s.workbook();
+        assert_eq!(names(wb, at), ["Sales2"]);
+        let whole = ("SUM(Sales2[Amount])".to_owned(), CellValue::Number(21.));
+        assert_eq!(sum(wb, at, 0), whole);
+        let cell = wb.sheets[at].get_cell(6, 0).unwrap();
+        let (formula, value) = match is_name {
+            true => ("SUM(Sales)", 20.),
+            false => ("SUM(Sales2)", 21.),
+        };
+        assert_eq!(cell.formula.as_deref(), Some(formula));
+        assert_eq!(cell.value, CellValue::Number(value));
     }
 }
 
