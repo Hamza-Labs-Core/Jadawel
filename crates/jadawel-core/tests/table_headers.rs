@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use jadawel_core::calculation::Mode;
 use jadawel_core::edit::{
-    TableSetup, INPUT_SPILL_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
+    TableSetup, FORMULA_LENGTH_MESSAGE, INPUT_SPILL_MESSAGE, TABLE_CHARACTER_MESSAGE,
+    TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
 };
 use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
@@ -323,6 +324,116 @@ fn a_header_is_not_cut() {
     }
 }
 
+/// The number that a name needs can be longer than the one that it ends with. The name must not
+/// give up its own end for it, even if the two look the same.
+#[test]
+fn a_header_is_not_cut_for_a_longer_number() {
+    let start = "x".repeat(253);
+    // Without 19 there is a free name with as many characters as Excel allows.
+    for (last, fits) in [(18, true), (19, false)] {
+        let mut headers = vec![format!("{start}1")];
+        headers.extend((12..=last).map(|number| format!("{start}{number}")));
+        headers.push(format!("{start}1"));
+        let end = headers.len() as u32 - 1;
+        let create = |s: &mut EditSession, header_row: bool| {
+            let options = TableCreateOptions {
+                header_row,
+                ..TableCreateOptions::default()
+            };
+            s.create_table(0, 0, 0, 2, end, options)
+        };
+        for is_new in [true, false] {
+            let mut s = book(&headers[0]);
+            for (col, text) in (0..).zip(&headers) {
+                s.set_cell_input(0, 0, col, text).unwrap();
+            }
+            if !is_new {
+                create(&mut s, false).unwrap();
+            }
+            let before = s.workbook().clone();
+            let result = match is_new {
+                true => create(&mut s, true).map(drop),
+                false => s.update_table_options(0, before.sheets[0].tables[0].id, &ON),
+            };
+            if fits {
+                result.unwrap();
+                let mut wanted = headers.clone();
+                *wanted.last_mut().unwrap() = format!("{start}19");
+                let file = reopened(s.workbook());
+                for wb in [s.workbook(), &file] {
+                    assert_eq!(names(wb), wanted);
+                    assert_eq!(
+                        value(wb, 0, end),
+                        CellValue::text(&**wanted.last().unwrap())
+                    );
+                }
+                assert!(s.undo());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(TABLE_NAME_MESSAGE), "{error}");
+            }
+            let (old, new) = (&before.sheets[0], &s.workbook().sheets[0]);
+            assert!(old.cells == new.cells && old.tables == new.tables);
+        }
+    }
+}
+
+/// An array formula in one cell can be in a table, but not where the table has a header or a
+/// total.
+#[test]
+fn a_single_cell_array_stays_an_array() {
+    let with_array = |row: u32| {
+        let mut wb = book("Price").workbook().clone();
+        let cell = Cell {
+            value: CellValue::Number(4.),
+            formula: Some("SUM(A2:A3*1)".into()),
+            array_range: Some(MergedRange::clamped(row, 1, row, 1)),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(row, 1, cell);
+        EditSession::from_workbook(reopened(&wb))
+    };
+    let is_array = |wb: &Workbook, row: u32| {
+        let cell = wb.sheets[0].get_cell(row, 1).unwrap();
+        assert_eq!(cell.formula.as_deref(), Some("SUM(A2:A3*1)"));
+        cell.fixed_array() == Some(MergedRange::clamped(row, 1, row, 1))
+    };
+    let options = |header_row, total_row| TableCreateOptions {
+        header_row,
+        total_row,
+        ..TableCreateOptions::default()
+    };
+    // In the last row, which is one of data or the total.
+    let mut s = with_array(2);
+    let error = s.create_table(0, 0, 0, 2, 1, options(true, true));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
+    assert!(s.workbook().sheets[0].tables.is_empty() && !s.can_undo());
+    s.create_table(0, 0, 0, 2, 1, options(true, false)).unwrap();
+    assert!(is_array(s.workbook(), 2) && is_array(&reopened(s.workbook()), 2));
+
+    // Where the header is.
+    for way in WAYS {
+        let mut s = with_array(0);
+        refused(&mut s, way, TABLE_HEADER_MESSAGE);
+        assert!(is_array(s.workbook(), 0));
+    }
+
+    // Right below, where a total would go.
+    let mut s = with_array(3);
+    let id = s.create_table(0, 0, 0, 2, 1, options(true, false)).unwrap();
+    let total = TableOptionsPatch {
+        total_row: Some(true),
+        ..TableOptionsPatch::default()
+    };
+    let before = s.workbook().clone();
+    let error = s.update_table_options(0, id, &total).unwrap_err();
+    assert!(error.to_string().contains(INPUT_SPILL_MESSAGE), "{error}");
+    let (old, new) = (&before.sheets[0], &s.workbook().sheets[0]);
+    assert!(old.cells == new.cells && old.tables == new.tables);
+    assert!(is_array(&reopened(s.workbook()), 3));
+}
+
 #[test]
 fn results_in_a_file_are_still_there_after_a_refused_table() {
     let mut s = EditSession::new_blank(false);
@@ -437,7 +548,7 @@ fn formulas_follow_the_names_that_a_header_gives() {
                 assert_eq!(sums(wb), values);
             };
             check(s.workbook());
-            s.recalculate_with_date(None).unwrap();
+            s.recalculate_in_place_with_date(None).unwrap();
             check(s.workbook());
 
             // All of it is one step.
@@ -447,7 +558,7 @@ fn formulas_follow_the_names_that_a_header_gives() {
             assert!(!s.workbook().sheets[0].tables[0].header_row);
             assert!(!s.undo());
             assert!(s.redo());
-            s.recalculate_with_date(None).unwrap();
+            s.recalculate_in_place_with_date(None).unwrap();
             check(s.workbook());
 
             let mut again = EditSession::from_workbook(reopened(s.workbook()));
@@ -477,6 +588,131 @@ fn a_refused_header_leaves_the_names_in_formulas() {
         assert!(old.cells == new.cells && old.tables == new.tables);
     }
     assert_eq!(before.defined_names, now.defined_names);
+}
+
+#[test]
+fn a_header_does_not_make_a_formula_too_long() {
+    let long = "A".repeat(255);
+    // 31 columns with this name fit in a formula, and 32 need 8,420 characters.
+    for (count, in_name, fits) in [(31, false, true), (32, false, false), (32, true, false)] {
+        for mode in [Mode::Automatic, Mode::Manual] {
+            let (s, id) = sales(&long, "Units");
+            let formula = format!("SUM({})", vec!["Sales[Column1]"; count].join(","));
+            let mut wb = s.workbook().clone();
+            if in_name {
+                wb.defined_names.insert("Many".into(), formula);
+            } else {
+                let cell = Cell {
+                    formula: Some(formula.into()),
+                    ..Cell::default()
+                };
+                wb.sheets[1].set_cell(5, 0, cell);
+            }
+            wb.calculation.mode = mode;
+            let mut s = EditSession::from_workbook(wb);
+            s.recalculate_in_place_with_date(None).unwrap();
+            let before = s.workbook().clone();
+            let result = s.update_table_options(0, id, &ON);
+            if fits {
+                result.unwrap();
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                again.recalculate_with_date(None).unwrap();
+                let total = again.workbook().sheets[1].get_cell(5, 0).unwrap();
+                assert_eq!(total.value, CellValue::Number(4. * count as f64));
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(FORMULA_LENGTH_MESSAGE), "{error}");
+            let now = s.workbook();
+            for (old, new) in before.sheets.iter().zip(&now.sheets) {
+                assert!(old.cells == new.cells && old.tables == new.tables);
+            }
+            assert_eq!(before.defined_names, now.defined_names);
+            assert_eq!(s.revision(), 0);
+            assert!(!s.can_undo());
+        }
+    }
+}
+
+/// In a file, a table without a column has brackets too.
+#[test]
+fn the_length_of_a_formula_is_that_in_the_file() {
+    let long = "A".repeat(255);
+    // With 31 columns, this is 8,189 characters in the file for 4 tables, and 8,197 for 5.
+    for (tables, is_name, fits) in [(4, false, true), (5, false, false), (5, true, true)] {
+        for in_name in [false, true] {
+            let (s, id) = sales(&long, "Units");
+            let mut parts = vec!["Sales[Column1]"; 31];
+            parts.extend(vec!["Sales"; tables]);
+            let formula = format!("SUM({})", parts.join(","));
+            let mut wb = s.workbook().clone();
+            if is_name {
+                // It goes before the table, and has no brackets.
+                wb.defined_names.insert("Sales".into(), "Other!$Z$1".into());
+            }
+            let typed = if in_name { "Many" } else { &formula };
+            let cell = Cell {
+                formula: Some(typed.into()),
+                ..Cell::default()
+            };
+            wb.sheets[1].set_cell(5, 0, cell);
+            if in_name {
+                wb.defined_names.insert("Many".into(), formula);
+            }
+            let mut s = EditSession::from_workbook(wb);
+            s.recalculate_in_place_with_date(None).unwrap();
+            let before = s.workbook().clone();
+            let result = s.update_table_options(0, id, &ON);
+            if fits {
+                result.unwrap();
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                again.recalculate_with_date(None).unwrap();
+                let total = again.workbook().sheets[1].get_cell(5, 0).unwrap();
+                let whole = if is_name { 0. } else { 12. };
+                let wanted = 31. * 4. + tables as f64 * whole;
+                assert_eq!(total.value, CellValue::Number(wanted));
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(FORMULA_LENGTH_MESSAGE), "{error}");
+            let now = s.workbook();
+            for (old, new) in before.sheets.iter().zip(&now.sheets) {
+                assert!(old.cells == new.cells && old.tables == new.tables);
+            }
+            assert_eq!(before.defined_names, now.defined_names);
+            assert!(!s.can_undo());
+        }
+    }
+}
+
+#[test]
+fn a_header_that_formulas_cannot_name_in_a_file_is_refused() {
+    for hidden in ['\u{1}', '\u{b}', '\u{1f}', '\u{fffe}'] {
+        for way in WAYS {
+            // Without the hidden letter, this would be the other column.
+            let mut wb = book("x").workbook().clone();
+            for (col, text) in [(0, format!("Net{hidden}Price")), (1, "NetPrice".into())] {
+                wb.sheets[0].get_cell_mut(0, col).unwrap().value = CellValue::text(text);
+            }
+            refused(
+                &mut EditSession::from_workbook(wb),
+                way,
+                TABLE_CHARACTER_MESSAGE,
+            );
+        }
+    }
+    // Formulas keep these, and a text that only looks like a hidden letter.
+    for first in ["Net\nPrice", "Net\tPrice", "Net_x000B_Price"] {
+        let (mut s, id) = sales(first, "NetPrice");
+        s.update_table_options(0, id, &ON).unwrap();
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_with_date(None).unwrap();
+        for wb in [s.workbook(), again.workbook()] {
+            assert_eq!(value(wb, 0, 0), CellValue::text(first));
+            let values = [6., 8., 4., 12., 4.].map(CellValue::Number);
+            assert_eq!(sums(wb), values, "{first:?}");
+        }
+    }
 }
 
 /// The dialog takes no row of data for a header. The names stay, and get a row of their own.

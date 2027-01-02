@@ -11,7 +11,6 @@ use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
     is_ident_start, scan_balanced_brackets,
 };
-use std::borrow::Cow;
 
 /// Shown for a table that has only a header.
 pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
@@ -29,6 +28,11 @@ pub const TABLE_HEADER_MESSAGE: &str =
 /// Shown when a header is too long for the name of a column.
 pub const TABLE_NAME_MESSAGE: &str =
     "A column name can have up to 255 characters. Shorten the header first.";
+
+/// Shown when a header has a letter that a formula in a file cannot have, such as a vertical
+/// tab. Without it, the formula could mean another column.
+pub const TABLE_CHARACTER_MESSAGE: &str =
+    "A header has a hidden character that formulas cannot keep in a file. Type that header again first.";
 
 /// Shown when a picture is in the cells of a new total row.
 pub const TABLE_PICTURE_MESSAGE: &str =
@@ -153,7 +157,11 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
     }
     match &cell.value {
         CellValue::Empty => Ok(String::new()),
-        text @ (CellValue::Text(_) | CellValue::RichText(_)) => Ok(text.to_plain_string()),
+        text @ (CellValue::Text(_) | CellValue::RichText(_)) => {
+            let text = text.to_plain_string();
+            check_letters(&text)?;
+            Ok(text)
+        }
         value => {
             let shown = wb.format_cell_value(value, cell.style_id);
             if says(wb, value, &shown) {
@@ -163,6 +171,28 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
             }
         }
     }
+}
+
+/// An error if the text of a header has a letter that formulas in a file cannot name.
+pub(super) fn check_letters(text: &str) -> Result<()> {
+    // A return becomes a line break.
+    let is_lost = |c: char| c != '\r' && crate::xml_text::is_written(c);
+    if !text.trim().is_empty() && text.contains(is_lost) {
+        tracing::debug!("refused a header that formulas cannot name in a file");
+        return Err(JadawelError::MalformedContent(
+            TABLE_CHARACTER_MESSAGE.into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The name of a column whose header says `text`: all of it, with a number if the name is
+/// taken. An error if there is no room for that.
+pub(super) fn whole_name(text: &str, used: &HashSet<String>) -> Result<String> {
+    whole_column_name(&to_column(text), used).ok_or_else(|| {
+        tracing::debug!("refused a header that is too long");
+        JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
+    })
 }
 
 /// The value of a header that says `text`, when its column gets `name`: the same text, perhaps
@@ -203,12 +233,11 @@ pub(super) fn header_cells<'a>(
         let old = wb.sheets[sheet].get_cell(row, col);
         let text = header_text(wb, old)?;
         let is_blank = text.trim().is_empty();
-        let wanted = if is_blank {
-            names(index).map(Cow::Borrowed)
+        let name = if is_blank {
+            unique_column_name_against(names(index), &used)
         } else {
-            Some(to_column(&text))
+            whole_name(&text, &used)?
         };
-        let name = unique_column_name_against(wanted.as_deref(), &used);
         used.insert(name.to_lowercase());
         let value = if is_blank {
             CellValue::text(column_text(&name))

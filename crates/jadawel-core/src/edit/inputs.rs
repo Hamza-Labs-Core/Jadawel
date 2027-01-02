@@ -480,6 +480,7 @@ impl EditSession {
             recompute_sheet_extents(&mut self.wb.sheets[sheet_idx]);
         }
         totals.follow(&mut self.wb);
+        paste::check_new_names(&old, &self.wb)?;
         self.check_cell_count()?;
         if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
             // Say no to arrays that fill too many cells before anything is worked out.
@@ -574,6 +575,9 @@ impl EditSession {
         let is_long = |text: &&str| text.encode_utf16().count() > crate::table::MAX_COLUMN_NAME;
         if typed.values().any(is_long) {
             return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+        }
+        for text in typed.values() {
+            tables::check_letters(text)?;
         }
         let before = &old.sheets[sheet_idx];
         let named = typed.iter().map(|(&(row, col), &text)| {

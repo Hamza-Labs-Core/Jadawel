@@ -2,7 +2,10 @@
 //! Editing the headers of a table: links and fonts stay, and no name is ever cut.
 use std::collections::BTreeMap;
 
-use jadawel_core::edit::{ReplaceIn, TextPlace, INPUT_HEADER_MESSAGE, TABLE_NAME_MESSAGE};
+use jadawel_core::edit::{
+    ReplaceIn, TextPlace, FORMULA_LENGTH_MESSAGE, INPUT_HEADER_MESSAGE, TABLE_CHARACTER_MESSAGE,
+    TABLE_NAME_MESSAGE,
+};
 use jadawel_core::model::{FindOptions, FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::TableCreateOptions;
 use jadawel_core::{
@@ -149,6 +152,77 @@ fn a_name_has_room_for_255_units_and_is_never_cut() {
             TABLE_NAME_MESSAGE
         };
         refused(&mut s, why, |s| edit(s, &taken));
+    }
+}
+
+/// The name ends with a number, and needs another one. That must not take the place of its end,
+/// even if the two look the same.
+#[test]
+fn a_longer_number_does_not_cut_a_name() {
+    let start = "x".repeat(253);
+    let name = format!("{start}1");
+    for (way, edit) in WAYS {
+        // Without 19 there is a free name with as many characters as Excel allows.
+        for (last, fits) in [(18, true), (19, false)] {
+            let mut s = session(&[("A1", &name), ("B1", "Price"), ("A2", "x"), ("B2", "3")]);
+            for number in 12..=last {
+                s.set_cell_input(0, 0, number - 10, &format!("{start}{number}"))
+                    .unwrap();
+            }
+            s.create_table(0, 0, 0, 1, last - 10, TableCreateOptions::default())
+                .unwrap();
+            if way == "many" {
+                // It takes no numbers at all.
+                refused(&mut s, INPUT_HEADER_MESSAGE, |s| edit(s, &name));
+            } else if fits {
+                edit(&mut s, &name).unwrap();
+                let wanted = format!("{start}19");
+                for s in [&s, &EditSession::from_workbook(reopened(s.workbook()))] {
+                    assert_eq!(names(s, 0)[..2], [name.as_str(), &wanted], "{way}");
+                    assert_eq!(shown(s, "B1"), wanted, "{way}");
+                }
+            } else {
+                refused(&mut s, TABLE_NAME_MESSAGE, |s| edit(s, &name));
+            }
+        }
+    }
+}
+
+/// In the file, `Sales` is `Sales[]`.
+#[test]
+fn a_name_does_not_make_a_formula_too_long_for_the_file() {
+    let long = "n".repeat(255);
+    for (way, edit) in WAYS {
+        // 8,189 characters in the file, and 8,197.
+        for (tables, fits) in [(4, true), (5, false)] {
+            let mut s = sales();
+            let mut parts = vec!["Sales[Price]"; 31];
+            parts.extend(vec!["Sales"; tables]);
+            put(&mut s, "H2", &format!("=SUM({})", parts.join(",")));
+            if !fits {
+                refused(&mut s, FORMULA_LENGTH_MESSAGE, |s| edit(s, &long));
+                assert_eq!(names(&s, 0), ["Item", "Price"], "{way}");
+                continue;
+            }
+            edit(&mut s, &long).unwrap();
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            put(&mut again, "B2", "4");
+            assert_eq!(
+                (shown(&s, "H2"), shown(&again, "H2")),
+                ("105".into(), "140".into())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_that_formulas_in_a_file_cannot_have_is_refused() {
+    for hidden in ['\u{b}', '\u{1f}', '\u{fffe}'] {
+        for (_, edit) in WAYS {
+            refused(&mut sales(), TABLE_CHARACTER_MESSAGE, |s| {
+                edit(s, &format!("Net{hidden}Price"))
+            });
+        }
     }
 }
 

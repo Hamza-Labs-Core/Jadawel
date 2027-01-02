@@ -343,6 +343,7 @@ fn a_table_that_would_lose_something_is_refused_with_a_reason() {
     for (input, english, arabic) in [
         ("=SEQUENCE(3)", "show results of one formula", "صيغة واحدة"),
         ("=\"Q\"&1", "turn off the header row", "ألغِ صف العناوين"),
+        ("Net\u{b}Price", "hidden character", "رمز مخفي"),
     ] {
         let mut session = EditSession::new_blank(false);
         write_rows(&mut session, (0, 0), &[&["Name", ""], &["a", ""]]);

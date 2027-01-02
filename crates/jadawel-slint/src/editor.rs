@@ -2001,6 +2001,9 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::TABLE_HEADER_MESSAGE => {
                 "ستفقد خلية في صف العناوين صيغتها أو صورتها أو قيمتها الدقيقة. حوّلها إلى نص أولًا، أو ألغِ صف العناوين."
             }
+            jadawel_core::edit::TABLE_CHARACTER_MESSAGE => {
+                "في أحد العناوين رمز مخفي لا يمكن حفظه في الصيغ. اكتب ذلك العنوان من جديد أولًا."
+            }
             jadawel_core::edit::TABLE_PICTURE_MESSAGE => {
                 "توجد صورة في صف الإجمالي. انقلها أولًا، أو ألغِ صف الإجمالي."
             }

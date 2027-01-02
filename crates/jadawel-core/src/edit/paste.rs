@@ -1320,22 +1320,100 @@ pub(super) fn unused_names<'a>(
     for sheet in &wb.sheets {
         for column in sheet.tables.iter().flat_map(|table| &table.columns) {
             see(&column_text(&column.name));
+        }
+    }
+    each_formula(wb, &|_, formula| see(formula));
+    let used = used.into_inner();
+    let free = (0..).filter(|number| !used.contains(number));
+    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+}
+
+/// Where a formula is, for what its names mean and for the form that it has in a file.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    /// In a cell or in a name of this sheet.
+    Sheet(usize),
+    /// In a name of the workbook.
+    Workbook,
+    /// In a table, a chart or a shape.
+    Object,
+}
+
+/// Everything in a workbook that can name the columns of tables.
+fn each_formula(wb: &Workbook, see: &dyn Fn(Place, &str)) {
+    let in_object = |formula: &str| see(Place::Object, formula);
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        let on_sheet = |formula: &str| see(Place::Sheet(index), formula);
+        for column in sheet.tables.iter().flat_map(|table| &table.columns) {
             let formulas = [
                 &column.calculated_column_formula,
                 &column.totals_row_formula,
             ];
-            formulas.into_iter().flatten().for_each(|f| see(f));
+            formulas.into_iter().flatten().for_each(|f| in_object(f));
         }
         let cells = sheet.cells.busy();
         let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref());
-        cells.for_each(see);
-        sheet.local_names.values().for_each(|f| see(f));
-        crate::chart_parts::each_reference(sheet, see);
+        cells.for_each(on_sheet);
+        sheet.local_names.values().for_each(|f| on_sheet(f));
+        crate::chart_parts::each_reference(sheet, in_object);
     }
-    wb.defined_names.values().for_each(|f| see(f));
-    let used = used.into_inner();
-    let free = (0..).filter(|number| !used.contains(number));
-    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+    let names = wb.defined_names.values();
+    names.for_each(|f| see(Place::Workbook, f));
+}
+
+/// The names of all table columns, by the numbers of their table and of themselves.
+fn column_names(wb: &Workbook) -> HashMap<(u32, u32), &str> {
+    let tables = wb.sheets.iter().flat_map(|sheet| &sheet.tables);
+    let columns = tables.flat_map(|table| table.columns.iter().map(move |c| (table.id, c)));
+    columns
+        .map(|(id, column)| ((id, column.id), column.name.as_str()))
+        .collect()
+}
+
+/// [`check_renamed`] after any edit. Formulas are only read if a column has another name now.
+pub(super) fn check_new_names(before: &Workbook, after: &Workbook) -> Result<()> {
+    let old = column_names(before);
+    let now = column_names(after);
+    let mut names = now.iter();
+    if names.any(|(id, name)| old.get(id).is_some_and(|old| old != name)) {
+        return check_renamed(before, after);
+    }
+    Ok(())
+}
+
+/// After columns got new names, an error if a formula that uses them is longer than Excel
+/// allows in a file. One that was too long `before` is not the fault of the names.
+pub(super) fn check_renamed(before: &Workbook, after: &Workbook) -> Result<()> {
+    let too_long = |wb: &Workbook| {
+        let tables = wb.sheets.iter().flat_map(|sheet| &sheet.tables);
+        let tables = tables.flat_map(|t| [t.name.as_str(), t.display_name.as_str()]);
+        let tables = crate::write::bare_table_names(wb, tables);
+        let found = std::cell::RefCell::new(HashSet::<(Place, String)>::new());
+        each_formula(wb, &|place, formula| {
+            let own = &wb.own_functions;
+            if !formula.contains('[') {
+                return;
+            }
+            let checked = check_written_length(formula, |formula| match place {
+                Place::Sheet(index) => {
+                    let sheet = Some(&wb.sheets[index]);
+                    crate::write::encode_formula(formula, &tables, sheet, own)
+                }
+                Place::Workbook => crate::write::encode_formula(formula, &tables, None, own),
+                Place::Object => crate::formula::excel_names::to_file(formula, own),
+            });
+            if checked.is_err() {
+                found.borrow_mut().insert((place, formula.to_owned()));
+            }
+        });
+        found.into_inner()
+    };
+    let now = too_long(after);
+    if now.is_empty() || now.is_subset(&too_long(before)) {
+        return Ok(());
+    }
+    tracing::debug!("refused names that make a formula too long");
+    refuse(FORMULA_LENGTH_MESSAGE)
 }
 
 /// A column with a new name, and the names and the cells of its table.
@@ -1363,7 +1441,8 @@ pub(super) struct NewHeaders(Vec<NewHeader>);
 impl NewHeaders {
     /// What the headers among these cells become, when all of them are written at once. A
     /// blank one gets a new name, and a name that is taken gets a number. Links and fonts are
-    /// those of `written`. An error if a name would be cut, also to make room for the number.
+    /// those of `written`. An error if a name would be cut, also to make room for the number, or
+    /// if formulas in a file cannot have it.
     pub fn plan(sheet: &Sheet, written: &BTreeMap<(u32, u32), Cell>) -> Result<Self> {
         let mut out = Vec::new();
         for (t, table) in sheet.tables.iter().enumerate() {
@@ -1385,13 +1464,17 @@ impl NewHeaders {
                 .collect();
             for (&at, cell) in own() {
                 let text = cell.value.to_plain_string();
-                let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
-                let name = unique_column_name_against(wanted.as_deref(), &used);
-                used.insert(name.to_lowercase());
-                let value = match wanted {
-                    Some(_) => tables::named(Some(&cell.value), &text, &name)?,
-                    None => CellValue::text(column_text(&name)),
+                let (name, value) = if text.trim().is_empty() {
+                    let name = unique_column_name_against(None, &used);
+                    let value = CellValue::text(column_text(&name));
+                    (name, value)
+                } else {
+                    tables::check_letters(&text)?;
+                    let name = tables::whole_name(&text, &used)?;
+                    let value = tables::named(Some(&cell.value), &text, &name)?;
+                    (name, value)
                 };
+                used.insert(name.to_lowercase());
                 let mut hyperlink = cell.hyperlink.clone();
                 if let Some(link) = &mut hyperlink {
                     // A link that says what its cell says still does.

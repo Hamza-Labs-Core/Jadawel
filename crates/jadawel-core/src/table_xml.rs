@@ -739,6 +739,20 @@ pub fn escape_xml_attr(s: &str) -> String {
     out
 }
 
+/// The same for a formula in an attribute, where a tab or a line break can be in the name of a
+/// column. As they are, they would be read as spaces.
+pub(crate) fn escape_xml_attr_formula(formula: &str) -> String {
+    let mut out = String::with_capacity(formula.len());
+    for piece in formula.split_inclusive(['\t', '\n', '\r']) {
+        let text = piece.trim_end_matches(['\t', '\n', '\r']);
+        out.push_str(&escape_xml_attr(text));
+        for ch in piece[text.len()..].chars() {
+            out.push_str(&format!("&#{};", u32::from(ch)));
+        }
+    }
+    out
+}
+
 /// Escape XML text content.
 pub fn escape_xml_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

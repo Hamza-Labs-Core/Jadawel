@@ -72,8 +72,8 @@ use crate::parser::parse_bytes;
 use crate::rules::SheetRules;
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_text, unique_column_name_against, validate_table_name, OpaqueTablePart, Table,
-    TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
+    column_text, unique_column_name_against, validate_table_name, whole_column_name,
+    OpaqueTablePart, Table, TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
 };
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
@@ -121,8 +121,8 @@ pub use sort_filter::{
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
 pub use tables::{
-    TableSetup, SHEET_END_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE, TABLE_PICTURE_MESSAGE,
-    TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE,
+    TableSetup, SHEET_END_MESSAGE, TABLE_CHARACTER_MESSAGE, TABLE_HEADER_MESSAGE,
+    TABLE_NAME_MESSAGE, TABLE_PICTURE_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE,
 };
 pub use views::{
     AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
@@ -1134,10 +1134,10 @@ impl EditSession {
         }
         mutate(&mut self.wb);
         totals.follow(&mut self.wb);
-        let result = if self.drawings_fit() {
-            self.recalculate()
-        } else {
-            Err(drawings_too_large())
+        let result = match paste::check_new_names(&before, &self.wb) {
+            Ok(()) if self.drawings_fit() => self.recalculate(),
+            Ok(()) => Err(drawings_too_large()),
+            Err(error) => Err(error),
         };
         let report = match result {
             Ok(report) if self.total_cells() <= self.wb.max_cells() => report,
@@ -3732,6 +3732,7 @@ impl EditSession {
                 start_row: range.end_row,
                 ..range
             };
+            results::check_no_results(&self.wb.sheets[sheet_idx], line)?;
             tables::check_no_pictures(&self.wb.sheets[sheet_idx], line)?;
         }
         if opts.header_row {
@@ -4471,15 +4472,19 @@ const MAX_FORMULA_CHARS: usize = 8_192;
 pub const FORMULA_LENGTH_MESSAGE: &str = "This formula is too long. Excel allows 8,192 characters.";
 
 pub(crate) fn check_formula_length(formula: &str) -> Result<()> {
+    check_written_length(formula, |formula| {
+        crate::formula::excel_names::to_file(formula, &Default::default())
+    })
+}
+
+/// The same with the form that `to_file` gives the formula in a file.
+fn check_written_length(
+    formula: &str,
+    to_file: impl Fn(&str) -> std::borrow::Cow<'_, str>,
+) -> Result<()> {
     let long = |text: &str| text.encode_utf16().count() > MAX_FORMULA_CHARS;
-    // Prefixes make a function name less than ten times as long.
-    if long(formula)
-        || formula.len() > MAX_FORMULA_CHARS / 10
-            && long(&crate::formula::excel_names::to_file(
-                formula,
-                &Default::default(),
-            ))
-    {
+    // Prefixes make a function name less than ten times as long, and brackets the name of a table.
+    if long(formula) || formula.len() > MAX_FORMULA_CHARS / 10 && long(&to_file(formula)) {
         return Err(JadawelError::MalformedContent(
             FORMULA_LENGTH_MESSAGE.to_string(),
         ));
