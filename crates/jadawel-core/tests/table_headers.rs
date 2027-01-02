@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What the cells of a header row keep when a range becomes a table, and what is refused.
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use jadawel_core::calculation::Mode;
@@ -1137,4 +1138,291 @@ fn a_new_header_does_not_take_the_place_of_another_column() {
     assert_eq!(names(s.workbook()), ["Price", "_X0041_"]);
     assert_eq!(formulas(s.workbook()), with_names("Price", "_X0041_"));
     assert_eq!(sums(s.workbook()), values);
+}
+
+fn zipped(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// What a header says, as the name of its column in a file.
+fn stored(header: &str) -> String {
+    header.replace("_x00", "_x005F_x00")
+}
+
+/// The value below the header in this column.
+fn first_value(col: usize) -> f64 {
+    3. + 2. * col as f64
+}
+
+fn letter(col: usize) -> char {
+    char::from(b'A' + col as u8)
+}
+
+/// A file with `Tbl` from A1 on, with one row of data, and the formulas from A5 down.
+fn xlsx_file(headers: &[&str], formulas: &[String]) -> Vec<u8> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const KINDS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const LINKS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let (mut top, mut data, mut columns) = (String::new(), String::new(), String::new());
+    for (col, header) in headers.iter().enumerate() {
+        let (at, name, id) = (letter(col), stored(header), col + 1);
+        top += &format!("<c r=\"{at}1\" t=\"inlineStr\"><is><t>{name}</t></is></c>");
+        data += &format!("<c r=\"{at}2\"><v>{}</v></c>", first_value(col));
+        columns += &format!("<tableColumn id=\"{id}\" name=\"{name}\"/>");
+    }
+    let rows = (5..).zip(formulas).map(|(row, formula)| {
+        format!("<row r=\"{row}\"><c r=\"A{row}\"><f>{formula}</f><v>0</v></c></row>")
+    });
+    let rows: String = rows.collect();
+    let (count, last) = (headers.len(), letter(headers.len() - 1));
+    zipped(&[
+        (
+            "xl/workbook.xml",
+            &format!(
+                "<workbook xmlns=\"{MAIN}\" xmlns:r=\"{KINDS}\"><sheets>\
+                 <sheet name=\"S\" sheetId=\"1\" r:id=\"r1\"/></sheets></workbook>"
+            ),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            &format!(
+                "<Relationships xmlns=\"{LINKS}\"><Relationship Id=\"r1\" \
+                 Type=\"{KINDS}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            &format!(
+                "<worksheet xmlns=\"{MAIN}\" xmlns:r=\"{KINDS}\"><sheetData>\
+                 <row r=\"1\">{top}</row><row r=\"2\">{data}</row>{rows}</sheetData>\
+                 <tableParts count=\"1\"><tablePart r:id=\"t1\"/></tableParts></worksheet>"
+            ),
+        ),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            &format!(
+                "<Relationships xmlns=\"{LINKS}\"><Relationship Id=\"t1\" \
+                 Type=\"{KINDS}/table\" Target=\"../tables/table1.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            "xl/tables/table1.xml",
+            &format!(
+                "<table xmlns=\"{MAIN}\" id=\"1\" name=\"Tbl\" displayName=\"Tbl\" \
+                 ref=\"A1:{last}2\"><tableColumns count=\"{count}\">{columns}</tableColumns></table>"
+            ),
+        ),
+    ])
+}
+
+/// The same table as another program saves it, without formulas.
+fn ods_file(headers: &[&str]) -> Vec<u8> {
+    const NS: &str = "urn:oasis:names:tc:opendocument:xmlns";
+    let (mut top, mut data) = (String::new(), String::new());
+    for (col, header) in headers.iter().enumerate() {
+        top += &format!(
+            "<table:table-cell office:value-type=\"string\"><text:p>{header}</text:p>\
+             </table:table-cell>"
+        );
+        data += &format!(
+            "<table:table-cell office:value-type=\"float\" office:value=\"{}\"/>",
+            first_value(col)
+        );
+    }
+    let last = letter(headers.len() - 1);
+    let content = format!(
+        "<office:document-content xmlns:office=\"{NS}:office:1.0\" \
+         xmlns:table=\"{NS}:table:1.0\" xmlns:text=\"{NS}:text:1.0\"><office:body>\
+         <office:spreadsheet><table:table table:name=\"S\"><table:table-row>{top}\
+         </table:table-row><table:table-row>{data}</table:table-row></table:table>\
+         <table:database-ranges><table:database-range table:name=\"Tbl\" \
+         table:target-range-address=\"S.A1:S.{last}2\" table:contains-header=\"true\"/>\
+         </table:database-ranges></office:spreadsheet></office:body></office:document-content>"
+    );
+    zipped(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        ("content.xml", &content),
+    ])
+}
+
+/// What the headers say, what the names are after that, and references with the columns that
+/// they meant before any name was repaired.
+type Repaired = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [(&'static str, usize)],
+);
+
+const REPAIRED: [Repaired; 6] = [
+    (
+        &["_x0041_", "_X0041_", "_X0041_2"],
+        &["_x0041_", "_X0041_3", "_X0041_2"],
+        &[("_X0041_2", 2), ("_x0041_2", 2), ("_X0041_", 0)],
+    ),
+    (
+        &["_x0041_", "_X0041_", "_X0041_2", "_x0041_3", "_X0041_"],
+        &["_x0041_", "_X0041_4", "_X0041_2", "_x0041_3", "_X0041_5"],
+        &[("_X0041_2", 2), ("_X0041_3", 3), ("_x0041_", 0)],
+    ),
+    (
+        &["Qty", "qty", "QTY2", "qty"],
+        &["Qty", "qty3", "QTY2", "qty4"],
+        &[("qty2", 2), ("qty", 0)],
+    ),
+    // Names for columns without one.
+    (
+        &["", "Column1", "column2"],
+        &["Column3", "Column1", "column2"],
+        &[("Column1", 1), ("Column2", 2)],
+    ),
+    (
+        &["Column", "column", "", "Column1", "Column2"],
+        &["Column", "column3", "Column4", "Column1", "Column2"],
+        &[("Column1", 3), ("Column2", 4), ("column", 0)],
+    ),
+    // `_x0042_2` is B2 in the way of a file, and has to stay that.
+    (
+        &["_x0042_", "_X0042_", "B2"],
+        &["_x0042_", "_X0042_3", "B2"],
+        &[("_x0042_2", 2), ("B2", 2), ("_X0042_", 0)],
+    ),
+];
+
+/// Edit the columns, save and open again, a few times. Each formula from A5 down keeps to the
+/// column that it has here.
+fn check_cycles(mut s: EditSession, names_now: &[&str], meant: &[(String, usize)]) {
+    let wanted: Vec<String> = names_now.iter().map(|name| stored(name)).collect();
+    let mut values: Vec<f64> = (0..names_now.len()).map(first_value).collect();
+    let check = |s: &EditSession, values: &[f64]| {
+        let wb = s.workbook();
+        assert_eq!(names(wb), wanted);
+        for (row, (formula, col)) in (4..).zip(meant) {
+            let cell = wb.sheets[0].get_cell(row, 0).unwrap();
+            assert_eq!(cell.formula.as_deref(), Some(formula.as_str()));
+            assert_eq!(cell.value, CellValue::Number(values[*col]), "{formula}");
+        }
+    };
+    for round in 1..=3 {
+        s.recalculate_with_date(None).unwrap();
+        check(&s, &values);
+        for col in [1, 2] {
+            values[col] += f64::from(round * 10);
+            let input = values[col].to_string();
+            s.set_cell_input(0, 1, col as u32, &input).unwrap();
+            check(&s, &values);
+        }
+        let file = reopened(s.workbook());
+        for (col, name) in (0..).zip(names_now) {
+            assert_eq!(value(&file, 0, col), CellValue::text(*name));
+        }
+        s = EditSession::from_workbook(file);
+    }
+    s.recalculate_with_date(None).unwrap();
+    check(&s, &values);
+}
+
+fn sums_of(refs: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let sum = |(name, col): &(&str, usize)| (format!("SUM(Tbl[{name}])"), *col);
+    refs.iter().map(sum).collect()
+}
+
+#[test]
+fn a_repaired_name_in_a_file_takes_none_from_a_later_column() {
+    for (headers, after, refs) in REPAIRED {
+        let meant = sums_of(refs);
+        let formulas: Vec<String> = meant.iter().map(|(text, _)| text.clone()).collect();
+        let open = || {
+            let bytes = xlsx_file(headers, &formulas);
+            parse_bytes(&bytes, Some("book.xlsx"), &SecurityLimits::default()).unwrap()
+        };
+        check_cycles(EditSession::from_workbook(open()), after, &meant);
+        // Saved at once, before anything is edited.
+        let again = EditSession::from_workbook(reopened(&open()));
+        check_cycles(again, after, &meant);
+    }
+}
+
+#[test]
+fn a_repaired_name_in_an_ods_file_takes_none_from_a_later_column() {
+    for (headers, after, refs) in REPAIRED {
+        let bytes = ods_file(headers);
+        let wb = parse_bytes(&bytes, Some("book.ods"), &SecurityLimits::default()).unwrap();
+        let mut s = EditSession::from_workbook(wb);
+        // Each column has one by its name as well.
+        let mut meant = sums_of(refs);
+        meant.extend(sums_of(&after.iter().copied().zip(0..).collect::<Vec<_>>()));
+        for (row, (formula, _)) in (4..).zip(&meant) {
+            s.set_cell_input(0, row, 0, &format!("={formula}")).unwrap();
+        }
+        check_cycles(s, after, &meant);
+    }
+}
+
+#[test]
+fn a_name_that_is_repaired_for_a_file_takes_none_from_a_later_column() {
+    for (headers, after, _) in REPAIRED {
+        let mut s = EditSession::new_blank(false);
+        for (col, _) in (0..).zip(headers) {
+            s.set_cell_input(0, 0, col, &format!("Name{col}")).unwrap();
+            s.set_cell_input(0, 1, col, &first_value(col as usize).to_string())
+                .unwrap();
+        }
+        let last = headers.len() as u32 - 1;
+        s.create_table(0, 0, 0, 1, last, TableCreateOptions::default())
+            .unwrap();
+        let mut wb = s.workbook().clone();
+        for (col, header) in (0..).zip(headers) {
+            let name = stored(header);
+            wb.sheets[0].tables[0].columns[col as usize].name = name;
+            wb.sheets[0].get_cell_mut(0, col).unwrap().value = CellValue::text(*header);
+        }
+        let wanted: Vec<String> = after.iter().map(|name| stored(name)).collect();
+        let once = reopened(&wb);
+        assert_eq!(names(&once), wanted);
+        assert_eq!(names(&reopened(&once)), wanted);
+    }
+}
+
+/// New headers, all at once: what a later one says is not for an earlier one.
+#[test]
+fn a_new_header_takes_no_name_from_a_later_one() {
+    for (headers, after, _) in REPAIRED {
+        let last = headers.len() as u32 - 1;
+        for header_row in [true, false] {
+            let mut s = EditSession::new_blank(false);
+            for (col, header) in headers.iter().enumerate() {
+                let at = col as u32;
+                s.set_cell_input(0, 0, at, header).unwrap();
+                s.set_cell_input(0, 1, at, &first_value(col).to_string())
+                    .unwrap();
+            }
+            let options = TableCreateOptions {
+                name: Some("Tbl".into()),
+                header_row,
+                ..TableCreateOptions::default()
+            };
+            let id = s.create_table(0, 0, 0, 1, last, options).unwrap();
+            let meant = sums_of(&after.iter().copied().zip(0..).collect::<Vec<_>>());
+            for (col, (formula, _)) in meant.iter().enumerate() {
+                let input = match header_row {
+                    true => format!("={formula}"),
+                    false => format!("=SUM(Tbl[Column{}])", col + 1),
+                };
+                s.set_cell_input(0, 4 + col as u32, 0, &input).unwrap();
+            }
+            if !header_row {
+                s.update_table_options(0, id, &ON).unwrap();
+            }
+            // A blank header of a table without names keeps the one that it had.
+            if header_row || headers.iter().all(|header| !header.is_empty()) {
+                check_cycles(s, after, &meant);
+            }
+        }
+    }
 }

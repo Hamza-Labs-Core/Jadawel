@@ -21,8 +21,8 @@ use crate::model::{
 };
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_key, column_text, unique_column_name_against, validate_table_name, DxfStyle,
-    OpaqueTablePart, TableAutoFilter, TableColumn, TableRawPart,
+    column_names, column_text, validate_table_name, DxfStyle, OpaqueTablePart, TableAutoFilter,
+    TableColumn, TableRawPart, Wanted,
 };
 use crate::table_xml::{
     patch_table_xml, raw_table_has_invalid_dxf_id, rewrite_structured_refs_in_formula,
@@ -717,7 +717,6 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
 
             let mut cols: Vec<TableColumn> = Vec::with_capacity(width);
             let mut used_col_ids: HashSet<u32> = HashSet::new();
-            let mut used_col_names: HashSet<String> = HashSet::new();
             let mut next_cid = 1u32;
             for i in 0..width {
                 let existing = tbl.columns.get(i);
@@ -733,30 +732,33 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         a
                     }
                 };
-                // Prefer existing column name (preserving spaces verbatim); when header_row is
-                // true and column name is empty, read header cell text; ensure unique names.
-                let preferred = existing
-                    .map(|c| c.name.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        if tbl.header_row {
-                            let c_idx = range.start_col.saturating_add(i as u32);
-                            let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
-                            (!txt.trim().is_empty())
-                                .then(|| crate::xml_text::to_column(&txt).into_owned())
-                        } else {
-                            None
-                        }
-                    });
-                let col_name = unique_column_name_against(preferred.as_deref(), &used_col_names);
-                used_col_names.insert(column_key(&col_name));
                 let mut col = existing
                     .cloned()
-                    .unwrap_or_else(|| TableColumn::new(cid, col_name.clone()));
+                    .unwrap_or_else(|| TableColumn::new(cid, String::new()));
                 col.id = cid;
-                col.name = col_name;
                 cols.push(col);
+            }
+            // Prefer existing column name (preserving spaces verbatim); when header_row is
+            // true and column name is empty, read header cell text; ensure unique names.
+            let header_texts = (range.start_col..).zip(&cols).map(|(c_idx, col)| {
+                if !tbl.header_row || !col.name.trim().is_empty() {
+                    return String::new();
+                }
+                let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
+                crate::xml_text::to_column(&txt).into_owned()
+            });
+            let header_texts: Vec<String> = header_texts.collect();
+            let wanted = cols.iter().zip(&header_texts).map(|(col, text)| {
+                if col.name.trim().is_empty() {
+                    Wanted::New(Some(text))
+                } else {
+                    Wanted::Own(&col.name)
+                }
+            });
+            let wanted: Vec<_> = wanted.collect();
+            let names = column_names(HashSet::new(), &wanted);
+            for (col, name) in cols.iter_mut().zip(names) {
+                col.name = name;
             }
 
             let eff_total_row =

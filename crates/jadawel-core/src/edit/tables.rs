@@ -194,26 +194,33 @@ pub(super) fn header_cells<'a>(
 ) -> Result<Vec<(String, Cell)>> {
     // As the names of columns have them.
     let with_breaks = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut used = HashSet::new();
-    let mut out = Vec::new();
-    for (index, col) in cols.enumerate() {
-        let old = wb.sheets[sheet].get_cell(row, col);
-        let text = header_text(wb, old)?;
-        let is_blank = text.trim().is_empty();
-        let too_long = || {
-            tracing::debug!("refused a header that is too long");
-            JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
-        };
-        let name = if is_blank {
-            unique_column_name_against(names(index), &used)
+    let too_long = || {
+        tracing::debug!("refused a header that is too long");
+        JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
+    };
+    let texts = cols.clone().map(|col| {
+        let text = header_text(wb, wb.sheets[sheet].get_cell(row, col))?;
+        let column = to_column(&text).into_owned();
+        Ok((text, column))
+    });
+    let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
+    let wanted = texts.iter().enumerate().map(|(index, (text, column))| {
+        if text.trim().is_empty() {
+            Wanted::New(names(index))
         } else {
-            whole_column_name(&to_column(&text), &used).ok_or_else(too_long)?
-        };
-        used.insert(column_key(&name));
+            Wanted::Own(column)
+        }
+    });
+    let wanted: Vec<Wanted<'_>> = wanted.collect();
+    let all = whole_column_names(HashSet::new(), &wanted).ok_or_else(too_long)?;
+    let mut out = Vec::new();
+    for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
+        let old = wb.sheets[sheet].get_cell(row, col);
+        let is_blank = text.trim().is_empty();
         let shown = column_text(&name);
         let mut value = CellValue::text(&*shown);
         if !is_blank {
-            let added = shown.strip_prefix(with_breaks(&text).as_str());
+            let added = shown.strip_prefix(with_breaks(text).as_str());
             let added = added.ok_or_else(too_long)?;
             if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
                 let mut runs = with_plain_breaks(runs);
