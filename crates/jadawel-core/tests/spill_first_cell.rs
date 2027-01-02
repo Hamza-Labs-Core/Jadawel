@@ -520,6 +520,48 @@ fn older_and_newer_results_share_the_cells_that_there_may_be() {
     }
 }
 
+/// D2 has no cell in the file, and J1 reads it. If the newer results take the last room, there is
+/// still none for it, and nobody may take it for an empty one.
+#[test]
+fn an_older_result_without_a_cell_is_not_read_as_an_empty_one() {
+    let s = session(&[("D1", "2"), ("F1", "=SEQUENCE(3)"), ("J1", "=D2+1")]);
+    let file = Package::read_all(&saved(&s));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">1+1</f><v>2</v></c>";
+    let file = file.replace(SALES, "<c r=\"D1\"><v>2</v></c>", array);
+    let without = file.replace(SALES, "<f>D2+1</f><v>1</v>", "<f>D2+1</f>");
+    for (file, has_result) in [(file, true), (without, false)] {
+        for most in [5, 6] {
+            let limits = SecurityLimits {
+                max_materialized_cells: most,
+                ..Default::default()
+            };
+            let mut wb = parse_bytes(&file.bytes(), Some("a.xlsx"), &limits).unwrap();
+            let what = format!("{most}, {has_result}");
+            for _ in 0..3 {
+                let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+                let cells: usize = wb.sheets.iter().map(|s| s.cells.len()).sum();
+                assert!(cells <= most, "{what}: {cells}");
+                let s = EditSession::from_workbook(wb.clone());
+                assert_eq!(column(&s, "F", 1..=3), ["1", "2", "3"], "{what}");
+                let lacks = &report.unsupported_coords;
+                if most == 6 {
+                    assert_eq!([shown(&s, "D2"), shown(&s, "J1")], ["2", "3"], "{what}");
+                    assert!(lacks.is_empty(), "{what}: {lacks:?}");
+                    continue;
+                }
+                assert!(wb.sheets[0].get_cell(1, 3).is_none(), "{what}");
+                for place in [(0, 1, 3), (0, 0, 9)] {
+                    assert!(lacks.contains(&place), "{what}: {lacks:?}");
+                }
+                assert!(report.incomplete(), "{what}");
+                // Nothing takes the place of the result of the file.
+                let wanted = if has_result { "1" } else { "#LIMIT!" };
+                assert_eq!(shown(&s, "J1"), wanted, "{what}");
+            }
+        }
+    }
+}
+
 /// If the file has no result at all, there is nothing to keep, and the cell says so.
 #[test]
 fn a_formula_without_any_result_still_says_so() {

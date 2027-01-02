@@ -940,6 +940,12 @@ fn recalculate_once(
                                         materialized_followers.insert((s, r, c));
                                         spills.adds_cell();
                                         any_array_changed = true;
+                                    } else {
+                                        // Newer results took the room after the count at the
+                                        // start. What reads this cell has no result then.
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed |= !was_limited;
                                     }
                                 }
                                 if is_follower {
