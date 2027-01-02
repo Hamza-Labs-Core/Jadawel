@@ -2637,6 +2637,7 @@ fn a_number_that_is_the_same_for_every_value_can_be_taken_away_in_a_function() {
 #[test]
 fn an_average_that_is_known_says_whether_it_is_a_zero() {
     let all = ["3", "9", "5"];
+    let open = ["#UNKNOWN!", "", ""];
     let (first, second) = (["3", "", ""], ["9", "", ""]);
     let places = [
         ("AVERAGE(1,-1)", all, false),
@@ -2679,10 +2680,15 @@ fn an_average_that_is_known_says_whether_it_is_a_zero() {
         ("AVERAGE(#,3)", second, true),
         ("AVERAGE(3,#)", second, true),
         ("AVERAGE(#,PRODUCT(#))", first, true),
-        // What is left out between the commas is no number.
-        ("AVERAGE(1,)", first, true),
-        ("AVERAGE(#,)", first, true),
-        ("AVERAGE(1,-1,)", all, false),
+        // Whether one that is left out counts is not known, also if this is used.
+        ("AVERAGE(1,)", open, false),
+        ("AVERAGE(3,)", open, false),
+        ("AVERAGE(,3)", open, false),
+        ("AVERAGE(#,)", open, false),
+        ("AVERAGE(1,-1,)", open, false),
+        // For a sum it makes no difference.
+        ("SUM(1,)", first, true),
+        ("SUM(1,-1,)", all, false),
         // An error stays one.
         ("AVERAGE(1/0,1)", ["#DIV/0!", "", ""], true),
         ("AVERAGE(1,-1,1/0)", ["#DIV/0!", "", ""], true),
@@ -2826,6 +2832,99 @@ fn a_sum_leaves_out_a_text_in_a_cell_with_a_name() {
     check_with_cell("abc", &among);
 }
 
+/// `INDEX` and others give the cell itself, so a text in it is left out as well. `IFS` and `SWITCH`
+/// give its value, and then TRUE is a one, as if it was written there.
+#[test]
+fn a_text_from_a_function_is_left_out_if_it_is_still_the_cell() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let with = |from: &str, place: &str| {
+        format!("LET(i,{from},j,{place},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))")
+    };
+    let cells = [
+        "INDEX(D1:D2,1)",
+        "INDEX(C1:D1,2)",
+        "INDEX(C1:D2,1,2)",
+        "INDEX(D1,1)",
+        "IF(TRUE,D1)",
+        "CHOOSE(2,B2,D1)",
+        "IFERROR(D1,5)",
+        "IFNA(D1,5)",
+        "INDEX(IF(TRUE,D1:D2),1)",
+        "LET(k,D1:D3,INDEX(k,1))",
+    ];
+    let values = [
+        "IFS(TRUE,D1)",
+        "IFS(FALSE,B2,TRUE,D1)",
+        "SWITCH(1,1,D1)",
+        "SWITCH(1,2,B2,D1)",
+    ];
+    // What each of them gives without the cell, whether that is certain to be one, and what it gives
+    // for a 2 and for a one.
+    let places = [
+        ("SUM(i,1)-1", all, false, second, first),
+        ("AVERAGE(i,2)-2", all, false, all, all),
+        ("MAX(i,1)-1", all, false, first, all),
+        ("SUM(i,1)", first, true, ["5", "", ""], second),
+        ("MAX(i,1)", first, true, second, first),
+        ("MIN(i,1)", first, true, first, first),
+        ("MIN(i,3)-2", first, true, all, ["#VALUE!", "", ""]),
+    ];
+    let mut texts = Vec::new();
+    let mut numbers = Vec::new();
+    let mut ones = Vec::new();
+    for (place, of_text, is_one, of_number, of_one) in places {
+        for from in cells {
+            texts.push((with(from, place), of_text, is_one));
+        }
+        // Where a number gives a zero, that is as ordinary as `i-2`, and not looked at here.
+        for from in cells.iter().chain(&values) {
+            if of_number != all {
+                numbers.push((with(from, place), of_number, true));
+            }
+        }
+        for from in values {
+            if of_one != all {
+                ones.push((with(from, place), of_one, true));
+            }
+        }
+    }
+    for cell in ["abc", "TRUE", "=\"2\""] {
+        check_with_cell(cell, &texts);
+    }
+    check_with_cell("TRUE", &ones);
+    check_with_cell("2", &numbers);
+    // For these a zero is only there without the cell.
+    let least = |from: &str| with(from, "1-MIN(i,1)");
+    let of_text: Vec<_> = cells.iter().map(|from| (least(from), all, false)).collect();
+    let of_number: Vec<_> = cells
+        .iter()
+        .map(|from| (least(from), second, true))
+        .collect();
+    check_with_cell("abc", &of_text);
+    check_with_cell("-1", &of_number);
+    // It is the cell that `INDEX` gives that counts, and not another one beside it. C2 is a 30.
+    let beside = [
+        (with("INDEX(C2:D2,1)", "SUM(i,1)-30"), first, true),
+        (with("INDEX(C1:D2,2,1)", "SUM(i,1)-30"), first, true),
+        (with("INDEX(C1:D2,1,2)", "SUM(i,1)-1"), all, false),
+        // Which one it is depends on a cell, and none of them has a number.
+        (with("INDEX(D1:D3,B2-2)", "SUM(i,1)-1"), all, false),
+    ];
+    check_with_cell("abc", &beside);
+    // What a function is told is a block, where TRUE is left out, and a name in it has the value.
+    let told = [
+        (
+            "LAMBDA(v,INDEX(B2:B4,SUM(v,1)-1))(IFS(TRUE,D1))",
+            all,
+            false,
+        ),
+        ("LAMBDA(v,INDEX(B2:B4,SUM(v,1)-1))(D1)", all, false),
+    ];
+    let told = told.map(|(formula, wanted, is_one)| (formula.to_owned(), wanted, is_one));
+    check_with_cell("TRUE", &told);
+}
+
 /// What is in the cell now decides, each time that it changes.
 #[test]
 fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
@@ -2849,6 +2948,75 @@ fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
             assert_eq!(cells::shown(&again, "E1"), wanted, "{formula} opened again");
         }
     }
+}
+
+/// What a function with a name in the workbook reads is worked out before the formula that calls it,
+/// also if that one is further up, and however the function is reached.
+#[test]
+fn what_a_function_of_the_workbook_reads_comes_first() {
+    let names = [
+        ("ReadZ", "LAMBDA(x,$Z$1)"),
+        ("Outer", "LAMBDA(x,ReadZ(x))"),
+        ("Wrapped", "ReadZ(1)"),
+        // These two call each other, which has no end but for a test.
+        ("Ping", "LAMBDA(n,IF(n<1,$Z$1,Pong(n-1)))"),
+        ("Pong", "LAMBDA(n,IF(n<1,$Z$1,Ping(n-1)))"),
+    ];
+    let reads = ["ReadZ(1)", "Outer(1)", "Wrapped"];
+    let start = |formulas: &[String]| {
+        let mut wb = book().workbook().clone();
+        for (name, text) in names {
+            wb.defined_names.insert(name.into(), text.into());
+        }
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "A1", "FALSE");
+        put(&mut s, "Z1", "=IF(A1,\"abc\",2)");
+        for (index, formula) in formulas.iter().enumerate() {
+            put(&mut s, &format!("E{}", 4 * index + 1), formula);
+        }
+        s
+    };
+    let check = |formulas: &[String], of_number: &str, of_text: &str| {
+        let mut s = start(formulas);
+        for (input, wanted) in [
+            ("FALSE", of_number),
+            ("TRUE", of_text),
+            ("FALSE", of_number),
+            ("TRUE", of_text),
+        ] {
+            put(&mut s, "A1", input);
+            let again = EditSession::from_workbook(reopened(s.workbook()));
+            let same = EditSession::from_workbook(s.workbook().clone());
+            for mut s in [same, again] {
+                for _ in 0..2 {
+                    for (index, formula) in formulas.iter().enumerate() {
+                        let found = shown(&s, &format!("E{}", 4 * index + 1));
+                        assert_eq!(found, wanted, "{formula}: A1 is {input}");
+                    }
+                    assert_eq!(s.recalc_report().circular_cells, 0, "{formulas:?}");
+                    s.recalculate_in_place_with_date(None).unwrap();
+                }
+            }
+        }
+    };
+    let all = |with: &dyn Fn(&str) -> String| reads.map(with).to_vec();
+    let mut shown_ones = all(&|read| format!("={read}&\"!\""));
+    shown_ones.push("=Ping(3)&\"!\"".into());
+    check(&shown_ones, "2!", "abc!");
+    for name in ["IFERROR", "IFNA"] {
+        let with = |value: &str, read: &str| {
+            let fallback = format!("LET(i,{read},j,SUM(i,1)-1,f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+            format!("={name}({value},{fallback})")
+        };
+        check(&all(&|read| with("7", read)), "7", "#UNKNOWN!");
+        check(&all(&|read| with("NA()", read)), "9", "3");
+    }
+    // One that reads its own cell this way is in a circle, as it would be without the function.
+    let mut s = start(&[]);
+    put(&mut s, "Z1", "=ReadZ(1)+1");
+    assert_eq!(s.recalc_report().circular_cells, 1);
+    put(&mut s, "Z1", "5");
+    assert_eq!(s.recalc_report().circular_cells, 0);
 }
 
 /// The first power of a value is the value.

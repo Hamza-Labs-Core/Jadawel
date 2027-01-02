@@ -42,6 +42,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+pub(super) use arrays::named_lambda;
 use arrays::{
     can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal, unknown,
     Goal,
