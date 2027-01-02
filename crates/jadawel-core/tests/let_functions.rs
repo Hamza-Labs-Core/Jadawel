@@ -1996,6 +1996,58 @@ fn a_name_that_is_taken_away_from_itself_is_a_zero() {
     ]);
 }
 
+/// A value and the number that is made of it are not always equal, and what is left after numbers
+/// were rounded is not what it would be without that. Nothing is certain then.
+#[test]
+fn a_place_with_something_converted_or_rounded_in_it_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        // TRUE is not equal to one.
+        ("(i=i+0)+0", "B2=3", all, false),
+        ("(i=0+i)+0", "B2=3", all, false),
+        ("(i=i*1)+0", "B2=3", all, false),
+        ("(i=i/1)+0", "B2=3", all, false),
+        ("(i=-(-i))+0", "B2=3", all, false),
+        ("(i+0>=i)+0", "B2=3", all, false),
+        ("(i=i+0)+0", "B2", first, false),
+        ("(i=i+0)+1", "B2=3", first, true),
+        ("(i=i)+0", "B2=3", first, true),
+        ("(i>=i)+0", "B2=3", first, true),
+        ("(i+0=i*1)+0", "B2=3", first, true),
+        ("(-i=-i)+0", "B2=3", first, true),
+        ("i-(i+0)+1", "B2=3", first, true),
+        ("i/(i+0)", "B2=3", first, true),
+        // A small part of a large multiple is a part of the value.
+        ("3-(1000000000*i-999999999*i)", "B2", all, false),
+        ("1000000000*i-999999999*i-i", "B2", all, false),
+        ("1-(i-i)", "B2", first, true),
+        ("1+(-i+i)", "B2", first, true),
+        // The next whole number after this one has no room, so -1 is left.
+        ("1.5+(i+1-1-i)", "B2/3*2^53", all, false),
+        // Less than nothing is left.
+        ("1+MOD((i+14)/10,0.1)", "B2", all, false),
+        ("2+MOD(i,3)", "B2/3*(3*2^52+2)", all, false),
+        ("2+MOD(i,3)", "B2", second, false),
+        ("MOD(i,0.5)", "B2", all, false),
+        ("1+MOD(i,3)", "B2", first, true),
+        ("MOD(i,3)+1", "B2", first, true),
+        ("2+MOD(i=9,3)", "B2", second, true),
+    ];
+    let cases = places.map(|(place, told, wanted, is_one)| {
+        let formula = format!("@LAMBDA(i,INDEX(B2:B4,{place}))(#)");
+        let formula: &'static str = Box::leak(formula.into_boxed_str());
+        (formula, told, wanted, is_one)
+    });
+    check_fallbacks(&cases);
+    check_places(&[
+        ("1000000000*i-999999999*i", ["5", "", ""], true),
+        ("1000000000*i-999999999*i-i", all, false),
+        ("MOD(i,0.5)", all, false),
+        ("MOD(i,3)+1", first, true),
+    ]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
