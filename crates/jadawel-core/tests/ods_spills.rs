@@ -506,11 +506,12 @@ fn a_text_like_an_error_belongs_to_the_one_who_wrote_it() {
                 put(&mut s, "A1", "0");
                 assert_eq!(filled(&s), "#SPILL!|#N/A", "{what}");
 
-                // With its type it is the error that was there.
+                // With its type it is an error. It is the one that was there if it has the same
+                // letters, and nobody can tell who wrote those.
                 let typed = r#" office:value-type="string""#;
                 let mut s = changed(first.workbook(), format, |xml| replaced(xml, typed, text));
                 assert_eq!(value(&s, "F2"), CellValue::Error(CellError::Na), "{what}");
-                let is_same = !is_linked || text == "#N/A";
+                let is_same = text == "#N/A";
                 let range = is_same.then(|| at("F1:F2"));
                 assert_eq!(state(&s, "F1"), (true, range), "{what}");
                 put(&mut s, "A1", "1");
@@ -521,17 +522,256 @@ fn a_text_like_an_error_belongs_to_the_one_who_wrote_it() {
     }
 }
 
-/// Files with the first kind of mark were only made before a release. Some have columns where the
-/// formula had rows, so nobody knows whose the cells are. They stay as they are.
+/// An error that somebody typed with other letters is an error here, and still theirs. It is also
+/// theirs in the next file, where it has the same letters as any other.
+#[test]
+fn an_error_with_other_letters_belongs_to_the_one_who_wrote_it() {
+    let list = "=INDEX({1;#N/A},A1)";
+    for (formula, old, attributes, text, is_ours) in [
+        (list, "#N/A", r##" office:string-value="#n/a""##, "", false),
+        (
+            list,
+            "#N/A",
+            r##" office:string-value="#n/a""##,
+            "#N/A",
+            false,
+        ),
+        (list, "#N/A", r##" office:string-value=" #N/A""##, "", false),
+        (list, "#N/A", "", "#N/a", false),
+        (list, "#N/A", "", "#N/A<text:s/>", false),
+        // The result of the formula is a text.
+        ("=INDEX({1;\"#n/a\"},A1)", "#n/a", "", "#N/A", false),
+        ("=INDEX({1;\"#n/a\"},A1)", "#n/a", "", "#n/a", true),
+        // The same letters as before.
+        (list, "#N/A", r##" office:string-value="#N/A""##, "", true),
+        (list, "#N/A", "", "#N/A", true),
+    ] {
+        let first = book("0", formula);
+        let typed = format!(r#" office:value-type="string"{attributes}"#);
+        for format in FORMATS {
+            let what = format!("{formula}:{attributes} {text} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| {
+                let row = attribute(xml, MARK).end;
+                let row = row + xml[row..].find("</table:table-row>").unwrap();
+                let error = row + xml[row..].find(old).unwrap();
+                let start = xml[..error].rfind("<table:table-cell").unwrap();
+                let end = error + xml[error..].find("</table:table-cell>").unwrap();
+                let (before, after) = (&xml[..start], &xml[end..]);
+                format!("{before}<table:table-cell{typed}><text:p>{text}</text:p>{after}")
+            });
+            assert_eq!(value(&s, "F2"), CellValue::Error(CellError::Na), "{what}");
+            let range = is_ours.then(|| at("F1:F2"));
+            assert_eq!(state(&s, "F1"), (true, range), "{what}");
+            let one = if is_ours { "1" } else { "1|#N/A" };
+            put(&mut s, "A1", "1");
+            assert_eq!(filled(&s), one, "{what}");
+            for _ in 0..2 {
+                s = again(s.workbook(), format);
+                assert_eq!(filled(&s), one, "{what} again");
+                assert_eq!(state(&s, "F1"), (true, None), "{what} again");
+                put(&mut s, "A1", "0");
+                put(&mut s, "A1", "1");
+                assert_eq!(filled(&s), one, "{what} again");
+            }
+            // Without it the formula has its cells again, and gives them back.
+            put(&mut s, "F2", "");
+            put(&mut s, "A1", "0");
+            assert_eq!(state(&s, "F1").1, Some(at("F1:F2")), "{what}");
+            s = again(s.workbook(), format);
+            put(&mut s, "A1", "1");
+            assert_eq!(filled(&s), "1", "{what}");
+        }
+    }
+}
+
+/// An array that somebody made in the cells of a formula has them, also if it begins outside of
+/// them and comes later in the file. One with something wrong gets none, and then nobody does.
+#[test]
+fn an_array_with_a_fixed_size_comes_before_a_mark() {
+    let mut first = book("0", "=INDEX(B2:B4,A1)");
+    put(&mut first, "E2", "8");
+    for (attributes, range) in [
+        (format!(r#" {COLS}="2" {ROWS}="1""#), Some("E2:F2")),
+        // It goes over F3 too.
+        (format!(r#" {COLS}="2" {ROWS}="2""#), Some("E2:F3")),
+        // One has a damaged mark, and the other one leaves the sheet.
+        (format!(r#" {COLS}="2" {ROWS}="1" {MARK}="3 x""#), None),
+        (format!(r#" {COLS}="2" {ROWS}="9999999""#), None),
+        (format!(r#" {COLS}="3" {ROWS}="1""#), Some("E2:G2")),
+    ] {
+        for format in FORMATS {
+            let what = format!("{attributes} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| {
+                let old = r#" office:value-type="float" office:value="8""#;
+                let new = format!(r#" table:formula="of:={{8;9}}"{attributes}{old}"#);
+                let changed = after_formula(xml, old, &new);
+                assert_ne!(changed, xml, "{what}");
+                changed
+            });
+            assert_eq!(state(&s, "E2"), (false, range.map(at)), "{what}");
+            assert_eq!(state(&s, "F1"), (true, None), "{what}");
+            assert_eq!(value(&s, "F2"), CellValue::Number(9.), "{what}");
+            put(&mut s, "A1", "2");
+            for _ in 0..2 {
+                assert_eq!(shown(&s, "F1"), "9", "{what}");
+                assert_eq!(value(&s, "F2"), CellValue::Number(9.), "{what}");
+                s = again(s.workbook(), format);
+                assert_eq!(state(&s, "E2"), (false, range.map(at)), "{what} again");
+                assert_eq!(state(&s, "F1"), (true, None), "{what} again");
+            }
+            put(&mut s, "A1", "0");
+            assert_eq!(shown(&s, "F1"), "#SPILL!", "{what}");
+            assert_eq!(value(&s, "F2"), CellValue::Number(9.), "{what}");
+        }
+    }
+    // Beside each other both have their cells.
+    for format in FORMATS {
+        let mut s = changed(first.workbook(), format, |xml| {
+            let old = r#" office:value-type="float" office:value="8""#;
+            let new = format!(r#" table:formula="of:=[.B2]+5" {COLS}="1" {ROWS}="2"{old}"#);
+            after_formula(xml, old, &new)
+        });
+        assert_eq!(state(&s, "E2"), (false, Some(at("E2:E3"))), "{format}");
+        assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{format}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), "9", "{format}");
+    }
+}
+
+fn put_on(s: &mut EditSession, sheet: usize, cell: &str, input: &str) {
+    let c = at(cell);
+    s.set_cell_input(sheet, c.start_row, c.start_col, input)
+        .unwrap();
+}
+
+/// What [`state`] says about F1 of a sheet, and the values in F1:F3.
+fn on(s: &EditSession, sheet: usize) -> ((bool, Option<MergedRange>), [CellValue; 3]) {
+    let sheet = &s.workbook().sheets[sheet];
+    let cell = sheet.get_cell(0, 5).unwrap();
+    let value = |row| {
+        sheet
+            .get_cell(row, 5)
+            .map_or(CellValue::Empty, |cell| cell.value.clone())
+    };
+    (
+        (cell.spill.is_some(), cell.array_range),
+        [0, 1, 2].map(value),
+    )
+}
+
+/// The results are those of one sheet. A formula that was copied to the same cell of another one
+/// does not get what is there, also if it is the same.
+#[test]
+fn a_mark_counts_only_on_its_own_sheet() {
+    let numbers = |all: [f64; 3]| all.map(CellValue::Number);
+    let one = |n: f64| [CellValue::Number(n), CellValue::Empty, CellValue::Empty];
+    let ours = (true, Some(at("F1:F3")));
+    let mut first = book("0", "=INDEX({3;9;5},A1)");
+    first.add_sheet("Two", false).unwrap();
+    for (cell, input) in [("A1", "0"), ("F1", "777"), ("F2", "9"), ("F3", "5")] {
+        put_on(&mut first, 1, cell, input);
+    }
+    for format in FORMATS {
+        let mut s = changed(first.workbook(), format, |xml| {
+            let mark = attribute(xml, MARK);
+            let start = xml[..mark.start].rfind("<table:table-cell").unwrap();
+            let end = mark.end + xml[mark.end..].find("/>").unwrap();
+            let other = xml.find("office:value=\"777\"").unwrap();
+            let from = xml[..other].rfind("<table:table-cell").unwrap();
+            let to = other + xml[other..].find("/>").unwrap();
+            format!("{}{}{}", &xml[..from], &xml[start..end], &xml[to..])
+        });
+        assert_eq!(on(&s, 0), (ours, numbers([3., 9., 5.])), "{format}");
+        assert_eq!(on(&s, 1), ((true, None), numbers([3., 9., 5.])), "{format}");
+        put_on(&mut s, 1, "A1", "2");
+        for _ in 0..2 {
+            let all = numbers([9., 9., 5.]);
+            assert_eq!(on(&s, 1), ((true, None), all), "{format}");
+            s = again(s.workbook(), format);
+        }
+        put_on(&mut s, 0, "A1", "2");
+        assert_eq!(on(&s, 0).1, one(9.), "{format}");
+        put_on(&mut s, 1, "A1", "1");
+        assert_eq!(on(&s, 1).1, numbers([3., 9., 5.]), "{format}");
+        // With room it has cells of its own, and they are known again there.
+        for cell in ["F2", "F3"] {
+            put_on(&mut s, 1, cell, "");
+        }
+        put_on(&mut s, 1, "A1", "0");
+        s = again(s.workbook(), format);
+        assert_eq!(on(&s, 1), (ours, numbers([3., 9., 5.])), "{format}");
+        put_on(&mut s, 1, "A1", "1");
+        assert_eq!(on(&s, 1).1, one(3.), "{format}");
+    }
+}
+
+/// A sheet is known by its name. Another order changes nothing, and another name from here is saved
+/// with the results. After another program gave it a name nobody knows whose the cells are.
+#[test]
+fn a_sheet_is_known_by_its_name() {
+    let numbers = |all: [f64; 3]| all.map(CellValue::Number);
+    let one = [CellValue::Number(9.), CellValue::Empty, CellValue::Empty];
+    let ours = (true, Some(at("F1:F3")));
+    for name in ["Sales", "R&D \"<2>\"", "المبيعات", "It's 5"] {
+        let mut first = book("0", "=INDEX({3;9;5},A1)");
+        first.add_sheet("Two", false).unwrap();
+        first.rename_sheet(0, name).unwrap();
+        for format in FORMATS {
+            let what = format!("{name} in {format}");
+            let mut s = again(first.workbook(), format);
+            assert_eq!(on(&s, 0), (ours, numbers([3., 9., 5.])), "{what}");
+            // Another name and another place from here.
+            s.rename_sheet(0, "Other").unwrap();
+            s.move_sheet(0, 1).unwrap();
+            let mut s = again(s.workbook(), format);
+            assert_eq!(on(&s, 1), (ours, numbers([3., 9., 5.])), "{what}");
+            put_on(&mut s, 1, "A1", "2");
+            assert_eq!(on(&s, 1).1, one, "{what}");
+
+            // Another program changes the order.
+            let mut s = changed(first.workbook(), format, |xml| {
+                let start = xml.find("<table:table table:name=").unwrap();
+                let end = "</table:table>";
+                let middle = start + xml[start..].find(end).unwrap() + end.len();
+                let last = middle + xml[middle..].find(end).unwrap() + end.len();
+                let (a, b) = (&xml[start..middle], &xml[middle..last]);
+                format!("{}{b}{a}{}", &xml[..start], &xml[last..])
+            });
+            assert_eq!(s.workbook().sheets[1].name, name, "{what}");
+            assert_eq!(on(&s, 1), (ours, numbers([3., 9., 5.])), "{what}");
+            put_on(&mut s, 1, "A1", "2");
+            assert_eq!(on(&s, 1).1, one, "{what}");
+
+            // It changes the name, leaves it out, or gives it to both.
+            for new in [" table:name=\"Else\"", "", " table:name=\"two\""] {
+                let mut s = changed(first.workbook(), format, |xml| {
+                    let start = xml.find("<table:table table:name=").unwrap() + 12;
+                    let value = start + attribute(&xml[start..], "table:name").end + 1;
+                    format!("{}{new}{}", &xml[..start], &xml[value..])
+                });
+                let what = format!("{what}, now{new}");
+                assert_eq!(on(&s, 0), ((true, None), numbers([3., 9., 5.])), "{what}");
+                put_on(&mut s, 0, "A1", "2");
+                assert_eq!(on(&s, 0).1, numbers([9., 9., 5.]), "{what}");
+                let s = again(s.workbook(), format);
+                assert_eq!(on(&s, 0), ((true, None), numbers([9., 9., 5.])), "{what}");
+            }
+        }
+    }
+}
+
+/// Files with the first two kinds of marks were only made before a release. Some have columns where
+/// the formula had rows, and none says which sheet it was, so nobody knows whose the cells are. They
+/// stay as they are.
 #[test]
 fn a_mark_from_before_a_release_takes_no_cells() {
-    for format in FORMATS {
+    for (format, version) in FORMATS.iter().flat_map(|&f| [(f, "1"), (f, "2")]) {
         for has_size in [false, true] {
             for columns in [false, true] {
                 let s = book("0", "=INDEX({3;9;5},A1)");
                 let mut s = changed(s.workbook(), format, |xml| {
                     let mark = &xml[attribute(xml, MARK)];
-                    let old = format!("1{}", mark.strip_prefix('2').unwrap());
+                    let old = format!("{version}{}", mark.strip_prefix('3').unwrap());
                     let mut xml = with(xml, MARK, &old);
                     if has_size {
                         xml = with_size(&xml, "3", "1");
@@ -541,7 +781,7 @@ fn a_mark_from_before_a_release_takes_no_cells() {
                     }
                     xml
                 });
-                let what = format!("{format}, size {has_size}, columns {columns}");
+                let what = format!("{version} in {format}, size {has_size}, columns {columns}");
                 assert_eq!(state(&s, "F1"), (false, None), "{what}");
                 assert_eq!(filled(&s), "3|9|5", "{what}");
                 put(&mut s, "A1", "2");
@@ -612,26 +852,27 @@ fn a_damaged_mark_takes_no_cells() {
     let mark = &xml[attribute(&xml, MARK)];
     let [version, rows, cols, formula, results] =
         mark.split(' ').collect::<Vec<_>>().try_into().unwrap();
-    assert_eq!([version, rows, cols], ["2", "3", "1"]);
+    assert_eq!([version, rows, cols], ["3", "3", "1"]);
     let long = "1".repeat(200);
     let marks = [
         String::new(),
-        "2".to_owned(),
+        "3".to_owned(),
         long.clone(),
-        format!("3 3 1 {formula} {results}"),
-        format!("2 0 1 {formula} {results}"),
-        format!("2 +3 1 {formula} {results}"),
-        format!("2 -3 1 {formula} {results}"),
-        format!("2 4294967299 1 {formula} {results}"),
-        format!("2 2 1 {formula} {results}"),
-        format!("2 3 1 {formula}"),
-        format!("2 3 1 {formula} -"),
-        format!("2 1 1 {formula} {results}"),
-        format!("2 3 1 {formula} {results} 1"),
-        format!("2  3 1 {formula} {results}"),
-        format!("2 3 1 {results} {formula}"),
-        format!("2 3 1 {} {results}", &formula[1..]),
-        format!("2 3 1 ع{} {results}", &formula[2..]),
+        format!("4 3 1 {formula} {results}"),
+        format!("2 3 1 {formula} {results}"),
+        format!("3 0 1 {formula} {results}"),
+        format!("3 +3 1 {formula} {results}"),
+        format!("3 -3 1 {formula} {results}"),
+        format!("3 4294967299 1 {formula} {results}"),
+        format!("3 2 1 {formula} {results}"),
+        format!("3 3 1 {formula}"),
+        format!("3 3 1 {formula} -"),
+        format!("3 1 1 {formula} {results}"),
+        format!("3 3 1 {formula} {results} 1"),
+        format!("3  3 1 {formula} {results}"),
+        format!("3 3 1 {results} {formula}"),
+        format!("3 3 1 {} {results}", &formula[1..]),
+        format!("3 3 1 ع{} {results}", &formula[2..]),
         mark.to_uppercase() + "G",
     ];
     for mark in &marks {
@@ -642,7 +883,7 @@ fn a_damaged_mark_takes_no_cells() {
         assert_eq!(filled(&s), "9|9|5", "{mark}");
     }
     // The results are not the ones that it was made for.
-    let other = format!("2 3 1 {formula} {formula}");
+    let other = format!("3 3 1 {formula} {formula}");
     assert_eq!(
         state(&open_flat(&with(&xml, MARK, &other)), "F1"),
         (true, None)

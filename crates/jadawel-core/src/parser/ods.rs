@@ -13,7 +13,7 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use crate::ods_arrays::{self, Array, Arrays};
+use crate::ods_arrays::{self, Array, Arrays, Found};
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
@@ -47,6 +47,8 @@ enum ParsedOdsCellItem {
         repeat: u32,
         style_id: usize,
         value: CellValue,
+        /// How an error is written, if that is not as here. See [`Found`].
+        error: Option<Arc<str>>,
         formula: Option<Arc<str>>,
         hyperlink: Option<Arc<Hyperlink>>,
         note: Option<(Arc<str>, Arc<str>)>,
@@ -597,7 +599,10 @@ fn parse_odf_document(
 
         let mut places = crate::validation::Places::default();
         let mut filtered = Vec::new();
-        let mut arrays = Vec::new();
+        let mut arrays = Found {
+            is_named: attr_local(table, "name").is_some_and(|name| !name.is_empty()),
+            ..Found::default()
+        };
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
@@ -801,8 +806,13 @@ fn parse_odf_document(
 
     // Merged cells, tables and the values of all rows are there now.
     let mut arrays = Arrays::new(limits);
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for sheet in &wb.sheets {
+        *names.entry(sheet.name.to_lowercase()).or_default() += 1;
+    }
     for (sheet, found) in wb.sheets.iter_mut().zip(&sheet_arrays) {
-        arrays.apply(sheet, found);
+        let is_only = names.get(&sheet.name.to_lowercase()) == Some(&1);
+        arrays.apply(sheet, found, is_only);
     }
 
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
@@ -1414,7 +1424,8 @@ fn read_ods_cells(
         } else {
             None
         };
-        let (value, hyperlink) = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
+        let (value, hyperlink, error) =
+            parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
         let mut frames = Vec::new();
         for frame in cell_node
@@ -1461,6 +1472,7 @@ fn read_ods_cells(
             repeat: repeat_cols,
             style_id,
             value,
+            error,
             formula,
             hyperlink,
             note,
@@ -1537,7 +1549,7 @@ fn parse_ods_row(
     row_node: Node<'_, '_>,
     row_cursor: &mut u32,
     filtered: &mut Vec<(u32, u32)>,
-    arrays: &mut Vec<((u32, u32), Array)>,
+    arrays: &mut Found,
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
@@ -1715,6 +1727,7 @@ fn parse_ods_row(
                     repeat,
                     style_id,
                     value,
+                    error,
                     formula,
                     hyperlink,
                     note,
@@ -1791,9 +1804,15 @@ fn parse_ods_row(
                                 return Err(too_many_cells(limits));
                             }
                         }
-                        // Copies of a formula do not say which cells belong to each of them.
-                        if let Some(array) = array.filter(|_| (repeat_rows, *repeat) == (1, 1)) {
-                            arrays.push(((r, c), array));
+                        let array = match (repeat_rows, *repeat) {
+                            (1, 1) => *array,
+                            _ => array.and_then(Array::repeated),
+                        };
+                        if let Some(array) = array {
+                            arrays.arrays.push(((r, c), array));
+                        }
+                        if let Some(error) = error {
+                            arrays.errors.insert((r, c), error.clone());
                         }
                         if let Some((text, author)) = note {
                             sheet.comments.insert((r, c), text.clone());
@@ -1839,14 +1858,18 @@ pub(crate) fn link_target(href: &str) -> String {
     }
 }
 
+/// The value of a cell, its link, and how an error is written if that is not as here.
+type OdsValue = (CellValue, Option<Arc<Hyperlink>>, Option<Arc<str>>);
+
 fn parse_ods_cell_value(
     cell_node: Node<'_, '_>,
     date_1904: bool,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
-) -> Result<(CellValue, Option<Arc<Hyperlink>>)> {
+) -> Result<OdsValue> {
     let vtype = attr_local(cell_node, "value-type").unwrap_or("");
     let mut link: Option<Arc<Hyperlink>> = None;
+    let mut error = None;
     let mut text_parts: Vec<String> = Vec::new();
 
     for p in cell_node
@@ -1933,7 +1956,7 @@ fn parse_ods_cell_value(
         "date" => {
             if let Some(iso) = attr_local(cell_node, "date-value") {
                 if let Some(serial) = hijri::parse_iso_datetime_to_serial(iso, date_1904) {
-                    return Ok((CellValue::Number(serial), link));
+                    return Ok((CellValue::Number(serial), link, None));
                 }
             }
             account_bytes(total_bytes, display_text.len(), limits)?;
@@ -1941,6 +1964,10 @@ fn parse_ods_cell_value(
         }
         "string" => {
             if let Some(err) = CellError::from_code(&display_text) {
+                if display_text != err.as_str() {
+                    account_bytes(total_bytes, display_text.len(), limits)?;
+                    error = Some(Arc::from(display_text));
+                }
                 CellValue::Error(err)
             } else {
                 account_bytes(total_bytes, display_text.len(), limits)?;
@@ -1954,7 +1981,7 @@ fn parse_ods_cell_value(
         }
     };
 
-    Ok((val, link))
+    Ok((val, link, error))
 }
 
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)

@@ -8,8 +8,14 @@
 //! the formula and of the results in the other cells. Those cells are emptied when the result gets
 //! smaller, so they only belong to the formula again if all of this is still true. What another
 //! program changed in them stays, as if somebody typed it, and so does everything without a mark.
+//!
+//! The results are those of one sheet, which is known by its name. So a mark still counts after the
+//! sheets got another order, and not in a copy on another sheet or after another program gave the
+//! sheet another name. An array with a fixed size comes before every mark. What nobody can tell
+//! apart are cells in which another program wrote the same again that was there.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
@@ -28,9 +34,10 @@ const ROWS: &str = "number-matrix-rows-spanned";
 const COLS: &str = "number-matrix-columns-spanned";
 const MARK: &str = "spill";
 /// The first part of the mark. One with another number says something else, and then the formula is
-/// an ordinary one and the values in the cells stay. No release wrote 1: in some of those files the
-/// rows of a list were columns, and a text looked like an error.
-const VERSION: &str = "2";
+/// an ordinary one and the values in the cells stay. No release wrote 1 or 2: in some files with 1
+/// the rows of a list were columns and a text looked like an error, and with 2 nothing said which
+/// sheet it was and how an error was written.
+const VERSION: &str = "3";
 /// No mark is longer.
 const MOST_BYTES: usize = 128;
 /// So many bytes of a text are as much work as one cell.
@@ -52,6 +59,31 @@ pub(crate) enum Array {
     Fixed(u32, u32),
     /// It fills the cells that it needs.
     Filling(Claim),
+    /// It says this size, but something else about it is wrong or it is one of several copies. It
+    /// gets no cells, and nobody else gets them because of a mark.
+    Doubted(u32, u32),
+}
+
+impl Array {
+    /// The same for a formula that the file has once for several cells. Nothing says which cells
+    /// belong to each of them.
+    pub(crate) fn repeated(self) -> Option<Self> {
+        match self {
+            Self::Fixed(rows, cols) | Self::Doubted(rows, cols) => Some(Self::Doubted(rows, cols)),
+            Self::Filling(_) => None,
+        }
+    }
+}
+
+/// What a sheet of a file has for these formulas.
+#[derive(Default)]
+pub(crate) struct Found {
+    pub(crate) arrays: Vec<(At, Array)>,
+    /// How each error is written that has other letters than here, such as `#n/a`. As a value it is
+    /// the same error, but somebody else wrote it.
+    pub(crate) errors: HashMap<At, Arc<str>>,
+    /// The file has a name for the sheet.
+    pub(crate) is_named: bool,
 }
 
 /// The mark of a formula that fills the cells that it needs.
@@ -133,9 +165,11 @@ pub(crate) fn read(node: Node<'_, '_>) -> Option<Array> {
     let Some(mark) = node.attribute((EXTRA, MARK)) else {
         return spans.map(|(rows, cols)| Array::Fixed(rows, cols));
     };
-    let claim = Claim::read(mark)?;
-    let is_same = spans.is_none_or(|spans| spans == (claim.rows, claim.cols));
-    is_same.then_some(Array::Filling(claim))
+    let is_same = |claim: &Claim| spans.is_none_or(|spans| spans == (claim.rows, claim.cols));
+    match Claim::read(mark).filter(is_same) {
+        Some(claim) => Some(Array::Filling(claim)),
+        None => spans.map(|(rows, cols)| Array::Doubted(rows, cols)),
+    }
 }
 
 fn finish(hash: Sha256) -> Hash {
@@ -152,6 +186,14 @@ fn hash_of(formula: &str) -> Hash {
     finish(hash)
 }
 
+/// The hash of the sheet by which its results are known.
+fn hash_of_sheet(name: &str) -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"sheet\0");
+    hash.update(name.as_bytes());
+    finish(hash)
+}
+
 /// The number that a file gives back for this one.
 fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<f64> {
     match iso_date(wb, cell, number) {
@@ -165,6 +207,24 @@ fn size_of(range: MergedRange) -> (u32, u32) {
         range.end_row - range.start_row + 1,
         range.end_col - range.start_col + 1,
     )
+}
+
+/// The cells from this one on, also if there are not that many on a sheet.
+fn cells_from(at: At, (rows, cols): (u32, u32)) -> MergedRange {
+    MergedRange {
+        start_row: at.0,
+        start_col: at.1,
+        end_row: at.0.saturating_add(rows.saturating_sub(1)),
+        end_col: at.1.saturating_add(cols.saturating_sub(1)),
+    }
+}
+
+/// The size of an array that is saved, if this cell has one.
+fn fixed_size(at: At, cell: &Cell) -> Option<(u32, u32)> {
+    let is_fixed = cell.formula.is_some() && cell.spill.is_none() && DataTable::of(cell).is_none();
+    let range = cell.array_range.filter(|_| is_fixed)?;
+    let is_right = range.is_anchor(at.0, at.1) && range.end_row >= at.0 && range.end_col >= at.1;
+    is_right.then(|| size_of(range))
 }
 
 fn meet(a: MergedRange, b: MergedRange) -> bool {
@@ -185,6 +245,12 @@ pub(crate) struct Arrays {
     taken: BTreeMap<At, u32>,
     /// There was no room to take down what is taken.
     is_full: bool,
+    /// The arrays of this sheet with a fixed size.
+    fixed: BTreeMap<At, MergedRange>,
+    /// What others say that they have, but did not get. They can be right, so no mark gets it.
+    doubted: Vec<MergedRange>,
+    /// The sheet by which its results are known. Without it no result belongs to a mark.
+    place: Option<Hash>,
 }
 
 impl Arrays {
@@ -197,18 +263,46 @@ impl Arrays {
             ),
             taken: BTreeMap::new(),
             is_full: false,
+            fixed: BTreeMap::new(),
+            doubted: Vec::new(),
+            place: None,
         }
     }
 
-    /// Go on with this sheet.
+    /// Go on with this sheet, which is saved.
     pub(crate) fn start(&mut self, sheet: &Sheet) {
+        let name = self.spend_text(sheet.name.len());
+        self.place = name.then(|| hash_of_sheet(&without_lost(&sheet.name)));
+        let sizes = sheet.cells.busy().filter_map(|(&at, cell)| {
+            let size = fixed_size(at, cell)?;
+            Some((at, size))
+        });
+        self.reserve(sheet, sizes);
+    }
+
+    /// Give the arrays with a fixed size their cells, before any mark gets some. Somebody chose
+    /// them, and a mark only says what was true when it was made.
+    fn reserve(&mut self, sheet: &Sheet, sizes: impl Iterator<Item = (At, (u32, u32))>) {
         self.taken.clear();
         self.is_full = false;
+        self.fixed.clear();
+        self.doubted.clear();
         for (_, cell) in sheet.cells.busy() {
             if let Some(table) = DataTable::of(cell) {
                 self.take(table.body);
             }
         }
+        let mut doubted = Vec::new();
+        for (at, size) in sizes {
+            match self.free(sheet, at, size) {
+                Some(range) => {
+                    self.take(range);
+                    self.fixed.insert(at, range);
+                }
+                None => doubted.push(cells_from(at, size)),
+            }
+        }
+        self.doubted = doubted;
     }
 
     fn spend(&mut self, work: usize) -> bool {
@@ -292,12 +386,13 @@ impl Arrays {
             return Some(range);
         }
         let cells = (rows as usize).checked_mul(cols as usize)?;
-        let others = sheet.merged_cells.len() + sheet.tables.len();
+        let others = sheet.merged_cells.len() + sheet.tables.len() + self.doubted.len();
         if cells > MAX_RANGE_EDIT_CELLS || !self.spend(cells + others) || self.is_full {
             return None;
         }
         let has_others = sheet.merged_cells.iter().any(|&other| meet(other, range))
-            || sheet.tables.iter().any(|table| meet(table.range, range));
+            || sheet.tables.iter().any(|table| meet(table.range, range))
+            || self.doubted.iter().any(|&other| meet(other, range));
         let is_taken = |row: u32| {
             // Those in one row do not meet, so the last one that begins in time is enough.
             let mut before = self.taken.range((row, 0)..=(row, range.end_col));
@@ -316,15 +411,18 @@ impl Arrays {
     }
 
     /// The hash of the results in the other cells, with their links. Before a book is saved it is
-    /// there, and the hash is the one of what its file gives back.
+    /// there, and the hash is the one of what its file gives back. `errors` are those of
+    /// [`Found`].
     fn results(
         &mut self,
         sheet: &Sheet,
         range: MergedRange,
         saved: Option<&Workbook>,
+        errors: &HashMap<At, Arc<str>>,
     ) -> Option<Hash> {
         let mut hash = Sha256::new();
         hash.update(b"results\0");
+        hash.update(self.place?);
         let (rows, cols) = size_of(range);
         for number in [range.start_row, range.start_col, rows, cols] {
             hash.update(number.to_le_bytes());
@@ -358,14 +456,21 @@ impl Arrays {
                     value if saved.is_some() => {
                         let text = text.insert(self.saved_text(value)?);
                         // An error is a text in the file, and a text like one is an error then.
-                        match CellError::from_code(text) {
-                            Some(error) => add(ERROR, error.as_str()),
-                            None => add(TEXT, text),
-                        }
+                        // It keeps its letters here.
+                        let is_error = CellError::from_code(text).is_some();
+                        add(if is_error { ERROR } else { TEXT }, text);
                     }
                     // Here it is what it is. Another program can write a text that looks like an
                     // error, and that is no result of the formula.
-                    CellValue::Error(error) => add(ERROR, error.as_str()),
+                    CellValue::Error(error) => match errors.get(&(row, col)) {
+                        Some(text) => {
+                            if !self.spend_text(text.len()) {
+                                return None;
+                            }
+                            add(ERROR, text);
+                        }
+                        None => add(ERROR, error.as_str()),
+                    },
                     value => add(TEXT, &self.text(value)?),
                 }
                 if let Some(link) = &cell.hyperlink {
@@ -414,20 +519,22 @@ impl Arrays {
         if DataTable::of(cell).is_some() {
             return String::new();
         }
+        if cell.spill.is_none() {
+            let Some(&range) = self.fixed.get(&at) else {
+                return String::new();
+            };
+            let (rows, cols) = size_of(range);
+            return format!(r#" table:{COLS}="{cols}" table:{ROWS}="{rows}""#);
+        }
         let range = cell.array_range.filter(|range| {
             range.is_anchor(at.0, at.1) && range.end_row >= at.0 && range.end_col >= at.1
         });
         let range = range.and_then(|range| self.free(sheet, at, size_of(range)));
-        if cell.spill.is_none() {
-            let Some(range) = range else {
-                return String::new();
-            };
-            self.take(range);
-            let (rows, cols) = size_of(range);
-            return format!(r#" table:{COLS}="{cols}" table:{ROWS}="{rows}""#);
-        }
         let range = range.filter(|&range| size_of(range) != (1, 1));
-        let found = range.and_then(|range| Some((range, self.results(sheet, range, Some(wb))?)));
+        let found = range.and_then(|range| {
+            let results = self.results(sheet, range, Some(wb), &HashMap::new())?;
+            Some((range, results))
+        });
         let written = expression(formula, false);
         let mut claim = Claim {
             rows: 1,
@@ -443,54 +550,64 @@ impl Arrays {
         format!(r#" jadawel:{MARK}="{}""#, claim.text())
     }
 
-    /// Give the formulas of a sheet their cells back. All of its cells are there.
-    pub(crate) fn apply(&mut self, sheet: &mut Sheet, found: &[(At, Array)]) {
-        if found.is_empty() {
+    /// Give the formulas of a sheet their cells back. All of its cells are there. `is_only` if no
+    /// other sheet of the file has the same name.
+    pub(crate) fn apply(&mut self, sheet: &mut Sheet, found: &Found, is_only: bool) {
+        if found.arrays.is_empty() {
             return;
         }
-        self.start(sheet);
-        let (mut fixed, mut filling, mut without_cells) = (0_usize, 0_usize, 0_usize);
-        for &(at, array) in found {
+        let is_known = found.is_named && is_only && self.spend_text(sheet.name.len());
+        self.place = is_known.then(|| hash_of_sheet(&sheet.name));
+        let is_open = |at: &At| {
+            let cell = sheet.cells.get(at);
+            cell.is_some_and(|cell| cell.array_range.is_none() && cell.formula.is_some())
+        };
+        let sizes = found.arrays.iter().filter_map(|&(at, array)| match array {
+            Array::Fixed(rows, cols) if is_open(&at) => Some((at, (rows, cols))),
+            _ => None,
+        });
+        self.reserve(sheet, sizes);
+        for &(at, array) in &found.arrays {
+            if let Array::Doubted(rows, cols) = array {
+                self.doubted.push(cells_from(at, (rows, cols)));
+            }
+        }
+        for (at, &range) in &self.fixed {
+            if let Some(cell) = sheet.cells.get_mut(at) {
+                cell.array_range = Some(range);
+                cell.spill = None;
+            }
+        }
+        let (mut filling, mut without_cells) = (0_usize, 0_usize);
+        for &(at, array) in &found.arrays {
+            let Array::Filling(claim) = array else {
+                continue;
+            };
             let cell = sheet.cells.get(&at);
-            let Some(cell) = cell.filter(|cell| cell.array_range.is_none()) else {
+            let cell = cell.filter(|cell| cell.array_range.is_none());
+            let formula = cell.and_then(|cell| cell.formula.as_deref());
+            if formula.is_none_or(|formula| hash_of(formula) != claim.formula) {
                 continue;
-            };
-            let Some(formula) = &cell.formula else {
-                continue;
-            };
-            let (range, spill) = match array {
-                Array::Fixed(rows, cols) => {
-                    let Some(range) = self.free(sheet, at, (rows, cols)) else {
-                        continue;
-                    };
-                    fixed += 1;
-                    (Some(range), None)
-                }
-                Array::Filling(claim) => {
-                    if hash_of(formula) != claim.formula {
-                        continue;
-                    }
-                    let range = claim.results.and_then(|results| {
-                        let range = self.free(sheet, at, (claim.rows, claim.cols))?;
-                        let now = self.results(sheet, range, None)?;
-                        (now == results).then_some(range)
-                    });
-                    filling += 1;
-                    without_cells += usize::from(claim.results.is_some() && range.is_none());
-                    (range, Some(Spill::default().into()))
-                }
-            };
+            }
+            let range = claim.results.and_then(|results| {
+                let range = self.free(sheet, at, (claim.rows, claim.cols))?;
+                let now = self.results(sheet, range, None, &found.errors)?;
+                (now == results).then_some(range)
+            });
+            filling += 1;
+            without_cells += usize::from(claim.results.is_some() && range.is_none());
             if let Some(range) = range {
                 self.take(range);
             }
             if let Some(cell) = sheet.cells.get_mut(&at) {
                 cell.array_range = range;
-                cell.spill = spill;
+                cell.spill = Some(Spill::default().into());
             }
         }
         tracing::debug!(
-            found = found.len(),
-            fixed,
+            found = found.arrays.len(),
+            fixed = self.fixed.len(),
+            doubted = self.doubted.len(),
             filling,
             without_cells,
             "read formulas with several cells"
