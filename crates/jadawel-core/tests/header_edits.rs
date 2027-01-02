@@ -1151,3 +1151,57 @@ fn a_header_with_a_letter_like_an_ascii_one_keeps_its_references() {
         s = EditSession::from_workbook(reopened(s.workbook()));
     }
 }
+
+/// Headers that are pasted together get a number only if it has to be, and room for it is there.
+#[test]
+fn long_headers_that_are_pasted_together_keep_their_last_letter() {
+    let middle = "n".repeat(246);
+    let numbered =
+        |own: &str, first| -> Vec<String> { (first..10).map(|i| format!("{own}{i}")).collect() };
+    let two = |own: &str| vec![own.to_owned(); 2];
+    // `_x212A_` is the sign for Kelvin, which finds no K in ASCII.
+    let kelvin = two(&format!("_X212A_{middle}Z"));
+    let ascii = numbered(&format!("K{middle}Z"), 2);
+    let own = two(&format!("_X0041_{middle}Z"));
+    let pairs = (0..1_000).flat_map(|i| two(&format!("_X0041_v{i}q2")));
+    let many = [pairs.collect(), own, numbered("Price", 3)].concat();
+    for (headers, at) in [
+        ([kelvin.clone(), ascii.clone()].concat(), 1),
+        ([ascii, kelvin].concat(), 9),
+        (many, 2_001),
+    ] {
+        let line = |cell: &dyn Fn(usize) -> String| -> String {
+            let cells: Vec<String> = (0..headers.len()).map(cell).collect();
+            cells.join("\t")
+        };
+        let old = line(&|i| format!("Name{i}"));
+        let text = format!("{old}\n{}", line(&|i| (i + 1).to_string()));
+        let mut s = session(&[]);
+        paste(&mut s, "A1", &Clip::from_text(&text).unwrap());
+        let options = TableCreateOptions {
+            name: Some("Tbl".into()),
+            ..TableCreateOptions::default()
+        };
+        let last = headers.len() as u32 - 1;
+        s.create_table(0, 0, 0, 1, last, options).unwrap();
+        put(&mut s, "A5", &format!("=SUM(Tbl[Name{at}])"));
+        paste(&mut s, "A1", &Clip::from_text(&headers.join("\t")).unwrap());
+        let second = format!("{}2", headers[at]);
+        let check = |s: &EditSession| {
+            let names = names(s, 0);
+            assert_eq!(names[at], second);
+            assert_eq!(names[at - 1], headers[at]);
+            assert!(names.iter().zip(&headers).all(|(a, b)| a.starts_with(&**b)));
+            assert_eq!(formula(s, "A5"), format!("SUM(Tbl[{second}])"));
+            assert_eq!(shown(s, "A5"), (at + 1).to_string());
+        };
+        check(&s);
+        assert!(s.undo());
+        assert_eq!(formula(&s, "A5"), format!("SUM(Tbl[Name{at}])"));
+        assert!(s.redo());
+        check(&s);
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_with_date(None).unwrap();
+        check(&again);
+    }
+}
