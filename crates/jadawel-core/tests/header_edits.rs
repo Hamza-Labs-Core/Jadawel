@@ -831,3 +831,97 @@ fn a_replaced_column_stays_in_its_table() {
         });
     }
 }
+
+/// The names of all three columns have the text, and a wrong one is another column, so its sum is
+/// another one as well.
+#[test]
+fn a_column_after_a_space_stays_in_its_table() {
+    let cells = ["H1", "H2", "H3", "H4"];
+    let formulas = |s: &EditSession| cells.map(|cell| formula(s, cell));
+    let shows = |s: &EditSession| cells.map(|cell| shown(s, cell));
+    let old = [
+        "SUM(Tbl [aa]:Tbl[aX])",
+        "SUM(Tbl[a] : Tbl  [aX])",
+        "SUM(Tbl [[#Data],[aa]])&\" a\"",
+        "SUM(Tbl [aa])+SUM(Tbl [a])",
+    ];
+    for place in [
+        Some(ReplaceIn::Sheet(0)),
+        Some(ReplaceIn::Workbook),
+        // Only one header, and typed.
+        None,
+    ] {
+        let mut s = session(&[
+            ("A1", "aa"),
+            ("B1", "a"),
+            ("C1", "aX"),
+            ("A2", "3"),
+            ("B2", "5"),
+            ("C2", "7"),
+        ]);
+        let options = TableCreateOptions {
+            name: Some("Tbl".into()),
+            ..TableCreateOptions::default()
+        };
+        s.create_table(0, 0, 0, 1, 2, options).unwrap();
+        for (cell, input) in cells.iter().zip(old) {
+            put(&mut s, cell, &format!("={input}"));
+        }
+        assert_eq!(shows(&s), ["15", "12", "3 a", "8"]);
+        let (headers, wanted, text) = match place {
+            Some(place) => {
+                s.replace("a", "aa", with_formulas(), place).unwrap();
+                let wanted = [
+                    "SUM(Tbl[aaaa]:Tbl[aaX])",
+                    "SUM(Tbl[aa] : Tbl[aaX])",
+                    "SUM(Tbl[[#Data],[aaaa]])&\" aa\"",
+                    "SUM(Tbl[aaaa])+SUM(Tbl[aa])",
+                ];
+                (["aaaa", "aa", "aaX"], wanted, "aa")
+            }
+            None => {
+                put(&mut s, "A1", "b");
+                let wanted = [
+                    "SUM(Tbl[b]:Tbl[aX])",
+                    old[1],
+                    "SUM(Tbl[[#Data],[b]])&\" a\"",
+                    "SUM(Tbl[b])+SUM(Tbl [a])",
+                ];
+                (["b", "a", "aX"], wanted, "a")
+            }
+        };
+        let check = |s: &EditSession, [first, second, third, last]: [u32; 4]| {
+            assert_eq!(names(s, 0), headers);
+            let third = format!("{third} {text}");
+            let wanted = [
+                first.to_string(),
+                second.to_string(),
+                third,
+                last.to_string(),
+            ];
+            assert_eq!(shows(s), wanted);
+        };
+        let before = [15, 12, 3, 8];
+        for _ in 0..2 {
+            assert_eq!(formulas(&s), wanted);
+            check(&s, before);
+            s.recalculate_in_place_with_date(None).unwrap();
+            check(&s, before);
+            assert!(s.undo());
+            assert_eq!(names(&s, 0), ["aa", "a", "aX"]);
+            assert_eq!(formulas(&s), old);
+            assert_eq!(shows(&s), ["15", "12", "3 a", "8"]);
+            assert!(s.redo());
+        }
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_with_date(None).unwrap();
+        check(&again, before);
+        put(&mut again, "A2", "4");
+        check(&again, [16, 12, 4, 9]);
+        put(&mut again, "C2", "10");
+        check(&again, [19, 15, 4, 9]);
+        let mut last = EditSession::from_workbook(reopened(again.workbook()));
+        last.recalculate_with_date(None).unwrap();
+        check(&last, [19, 15, 4, 9]);
+    }
+}
