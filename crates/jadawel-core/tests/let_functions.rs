@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Functions that `LET` gives a name, such as `LET(f,LAMBDA(x,x*2),f(3))`.
-use jadawel_core::formula::shown_formula;
+use jadawel_core::formula::{parse_formula, shown_formula, DependencyGraph};
 use jadawel_core::EditSession;
 
 mod cells;
@@ -2990,6 +2990,99 @@ fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
             again.recalculate_in_place_with_date(None).unwrap();
             assert_eq!(cells::shown(&again, "E1"), wanted, "{formula} opened again");
         }
+    }
+}
+
+/// Only so many names of one formula are followed. One with more of them could read anything, also
+/// its own cell, so it has no result. The others are worked out.
+#[test]
+fn a_formula_with_too_many_names_to_follow_has_no_result() {
+    const LIMIT: &str = "#LIMIT!";
+    let start = || {
+        let mut wb = book().workbook().clone();
+        wb.defined_names
+            .insert("ReadZ".into(), "LAMBDA(x,$Z$1)".into());
+        for index in 1..=256 {
+            wb.defined_names.insert(format!("Pad_{index}"), "0".into());
+        }
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "Y1", "5");
+        put(&mut s, "Z1", "=Y1+1");
+        put(&mut s, "B9", "=Y1*2");
+        s
+    };
+    let pads = |count: usize| {
+        let names = (1..=count).map(|index| format!("+Pad_{index}"));
+        names.collect::<String>()
+    };
+    // The function is found last, and is the first one too many.
+    let (most, too_many) = (pads(255), pads(256));
+    let last = format!("=ReadZ(1){too_many}");
+    let first = format!("=0{too_many}+ReadZ(1)");
+
+    // A formula further up that reads Z1 this way.
+    for (formula, wanted) in [
+        (format!("=ReadZ(1){most}"), ["6", "7"]),
+        // The same ones again are no more of them.
+        (format!("=ReadZ(1){most}{most}+ReadZ(2)*0"), ["6", "7"]),
+        (last.clone(), [LIMIT, LIMIT]),
+        (first, [LIMIT, LIMIT]),
+        (format!("=IFERROR(ReadZ(1),1){too_many}"), [LIMIT, LIMIT]),
+        (
+            format!("=SUM(ReadZ(1),INDIRECT(\"B2\")){too_many}"),
+            [LIMIT, LIMIT],
+        ),
+    ] {
+        let mut s = start();
+        put(&mut s, "A1", &formula);
+        put(&mut s, "A2", "=A1+1");
+        assert_eq!(column(&s, "A", 1..=2), wanted, "{formula}");
+        assert_eq!(
+            s.recalc_report().incomplete(),
+            wanted[0] == LIMIT,
+            "{formula}"
+        );
+        for (input, number) in [("7", 8), ("9", 10), ("5", 6)] {
+            put(&mut s, "Y1", input);
+            let (own, next) = (number.to_string(), (number + 1).to_string());
+            let wanted = match wanted[0] {
+                LIMIT => [LIMIT, LIMIT],
+                _ => [own.as_str(), next.as_str()],
+            };
+            assert_eq!(column(&s, "A", 1..=2), wanted, "{formula}: Y1 is {input}");
+            // That is no reason to leave out those that have nothing to do with it.
+            assert_eq!(shown(&s, "Z1"), own, "{formula}: Y1 is {input}");
+            let twice = ((number - 1) * 2).to_string();
+            assert_eq!(shown(&s, "B9"), twice, "{formula}: Y1 is {input}");
+            assert!(!s.recalc_report().timed_out, "{formula}");
+        }
+        // With fewer names it has one.
+        put(&mut s, "A1", "=ReadZ(1)+Pad_1");
+        assert_eq!(column(&s, "A", 1..=2), ["6", "7"], "{formula}");
+        assert!(!s.recalc_report().incomplete(), "{formula}");
+    }
+
+    // In Z1 itself the last one would be a circle that nobody has seen.
+    for (formula, wanted) in [
+        (format!("=ReadZ(1){most}"), "#CIRC!"),
+        (last.clone(), LIMIT),
+    ] {
+        let mut s = start();
+        put(&mut s, "Z1", &formula);
+        put(&mut s, "A1", "=Z1+1");
+        for _ in 0..2 {
+            assert_eq!([shown(&s, "Z1"), shown(&s, "A1")], [wanted; 2], "{formula}");
+            s.recalculate_in_place_with_date(None).unwrap();
+        }
+    }
+
+    // Who asks for the graph is told as well.
+    let s = start();
+    for (formula, is_all) in [(format!("=ReadZ(1){most}"), true), (last, false)] {
+        let parsed = [((0, 0, 0), parse_formula(&formula[1..], 64).unwrap())].into();
+        let graph = DependencyGraph::try_build(s.workbook(), &parsed);
+        let found = graph.map(|graph| graph.deps[&(0, 0, 0)].clone());
+        assert_eq!(found, is_all.then(|| vec![(0, 0, 25)]), "{formula}");
     }
 }
 

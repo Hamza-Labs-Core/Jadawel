@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -285,6 +285,9 @@ pub struct DependencyGraph {
     shared: SharedRanges,
     /// More cells that depend on a cell. They have no part in the order of calculation.
     pub(super) loose: HashMap<CellCoord, Vec<CellCoord>>,
+    /// Formulas that call too much to find all that they read. What is known of them is here, but
+    /// none of them may be worked out with it.
+    pub(super) incomplete: BTreeSet<CellCoord>,
 }
 
 /// Formulas that a graph needs for the cells that depend on them, and not for the order.
@@ -303,7 +306,8 @@ impl DependencyGraph {
     ///
     /// Native targets rely on wall-clock bounding; `wasm32` callers must use
     /// [`Self::try_build`] or [`Self::build_budgeted`] so step-budget exhaustion
-    /// cannot silently return a partial dependency graph.
+    /// cannot silently return a partial dependency graph. So must everybody who has to know about
+    /// a formula that calls too many functions to follow: the graph ends there as well.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn build(wb: &Workbook, parsed: &HashMap<CellCoord, Expr>) -> Self {
         let (g, _, _) = Self::build_budgeted(
@@ -361,11 +365,14 @@ impl DependencyGraph {
             }
 
             let mut cell_deps = Vec::new();
-            let called = if has_functions {
+            let (called, is_all) = if has_functions {
                 called_by(wb, coord, [expr], &mut steps)
             } else {
-                Vec::new()
+                (Vec::new(), true)
             };
+            if !is_all {
+                return (graph, steps, true);
+            }
             let called = called.iter().map(|(at, body)| (*at, body));
             for (at, expr) in std::iter::once((coord, expr)).chain(called) {
                 if collect_expr_deps_budgeted(
@@ -417,10 +424,15 @@ impl DependencyGraph {
             max_steps,
             false,
         )
+        .map(|(graph, steps, timed_out)| {
+            let is_partial = timed_out || !graph.incomplete.is_empty();
+            (graph, steps, is_partial)
+        })
     }
 
     /// `spilled` are the ranges that some of the formulas fill, and the cells of those.
-    /// `also` has what formulas read besides what they say.
+    /// `also` has what formulas read besides what they say. A caller has to look at
+    /// [`Self::incomplete`] as well.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_with_deadline(
         wb: &Workbook,
@@ -451,11 +463,14 @@ impl DependencyGraph {
             let mut cell_deps = Vec::new();
             let also = also.get(&coord).into_iter().flatten();
             let said = std::iter::once(expr).chain(also);
-            let called = if has_functions {
+            let (called, is_all) = if has_functions {
                 called_by(wb, coord, said.clone(), &mut steps)
             } else {
-                Vec::new()
+                (Vec::new(), true)
             };
+            if !is_all {
+                graph.incomplete.insert(coord);
+            }
             let called = called.iter().map(|(at, body)| (*at, body));
             for (at, expr) in said.map(|expr| (coord, expr)).chain(called) {
                 if collect_expr_deps_with_deadline(
@@ -654,8 +669,11 @@ impl DependencyGraph {
 /// dependencies (a name that refers to itself must not recurse forever).
 const MAX_NAME_DEPTH: usize = 8;
 
-/// The most names and functions that are looked up for what one formula calls.
+/// The most names and functions that are looked up for what one formula calls. One with more of them
+/// has no result, see [`DependencyGraph::incomplete`].
 const MAX_FUNCTIONS: usize = 256;
+/// A function that only says that the formula takes more work than there is. Nobody can type this.
+pub(super) const TOO_MUCH: &str = "@LIMIT";
 /// Parser nesting allowed inside a defined name's definition.
 pub(super) const NAME_PARSE_DEPTH: usize = 64;
 
@@ -720,13 +738,14 @@ fn has_functions(wb: &Workbook) -> bool {
 
 /// The functions with a name in the workbook that a formula calls, directly or in another one or
 /// in a name, each of them once, also if it calls itself. What they read is read by the formula,
-/// with their sheet and its cell. What was looked at is added to `steps`.
+/// with their sheet and its cell. What was looked at is added to `steps`. The last part says whether
+/// these are all of them, and not only the first ones of too many.
 fn called_by<'a>(
     wb: &Workbook,
     at: CellCoord,
     formula: impl IntoIterator<Item = &'a Expr>,
     steps: &mut usize,
-) -> Vec<(CellCoord, Expr)> {
+) -> (Vec<(CellCoord, Expr)>, bool) {
     let mut found = Vec::new();
     let mut known = HashSet::new();
     let mut names = Vec::new();
@@ -734,12 +753,14 @@ fn called_by<'a>(
         names_in(at.0, expr, &mut names, steps);
     }
     while let Some((sheet, name, is_call)) = names.pop() {
-        if known.len() >= MAX_FUNCTIONS {
-            break;
-        }
-        if !known.insert((sheet, name.clone(), is_call)) {
+        let key = (sheet, name.clone(), is_call);
+        if known.contains(&key) {
             continue;
         }
+        if known.len() >= MAX_FUNCTIONS {
+            return (found, false);
+        }
+        known.insert(key);
         let from = (sheet, at.1, at.2);
         if is_call {
             // A function is worked out for the sheet where it is called.
@@ -752,7 +773,7 @@ fn called_by<'a>(
             names_in(scope, &value, &mut names, steps);
         }
     }
-    found
+    (found, true)
 }
 
 /// The names in a formula, and the functions that it calls, which the last part says.
