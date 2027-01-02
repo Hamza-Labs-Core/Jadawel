@@ -480,8 +480,14 @@ fn filled(input: &str) -> Vec<String> {
 
 /// The same for a formula in this row, and the two rows below it.
 fn filled_from(first: usize, input: &str) -> Vec<String> {
+    filled_with(&[], first, input)
+}
+
+/// The same with these in other cells.
+fn filled_with(more: &[(&str, &str)], first: usize, input: &str) -> Vec<String> {
     let mut s = book();
-    for (cell, number) in [("C2", "30"), ("C3", "90"), ("C4", "50")] {
+    let tens = [("C2", "30"), ("C3", "90"), ("C4", "50")];
+    for (cell, number) in tens.iter().chain(more) {
         put(&mut s, cell, number);
     }
     put(&mut s, &format!("E{first}"), input);
@@ -1979,7 +1985,8 @@ fn a_name_that_is_taken_away_from_itself_is_a_zero() {
         ("2+(i-i)*5", second, true),
         ("i/i", first, true),
         ("(i=i)+0", first, true),
-        ("i-(i-1)", first, true),
+        // One that is too large for its last digit has nothing left of the 1.
+        ("i-(i-1)", first, false),
         ("i*2-i", ["5", "", ""], true),
         // Another value with the same name, or the same value with another one.
         ("LET(i,5,i-3)", second, true),
@@ -2134,11 +2141,154 @@ fn a_part_of_a_value_that_rounding_can_hide_is_not_taken_for_certain() {
         // All of these numbers have room for each digit.
         ("1E9*i-999999999*i", third, true),
         ("1E9*i-999999999*i-i", all, false),
-        ("1E9*i-999999999*i-i+1", first, true),
+        // Without the value, what was rounded for a large one can be all that is left.
+        ("1E9*i-999999999*i-i+1", first, false),
         ("i*2^20-i*(2^20-1)", third, true),
         // A part of a place can be too small for one.
         ("i/4*4-i+1", first, false),
     ]);
+}
+
+/// Checks the formulas as fallbacks that are used and not used, with this in D1.
+fn check_with_cell(cell: &str, cases: &[(String, [&str; 3], bool)]) {
+    let mut wrong = Vec::new();
+    for name in ["IFERROR", "IFNA"] {
+        for (fallback, wanted, is_one) in cases {
+            let with = |value: &str| {
+                let input = format!("={name}({value},{fallback})");
+                (filled_with(&[("D1", cell)], 1, &input), input)
+            };
+            let (found, used) = with("NA()");
+            if found != *wanted {
+                wrong.push(format!("{used}: {found:?} and not {wanted:?}"));
+            }
+            let (found, unused) = with("7");
+            let wanted = if *is_one { "7" } else { "#UNKNOWN!" };
+            if found != [wanted, "", ""] {
+                wrong.push(format!("{unused}: {found:?} and not {wanted}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "D1 is {cell}:\n{}", wrong.join("\n"));
+}
+
+/// The ways in which a place in a function can get the number in D1. What a parameter gets can be
+/// anything, and what the others get is a cell.
+const WAYS: [&str; 7] = [
+    "LET(i,IFNA(NA(),D1),f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    "LET(i,IFERROR(NA(),D1),f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    "LET(i,D1,f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    "LET(a,D1,i,a+0,f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    "LET(f,LAMBDA(v,LET(i,D1,INDEX(v,#))),f(B2:B4))",
+    "LET(f,LAMBDA(v,INDEX(v,#)),f(B2:B4))",
+    "LET(f,LAMBDA(v,i,INDEX(v,#)),f(B2:B4,D1))",
+];
+
+/// Each place in each of the ways, where the last two say whether it is certain to be one for a
+/// cell, and for a parameter.
+fn in_all_ways<'a>(
+    places: &[(&str, [&'a str; 3], bool, bool)],
+) -> Vec<(String, [&'a str; 3], bool)> {
+    let mut cases = Vec::new();
+    for way in WAYS {
+        for &(place, wanted, of_cell, of_told) in places {
+            // Without a name for it, the cell itself is in the place.
+            let has_name = way.contains("i,");
+            let place = if has_name {
+                place.to_owned()
+            } else {
+                place.replace('i', "D1")
+            };
+            let is_told = way.contains("v,i,");
+            let is_one = if is_told { of_told } else { of_cell };
+            cases.push((way.replace('#', &place), wanted, is_one));
+        }
+    }
+    cases
+}
+
+/// A sheet has only so many rows, but a cell can have any number. What is added to a large one can
+/// be lost, and then nothing is left where the formula looks as if there was something.
+#[test]
+fn a_place_made_of_a_cell_with_a_large_number_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        ("i+1-i", all, false, false),
+        ("1+i-i", all, false, false),
+        ("-i+(i+1)", all, false, false),
+        ("(i+1-i)*2", all, false, false),
+        // This one has room, and with another cell it would have none.
+        ("i+2-i", second, false, false),
+        ("i-(i-1)", first, false, false),
+        // Nothing is rounded here, whatever the number is.
+        ("i-i", all, false, false),
+        ("i-i+1", first, true, true),
+        ("1+(i-i)", first, true, true),
+        ("2-(i-i)*5", second, true, true),
+        ("i/i", first, true, true),
+    ];
+    for cell in ["=2^53", "9007199254740992"] {
+        check_with_cell(cell, &in_all_ways(&places));
+    }
+    // With a place in the cell there is a 1, but the formula is no more certain than before.
+    let places = [
+        ("i+1-i", first, false, false),
+        ("i-i+1", first, true, true),
+        ("i*2-i", second, true, false),
+        ("i+1-1", second, true, false),
+    ];
+    check_with_cell("2", &in_all_ways(&places));
+    // The number is worked out of a cell that is a place.
+    check_with_cell(
+        "3",
+        &in_all_ways(&[("(i-1)*2^52+1-(i-1)*2^52", all, false, false)]),
+    );
+    let large = "LET(i,IFNA(NA(),(B2-1)*2^52),f,LAMBDA(v,INDEX(v,#)),f(B2:B4))";
+    let of = |place: &str, wanted, is_one| (large.replace('#', place), wanted, is_one);
+    check_with_cell(
+        "",
+        &[
+            of("i+1-i", all, false),
+            of("i-i", all, false),
+            of("i-i+1", first, true),
+        ],
+    );
+}
+
+/// Where a large number is added and taken away again, the whole value can be lost.
+#[test]
+fn a_place_that_rounding_can_take_away_is_not_taken_for_certain() {
+    let all = ["3", "9", "5"];
+    let (first, third) = (["3", "", ""], ["5", "", ""]);
+    check_with_cell(
+        "3",
+        &in_all_ways(&[
+            ("i+1E17-1E17", all, false, false),
+            ("1E17+i-1E17", all, false, false),
+            ("-1E17+i+1E17", all, false, false),
+            ("-(i+1E17-1E17)", all, false, false),
+            // These have room for every place.
+            ("i+1E15-1E15", third, true, false),
+            ("i+2^51-2^51", third, true, false),
+            ("i+1E17*0", third, true, false),
+            ("i+(1E17-1E17)", third, true, false),
+        ]),
+    );
+    let lost = "LET(i,IFNA(NA(),B2),f,LAMBDA(v,INDEX(v,i+1E17-1E17)),f(B2:B4))";
+    check_with_cell("", &[(lost.to_owned(), all, false)]);
+    // A little less than one is no place, and these are as large as they look for the others.
+    let named = "LET(i,D1,f,LAMBDA(v,INDEX(v,#)),f(B2:B4))";
+    let of = |place: &str, wanted, is_one| (named.replace('#', place), wanted, is_one);
+    check_with_cell(
+        "1",
+        &[
+            of("1/49*i*49", all, false),
+            of("i*3/3", first, true),
+            of("(i-1)/7+1", first, true),
+            of("i*1.5", first, true),
+        ],
+    );
 }
 
 /// A name has one value however it was worked out, and so have the same steps with it. Another name

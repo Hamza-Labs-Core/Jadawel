@@ -24,6 +24,8 @@ pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
         is_inside: false,
         seen: 0,
         lines: 0,
+        cells: HashMap::new(),
+        is_named: false,
     };
     let mut left = MOST_SEEN;
     // [`block`] knows nothing about what a function is told. Without one, what it says stays.
@@ -42,6 +44,8 @@ pub(super) fn takes_all(wb: &Workbook, at: CellCoord, expr: &Expr) -> All {
         is_inside: false,
         seen: 0,
         lines: 0,
+        cells: HashMap::new(),
+        is_named: false,
     };
     let found = look.part(at, expr, 0);
     if found.fills() {
@@ -345,7 +349,8 @@ impl Range {
     }
 }
 
-/// The largest place that somebody can want. A cell that stands for one is a whole number up to it.
+/// The largest place that somebody can want. This is about places alone: a cell can have any number,
+/// also where a place is made of it, so nothing else about its value is known from this.
 const MOST_PLACES: f64 = MAX_EXCEL_ROWS as f64;
 /// What can be lost of a number, as a part of it, where something is worked out with it: once for
 /// the number itself, and for what is known about it once more for each of its two parts.
@@ -371,15 +376,18 @@ fn has_room(most: f64, last: f64) -> bool {
     most <= 2_f64.powi(53) * last
 }
 
-/// A number as a multiple of the value of one name, and something added to that. A value that is
-/// not known is the same one wherever its name is used, so `i-i` is nothing whatever `i` is.
+/// A number as a multiple of the value of one name or cell, and something added to that. A value
+/// that is not known is the same one wherever it is used, so `i-i` is nothing whatever `i` is.
 ///
 /// This is how the formula is written, and what is worked out can be another number because of
-/// rounding. [`Self::is_exact`] says that it is this one for any value. For a value that is a place,
-/// [`Self::slack`] and [`Self::drift`] say how far away it can be.
+/// rounding. [`Self::is_exact`] says that it is this one for any value.
+///
+/// How far away it can be is there twice. [`Self::slack`] and [`Self::drift`] are for a value that
+/// is a place, a whole number up to [`MOST_PLACES`], for which many steps round nothing. The other
+/// two are for any value: with 2^53 for `i` nothing is left of the 1 in `i+1-i`.
 #[derive(Clone, Copy, PartialEq)]
 struct Line {
-    /// The value of a name, each with a number of its own.
+    /// The value of a name or cell, each with a number of its own.
     of: u64,
     times: f64,
     plus: f64,
@@ -393,12 +401,27 @@ struct Line {
     slack: f64,
     /// The same for what does not depend on the value.
     drift: f64,
+    /// As `slack` and `drift`, for a value that can be any number.
+    far_slack: f64,
+    far_drift: f64,
+    /// What is worked out for the first place, in the same steps and with the same rounding. It is
+    /// the result itself if that does not depend on the value, and no number if nobody knows it.
+    one: f64,
 }
 
 impl Line {
     /// A value of which nothing is left, and perhaps something that came from rounding.
     const NOTHING: Self = Self {
         is_exact: false,
+        ..Self::fixed(0.)
+    };
+
+    /// Nothing is known about it.
+    const LOST: Self = Self {
+        is_exact: false,
+        drift: f64::INFINITY,
+        far_drift: f64::INFINITY,
+        one: f64::NAN,
         ..Self::fixed(0.)
     };
 
@@ -412,15 +435,19 @@ impl Line {
             is_itself: false,
             slack: 0.,
             drift: 0.,
+            far_slack: 0.,
+            far_drift: 0.,
+            one: number,
         }
     }
 
-    /// The value of a name.
+    /// The value of a name or cell.
     fn value(of: u64) -> Self {
         Self {
             of,
             times: 1.,
             is_itself: true,
+            one: 1.,
             ..Self::fixed(0.)
         }
     }
@@ -431,6 +458,16 @@ impl Line {
             && other.is_exact
             && (self.of, self.times, self.plus) == (other.of, other.times, other.plus)
             && self.times != 0.
+    }
+
+    /// Whether it is the same number for every value, also after rounding.
+    fn is_constant(self) -> bool {
+        self.times == 0. && self.slack == 0. && self.far_slack == 0.
+    }
+
+    /// Whether it is certainly nothing, which changes no number that it is added to.
+    fn is_empty(self) -> bool {
+        self.is_constant() && self.plus == 0. && self.drift == 0. && self.far_drift == 0.
     }
 
     /// How far away from this the number can be for a place.
@@ -453,21 +490,30 @@ impl Line {
         left.is_nan() || left <= 0.
     }
 
-    /// Whether it can be a zero for `INDEX` because nothing is left of the value.
+    /// Whether it can be a zero for `INDEX` because nothing is left of the value, or because of
+    /// rounding. A place such as `i-1` is none for the first row, but that is how it is written, so
+    /// it is as ordinary as `i`.
     fn can_vanish(self) -> bool {
-        let off = self.off() + self.times.abs() * MOST_PLACES;
-        let least = self.plus.abs() - off;
-        self.is_loose() && (least.is_nan() || least < 1.)
-    }
-
-    /// The same for other places of which perhaps nothing is left, as a number that is not certain.
-    fn loose(self) -> Option<Self> {
-        self.is_loose().then(|| Self {
-            is_exact: self.is_exact && self.times == 0.,
-            slack: 0.,
-            drift: self.off() + self.times.abs() * MOST_PLACES,
-            ..Self::fixed(self.plus)
-        })
+        let is_zero = |number: f64| number.is_nan() || number.abs() < 1.;
+        let is_gone = |left: f64| left.is_nan() || left <= 0.;
+        if self.is_constant() {
+            return is_zero(self.one);
+        }
+        let size = self.times.abs();
+        // The value can be larger than any place, and what was rounded grows with it.
+        if is_gone(size - self.far_slack - self.far_drift / MOST_PLACES) {
+            return true;
+        }
+        // This grows with each place. If it is no zero for the first one as it is written, rounding
+        // can still make it one there, or for the next one.
+        let first = size + self.plus * self.times.signum();
+        let off = self.slack + self.drift;
+        if first + off >= 1. {
+            let second = first + size - off - self.slack;
+            is_zero(self.one) || second.is_nan() || second < 1.
+        } else {
+            is_gone(size - off)
+        }
     }
 
     /// This many times as much. `is_short` if nothing of `by` itself was rounded.
@@ -475,8 +521,12 @@ impl Line {
         let is_sign = by.abs() == 1.;
         let last = self.last_digit() * last_digit(by);
         let is_clean = is_short && self.off() == 0. && has_room(self.most() * by.abs(), last);
+        // Twice as much, or a half, has the same digits.
+        let is_shift = is_short && last_digit(by) == by.abs();
+        let is_always = is_shift || (is_clean && self.is_constant());
         let (times, plus) = (self.times * by, self.plus * by);
-        let rounded = if is_sign || is_clean { 0. } else { ROUNDED };
+        let rounded = if is_always || is_clean { 0. } else { ROUNDED };
+        let far = if is_always { 0. } else { ROUNDED };
         Self {
             times,
             plus,
@@ -484,6 +534,9 @@ impl Line {
             is_itself: false,
             slack: self.slack * by.abs() + times.abs() * rounded,
             drift: self.drift * by.abs() + plus.abs() * rounded,
+            far_slack: self.far_slack * by.abs() + times.abs() * far,
+            far_drift: self.far_drift * by.abs() + plus.abs() * far,
+            one: self.one * by,
             ..self
         }
     }
@@ -492,35 +545,56 @@ impl Line {
         let times = self.times + other.times;
         let is_simple = self.plus == 0. && other.plus == 0.;
         let is_one = self.times == 0. || other.times == 0. || times == 0.;
-        let adds_nothing = |line: Self| line.most() == 0. && line.off() == 0.;
+        let is_exact = self.is_exact && other.is_exact && is_simple && is_one;
         let last = self.last_digit().min(other.last_digit());
         let is_clean =
             self.off() == 0. && other.off() == 0. && has_room(self.most() + other.most(), last);
-        let rounded = if is_clean || adds_nothing(self) || adds_nothing(other) {
-            0.
-        } else {
-            ROUNDED
-        };
+        let is_always = is_exact
+            || self.is_empty()
+            || other.is_empty()
+            || (is_clean && self.is_constant() && other.is_constant());
+        let rounded = if is_always || is_clean { 0. } else { ROUNDED };
+        let far = if is_always { 0. } else { ROUNDED };
+        let (all_times, all_plus) = (
+            self.times.abs() + other.times.abs(),
+            self.plus.abs() + other.plus.abs(),
+        );
         Self {
-            of: if self.times == 0. { other.of } else { self.of },
+            of: if self.is_constant() {
+                other.of
+            } else {
+                self.of
+            },
             times,
             plus: self.plus + other.plus,
-            is_exact: self.is_exact && other.is_exact && is_simple && is_one,
+            is_exact,
             is_itself: false,
-            slack: self.slack + other.slack + (self.times.abs() + other.times.abs()) * rounded,
-            drift: self.drift + other.drift + (self.plus.abs() + other.plus.abs()) * rounded,
+            slack: self.slack + other.slack + all_times * rounded,
+            drift: self.drift + other.drift + all_plus * rounded,
+            far_slack: self.far_slack + other.far_slack + all_times * far,
+            far_drift: self.far_drift + other.far_drift + all_plus * far,
+            one: self.one + other.one,
         }
     }
 
-    /// This many times as much, where `by` depends on no value.
+    /// This many times as much, where nothing of `by` is a multiple of a value.
     fn multiplied(self, by: Self) -> Self {
         let off = by.off();
+        // What was rounded in it has no end for any value, if it depends on one.
+        let far = if by.is_constant() {
+            by.far_drift
+        } else {
+            f64::INFINITY
+        };
         let found = self.scaled(by.plus, true);
-        let more = |part: f64| if off == 0. { 0. } else { part * off };
+        let more = |part: f64, off: f64| if off == 0. { 0. } else { part * off };
         Self {
             is_exact: found.is_exact && by.is_exact,
-            slack: found.slack + more(self.times.abs() + self.slack),
-            drift: found.drift + more(self.plus.abs() + self.drift),
+            slack: found.slack + more(self.times.abs() + self.slack, off),
+            drift: found.drift + more(self.plus.abs() + self.drift, off),
+            far_slack: found.far_slack + more(self.times.abs() + self.far_slack, far),
+            far_drift: found.far_drift + more(self.plus.abs() + self.far_drift, far),
+            one: self.one * by.one,
             ..found
         }
     }
@@ -528,12 +602,14 @@ impl Line {
     /// What is worked out with both, if it is such a number as well.
     fn with(self, op: BinaryOp, other: Self) -> Option<Self> {
         let (mut a, mut b) = (self, other);
-        if a.of != b.of {
+        if a.of != b.of && !a.is_constant() && !b.is_constant() {
             // Only one of the values can be in it.
             if b.is_loose() {
-                b = b.loose()?;
+                b = Self::LOST;
+            } else if a.is_loose() {
+                a = Self::LOST;
             } else {
-                a = a.loose()?;
+                return None;
             }
         }
         match op {
@@ -541,11 +617,14 @@ impl Line {
             BinaryOp::Sub => Some(a.sum(b.scaled(-1., true))),
             BinaryOp::Mul if b.times == 0. => Some(a.multiplied(b)),
             BinaryOp::Mul if a.times == 0. => Some(b.multiplied(a)),
-            BinaryOp::Div if b.times == 0. && b.plus != 0. && b.off() == 0. => {
+            BinaryOp::Div
+                if b.is_constant() && b.plus != 0. && b.drift == 0. && b.far_drift == 0. =>
+            {
                 let is_short = last_digit(b.plus) == b.plus.abs();
                 let found = a.scaled(1. / b.plus, is_short);
                 Some(Self {
                     is_exact: found.is_exact && b.is_exact,
+                    one: a.one / b.one,
                     ..found
                 })
             }
@@ -584,7 +663,7 @@ struct Number {
     /// one is. `INDEX` leaves out what comes after the point, and then it is a zero. What is made
     /// of it stays that.
     is_small: bool,
-    /// What it is of the value of a name, if it is not known. See [`Line`].
+    /// What it is of the value of a name or cell, if it is not known. See [`Line`].
     line: Option<Line>,
     /// The same for the last name that got it. That one has its value once, however it was worked
     /// out, so `j-j` is nothing for `LET(j,i+1,j-j)` as well, where `i+1` can have been rounded.
@@ -928,10 +1007,20 @@ impl Number {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
         );
         let (never_zero, mut range) = self.size_of(op, other);
-        let line = self.lines(op, other, |number| number.line);
-        let own = self.lines(op, other, |number| number.own);
+        let same = self.with_itself(op, other, is_repeated);
+        let (line, own) = match (op, same) {
+            // Nothing is rounded there, however the value was worked out.
+            (BinaryOp::Sub | BinaryOp::Div, Some(number)) => {
+                let fixed = Some(Line::fixed(number));
+                (fixed, fixed)
+            }
+            _ => (
+                self.lines(op, other, |number| number.line),
+                self.lines(op, other, |number| number.own),
+            ),
+        };
         let is_gone = |line: Line| line.is_exact && line.times == 0.;
-        if let Some(number) = self.with_itself(op, other, is_repeated) {
+        if let Some(number) = same {
             range = Range::only(number);
         } else if line.is_some_and(is_gone) || own.is_some_and(is_gone) {
             range = Range::only(0.);
@@ -993,8 +1082,12 @@ struct Look<'a> {
     is_inside: bool,
     /// The parts that were looked at.
     seen: u64,
-    /// The values of names that are not known. See [`Line`].
+    /// The values of names and cells that are not known. See [`Line`].
     lines: u64,
+    /// Those of cells. One has the same value wherever the formula reads it.
+    cells: HashMap<CellCoord, u64>,
+    /// This is in a `LET`.
+    is_named: bool,
 }
 
 impl Look<'_> {
@@ -1024,6 +1117,27 @@ impl Look<'_> {
             value,
             before: self.names.take(),
         }));
+    }
+
+    /// The number in a cell. Without a function or a name, one of the cells is what somebody wants,
+    /// and what is made of it is not looked at.
+    fn cell(&mut self, at: CellCoord, sheet: Option<&str>, row: u32, col: u32) -> Number {
+        let sheet = match sheet {
+            Some(name) => self.wb.sheet_index_by_name(name),
+            None => Some(at.0),
+        };
+        let line = sheet
+            .filter(|_| self.is_inside || self.is_named)
+            .map(|sheet| {
+                let next = self.lines + 1;
+                let of = *self.cells.entry((sheet, row, col)).or_insert(next);
+                self.lines = self.lines.max(of);
+                Line::value(of)
+            });
+        Number {
+            line,
+            ..Number::cell()
+        }
     }
 
     /// What a name stands for that gets this.
@@ -1153,16 +1267,22 @@ impl Look<'_> {
                 }
             },
             Expr::RangeRef {
+                sheet,
                 start_row,
                 start_col,
                 end_row,
                 end_col,
-                ..
             } => Seen {
-                number: Number::cell(),
+                number: if (start_row, start_col) == (end_row, end_col) {
+                    self.cell(at, sheet.as_deref(), *start_row, *start_col)
+                } else {
+                    Number::cell()
+                },
                 ..Seen::sure(start_row != end_row, start_col != end_col)
             },
-            Expr::CellRef { .. } => Seen::one(Number::cell()),
+            Expr::CellRef { sheet, row, col } => {
+                Seen::one(self.cell(at, sheet.as_deref(), *row, *col))
+            }
             // How many cells they mean is not known before.
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
@@ -1196,7 +1316,13 @@ impl Look<'_> {
                     UnaryOp::Pos => 1.,
                     UnaryOp::Percent => 0.01,
                 };
-                let scaled = |line: Line| line.scaled(by, *op != UnaryOp::Percent);
+                let scaled = |line: Line| match op {
+                    UnaryOp::Percent => Line {
+                        one: line.one / 100.,
+                        ..line.scaled(by, false)
+                    },
+                    _ => line.scaled(by, true),
+                };
                 number.line = number.line.map(scaled);
                 number.own = number.own.map(scaled);
                 number.is_rest = false;
@@ -1415,6 +1541,7 @@ impl Look<'_> {
             return Seen::error();
         }
         let outside = self.names.clone();
+        let was_named = std::mem::replace(&mut self.is_named, true);
         for [name, value] in pairs {
             // The value does not know its own name.
             let value = self.given(at, value, depth);
@@ -1424,6 +1551,7 @@ impl Look<'_> {
         }
         let found = self.part(at, result, depth);
         self.names = outside;
+        self.is_named = was_named;
         found
     }
 }
