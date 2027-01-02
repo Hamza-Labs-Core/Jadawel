@@ -1537,6 +1537,117 @@ fn a_number_of_a_chosen_list_can_be_a_zero() {
     ]);
 }
 
+/// A cell or something that is not looked at can choose between numbers of the formula. Those are
+/// no cells that somebody wants, and with another number a zero can come of them.
+#[test]
+fn a_number_that_something_unknown_chooses_can_become_a_zero() {
+    let all = ["3", "9", "5"];
+    let (second, third) = (["9", "", ""], ["5", "", ""]);
+    let with = "LET(f,LAMBDA(x,N(1)),@INDEX(B2:B4,f(1)#))";
+    check_fallbacks(&[
+        (with, "-IF(LEN(\"x\"),1,2)", all, false),
+        (with, "-CHOOSE(LEN(\"x\"),1,2)", all, false),
+        (with, "-IFS(LEN(\"x\")=1,1,TRUE,2)", all, false),
+        (with, "-SWITCH(LEN(\"x\"),1,1,2)", all, false),
+        (with, "-IFERROR(LEN(\"x\"),2)", all, false),
+        (with, "-IF(B2>1,1,2)", all, false),
+        (with, "-IF(LEN(\"x\"),1,B2)", all, false),
+        // All that can be chosen here is in cells, or more than nothing.
+        (with, "+IF(LEN(\"x\"),B2,B3)-1", third, true),
+        (with, "+IF(LEN(\"x\"),1,2)", second, true),
+    ]);
+}
+
+/// A number that is never a zero stays that if nothing is added to it or it is multiplied by one.
+#[test]
+fn a_number_that_is_no_zero_stays_that_on_its_way() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let value = ["#VALUE!", "", ""];
+    // The function gets too much, and then this is 2.
+    let with = "LET(f,LAMBDA(x,1),@LET(m,IFERROR(f(1,2),MATCH(9,B2:B4,0)),INDEX(B2:B4,#)))";
+    let listed = "LET(f,LAMBDA(x,1),@LET(m,INDEX(IFERROR(f(1,2),{2;3}),1),INDEX(B2:B4,#)))";
+    let mut cases = Vec::new();
+    for formula in [with, listed] {
+        for place in [
+            "m+0",
+            "0+m",
+            "m-0",
+            "m*1",
+            "1*m",
+            "m/1",
+            "m^1",
+            "+m",
+            "--m",
+            "ABS(m)",
+            "ABS(-m)",
+            "INT(m)",
+            "TRUNC(m)",
+            "ROUND(m,0)",
+            "ROUND(m+0,2)*1",
+            "-(0-m)",
+        ] {
+            cases.push((formula, place, second, true));
+        }
+        cases.extend([
+            (formula, "m+1", third, true),
+            (formula, "m*1.5", third, true),
+            (formula, "0-m", value, true),
+            // These can be a zero for another number, and some are one here.
+            (formula, "m-1", first, false),
+            (formula, "m*0.5", first, false),
+            (formula, "m/2", first, false),
+            (formula, "m-2", all, false),
+            (formula, "-m+2", all, false),
+            (formula, "m%", all, false),
+            (formula, "m*0", all, false),
+            (formula, "ROUND(m,-1)", all, false),
+        ]);
+    }
+    check_fallbacks(&cases);
+    check_fallbacks_with_one(&[
+        (
+            "@INDEX(B2:B4,IF(ISERROR(f(#)),MATCH(9,B2:B4,0),0)+0)",
+            "1,2",
+            second,
+            true,
+        ),
+        (
+            "@INDEX(B2:B4,IFERROR(f(#),MATCH(9,B2:B4,0))+0)",
+            "1,2",
+            second,
+            true,
+        ),
+    ]);
+}
+
+/// A cell that is there because of an error is as ordinary as any other, also after a step that
+/// does not change it.
+#[test]
+fn a_cell_in_the_place_of_an_error_stays_one_on_its_way() {
+    let third = ["5", "", ""];
+    let with = "LET(f,LAMBDA(x,1),@LET(i,IFERROR(f(1,2),B2),INDEX(B2:B4,#)))";
+    let cases = [
+        "i",
+        "i*1",
+        "1*i",
+        "i/1",
+        "i^1",
+        "i+0",
+        "-(-i)",
+        "ABS(i)",
+        "INT(i)",
+        "ROUND(i,0)",
+    ]
+    .map(|place| (with, place, third, true));
+    check_fallbacks(&cases);
+    // A number of the formula in it is another matter.
+    check_fallbacks(&[
+        (with, "i*0", ["3", "9", "5"], false),
+        (with, "(i=\"x\")*1", ["3", "9", "5"], false),
+    ]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
