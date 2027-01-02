@@ -98,6 +98,12 @@ fn put(sheet: &mut Sheet, at: (u32, u32), range: MergedRange, values: &[CellValu
     }
 }
 
+/// See [`Cell::lacks_first_result`].
+pub(super) fn lacks_first(wb: &Workbook, (sheet, row, col): CellCoord) -> bool {
+    let cell = wb.sheets.get(sheet).and_then(|s| s.get_cell(row, col));
+    cell.is_some_and(Cell::lacks_first_result)
+}
+
 fn update_extents(sheet: &mut Sheet) {
     (sheet.max_row, sheet.max_col) = sheet.cells.extent();
 }
@@ -360,6 +366,16 @@ impl Spills {
         self.held.contains_key(&at)
     }
 
+    /// Whether the cells around a formula have the result of the file again, which has none for
+    /// the cell of the formula. That one stays empty then: an error in it would be a result of
+    /// our own, and the others would go with it the next time.
+    pub(super) fn lacks_first(&self, wb: &Workbook, at: CellCoord) -> bool {
+        self.held
+            .get(&at)
+            .is_some_and(|held| held.restored || held.unseen)
+            && lacks_first(wb, at)
+    }
+
     /// The cells of formulas that have to stay in doubt, whatever the others are told.
     pub(super) fn stuck(&self) -> impl Iterator<Item = CellCoord> + '_ {
         let stuck = self.held.iter();
@@ -501,7 +517,7 @@ fn nothing_new(
         late.insert(at);
         let sheet = wb.sheets.get_mut(at.0);
         if let Some(cell) = sheet.and_then(|sheet| sheet.get_cell_mut(at.1, at.2)) {
-            if cell.value.is_empty() {
+            if cell.value.is_empty() && !cell.lacks_first_result() {
                 cell.set_result(CellValue::Error(CellError::Limit));
             }
         }

@@ -467,7 +467,11 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
             };
             let at = (index, row, col);
             let is_new = match cell.inputs.0 {
-                0 => is_array(cell) || !cell.worked_out.0 && !cell.value.is_empty(),
+                0 => {
+                    is_array(cell)
+                        || cell.lacks_first_result()
+                        || !cell.worked_out.0 && !cell.value.is_empty()
+                }
                 // It had a new result since.
                 WAS_OLD => !old(at),
                 _ => false,

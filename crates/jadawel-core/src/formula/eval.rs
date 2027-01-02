@@ -448,7 +448,7 @@ fn recalculate_once(
                 .sheets
                 .get(*s)
                 .and_then(|sh| sh.get_cell(*r, *c))
-                .is_some_and(|cell| !cell.value.is_empty())
+                .is_some_and(|cell| !cell.value.is_empty() || cell.lacks_first_result())
             {
                 unsupported_coords.insert((*s, *r, *c));
             }
@@ -505,6 +505,11 @@ fn recalculate_once(
     let mut unknown_coords: BTreeSet<CellCoord> = BTreeSet::new();
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
+            if cell.lacks_first_result() {
+                unknown_coords.insert((s, r, c));
+                unsupported_coords.insert((s, r, c));
+                continue;
+            }
             let is_new = cell.value.is_empty();
             if is_new || cell.worked_out.0 {
                 cell.set_result(CellValue::Error(err));
@@ -658,7 +663,7 @@ fn recalculate_once(
                         .get_mut(coord.0)
                         .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
                     {
-                        if cell.value.is_empty() {
+                        if cell.value.is_empty() && !cell.lacks_first_result() {
                             cell.set_result(CellValue::Error(CellError::Limit));
                         }
                     }
@@ -682,6 +687,7 @@ fn recalculate_once(
                 let val = wb.round_result(coord, val);
                 let used_unsupported = ctx.unsupported;
                 let hit_limit = ctx.limit_hit;
+                let lacks_first = (hit_limit || used_unsupported) && spills.lacks_first(wb, coord);
                 if let Some(cell) = wb
                     .sheets
                     .get_mut(coord.0)
@@ -696,13 +702,17 @@ fn recalculate_once(
                         if ctx.timed_out {
                             timed_out_coords.insert(coord);
                         }
-                        if stays {
+                        if stays || lacks_first {
                             continue;
                         }
-                    } else if used_unsupported && stays {
+                    } else if used_unsupported && (stays || lacks_first) {
                         // The formula needs something this engine cannot compute: whatever the
                         // authoring application cached is the only trustworthy result.
                         unsupported_coords.insert(coord);
+                        if lacks_first {
+                            // What reads this cell finds no result there.
+                            ctx.mark_unknown(coord, true);
+                        }
                         continue;
                     } else {
                         ctx.limit_coords.remove(&coord);
@@ -979,6 +989,8 @@ fn recalculate_once(
                         ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
+                        let lacks_first =
+                            (hit_limit || used_unsupported) && spills.lacks_first(wb, coord);
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
@@ -1015,6 +1027,9 @@ fn recalculate_once(
                                     any_ordinary_changed = true;
                                 }
                                 unsupported_coords.remove(&coord);
+                            }
+                            if lacks_first {
+                                continue;
                             }
                             let val = ctx.without_result(val);
                             if cell.value != val {
