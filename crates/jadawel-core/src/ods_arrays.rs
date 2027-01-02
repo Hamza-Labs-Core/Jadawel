@@ -2,10 +2,12 @@
 //! Formulas with results in several cells, in OpenDocument files.
 //!
 //! The format has a fixed size for an array formula, and nothing for a result that changes its
-//! size. A formula that fills as many cells as it needs also gets a mark that only Jadawel reads.
-//! It has the size, and short hashes of the formula and of the results in the other cells. Those
-//! cells are emptied when the result gets smaller, so they only belong to the formula again if all
-//! of this is still true. What another program changed in them stays, as if somebody typed it.
+//! size. A formula that fills as many cells as it needs gets a mark that only Jadawel reads, and
+//! never the size of an array: nobody could tell it from a real array after a program left out the
+//! mark, and the cells of an array are written over. The mark has the size, and short hashes of
+//! the formula and of the results in the other cells. Those cells are emptied when the result gets
+//! smaller, so they only belong to the formula again if all of this is still true. What another
+//! program changed in them stays, as if somebody typed it, and so does everything without a mark.
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
@@ -15,10 +17,10 @@ use crate::edit::MAX_RANGE_EDIT_CELLS;
 use crate::model::{
     Cell, CellError, CellValue, MergedRange, Sheet, Spill, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use crate::parser::ods::convert_ods_formula;
+use crate::parser::ods::{convert_ods_formula, link_target};
 use crate::security::SecurityLimits;
 use crate::what_if::DataTable;
-use crate::write_ods::{expression, iso_date, without_lost, EXTRA};
+use crate::write_ods::{expression, iso_date, link_address, without_lost, EXTRA};
 
 const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const ROWS: &str = "number-matrix-rows-spanned";
@@ -30,6 +32,8 @@ const VERSION: &str = "1";
 const MOST_BYTES: usize = 128;
 /// So many bytes of a text are as much work as one cell.
 const BYTES_PER_CELL: usize = 32;
+/// The format has dates and no serial numbers, and they are read as those of a book from 1900.
+const READ_FROM_1904: bool = false;
 
 type At = (u32, u32);
 type Hash = [u8; 16];
@@ -141,6 +145,14 @@ fn hash_of(formula: &str) -> Hash {
     finish(hash)
 }
 
+/// The number that a file gives back for this one.
+fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<f64> {
+    match iso_date(wb, cell, number) {
+        Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, READ_FROM_1904),
+        None => Some(number),
+    }
+}
+
 fn size_of(range: MergedRange) -> (u32, u32) {
     (
         range.end_row - range.start_row + 1,
@@ -247,12 +259,13 @@ impl Arrays {
         (!has_formula).then_some(range)
     }
 
-    /// The hash of the results in the other cells. `kept` is the number that a file gives back.
+    /// The hash of the results in the other cells, with their links. Before a book is saved it is
+    /// there, and the hash is the one of what its file gives back.
     fn results(
         &mut self,
         sheet: &Sheet,
         range: MergedRange,
-        kept: &dyn Fn(&Cell, f64) -> Option<f64>,
+        saved: Option<&Workbook>,
     ) -> Option<Hash> {
         let mut hash = Sha256::new();
         hash.update(b"results\0");
@@ -274,15 +287,15 @@ impl Arrays {
                     add(0, "");
                     continue;
                 };
-                // The text of a link is all that a file has of its value.
-                if cell.hyperlink.is_some() {
-                    return None;
-                }
                 match &cell.value {
                     CellValue::Empty => add(0, ""),
                     CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
                     CellValue::Number(number) => {
-                        add(2, &crate::write::number(kept(&cell, *number)?));
+                        let number = match saved {
+                            Some(wb) => kept_number(wb, &cell, *number)?,
+                            None => *number,
+                        };
+                        add(2, &crate::write::number(number));
                     }
                     value => {
                         let text = value.to_plain_string();
@@ -295,6 +308,25 @@ impl Arrays {
                             None => add(3, &without_lost(&text)),
                         }
                     }
+                }
+                if let Some(link) = &cell.hyperlink {
+                    // A file has the value as the text of the link, and no other one.
+                    let (target, text) = if saved.is_some() {
+                        let address = link_address(link);
+                        let text = cell.value.to_plain_string();
+                        (
+                            link_target(&without_lost(&address)),
+                            without_lost(&text).into_owned(),
+                        )
+                    } else {
+                        let text = link.display.as_deref().unwrap_or_default();
+                        (link.target.to_string(), text.to_owned())
+                    };
+                    if !self.spend((target.len() + text.len()) / BYTES_PER_CELL) {
+                        return None;
+                    }
+                    add(4, &target);
+                    add(4, &text);
                 }
             }
         }
@@ -320,23 +352,16 @@ impl Arrays {
             range.is_anchor(at.0, at.1) && range.end_row >= at.0 && range.end_col >= at.1
         });
         let range = range.and_then(|range| self.free(sheet, at, size_of(range)));
-        let spans = |range: MergedRange| {
-            let (rows, cols) = size_of(range);
-            format!(r#" table:{COLS}="{cols}" table:{ROWS}="{rows}""#)
-        };
         if cell.spill.is_none() {
             let Some(range) = range else {
                 return String::new();
             };
             self.take(range);
-            return spans(range);
+            let (rows, cols) = size_of(range);
+            return format!(r#" table:{COLS}="{cols}" table:{ROWS}="{rows}""#);
         }
-        let kept = |cell: &Cell, number: f64| match iso_date(wb, cell, number) {
-            Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, wb.date_1904),
-            None => Some(number),
-        };
         let range = range.filter(|&range| size_of(range) != (1, 1));
-        let found = range.and_then(|range| Some((range, self.results(sheet, range, &kept)?)));
+        let found = range.and_then(|range| Some((range, self.results(sheet, range, Some(wb))?)));
         let written = expression(formula, false);
         let mut claim = Claim {
             rows: 1,
@@ -344,16 +369,12 @@ impl Arrays {
             formula: hash_of(&convert_ods_formula(&without_lost(&written))),
             results: None,
         };
-        let mut out = String::new();
         if let Some((range, results)) = found {
             self.take(range);
             (claim.rows, claim.cols) = size_of(range);
             claim.results = Some(results);
-            // Other programs work it out as an array of this size.
-            out = spans(range);
         }
-        out.push_str(&format!(r#" jadawel:{MARK}="{}""#, claim.text()));
-        out
+        format!(r#" jadawel:{MARK}="{}""#, claim.text())
     }
 
     /// Give the formulas of a sheet their cells back. All of its cells are there.
@@ -385,7 +406,7 @@ impl Arrays {
                     }
                     let range = claim.results.and_then(|results| {
                         let range = self.free(sheet, at, (claim.rows, claim.cols))?;
-                        let now = self.results(sheet, range, &|_, number| Some(number))?;
+                        let now = self.results(sheet, range, None)?;
                         (now == results).then_some(range)
                     });
                     filling += 1;

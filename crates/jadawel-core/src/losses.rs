@@ -402,8 +402,8 @@ pub struct OdsGaps {
     pub protection: bool,
     /// Functions that only Excel has, and array formulas of a fixed size.
     pub formulas: bool,
-    /// Formulas that fill as many cells as they need. They still do here, but for other programs
-    /// the file only has the cells that they fill now.
+    /// Formulas that fill as many cells as they need. They still do here, unless there are too many
+    /// results to look at, but for other programs all cells after the first one have plain values.
     pub filled_cells: bool,
     /// Values and formulas under merged cells.
     pub covered_cells: bool,

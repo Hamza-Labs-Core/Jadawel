@@ -9,8 +9,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::chart_edit::worksheet_pictures::media;
 use crate::model::{
-    BorderEdge, BorderLineStyle, Cell, CellValue, HorizontalAlign, ImagePlaceholder, VerticalAlign,
-    Workbook,
+    BorderEdge, BorderLineStyle, Cell, CellValue, HorizontalAlign, Hyperlink, ImagePlaceholder,
+    VerticalAlign, Workbook,
 };
 use crate::security::{SafeZip, SecurityLimits};
 use crate::validation::{Marks, Part};
@@ -67,6 +67,18 @@ pub(crate) fn without_lost(text: &str) -> Cow<'_, str> {
 
 fn formula(text: &str) -> String {
     expression(text, false)
+}
+
+/// Where a link goes, as a file has it.
+pub(crate) fn link_address(link: &Hyperlink) -> String {
+    if link.is_external {
+        return link.target.to_string();
+    }
+    let target = link.target.trim_start_matches('#');
+    target.rsplit_once('!').map_or_else(
+        || format!("#{target}"),
+        |(sheet, at)| format!("#{sheet}.{at}"),
+    )
 }
 
 pub(crate) fn expression(text: &str, in_name: bool) -> String {
@@ -1246,18 +1258,9 @@ fn write_spreadsheet_body(
                     tag + 1
                 };
                 if let Some(link) = &cell.hyperlink {
-                    let href = if link.is_external {
-                        link.target.to_string()
-                    } else {
-                        let target = link.target.trim_start_matches('#');
-                        target.rsplit_once('!').map_or_else(
-                            || format!("#{target}"),
-                            |(sheet, at)| format!("#{sheet}.{at}"),
-                        )
-                    };
                     let open = format!(
                         r#"<text:a xlink:type="simple" xlink:href="{}">"#,
-                        escape(&href)
+                        escape(&link_address(link))
                     );
                     if out[inside..].starts_with("<text:p>") {
                         let end = inside + out[inside..].find("</text:p>").unwrap();

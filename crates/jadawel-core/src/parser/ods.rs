@@ -1827,6 +1827,18 @@ fn parse_ods_row(
     Ok(())
 }
 
+/// Where a link of a file goes, as a cell has it.
+pub(crate) fn link_target(href: &str) -> String {
+    let Some(place) = href.strip_prefix('#') else {
+        return href.to_owned();
+    };
+    match place.rsplit_once('.') {
+        Some((name, at)) => format!("{name}!{at}"),
+        None if crate::edit::is_place(place) => place.to_owned(),
+        None => href.to_owned(),
+    }
+}
+
 fn parse_ods_cell_value(
     cell_node: Node<'_, '_>,
     date_1904: bool,
@@ -1864,18 +1876,9 @@ fn parse_ods_cell_value(
                 if let Some(href) = attr_local(d, "href") {
                     account_bytes(total_bytes, href.len(), limits)?;
                     let is_ext = crate::Workbook::safe_external_link(href);
-                    let internal = href
-                        .strip_prefix('#')
-                        .and_then(|s| s.rsplit_once('.'))
-                        .map(|(name, at)| format!("{name}!{at}"));
-                    let href = internal.as_deref().unwrap_or_else(|| {
-                        href.strip_prefix('#')
-                            .filter(|s| crate::edit::is_place(s))
-                            .unwrap_or(href)
-                    });
                     linked = Some(d);
                     link = Some(Arc::new(Hyperlink {
-                        target: Arc::from(href),
+                        target: link_target(href).into(),
                         display: None,
                         tooltip: None,
                         is_external: is_ext,

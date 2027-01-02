@@ -41,9 +41,10 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
         ),
         (
             gaps.filled_cells,
-            "Formulas that fill several cells: in other programs, the number of cells that they \
-             fill no longer changes",
-            "الصيغ التي تملأ عدة خلايا: في البرامج الأخرى لا يتغير عدد الخلايا التي تملؤها",
+            "Formulas that fill several cells: in other programs only the first cell keeps the \
+             formula, and the others become fixed values. Here too, results in more than 250,000 \
+             cells or in a very large file can become fixed values",
+            "الصيغ التي تملأ عدة خلايا: في البرامج الأخرى تبقى الصيغة في الخلية الأولى فقط، وتصبح بقية الخلايا قيمًا ثابتة. وهنا أيضًا قد تصبح النتائج قيمًا ثابتة إذا ملأت أكثر من 250,000 خلية أو كان الملف كبيرًا جدًا",
         ),
         (
             gaps.covered_cells,
@@ -648,8 +649,17 @@ mod tests {
                 |s| {
                     s.set_cell_input(0, 0, 3, "=INDEX(B2:B3,E1)").unwrap();
                 },
-                "in other programs, the number of cells that they fill no longer changes",
-                "في البرامج الأخرى لا يتغير عدد الخلايا التي تملؤها",
+                "in other programs only the first cell keeps the formula, and the others become \
+                 fixed values",
+                "في البرامج الأخرى تبقى الصيغة في الخلية الأولى فقط، وتصبح بقية الخلايا قيمًا ثابتة",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 0, 3, "=INDEX(B2:B3,E1)").unwrap();
+                },
+                "Here too, results in more than 250,000 cells or in a very large file can become \
+                 fixed values",
+                "وهنا أيضًا قد تصبح النتائج قيمًا ثابتة إذا ملأت أكثر من 250,000 خلية أو كان الملف كبيرًا جدًا",
             ),
             (
                 |s| {

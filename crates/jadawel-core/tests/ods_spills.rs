@@ -92,6 +92,13 @@ fn without(xml: &str, name: &str) -> String {
     format!("{}{}", &xml[..start], &xml[value.end + 1..])
 }
 
+/// The formula in F1 with the size of an array as well, which is never written beside a mark.
+fn with_size(xml: &str, rows: &str, cols: &str) -> String {
+    let end = attribute(xml, MARK).end + 1;
+    let (before, after) = xml.split_at(end);
+    format!("{before} {COLS}=\"{cols}\" {ROWS}=\"{rows}\"{after}")
+}
+
 /// Put something in the place of the first `old` after the formula in F1.
 fn after_formula(xml: &str, old: &str, new: &str) -> String {
     let start = attribute(xml, MARK).end;
@@ -187,6 +194,128 @@ fn every_kind_of_result_is_known_again() {
         assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{format}");
         put(&mut s, "A1", "1");
         assert_eq!(column(&s, "F", 2..=3), ["", ""], "{format}");
+    }
+}
+
+/// A file has days and no serial numbers, and here it is read as a book from 1900.
+#[test]
+fn dates_of_a_book_from_1904_are_known_again() {
+    let mut wb = book("0", "").workbook().clone();
+    wb.date_1904 = true;
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "B4", "5.25");
+    put(&mut s, "F1", "=INDEX(B2:B4,A1)");
+    for range in ["B2:B4", "F1:F3"] {
+        let date = StylePatch {
+            num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+            ..StylePatch::default()
+        };
+        restyle(&mut s, range, date);
+    }
+    // One of them has a link as well.
+    s.set_hyperlink(0, 2, 5, Some("https://example.org/"), "")
+        .unwrap();
+    let days = "1904-01-04|1904-01-10|1904-01-06";
+    assert_eq!(filled(&s), days);
+    for format in FORMATS {
+        let mut s = again(s.workbook(), format);
+        for value in ["2", "0", "2"] {
+            let all = Some(at("F1:F3"));
+            if value == "2" {
+                assert_eq!(filled(&s), days, "{format}");
+                assert_eq!(state(&s, "F1"), (true, all), "{format}");
+            }
+            put(&mut s, "A1", value);
+            let wanted = if value == "0" { days } else { "1904-01-10" };
+            assert_eq!(filled(&s), wanted, "{format} for {value}");
+            s = again(s.workbook(), format);
+            assert_eq!(filled(&s), wanted, "{format} for {value} again");
+        }
+    }
+}
+
+/// A link on a result changes nothing about the cells of the formula.
+#[test]
+fn a_result_with_a_link_is_known_again() {
+    for target in [
+        "https://example.org/a?b=1&c=2",
+        "mailto:someone@example.org",
+        "B2",
+        "#B2:C3",
+        "'Other.Sheet'!B2",
+    ] {
+        for format in FORMATS {
+            let mut s = book("0", "=INDEX(B2:B4,A1)");
+            if target.contains('!') {
+                s.add_sheet("Other.Sheet", false).unwrap();
+            }
+            s.set_hyperlink(0, 1, 5, Some(target), "").unwrap();
+            assert_eq!(filled(&s), "3|9|5", "{target}");
+            for value in ["2", "0", "2"] {
+                s = again(s.workbook(), format);
+                let what = format!("{target} in {format} for {value}");
+                assert!(state(&s, "F1").0, "{what}");
+                put(&mut s, "A1", value);
+                let wanted = if value == "0" { "3|9|5" } else { "9" };
+                assert_eq!(filled(&s), wanted, "{what}");
+            }
+        }
+    }
+    // The text of a link is the value, whatever kind it has.
+    for value in [
+        "  two  spaces ",
+        "=\"a\"&CHAR(10)&\"<b>\"&CHAR(1)",
+        "TRUE",
+        "=1/0",
+        "=\"#n/a\"",
+        "=\"\"",
+        "=1/3",
+    ] {
+        for format in FORMATS {
+            let mut s = book("0", "=INDEX(B2:B4,A1)");
+            put(&mut s, "B3", value);
+            s.set_hyperlink(0, 1, 5, Some("https://example.org/"), "")
+                .unwrap();
+            let mut s = again(s.workbook(), format);
+            let what = format!("{value} in {format}");
+            assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{what}");
+            put(&mut s, "A1", "1");
+            assert_eq!(column(&s, "F", 1..=3), ["3", "", ""], "{what}");
+        }
+    }
+}
+
+/// A link that another program added, changed or took away is its own, and so is the value there.
+#[test]
+fn a_changed_link_belongs_to_the_one_who_changed_it() {
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    s.set_hyperlink(0, 1, 5, Some("https://example.org/"), "")
+        .unwrap();
+    let xml = flat(&s);
+    let link = |target: &str, text: &str| {
+        format!(r#"<text:a xlink:type="simple" xlink:href="{target}">{text}</text:a>"#)
+    };
+    let old = link("https://example.org/", "9");
+    let added = format!(
+        "office:value=\"5\"><text:p>{}</text:p></table:table-cell>",
+        link("https://example.org/", "5")
+    );
+    assert_eq!(state(&open_flat(&xml), "F1"), (true, Some(at("F1:F3"))));
+    for (old, new) in [
+        (old.as_str(), link("https://example.com/", "9")),
+        (old.as_str(), link("#B2", "9")),
+        (old.as_str(), link("https://example.org/", "nine")),
+        (old.as_str(), "9".to_owned()),
+        ("office:value=\"5\"/>", added),
+    ] {
+        let changed = after_formula(&xml, old, &new);
+        assert_ne!(changed, xml, "{new}");
+        let mut s = open_flat(&changed);
+        assert_eq!(state(&s, "F1"), (true, None), "{new}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), "9|9|5", "{new}");
+        put(&mut s, "A1", "0");
+        assert_eq!(filled(&s), "#SPILL!|9|5", "{new}");
     }
 }
 
@@ -305,25 +434,29 @@ fn results_in_another_place_are_not_taken() {
 
 #[test]
 fn a_program_can_leave_out_what_it_does_not_know() {
+    for first in ["0", "2"] {
+        // Nothing says that it is an array, as nobody could tell it from a real one.
+        let xml = flat(&book(first, "=INDEX(B2:B4,A1)"));
+        assert!(!xml.contains(ROWS) && !xml.contains(COLS), "{first}");
+    }
     let xml = flat(&book("0", "=INDEX(B2:B4,A1)"));
-    // Without our mark it is an array of a fixed size, as other programs have it.
-    let mut s = open_flat(&without(&xml, MARK));
-    assert_eq!(state(&s, "F1"), (false, Some(at("F1:F3"))));
-    assert_eq!(filled(&s), "3|9|5");
-    put(&mut s, "B3", "8");
-    assert_eq!(filled(&s), "3|8|5");
-    assert_eq!(state(&s, "F1"), (false, Some(at("F1:F3"))));
-    // Our mark says enough on its own.
-    let mine = without(&without(&xml, ROWS), COLS);
-    let mut s = open_flat(&mine);
+    let mut s = open_flat(&xml);
     assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))));
     put(&mut s, "A1", "2");
     assert_eq!(filled(&s), "9");
-    // With nothing at all the numbers are as good as typed.
-    let mut s = open_flat(&without(&mine, MARK));
-    assert_eq!(state(&s, "F1"), (false, None));
-    put(&mut s, "A1", "2");
-    assert_eq!(filled(&s), "9|9|5");
+    // Without our mark the numbers are as good as typed, also those that somebody did type.
+    let edited = after_formula(&xml, "office:value=\"9\"", "office:value=\"77\"");
+    for (xml, second) in [(&xml, "9"), (&edited, "77")] {
+        let mut s = open_flat(&without(xml, MARK));
+        assert_eq!(state(&s, "F1"), (false, None), "{second}");
+        assert_eq!(filled(&s), format!("3|{second}|5"));
+        put(&mut s, "B3", "8");
+        assert_eq!(column(&s, "F", 2..=3), [second, "5"]);
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), format!("8|{second}|5"));
+        s.recalculate_in_place_with_date(None).unwrap();
+        assert_eq!(filled(&s), format!("8|{second}|5"));
+    }
 }
 
 #[test]
@@ -367,7 +500,9 @@ fn a_damaged_mark_takes_no_cells() {
         state(&open_flat(&with(&xml, MARK, &other)), "F1"),
         (true, None)
     );
-    // Its size has to be the one of the array.
+    // Beside the size of an array it has to be the same one.
+    let xml = with_size(&xml, "3", "1");
+    assert_eq!(state(&open_flat(&xml), "F1"), (true, Some(at("F1:F3"))));
     for value in ["2", "0", "-3", "", "x", "4294967299", long.as_str()] {
         let s = open_flat(&with(&xml, ROWS, value));
         assert_eq!(state(&s, "F1"), (false, None), "{value}");
@@ -476,5 +611,29 @@ fn a_mark_without_room_to_check_it_takes_no_cells() {
         assert_eq!(state(&s, "G1"), (true, ranges[1]));
         assert_eq!(state(&s, "H1"), (true, last));
         assert_eq!(shown(&s, "H100"), "100");
+    }
+}
+
+/// The one who saves has the same limit, and then the file does not say whose the last cells are.
+#[test]
+fn results_without_room_to_look_at_them_are_saved_as_values() {
+    let mut s = session(&[]);
+    for cell in ["F1", "G1", "H1"] {
+        put(&mut s, cell, "=SEQUENCE(A1)");
+    }
+    put(&mut s, "A1", "100");
+    let few = SecurityLimits {
+        max_materialized_cells: 350,
+        ..SecurityLimits::default()
+    };
+    let s = opened(&saved(&s), "xlsx", &few);
+    assert_eq!(state(&s, "H1"), (true, Some(at("H1:H100"))));
+    for format in FORMATS {
+        let mut s = again(s.workbook(), format);
+        assert_eq!(state(&s, "G1"), (true, Some(at("G1:G100"))), "{format}");
+        assert_eq!(state(&s, "H1"), (true, None), "{format}");
+        put(&mut s, "A1", "2");
+        assert_eq!(column(&s, "G", 2..=3), ["2", ""], "{format}");
+        assert_eq!(column(&s, "H", 2..=3), ["2", "3"], "{format}");
     }
 }
