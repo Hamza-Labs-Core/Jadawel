@@ -322,7 +322,8 @@ fn a_parameter_says_where_to_look() {
     let check = |s: &mut EditSession, [a, b, c]: [i32; 3], d: i32| {
         for is_explicit in [false, true] {
             if is_explicit {
-                s.recalculate_with_date(None).unwrap();
+                // Not one more step to undo.
+                s.recalculate_in_place_with_date(None).unwrap();
             }
             for (row, (input, wanted)) in (3..).zip(PLACED) {
                 let wanted = wanted([a, b, c, d]).to_string();
@@ -468,5 +469,221 @@ fn a_function_that_is_not_needed_does_not_count() {
                 assert_eq!(s.recalc_report().unsupported_cells, 0, "{input}");
             }
         }
+    }
+}
+
+/// The results in E1:F3, which are the same after everything is worked out again and in a file
+/// that was opened again. C2:C4 has ten times the numbers in B2:B4.
+fn filled(input: &str) -> Vec<String> {
+    let mut s = book();
+    for (cell, number) in [("C2", "30"), ("C3", "90"), ("C4", "50")] {
+        put(&mut s, cell, number);
+    }
+    put(&mut s, "E1", input);
+    let cells = |s: &EditSession| -> Vec<String> {
+        let rows = (1..=3).map(|row| ["E", "F"].map(|col| shown(s, &format!("{col}{row}"))));
+        rows.map(|row| row.join(" ").trim_end().to_owned())
+            .collect()
+    };
+    let found = cells(&s);
+    let mut sessions = vec![s];
+    // A file has another error for a result that is not known.
+    if !found[0].starts_with("#UNKNOWN!") {
+        let again = reopened(sessions[0].workbook());
+        sessions.push(EditSession::from_workbook(again));
+    }
+    for mut s in sessions {
+        s.recalculate_in_place_with_date(None).unwrap();
+        assert_eq!(cells(&s), found, "{input}");
+    }
+    found
+}
+
+/// The size of a fallback is known from what its functions were told, and from the names that
+/// they knew where they were written. Without it, the one value has no certain result.
+#[test]
+fn a_fallback_that_is_not_used_has_the_size_that_it_would_have() {
+    let pick = "LET(f,LAMBDA(x,INDEX(B2:B4,x)),@f(#))";
+    let first = "LET(f,LAMBDA(p,INDEX(p,1)),@f(#))";
+    let all = ["3", "9", "5"];
+    let sums = ["6", "12", "8"];
+    // The formula, what the function is told, what it gives, and whether that is one value.
+    let cases = [
+        (pick, "0", all, false),
+        (pick, "1-1", all, false),
+        (pick, "FALSE", all, false),
+        (pick, "2", ["9", "", ""], true),
+        (pick, "3-1", ["9", "", ""], true),
+        (pick, "MATCH(9,B2:B4,0)", ["9", "", ""], true),
+        (pick, "1/0", ["#DIV/0!", "", ""], true),
+        // It could be a zero.
+        (pick, "B2", ["5", "", ""], false),
+        (pick, "B2-3", all, false),
+        (first, "B2:C4", ["3 30", "", ""], false),
+        (first, "B2:B4", ["3", "", ""], true),
+        (
+            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,5,f(0)))",
+            "0",
+            all,
+            false,
+        ),
+        (
+            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,0,f(0)))",
+            "2",
+            ["9", "", ""],
+            true,
+        ),
+        // Both have an `x`, and the function knows the first one.
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,B2:B4,f(3)))",
+            "1",
+            ["4", "", ""],
+            true,
+        ),
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,1,f(3)))",
+            "B2:B4",
+            sums,
+            false,
+        ),
+        // It is handed to another one that has an `x`, too.
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,h(x)),g(f,3))",
+            "B2:B4",
+            sums,
+            false,
+        ),
+        (
+            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,SUM(x)+h(3)),g(f,B2:B4))",
+            "1",
+            ["21", "", ""],
+            true,
+        ),
+    ];
+    for name in ["IFERROR", "IFNA"] {
+        for (formula, told, wanted, is_one) in cases {
+            let with = |value: &str| {
+                let (before, fallback) = formula.split_once('@').unwrap();
+                // The fallback ends before the brackets of what is around it.
+                let end = fallback.len() - before.matches("LET(").count();
+                let (fallback, after) = fallback.split_at(end);
+                let input = format!("={before}{name}({value},{fallback}){after}");
+                input.replace('#', told)
+            };
+            let used = with("NA()");
+            assert_eq!(filled(&used), wanted, "{used}");
+            let unused = with("7");
+            let found = filled(&unused);
+            if is_one {
+                assert_eq!(found, ["7", "", ""], "{unused}");
+            } else {
+                assert!(found[0].starts_with("#UNKNOWN!"), "{unused}: {found:?}");
+            }
+        }
+        // Nobody calls a function here, and one of these cells is what is wanted.
+        assert_eq!(results(&format!("={name}(7,INDEX(B2:B4,B2))")), "7");
+        let with = |x: &str| results(&format!("={name}(7,LET(x,{x},INDEX(B2:B4,x)))"));
+        assert_eq!([with("2"), with("B2")], ["7", "7"]);
+        assert!(with("0").starts_with("#UNKNOWN!"));
+    }
+}
+
+/// Each function calls the one before it twice.
+#[test]
+fn a_look_at_a_fallback_has_an_end() {
+    let mut formula = "=IFERROR(7,LET(qa,LAMBDA(x,x+1)".to_owned();
+    let mut last = 'a';
+    for name in 'b'..='z' {
+        formula.push_str(&format!(",q{name},LAMBDA(x,q{last}(q{last}(x)))"));
+        last = name;
+    }
+    formula.push_str(",qz(1)))");
+    let start = std::time::Instant::now();
+    assert!(results(&formula).starts_with("#UNKNOWN!"));
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+/// The names of functions that a value has as well, in a file and after an edit.
+#[test]
+fn calls_of_functions_that_share_a_name_survive_a_file() {
+    let release = results("=INFO(\"release\")");
+    let with = |number: &str| format!("{release}{number}");
+    let formulas = [
+        (
+            "LET(Twice,LAMBDA(x,Twice(x)+1),Twice(3))",
+            ["7".to_owned(), "7".to_owned()],
+        ),
+        (
+            "LET(Twice,LAMBDA(x,Twice(x)+1),Twice(A1))",
+            ["7".to_owned(), "9".to_owned()],
+        ),
+        (
+            "LET(SUM,A1,SUM(B2:B4)+SUM)",
+            ["20".to_owned(), "21".to_owned()],
+        ),
+        (
+            "LET(SUM,LAMBDA(x,x*2),SUM(A1,4)+SUM (A1))",
+            ["10".to_owned(), "12".to_owned()],
+        ),
+        (
+            "LET(HIJRI_YEAR,A1,HIJRI_YEAR(46071)+HIJRI_YEAR)",
+            ["1450".to_owned(), "1451".to_owned()],
+        ),
+        (
+            "LET(HIJRI_YEAR,LAMBDA(x,0),hijri_year(46071)+A1)",
+            ["1450".to_owned(), "1451".to_owned()],
+        ),
+        ("LET(INFO,A1,INFO(\"release\")&INFO)", ["3", "4"].map(with)),
+        (
+            "LAMBDA(INFO,INFO(\"release\")&INFO)(A1)",
+            ["3", "4"].map(with),
+        ),
+    ];
+    let cell = |index: usize| format!("E{}", index + 1);
+    let mut s = book();
+    put(&mut s, "A1", "3");
+    for (index, (input, _)) in formulas.iter().enumerate() {
+        put(&mut s, &cell(index), &format!("={input}"));
+    }
+    let check = |s: &EditSession, at: usize| {
+        for (index, (input, wanted)) in formulas.iter().enumerate() {
+            assert_eq!(shown_formula(&formula(s, &cell(index))), *input);
+            assert_eq!(shown(s, &cell(index)), wanted[at], "{input}");
+        }
+    };
+    check(&s, 0);
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    let calls = ["SUM", "HIJRI_YEAR", "INFO"];
+    for index in 0..formulas.len() {
+        let file = formula(&again, &cell(index))
+            .to_uppercase()
+            .replace(' ', "");
+        for name in calls {
+            assert!(!file.contains(&format!("_XLPM.{name}(")), "{file}");
+        }
+    }
+    assert_eq!(
+        formula(&again, "E1"),
+        "_xlfn.LET(_xlpm.Twice,_xlfn.LAMBDA(_xlpm.x,Twice(_xlpm.x)+1),_xlpm.Twice(3))"
+    );
+    assert_eq!(
+        formula(&again, "E3"),
+        "_xlfn.LET(_xlpm.SUM,A1,SUM(B2:B4)+_xlpm.SUM)"
+    );
+    for mut s in [s, again] {
+        check(&s, 0);
+        s.recalculate_in_place_with_date(None).unwrap();
+        check(&s, 0);
+        put(&mut s, "A1", "4");
+        check(&s, 1);
+        s.recalculate_in_place_with_date(None).unwrap();
+        check(&s, 1);
+        assert!(s.undo());
+        check(&s, 0);
+        assert!(s.redo());
+        check(&s, 1);
+        let mut saved = EditSession::from_workbook(reopened(s.workbook()));
+        saved.recalculate_in_place_with_date(None).unwrap();
+        check(&saved, 1);
     }
 }
