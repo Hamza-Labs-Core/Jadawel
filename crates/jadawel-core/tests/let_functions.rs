@@ -840,8 +840,8 @@ fn a_known_comparison_in_a_fallback_is_no_zero() {
     let plain = "@LET(t,B2:B4,INDEX(t,#))";
     let called = "LET(f,LAMBDA(t,INDEX(t,#)),@f(B2:B4))";
     let mut cases = Vec::new();
-    // Without a function, a formula that only turns out to be a block has no certain result.
-    for (formula, all) in [(plain, ["#UNKNOWN!", "", ""]), (called, all)] {
+    // A zero that is worked out gives a block without a function as well.
+    for formula in [plain, called] {
         for test in ["1>0", "0<=0", "0<>1", "TRUE>5", "IF(0<1,1,0)", "COS(0)"] {
             cases.push((formula, test, first, true));
         }
@@ -1049,7 +1049,6 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
     let (first, second) = (["3", "", ""], ["9", "", ""]);
     let value = ["#VALUE!", "", ""];
     let divided = ["#DIV/0!", "", ""];
-    let unknown = ["#UNKNOWN!", "", ""];
     let bare = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,1)-f(#)))";
     let less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),1)-1))";
     let one_less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),2)-1))";
@@ -1139,8 +1138,7 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
             all,
             false,
         ),
-        // A function that nobody calls is an error, too. Here it is beside a call, which says that
-        // the formula can be a block.
+        // A function that nobody calls is an error, too, beside a call and without any.
         (bare, "1", all, false),
         (bare, "1,2", value, true),
         (
@@ -1149,21 +1147,25 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
             first,
             true,
         ),
-        // Without any call, it only turns out to be a block when it is worked out, and then it has
-        // no certain result. The same formula without a function has none either.
         (
             "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,1)-#))",
             "1",
-            unknown,
+            all,
+            false,
+        ),
+        ("@LET(t,B2:B4,INDEX(t,IFERROR(NA(),1)-#))", "1", all, false),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,ISERROR(f)-#))",
+            "1",
+            all,
             false,
         ),
         (
-            "@LET(t,B2:B4,INDEX(t,IFERROR(NA(),1)-#))",
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,ISERROR(f)*#))",
             "1",
-            unknown,
-            false,
+            first,
+            true,
         ),
-        // One cell is one in any case.
         (
             "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,2)-#))",
             "1",
@@ -1181,6 +1183,81 @@ fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
         };
         assert_eq!([with("NA()"), with("7")], ["#CALC!", "7"], "{name}");
     }
+}
+
+/// `ISERROR` and the like make TRUE or FALSE of an error, and those are 1 and 0 for `INDEX`.
+#[test]
+fn a_question_about_an_error_on_the_way_to_a_fallback_has_an_answer() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let divided = ["#DIV/0!", "", ""];
+    let wrong = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,ISERROR(f(#))))";
+    let handed = "LET(f,LAMBDA(x,1),g,LAMBDA(h,ISERROR(h(#))),@INDEX(B2:B4,g(f)))";
+    let error = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISERROR(f(#))))";
+    let missing = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISNA(f(#))))";
+    let other = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISERR(f(#))))";
+    let number = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISNUMBER(f(#))))";
+    let text = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISTEXT(f(#))))";
+    let no_text = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISNONTEXT(f(#))))";
+    let truth = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ISLOGICAL(f(#))))";
+    let kind = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ERROR.TYPE(f(#))))";
+    let kind_less = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,ERROR.TYPE(f(#))-2))";
+    let plain = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,N(f(#))))";
+    let not = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,NOT(f(#))))";
+    let cases = [
+        (wrong, "1,2", first, true),
+        (wrong, "1", all, false),
+        (handed, "1,2", first, true),
+        (handed, "1", all, false),
+        (error, "NA()", first, true),
+        (error, "1/0", first, true),
+        (error, "B2/0", first, true),
+        // The cell could have an error.
+        (error, "B2", all, false),
+        (missing, "NA()", first, true),
+        (missing, "1/0", all, false),
+        (missing, "2", all, false),
+        // The cell could have #N/A, or it is the other error.
+        (missing, "B2/0", all, false),
+        (other, "B2/0", first, false),
+        (other, "1/0", first, true),
+        (other, "NA()", all, false),
+        (number, "2", first, true),
+        (number, "TRUE", all, false),
+        (number, "\"2\"", all, false),
+        (number, "1/0", all, false),
+        (text, "\"2\"", first, true),
+        (text, "1/0", all, false),
+        (no_text, "1/0", first, true),
+        (no_text, "\"2\"", all, false),
+        (truth, "TRUE", first, true),
+        (truth, "2", all, false),
+        (kind, "1/0", second, true),
+        (kind_less, "1/0", all, false),
+        (plain, "1/0", divided, true),
+        (plain, "2", second, false),
+        (not, "1/0", divided, true),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A zero that is worked out gives all rows, and a formula that shows one value keeps it.
+#[test]
+fn a_zero_that_is_worked_out_gives_all_rows() {
+    check(&[
+        ("=INDEX(B2:B4,1-1)", "3|9|5"),
+        ("=INDEX(B2:B4,2-1)", "3"),
+        ("=INDEX(B2:B4,1-1)*2", "6|18|10"),
+        ("=LET(t,B2:B4,i,1-1,INDEX(t,i))", "3|9|5"),
+        ("=LET(f,LAMBDA(x,1),INDEX(B2:B4,IFERROR(f,1)-1))", "3|9|5"),
+        ("=LET(f,LAMBDA(x,1),SUM(INDEX(B2:B4,IFERROR(f,1)-1)))", "17"),
+        ("=IF(B2>0,1,INDEX(B2:B4,1-1))", "1"),
+        ("=IF(B2>9,1,INDEX(B2:B4,1-1))", "3|9|5"),
+        // These show what they did before.
+        ("=IFERROR(B2,INDEX(B2:B4,1-1))", "3"),
+        ("=IFERROR(7,INDEX(B2:B4,1-1))", "7"),
+        ("=INDEX(B2:B4,B2-1)", "9"),
+    ]);
 }
 
 /// Each function calls the one before it twice.

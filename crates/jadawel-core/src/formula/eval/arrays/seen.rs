@@ -31,6 +31,20 @@ pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
             && block(wb, at, expr, &mut Vec::new(), 0, true))
 }
 
+/// Whether the result is a block because an `INDEX` in it gets a zero that is worked out, as in
+/// `INDEX(B2:B4,IFERROR(NA(),1)-1)`. Only what is certain counts, and a fallback only if it is
+/// certainly used, so that a formula that shows one value without it keeps that.
+pub(super) fn takes_all(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        wb,
+        names: None,
+        is_inside: false,
+        seen: 0,
+    };
+    let found = look.part(at, expr, 0);
+    found.takes_all && found.fills()
+}
+
 /// Whether there is a `LAMBDA` or a call of one, also behind names of the workbook. It counts as
 /// one if there are more than `left` parts.
 fn has_function(wb: &Workbook, at: CellCoord, expr: &Expr, depth: usize, left: &mut u64) -> bool {
@@ -70,6 +84,8 @@ struct Seen {
     cols: bool,
     /// There is certainly more than one cell, if this is no error.
     is_many: bool,
+    /// An `INDEX` in it certainly gives all rows or columns, if that part is used.
+    takes_all: bool,
     /// Its first value, which is the only one if there are no others. What is said about zeros
     /// is true for the others as well.
     number: Number,
@@ -81,6 +97,7 @@ impl Seen {
             rows: false,
             cols: false,
             is_many: false,
+            takes_all: false,
             number,
         }
     }
@@ -94,6 +111,7 @@ impl Seen {
             rows,
             cols,
             is_many: false,
+            takes_all: false,
             number: Number::unknown(false),
         }
     }
@@ -134,6 +152,7 @@ impl Seen {
             rows: self.rows || other.rows,
             cols: self.cols || other.cols,
             is_many: self.is_many || other.is_many,
+            takes_all: self.takes_all || other.takes_all,
             ..self
         }
     }
@@ -799,6 +818,11 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 } else {
                     value.is_many
                 },
+                takes_all: if is_used == Some(true) {
+                    fallback.takes_all
+                } else {
+                    value.takes_all
+                },
                 ..value.with(*fallback)
             }
         }
@@ -873,7 +897,11 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 let is_setting = name == "TEXTJOIN" && index < 2;
                 let is_whole = takes_whole(name, index) && !is_setting;
                 if !(is_whole && (is_plain || is_total)) && !is_one_number(name, arg) {
-                    found = found.with(*value);
+                    let takes_all = found.takes_all || (value.takes_all && !is_whole);
+                    found = Seen {
+                        takes_all,
+                        ..found.with(*value)
+                    };
                 }
             }
             // Not all of these have a value for each one that they get.
@@ -946,6 +974,14 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         [place] => (all(place), from.cols),
         _ => (true, true),
     };
+    // A zero that is certain, in what certainly has more rows or columns.
+    let is_zero = |place: &Seen| place.known().is_some_and(|number| number.trunc() == 0.);
+    let takes_all = (from.is_many || from.takes_all)
+        && match places {
+            [row, col] => (from.rows && is_zero(row)) || (from.cols && is_zero(col)),
+            [place] => is_zero(place),
+            _ => false,
+        };
     // Which value it is depends on the places, also if they are known here.
     let is_told = from.number.is_told
         || from.number.can_mean_all()
@@ -969,6 +1005,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
                 ..Number::unknown(is_told)
             }
         },
+        takes_all,
         ..Seen::block(rows, cols)
     };
     // Several numbers give a value for each of them.
@@ -1027,26 +1064,76 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
     Number::either(&values, is_told)
 }
 
+/// What a function such as `ISERROR` says about one value, if that is certain.
+fn is_kind(name: &str, value: &Seen) -> Option<bool> {
+    value.known()?;
+    let fault = value.number.is_error().then_some(value.number.fault);
+    let kind = value.number.kind;
+    Some(match (name, fault) {
+        ("ISERROR", _) => fault.is_some(),
+        ("ISNA" | "ISERR", Some(Fault::Unclear)) => return None,
+        ("ISNA", _) => fault == Some(Fault::Missing),
+        ("ISERR", _) => fault == Some(Fault::Other),
+        // What these say about nothing at all depends on how it is written.
+        (_, None) if kind == Kind::Blank => return None,
+        ("ISNUMBER", _) => fault.is_none() && kind == Kind::Number,
+        ("ISTEXT", _) => fault.is_none() && kind == Kind::Text,
+        ("ISNONTEXT", _) => fault.is_some() || kind != Kind::Text,
+        ("ISLOGICAL", _) => fault.is_none() && kind == Kind::Bool,
+        ("ISBLANK", _) => false,
+        _ => return None,
+    })
+}
+
 /// The number that a function gives, if its arguments say that.
 fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     if (name, seen.len()) == ("NA", 0) {
         return Number::error(Fault::Missing);
     }
     let found = Number::from(numbers);
+    if let [value] = seen {
+        if let Some(is_true) = is_kind(name, value) {
+            return Number {
+                is_told: found.is_told,
+                ..Number::truth(is_true)
+            };
+        }
+        if name == "ERROR.TYPE" && value.known().is_some_and(f64::is_finite) {
+            return Number::error(Fault::Missing);
+        }
+    }
     // None of these passes over an error.
     let keeps_errors = match seen.len() {
         1 => matches!(
             name,
-            "ABS" | "COS" | "EXP" | "LN" | "SIN" | "SQRT" | "INT" | "SIGN" | "TRUNC"
+            "ABS"
+                | "COS"
+                | "EXP"
+                | "LN"
+                | "SIN"
+                | "SQRT"
+                | "INT"
+                | "SIGN"
+                | "TRUNC"
+                | "N"
+                | "NOT"
+                | "LEN"
+                | "ISEVEN"
+                | "ISODD"
         ),
-        2 => matches!(name, "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" | "MOD"),
+        2 => matches!(
+            name,
+            "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" | "MOD" | "POWER"
+        ),
         _ => false,
     };
-    if keeps_errors || adds_up(name) {
+    // These have the first error that they get.
+    let has_first = adds_up(name) || matches!(name, "AND" | "OR" | "XOR" | "AVERAGE");
+    if keeps_errors || has_first {
         if let Some(fault) = Fault::first(numbers) {
             // Those that want one number can have #VALUE! for #N/A.
             let is_other = |number: &Number| !number.is_error() || number.fault == Fault::Other;
-            let is_same = adds_up(name) || numbers.iter().all(is_other);
+            let is_same = has_first || numbers.iter().all(is_other);
             return Number {
                 is_told: found.is_told,
                 ..Number::error(if is_same { fault } else { Fault::Unclear })
@@ -1098,10 +1185,10 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ..Number::of(is)
         };
     }
-    // These count from one.
+    // These count from one, as the kinds of errors and values do.
     let counts = matches!(
         name,
-        "MATCH" | "XMATCH" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS"
+        "MATCH" | "XMATCH" | "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "TYPE" | "ERROR.TYPE"
     );
     let is_over =
         |value: &Seen| value.number.kind == Kind::Number && value.known().is_some_and(|n| n >= 1.);

@@ -496,6 +496,7 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
     };
     tables::resolve(wb, at, &mut expr);
     block(wb, at, &expr, &mut Vec::new(), 0, false)
+        || seen::takes_all(wb, at, &expr)
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
 }
 
