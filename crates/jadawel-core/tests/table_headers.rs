@@ -9,7 +9,7 @@ use jadawel_core::edit::{
     PasteMode, TableSetup, FORMULA_LENGTH_MESSAGE, INPUT_HEADER_MESSAGE, INPUT_SPILL_MESSAGE,
     TABLE_CHARACTER_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
 };
-use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
+use jadawel_core::model::{col_index_to_name, FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::{
     column_key, unique_column_name_against, TableCreateOptions, TableOptionsPatch,
 };
@@ -1161,8 +1161,8 @@ fn first_value(col: usize) -> f64 {
     3. + 2. * col as f64
 }
 
-fn letter(col: usize) -> char {
-    char::from(b'A' + col as u8)
+fn letter(col: usize) -> String {
+    col_index_to_name(col as u32)
 }
 
 /// A file with `Tbl` from A1 on, and its headers as a file has them, with one row of data, and the formulas from A5 down.
@@ -1566,71 +1566,180 @@ fn a_letter_that_is_only_like_an_ascii_one_keeps_its_column() {
     }
 }
 
-/// The longest header that has room for a number of one digit, and names with all of them.
-fn long_headers() -> Vec<String> {
-    let own = format!("_X0041_{}Z", "n".repeat(246));
-    let prices = (2..10).map(|i| format!("Price{i}"));
-    [own.clone(), own].into_iter().chain(prices).collect()
+/// Headers of a table in which a long one is there twice.
+struct Long {
+    headers: Vec<String>,
+    /// What they are called then.
+    shown: Vec<String>,
+    /// The second one of the long ones, which gets a 2 and is not cut for it.
+    at: usize,
+    refs: Vec<(String, usize)>,
 }
 
-#[test]
-fn a_long_header_keeps_its_last_letter_next_to_names_with_numbers() {
-    let headers = long_headers();
-    let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
-    let second = format!("{}2", headers[0]);
-    let mut shown = headers.clone();
-    shown[1] = &second;
-    let small = headers[0].replace("_X", "_x");
-    let refs = [(headers[0], 0), (&*small, 0), ("price2", 2), ("Price9", 9)];
-    let mut meant = sums_of(&refs);
-    let wanted: Vec<String> = shown.iter().map(|name| name.to_string()).collect();
+impl Long {
+    fn new(headers: Vec<String>, at: usize, refs: &[(&str, usize)]) -> Self {
+        let mut shown = headers.clone();
+        shown[at] += "2";
+        let refs = refs.iter().map(|(name, col)| (name.to_string(), *col));
+        Self {
+            refs: refs.chain([(headers[at].clone(), at - 1)]).collect(),
+            headers,
+            shown,
+            at,
+        }
+    }
+
+    fn sums(&self) -> Vec<(String, usize)> {
+        let refs: Vec<_> = self.refs.iter().map(|(name, at)| (&**name, *at)).collect();
+        sums_of(&refs)
+    }
+}
+
+fn strs(texts: &[String]) -> Vec<&str> {
+    texts.iter().map(String::as_str).collect()
+}
+
+/// The longest headers that have room for a number of one digit, next to names with all of them.
+fn long_headers() -> Vec<Long> {
+    let middle = "n".repeat(246);
+    let two = |own: &str| [own.to_owned(), own.to_owned()];
+    let numbered = |own: &str| (2..10).map(|i| format!("{own}{i}")).collect::<Vec<_>>();
+
+    // No reference means any of these.
+    let own = format!("_X0041_{middle}Z");
+    let small = own.replace("_X", "_x");
+    let headers = [two(&own).to_vec(), numbered("Price")].concat();
+    let prices = Long::new(headers, 1, &[(&*small, 0), ("price2", 2), ("Price9", 9)]);
+
+    // `_x212A_` is the sign for Kelvin, which finds no K in ASCII.
+    let own = format!("_X212A_{middle}Z");
+    let small = own.replace("_X", "_x");
+    let like = format!("K{middle}Z");
+    let (second, last) = (format!("k{middle}z2"), format!("{like}9"));
+    let headers = [two(&own).to_vec(), numbered(&like)].concat();
+    let before = Long::new(headers, 1, &[(&*small, 0), (&*second, 2), (&*last, 9)]);
+    let headers = [numbered(&like), two(&own).to_vec()].concat();
+    let after = Long::new(headers, 9, &[(&*small, 8), (&*second, 0), (&*last, 7)]);
+
+    // The sign itself, which is another name after those in ASCII.
+    let middle = "n".repeat(252);
+    let (own, like) = (format!("{KELVIN}{middle}Z"), format!("K{middle}Z"));
+    let (second, last) = (format!("k{middle}z2"), format!("{like}9"));
+    let headers = [numbered(&like), two(&own).to_vec()].concat();
+    let sign = Long::new(headers, 9, &[(&*second, 0), (&*last, 7)]);
+    vec![prices, before, after, sign]
+}
+
+/// The long header after so many others that not all of them can be compared with each other.
+fn long_header_after_many() -> Long {
+    let own = format!("_X0041_{}Z", "n".repeat(246));
+    let pairs = (0..1_000).flat_map(|i| vec![format!("_X0041_v{i}q2"); 2]);
+    let prices = (3..10).map(|i| format!("Price{i}"));
+    let headers = pairs.chain([own.clone(), own]).chain(prices).collect();
+    let refs = [
+        ("_x0041_v0q2", 0),
+        ("_X0041_v999q2", 1_998),
+        ("price3", 2_002),
+    ];
+    let mut long = Long::new(headers, 2_001, &refs);
+    for shown in long.shown[1..2_000].iter_mut().step_by(2) {
+        *shown += "2";
+    }
+    long
+}
+
+fn check_files(long: &Long) {
+    let (headers, shown, at) = (strs(&long.headers), strs(&long.shown), long.at);
+    let mut meant = long.sums();
     let open = || opened_xlsx(&headers, &meant);
     for wb in [open(), reopened(&open())] {
-        check_stored(EditSession::from_workbook(wb), &shown, &wanted, &meant);
+        check_stored(EditSession::from_workbook(wb), &shown, &long.shown, &meant);
     }
 
     // The writer repairs names that no file had.
     let mut wb = open();
-    wb.sheets[0].tables[0].columns[1].name = headers[1].to_owned();
-    wb.sheets[0].get_cell_mut(0, 1).unwrap().value = CellValue::text(headers[1]);
+    wb.sheets[0].tables[0].columns[at].name = headers[at].to_owned();
+    wb.sheets[0].get_cell_mut(0, at as u32).unwrap().value = CellValue::text(headers[at]);
     wb.sheets[0].tables[0].dirty = true;
     let once = EditSession::from_workbook(reopened(&wb));
-    check_stored(once, &shown, &wanted, &meant);
+    check_stored(once, &shown, &long.shown, &meant);
 
     let bytes = ods_file(&headers);
     let wb = parse_bytes(&bytes, Some("book.ods"), &SecurityLimits::default()).unwrap();
     let again = reopened(&wb);
-    meant.extend(sums_of(&[(&*second, 1)]));
+    meant.extend(sums_of(&[(shown[at], at)]));
     for wb in [wb, again] {
         let mut s = EditSession::from_workbook(wb);
         for (row, (formula, _)) in (4..).zip(&meant) {
             s.set_cell_input(0, row, 0, &format!("={formula}")).unwrap();
         }
-        check_stored(s, &shown, &wanted, &meant);
+        check_stored(s, &shown, &long.shown, &meant);
     }
 }
 
-/// Typing and pasting the long header next to itself, where no other name can be meant.
 #[test]
-fn a_long_header_that_is_typed_or_pasted_keeps_its_last_letter() {
-    let headers = long_headers();
-    let second = format!("{}2", headers[0]);
+fn a_long_header_keeps_its_last_letter_next_to_names_with_numbers() {
+    for long in long_headers() {
+        check_files(&long);
+    }
+}
+
+#[test]
+fn a_long_header_keeps_its_last_letter_after_many_others() {
+    check_files(&long_header_after_many());
+}
+
+/// A new table, and typing and pasting the long header next to itself.
+fn check_edits(long: &Long) {
+    let (shown, at) = (strs(&long.shown), long.at);
+    let (header, second) = (&*long.headers[at], shown[at]);
+    let mut meant = long.sums();
+    meant.extend(sums_of(&[(second, at)]));
+
+    let mut s = EditSession::new_blank(false);
+    let inputs: Vec<(u32, String)> = (0..).zip(long.headers.iter().cloned()).collect();
+    for (col, header) in &inputs {
+        let value = first_value(*col as usize).to_string();
+        s.set_cell_input(0, 0, *col, header).unwrap();
+        s.set_cell_input(0, 1, *col, &value).unwrap();
+    }
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        ..TableCreateOptions::default()
+    };
+    let last = inputs.len() as u32 - 1;
+    s.create_table(0, 0, 0, 1, last, options).unwrap();
+    for (row, (formula, _)) in (4..).zip(&meant) {
+        s.set_cell_input(0, row, 0, &format!("={formula}")).unwrap();
+    }
+    check_stored(s, &shown, &long.shown, &meant);
+
     for paste in [false, true] {
-        let mut names_before: Vec<&str> = headers.iter().map(String::as_str).collect();
-        names_before[1] = "Other";
-        let meant = sums_of(&[("Other", 1), (&*headers[0], 0), ("Price2", 2)]);
-        let mut s = EditSession::from_workbook(opened_xlsx(&names_before, &meant));
+        let mut names_before = shown.clone();
+        names_before[at] = "Other";
+        let mut before = long.sums();
+        before.extend(sums_of(&[("Other", at)]));
+        let mut s = EditSession::from_workbook(opened_xlsx(&names_before, &before));
+        let col = at as u32;
         if paste {
             let cell = |col| MergedRange::clamped(0, col, 0, col);
-            let clip = Clip::copy(s.workbook(), &s.workbook().sheets[0], cell(0));
-            s.paste(0, cell(1), &clip, PasteMode::All).unwrap();
+            let clip = Clip::copy(s.workbook(), &s.workbook().sheets[0], cell(col - 1));
+            s.paste(0, cell(col), &clip, PasteMode::All).unwrap();
         } else {
-            s.set_cell_input(0, 0, 1, &headers[0]).unwrap();
+            s.set_cell_input(0, 0, col, header).unwrap();
         }
-        let mut shown = names_before.clone();
-        shown[1] = &second;
-        let wanted: Vec<String> = shown.iter().map(|name| name.to_string()).collect();
-        let meant = sums_of(&[(&*second, 1), (&*headers[0], 0), ("Price2", 2)]);
-        check_stored(s, &shown, &wanted, &meant);
+        check_stored(s, &shown, &long.shown, &meant);
     }
+}
+
+#[test]
+fn a_long_header_that_is_typed_or_pasted_keeps_its_last_letter() {
+    for long in long_headers() {
+        check_edits(&long);
+    }
+}
+
+#[test]
+fn a_long_header_that_is_typed_or_pasted_after_many_others_keeps_its_last_letter() {
+    check_edits(&long_header_after_many());
 }
