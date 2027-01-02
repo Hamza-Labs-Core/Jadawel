@@ -199,6 +199,59 @@ fn what_is_not_in_a_cell_does_not_take_it_for_an_empty_one() {
     assert!(s.check_entry(0, 0, 13, "5").unwrap().is_none());
 }
 
+/// Where `INDIRECT` and `OFFSET` point is tried before anybody knows whether they are needed. Only
+/// those that are needed have read the cell without a result.
+#[test]
+fn a_reference_that_is_only_tried_has_not_read_it() {
+    let mut s = file(OPEN, true);
+    let limits = EvalLimits::default();
+    let work_out =
+        |s: &EditSession, text: &str| evaluate_formula_str(s.workbook(), 0, 9, 9, text, &limits);
+    for (text, number) in [
+        ("IF(TRUE,IFERROR(NOSUCHTHING(1),42),INDIRECT(F1))", 42.),
+        ("IF(TRUE,IFERROR(NOSUCHTHING(1),42),OFFSET(B2,F1,0))", 42.),
+        (
+            "IF(TRUE,IFERROR(NOSUCHTHING(1),42),LET(x,F1&\"\",INDIRECT(x)))",
+            42.,
+        ),
+        ("IF(FALSE,INDIRECT(F1),7)", 7.),
+        ("INDIRECT(\"F\"&3)+1", 10.),
+        // This asks where F1 is, and not what it has.
+        ("OFFSET(F1,2,0)+1", 10.),
+    ] {
+        assert_eq!(work_out(&s, text), CellValue::Number(number), "{text}");
+    }
+    let needed = [
+        "INDIRECT(F1)",
+        "IFERROR(INDIRECT(F1),42)",
+        "IFERROR(OFFSET(B2,F1,0),42)",
+        "IFERROR(SUM(INDIRECT(INDIRECT(F1))),42)",
+        "IF(TRUE,IFERROR(INDIRECT(F1),42),7)",
+        "IFERROR(LET(x,F1&\"\",INDIRECT(x)),42)",
+        "LET(x,F1&\"\",IFERROR(INDIRECT(x),42))",
+    ];
+    for text in needed {
+        let result = work_out(&s, text);
+        assert_eq!(result, CellValue::Error(CellError::Unknown), "{text}");
+        put(&mut s, "M1", &format!("={text}"));
+        let steps = audit::steps(s.workbook(), (0, 0, 12));
+        let last = steps.last().unwrap();
+        assert!(last.ends_with("→ #UNKNOWN!"), "{text}: {steps:?}");
+        assert!(
+            !steps.iter().any(|step| step.ends_with("→ 42")),
+            "{text}: {steps:?}"
+        );
+    }
+    // Once F1 has a result, it is no place, and then these have the other one.
+    put(&mut s, "A1", "1");
+    for text in [
+        "IFERROR(INDIRECT(F1),42)",
+        "LET(x,F1&\"\",IFERROR(INDIRECT(x),42))",
+    ] {
+        assert_eq!(work_out(&s, text), CellValue::Number(42.), "{text}");
+    }
+}
+
 #[test]
 fn results_around_an_empty_first_cell_get_old_and_are_replaced() {
     let mut s = file(OPEN, true);

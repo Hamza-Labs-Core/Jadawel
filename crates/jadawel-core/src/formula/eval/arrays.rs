@@ -688,6 +688,25 @@ pub(super) fn literal(value: &CellValue) -> Expr {
     }
 }
 
+/// Whether a part of a formula may take the place of a name as it is written.
+fn is_short(expr: &Expr) -> bool {
+    fn fits(expr: &Expr, room: &mut usize) -> bool {
+        if *room == 0 {
+            return false;
+        }
+        *room -= 1;
+        match expr {
+            Expr::Unary { expr, .. } | Expr::Spilled(expr) => fits(expr, room),
+            Expr::Binary { left, rest } => {
+                fits(left, room) && rest.iter().all(|(_, right)| fits(right, room))
+            }
+            Expr::Call { args, .. } => args.iter().all(|arg| fits(arg, room)),
+            _ => true,
+        }
+    }
+    fits(expr, &mut 256)
+}
+
 /// Cells as a part of a formula.
 pub(super) fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Expr {
     let sheet = wb.sheets.get(sheet).map(|sheet| sheet.name.clone());
@@ -1948,8 +1967,16 @@ impl EvalCtx<'_, '_> {
                 args[i + 1].clone()
             } else {
                 let value = args[i + 1].clone();
+                let before = std::mem::take(&mut self.reads_unknown);
                 let grid = self.grid(wb, at, &value);
+                let has_unknown = self.reads_unknown;
+                self.reads_unknown |= before;
                 match grid.place {
+                    // It was only tried. What needs the name reads the cell without a result again.
+                    _ if has_unknown && placing.is_some() && is_short(&value) => {
+                        self.reads_unknown = before;
+                        value
+                    }
                     Some(range) => reference(wb, range),
                     None if grid.is_one() => literal(&grid.first()),
                     None => Expr::Array(Arc::new(grid)),

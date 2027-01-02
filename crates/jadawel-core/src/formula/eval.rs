@@ -2983,6 +2983,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // What could be said about them was put in their place.
             "INDIRECT" | "OFFSET" => {
+                self.asks_again(wb, (sheet_idx, cur_row, cur_col), name, args);
                 self.unsupported = true;
                 CellValue::Error(CellError::Value)
             }

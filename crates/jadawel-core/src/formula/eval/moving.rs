@@ -430,16 +430,18 @@ impl EvalCtx<'_, '_> {
         let Expr::Call { name, args } = &*expr else {
             return;
         };
-        let before = std::mem::take(&mut self.unsupported);
+        let before = (self.unsupported, self.reads_unknown);
+        self.unsupported = false;
         let found = if name == "OFFSET" {
             self.offset(wb, at, args)
         } else {
             self.indirect(wb, at, args, placing.home)
         };
         let is_known = !self.unsupported && !self.limit_hit;
-        self.unsupported = before;
+        (self.unsupported, self.reads_unknown) = before;
         if !is_known {
             // The call stays, and has no result if it is needed. `IF` may not need it.
+            // See [`Self::asks_again`].
             return;
         }
         match found {
@@ -451,6 +453,22 @@ impl EvalCtx<'_, '_> {
             }
             Err(error) => *expr = Expr::Error(error),
         }
+    }
+
+    /// A call that stayed is needed. If that is because of a cell that is known to have no result,
+    /// whoever needs the call has read that cell. The steps of an audit have its arguments already.
+    pub(super) fn asks_again(&mut self, wb: &Workbook, at: CellCoord, name: &str, args: &[Expr]) {
+        if self.reads_unknown || self.unknown_coords.is_empty() {
+            return;
+        }
+        let audit = self.audit.take();
+        // Only what it reads counts here.
+        let _ = if name == "OFFSET" {
+            self.offset(wb, at, args)
+        } else {
+            self.indirect(wb, at, args, at)
+        };
+        self.audit = audit;
     }
 
     /// The cells that a reference reads. Those of `A1#` come with A1.
