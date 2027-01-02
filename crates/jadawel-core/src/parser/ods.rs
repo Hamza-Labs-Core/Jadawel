@@ -1790,7 +1790,6 @@ fn parse_ods_row(
                                 array_range: None,
                                 spill: None,
                                 worked_out: Default::default(),
-                                unresolved: false,
                                 inputs: Default::default(),
                                 picture: None,
                             },

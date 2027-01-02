@@ -702,6 +702,239 @@ fn a_name_error_in_a_table_can_be_its_result() {
     }
 }
 
+/// Make an edit that no formula reads, while tables wait or not.
+fn edit_beside(e: &mut EditSession, mode: Mode) {
+    let options = Calculation {
+        mode,
+        ..Default::default()
+    };
+    e.set_calculation(options).unwrap();
+    e.set_cell_input(0, 8, 8, "1").unwrap();
+}
+
+fn save_and_open(e: &EditSession) -> EditSession {
+    open(&write_xlsx(e.workbook()).unwrap(), "again.xlsx")
+}
+
+fn is_marked(e: &EditSession, at: &str) -> bool {
+    let (r, c) = parse_cell_ref(at).unwrap();
+    e.old_result(0, r, c).is_some()
+}
+
+/// Nobody takes what these cells show for a result.
+fn do_not_count(e: &mut EditSession, cells: &[&str], what: &str) {
+    for at in cells {
+        let has_none = error(e, at) == Some(CellError::Unknown);
+        assert!(has_none || is_marked(e, at), "{at}: {what}");
+        let at = parse_cell_ref(at).unwrap();
+        let refused = e.scenario_summary(0, &[at], false).is_err();
+        assert!(refused, "{at:?}: {what}");
+    }
+}
+
+/// While a table tries a number, its formula can read a cell that it does not read otherwise. If
+/// that one has no result, the older one of the table is out of date.
+#[test]
+fn a_table_reads_an_old_one_only_while_it_tries_a_number() {
+    for (one, two) in [(["B", "C"], ["J", "K"]), (["J", "K"], ["B", "C"])] {
+        for (source, between) in [
+            ("=IF(H1=1,0,#2*10)", "0"),
+            ("=M1", "=IF(H1=1,0,#2*10)"),
+            ("=SUM(M1:M2)", "=IF(H1=1,0,N1)"),
+        ] {
+            let what = format!("{one:?}, {source}, {between}");
+            let (c1, c2) = (format!("{}1", one[1]), format!("{}2", one[1]));
+            let (k1, k2) = (format!("{}1", two[1]), format!("{}2", two[1]));
+            let place = |text: &str| text.replace('#', one[1]);
+            let mut e = book(&[
+                ("A1", "1"),
+                (&*c1, "=A1"),
+                (&*format!("{}2", one[0]), "2"),
+                (&*format!("{}3", one[0]), "5"),
+                ("H1", "1"),
+                ("N1", &*place("=#2*10")),
+                ("M1", &*place(between)),
+                (&*k1, &*place(source)),
+                (&*format!("{}2", two[0]), "2"),
+                (&*format!("{}3", two[0]), "3"),
+            ]);
+            for (columns, input) in [(one, (0, 0)), (two, (0, 7))] {
+                let area = format!("{}1:{}3", columns[0], columns[1]);
+                let area = parse_range_ref(&area).unwrap();
+                e.create_data_table(0, area, None, Some(input)).unwrap();
+            }
+            e.set_cell_input(0, 0, 11, &format!("={k2}+1")).unwrap();
+            assert_eq!(number(&e, 0, "L1"), 21., "{what}");
+            let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+            let file = file.replace(SALES, "<f>A1</f>", "<f>NOSUCHTHING(A1)</f>");
+            let mut e = open(&file.bytes(), "two.xlsx");
+            let header = parse_cell_ref(&format!("{}2", one[0])).unwrap();
+            for _ in 0..2 {
+                // Nothing changed for it yet.
+                edit_beside(&mut e, Mode::Automatic);
+                for (at, wanted) in [(&*c2, 2.), (&*k2, 20.), ("L1", 21.)] {
+                    assert_eq!(number(&e, 0, at), wanted, "{at}: {what}");
+                    assert!(!is_marked(&e, at), "{at}: {what}");
+                }
+                let changed = plan(&format!("{}2", one[0]), "4");
+                e.save_scenario(0, None, changed).unwrap();
+                let refused = e.scenario_summary(0, &[(0, 11)], false).is_err();
+                assert!(refused, "{what}");
+                e.apply_scenario(0, 0).unwrap();
+                for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+                    edit_beside(&mut e, mode);
+                    assert_eq!(number(&e, 0, &k1), 0., "{what}");
+                    do_not_count(&mut e, &[&c2, &k2, "L1"], &what);
+                    let mut again = save_and_open(&e);
+                    edit_beside(&mut again, mode);
+                    do_not_count(&mut again, &[&c2, &k2, "L1"], &what);
+                    // With a formula that is known, all of them have a result.
+                    edit_beside(&mut again, Mode::Automatic);
+                    let (r, c) = parse_cell_ref(&c1).unwrap();
+                    again.set_cell_input(0, r, c, "=A1").unwrap();
+                    for (at, wanted) in [(&*c2, 4.), (&*k2, 40.), ("L1", 41.)] {
+                        assert_eq!(number(&again, 0, at), wanted, "{at}: {what}");
+                        assert!(!is_marked(&again, at), "{at}: {what}");
+                    }
+                    assert!(again.recalc_report().unsupported_coords.is_empty());
+                }
+                e.delete_scenario(0, 0).unwrap();
+                e.set_cell_input(0, header.0, header.1, "2").unwrap();
+            }
+        }
+    }
+}
+
+/// A file can leave out a cell of a table. Then there is no result either, and none of the others
+/// is less known for it.
+#[test]
+fn a_cell_that_a_table_does_not_have_is_no_result() {
+    let mut e = book(&[("A1", "1"), ("C1", "=A1"), ("B2", "2"), ("B3", "5")]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+    let text = file.text(SALES);
+    let start = text.find("<c r=\"C3\"").unwrap();
+    let end = start + text[start..].find("</c>").unwrap() + "</c>".len();
+    let gone = text[start..end].to_owned();
+    let file = file
+        .replace(SALES, &gone, "")
+        .replace(SALES, "<f>A1</f>", "<f>NOSUCHTHING(A1)</f>");
+    let mut e = open(&file.bytes(), "gap.xlsx");
+    for (row, text) in ["=C3+1", "=SUM(C2:C3)", "=C2*10"].iter().enumerate() {
+        e.set_cell_input(0, row as u32, 5, text).unwrap();
+    }
+    for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+        for _ in 0..2 {
+            edit_beside(&mut e, mode);
+            have_no_result(&mut e, &["F1", "F2"], "no cell");
+            assert!(e.scenario_summary(0, &[(2, 2)], false).is_err());
+            assert!(!e.workbook().sheets[0].cells.contains_key(&(2, 2)));
+            assert_eq!(number(&e, 0, "F3"), 20.);
+            assert!(!is_marked(&e, "F3"));
+            e = save_and_open(&e);
+        }
+    }
+    edit_beside(&mut e, Mode::Automatic);
+    e.set_cell_input(0, 0, 2, "=A1").unwrap();
+    for (at, wanted) in [("C3", 5.), ("F1", 6.), ("F2", 7.), ("F3", 20.)] {
+        assert_eq!(number(&e, 0, at), wanted, "{at}");
+    }
+    assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
+/// A file can have `#NAME?` as the result of a table. It goes out of date like any other result,
+/// and the next file says so.
+#[test]
+fn a_name_error_of_a_file_goes_out_of_date() {
+    let formula = "IF(A1=2,#NAME?,A1)";
+    let mut e = book(&[("A1", "1"), ("C1", &*format!("={formula}")), ("B2", "2")]);
+    let area = parse_range_ref("B1:C2").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    e.set_cell_input(0, 0, 5, "=IFERROR(C2,1)").unwrap();
+    let file = Package::read_all(&write_xlsx(e.workbook()).unwrap());
+    let old = format!("<f>{formula}</f>");
+    assert_eq!(file.text(SALES).matches(&*old).count(), 1);
+    let file = file.replace(SALES, &old, "<f>NOSUCHTHING(A1)</f>");
+    let mut e = open(&file.bytes(), "name.xlsx");
+    let counts = |e: &EditSession, what: &str| {
+        assert_eq!(error(e, "C2"), Some(CellError::Name), "{what}");
+        assert_eq!(number(e, 0, "F1"), 1., "{what}");
+        assert!(!is_marked(e, "C2") && !is_marked(e, "F1"), "{what}");
+        assert!(!e.recalc_report().unsupported_coords.contains(&(0, 0, 5)));
+    };
+    for _ in 0..2 {
+        for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+            edit_beside(&mut e, mode);
+            counts(&e, "untouched");
+        }
+        e.set_cell_input(0, 1, 1, "4").unwrap();
+        for mode in [Mode::Automatic, Mode::AutoNoTable, Mode::Automatic] {
+            edit_beside(&mut e, mode);
+            let mut again = save_and_open(&e);
+            for _ in 0..2 {
+                edit_beside(&mut again, mode);
+                for e in [&mut e, &mut again] {
+                    assert_eq!(error(e, "C2"), Some(CellError::Name), "{mode:?}");
+                    assert!(is_marked(e, "C2"), "{mode:?}");
+                    do_not_count(e, &["C2", "F1"], "another header");
+                }
+                again = save_and_open(&again);
+            }
+            // A formula with that error in it gives the same as a result.
+            edit_beside(&mut again, Mode::Automatic);
+            again
+                .set_cell_input(0, 0, 2, "=IF(A1=4,#NAME?,A1)")
+                .unwrap();
+            counts(&again, "a new result");
+            assert!(again.recalc_report().unsupported_coords.is_empty());
+            let mut again = save_and_open(&again);
+            edit_beside(&mut again, mode);
+            counts(&again, "opened with a new result");
+            edit_beside(&mut again, Mode::Automatic);
+            again.set_cell_input(0, 0, 2, "=A1").unwrap();
+            assert_eq!(number(&again, 0, "C2"), 4.);
+            assert_eq!(number(&again, 0, "F1"), 4.);
+        }
+        // The result of the file is that of this header.
+        e.set_cell_input(0, 1, 1, "2").unwrap();
+    }
+}
+
+/// A summary does not take the error of an unknown function in a table for its result, and it does
+/// take the same error if the formula gives it.
+#[test]
+fn a_summary_tells_an_unknown_function_from_a_name_error() {
+    let mut e = book(&[
+        ("A1", "1"),
+        ("C1", "=IF(A1=4,NOSUCHTHING(1),A1)"),
+        ("B2", "2"),
+        ("B3", "5"),
+    ]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    e.save_scenario(0, None, plan("B2", "4")).unwrap();
+    assert!(e.scenario_summary(0, &[(1, 2)], false).is_err());
+    let summary = e.scenario_summary(0, &[(2, 2)], false).unwrap();
+    assert_eq!(number(&e, summary, "C6"), 5.);
+    assert!(e.undo());
+    // Also if the table already shows it, and while tables wait.
+    e.apply_scenario(0, 0).unwrap();
+    for mode in [Mode::Automatic, Mode::AutoNoTable] {
+        edit_beside(&mut e, mode);
+        assert_eq!(error(&e, "C2"), Some(CellError::Name));
+        assert!(e.scenario_summary(0, &[(1, 2)], false).is_err());
+        let mut again = save_and_open(&e);
+        edit_beside(&mut again, mode);
+        assert!(again.scenario_summary(0, &[(1, 2)], false).is_err());
+    }
+    edit_beside(&mut e, Mode::Automatic);
+    e.set_cell_input(0, 0, 2, "=IF(A1=4,#NAME?,A1)").unwrap();
+    let summary = e.scenario_summary(0, &[(1, 2)], false).unwrap();
+    let found = &e.workbook().sheets[summary].cells[&(5, 2)].value;
+    assert_eq!(found, &CellValue::Error(CellError::Name));
+}
+
 #[test]
 fn forecast_creates_live_bounds_and_line_chart_in_one_edit() {
     for seasonality in [Some(2), None] {

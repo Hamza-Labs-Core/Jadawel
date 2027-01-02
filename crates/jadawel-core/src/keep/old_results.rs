@@ -185,7 +185,7 @@ pub(super) fn read(
             .collect();
         for at in cells {
             if let Some(cell) = sheet.cells.get_mut(&at) {
-                cell.unresolved = true;
+                cell.worked_out.1 = true;
             }
         }
     }
