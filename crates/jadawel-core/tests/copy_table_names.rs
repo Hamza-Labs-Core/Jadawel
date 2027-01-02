@@ -2,6 +2,7 @@
 //! The names that tables get on the copy of a sheet, and the formulas that use them.
 use jadawel_core::formula::shown_formula;
 use jadawel_core::table::TableCreateOptions;
+use jadawel_core::table_xml::{rewrite_structured_refs_in_formula, StructuredRefRewrite};
 use jadawel_core::{parse_bytes, write_xlsx, CellValue, EditSession, SecurityLimits, Workbook};
 
 /// Tables with these names beside each other, in A1:A3, C1:C3 and so on. Under each is its sum,
@@ -266,6 +267,49 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
             "LET(Sales3,1,Sales3)+SUM(Sales3)+SUM(Sales3[Amount])",
             (1., 2.),
         ),
+        // In parentheses it is a name, too.
+        (
+            "LET((Sales3),42,SUM(Sales))",
+            "LET((Sales3),42,SUM(Sales3[]))",
+            (0., 1.),
+        ),
+        (
+            "LET( ( (Sales3) ) ,1,y,SUM(Sales),y+Sales3)",
+            "LET( ( (Sales3) ) ,1,y,SUM(Sales3[]),y+Sales3)",
+            (1., 1.),
+        ),
+        (
+            "LAMBDA((Sales3),SUM(Sales)+Sales3)(42)",
+            "LAMBDA((Sales3),SUM(Sales3[])+Sales3)(42)",
+            (42., 1.),
+        ),
+        (
+            "LAMBDA(([Sales3]),SUM(Sales))()",
+            "LAMBDA(([Sales3]),SUM(Sales3[]))()",
+            (0., 1.),
+        ),
+        // With a column it is always the table, also after a space.
+        (
+            "LET(Sales,42,SUM(Sales [Amount]))",
+            "LET(Sales,42,SUM(Sales3[Amount]))",
+            (0., 1.),
+        ),
+        (
+            "LET(Sales3,42,SUM(Sales [Amount])+Sales3)",
+            "LET(Sales3,42,SUM(Sales3[Amount])+Sales3)",
+            (42., 1.),
+        ),
+        (
+            "LAMBDA(Sales,SUM(Sales [Amount])+Sales)(2)",
+            "LAMBDA(Sales,SUM(Sales3[Amount])+Sales)(2)",
+            (2., 1.),
+        ),
+        (
+            "LET((Sales),1,SUM(Sales  [[#Data],[Amount]])+(Sales))",
+            "LET((Sales),1,SUM(Sales3[[#Data],[Amount]])+(Sales))",
+            (1., 1.),
+        ),
+        ("SUM(Sales [Amount])", "SUM(Sales3[Amount])", (0., 1.)),
         // No table at all.
         ("LET(Sales,42,Sales+1)", "LET(Sales,42,Sales+1)", (43., 0.)),
     ];
@@ -299,8 +343,18 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
 
     let mut s = EditSession::new_blank(false);
     s.set_cell_input(0, 0, 0, "42").unwrap();
-    s.set_cell_input(0, 0, 1, "=LET(Sales3,A1,Sales3+1)")
-        .unwrap();
+    let here = [
+        "=LET(Sales3,A1,Sales3+1)",
+        "=LET((Sales3),A1,Sales3+1)",
+        "=LAMBDA((Sales3),Sales3+1)(A1)",
+    ];
+    for (col, formula) in (1..).zip(here) {
+        s.set_cell_input(0, 0, col, formula).unwrap();
+    }
+    let all_here = |wb: &Workbook, wanted: f64| {
+        let values = [1, 2, 3].map(|col| value(wb, 0, 0, col));
+        assert_eq!(values, [wanted; 3].map(CellValue::Number));
+    };
     let at = s.import_sheet(source.workbook(), 0).unwrap();
     check(s.workbook(), at, "Sales3", 3.);
     assert!(s.undo());
@@ -311,7 +365,7 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
     let file = EditSession::from_workbook(reopened(s.workbook()));
     for mut s in [s, file] {
         check(s.workbook(), at, "Sales3", 3.);
-        assert_eq!(value(s.workbook(), 0, 0, 1), CellValue::Number(43.));
+        all_here(s.workbook(), 43.);
         s.set_cell_input(at, 1, 0, "5").unwrap();
         check(s.workbook(), at, "Sales3", 7.);
         check(&reopened(s.workbook()), at, "Sales3", 7.);
@@ -319,9 +373,9 @@ fn a_formula_with_names_of_its_own_still_means_the_table() {
         check(s.workbook(), at, "Sales3", 3.);
         assert!(s.redo());
         check(s.workbook(), at, "Sales3", 7.);
-        // The formula that was here before does not know the new table.
+        // The formulas that were here before do not know the new table.
         s.set_cell_input(0, 0, 0, "1").unwrap();
-        assert_eq!(value(s.workbook(), 0, 0, 1), CellValue::Number(2.));
+        all_here(s.workbook(), 2.);
     }
     // The source did not change.
     check(source.workbook(), 0, "Sales", 3.);
@@ -345,5 +399,27 @@ fn a_table_of_a_file_without_a_right_name_is_copied() {
         let mut s = EditSession::from_workbook(wb);
         let copy = s.copy_sheet(0, None).unwrap();
         assert_eq!(names(s.workbook(), copy), ["Table2"]);
+    }
+}
+
+#[test]
+fn spaces_before_a_column_change_nothing_else() {
+    let rename = |formula: &str| {
+        let action = StructuredRefRewrite::RenameTable {
+            old_table: "Sales",
+            new_table: "New",
+        };
+        rewrite_structured_refs_in_formula(formula, &action)
+    };
+    for (formula, wanted) in [
+        ("Sales [a]:Sales\n[b]", "New[a]:New[b]"),
+        ("LET((New),1,Sales)+Sales", "LET((New),1,New[])+New"),
+        // Two references with what they share, the second one in another workbook.
+        ("Sales [1]Sheet1!A1", "New [1]Sheet1!A1"),
+    ] {
+        assert_eq!(rename(formula), wanted);
+    }
+    for same in ["Other [a]+[a]", "\"Sales [a]\"", "LET(Sales,1,Sales )"] {
+        assert_eq!(rename(same), same);
     }
 }

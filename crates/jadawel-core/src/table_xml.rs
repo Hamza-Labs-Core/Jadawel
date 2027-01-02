@@ -289,7 +289,7 @@ pub(crate) fn rewrite_references(
     let bytes = formula.as_bytes();
     let given = std::cell::OnceCell::new();
     let is_given = |name: &str, at: usize| {
-        let given = given.get_or_init(|| given_names(formula));
+        let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
         given.iter().any(|given| given.is(name, at))
     };
     let mut out = String::with_capacity(formula.len());
@@ -357,22 +357,27 @@ pub(crate) fn rewrite_references(
                 }
             }
             let ident = &formula[ident_start..j];
-            if bytes.get(j) == Some(&b'[') {
-                if let Some(end) = scan_balanced_brackets(formula, j) {
-                    let bracket_part = &formula[j..end];
-                    if let Some(action) = action {
-                        out.push_str(&rewrite_one_sref(Some(ident), bracket_part, action));
-                    } else {
-                        out.push_str(&formula[i..end]);
-                    }
-                    i = end;
-                    continue;
+            // There can be spaces before the brackets, unless they start another workbook.
+            let next = formula.len() - formula[j..].trim_start().len();
+            let end = scan_balanced_brackets(formula, next)
+                .filter(|&end| next == j || !is_external_workbook_ref(formula, end));
+            if let Some(end) = end {
+                let bracket_part = &formula[next..end];
+                let old = format!("{ident}{bracket_part}");
+                let new = action.map(|a| rewrite_one_sref(Some(ident), bracket_part, a));
+                match new.filter(|new| *new != old) {
+                    Some(new) => out.push_str(&new),
+                    None => out.push_str(&formula[i..end]),
                 }
-            } else {
+                i = end;
+                continue;
+            }
+            if bytes.get(j) != Some(&b'[') {
                 // Bare table name reference (e.g. `=SUM(Sales)` or `=INDEX(Sales,1,1)`),
                 // never touching function calls (`ident(`) or sheet prefixes (`ident!`).
                 let next_ch = formula[j..].chars().next();
-                let is_bare_ref = !matches!(next_ch, Some('(' | '!' | '.'));
+                let is_bare_ref =
+                    !matches!(next_ch, Some('!' | '.')) && bytes.get(next) != Some(&b'(');
                 if is_bare_ref && action.is_none() && is_table(ident) && !is_given(ident, i) {
                     out.push_str(ident);
                     out.push_str("[]");
