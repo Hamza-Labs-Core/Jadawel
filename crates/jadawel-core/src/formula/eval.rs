@@ -1609,7 +1609,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     ) -> CellValue {
         match expr {
             Expr::Number(n) => CellValue::Number(*n),
-            Expr::Text(s) => bounded_text(s.clone()),
+            Expr::Text(s) if s.chars().count() > MAX_CELL_TEXT_CHARS => {
+                CellValue::Error(CellError::Value)
+            }
+            Expr::Text(s) => CellValue::Text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(raw) => {
@@ -2141,6 +2144,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 return CellValue::Number(number);
             }
         }
+        // From here on, each function has one name.
+        let Some(name) = crate::formula::functions::built_in(name) else {
+            self.lacks_function(name);
+            return CellValue::Error(CellError::Name);
+        };
         match name {
             "SUBTOTAL" | "AGGREGATE" => self
                 .subtotal(wb, at, name == "AGGREGATE", args)
@@ -3012,7 +3020,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => {
                 self.date_function(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
-            "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
+            "TODAY" | "HIJRI.TODAY" | "NOW" => {
                 let Some(now) = self.now else {
                     self.no_clock = true;
                     self.unsupported = true;
@@ -3029,7 +3037,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             // === First-class Umm al-Qura Hijri Functions ===
-            "HIJRI.DATE" | "HIJRI_DATE" | "GREGORIAN.FROM.HIJRI" | "HIJRI.TO.GREGORIAN" => {
+            "HIJRI.DATE" => {
                 let (Some(y), Some(m), Some(d)) = (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
@@ -3047,7 +3055,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.YEAR" | "HIJRI_YEAR" => {
+            "HIJRI.YEAR" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3056,7 +3064,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.MONTH" | "HIJRI_MONTH" => {
+            "HIJRI.MONTH" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3065,7 +3073,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.DAY" | "HIJRI_DAY" => {
+            "HIJRI.DAY" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3074,7 +3082,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.DAYS.IN.MONTH" | "HIJRI_DAYS_IN_MONTH" => {
+            "HIJRI.DAYS.IN.MONTH" => {
                 let (Some(y), Some(m)) = (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
@@ -3086,7 +3094,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.MONTH.NAME" | "HIJRI_MONTH_NAME" => {
+            "HIJRI.MONTH.NAME" => {
                 let Some(v) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3110,7 +3118,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 };
                 CellValue::Text(Arc::from(hijri::month_full(month, lang)))
             }
-            "HIJRI.TEXT" | "HIJRI_TEXT" => {
+            "HIJRI.TEXT" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };

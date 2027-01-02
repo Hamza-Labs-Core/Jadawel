@@ -117,6 +117,74 @@ fn what_is_no_such_function_gets_no_wrong_result() {
     ]);
 }
 
+/// A call means the same function whether or not a value has one of its names.
+#[test]
+fn every_name_of_a_function_goes_before_a_value() {
+    check(&[
+        ("=LET(HIJRI_YEAR,LAMBDA(x,0),HIJRI_YEAR(46071))", "1447"),
+        ("=LET(hijri_year,LAMBDA(x,0),Hijri_Year(46071))", "1447"),
+        ("=LAMBDA(HIJRI_YEAR,HIJRI_YEAR(46071))(LAMBDA(x,0))", "1447"),
+        ("=LET(HIJRI_YEAR,3,HIJRI_YEAR(46071)+HIJRI_YEAR)", "1450"),
+    ]);
+    for (name, listed, args) in [
+        ("HIJRI_YEAR", "HIJRI.YEAR", "46071"),
+        ("HIJRI_MONTH", "HIJRI.MONTH", "46071"),
+        ("HIJRI_DAY", "HIJRI.DAY", "46071"),
+        ("HIJRI_MONTH_NAME", "HIJRI.MONTH.NAME", "46071"),
+        ("HIJRI_TEXT", "HIJRI.TEXT", "46071"),
+        ("HIJRI_DAYS_IN_MONTH", "HIJRI.DAYS.IN.MONTH", "1447,9"),
+        ("HIJRI_DATE", "HIJRI.DATE", "1447,9,1"),
+        ("GREGORIAN.FROM.HIJRI", "HIJRI.DATE", "1447,9,1"),
+        ("HIJRI.TO.GREGORIAN", "HIJRI.DATE", "1447,9,1"),
+        ("HIJRI_TODAY", "HIJRI.TODAY", ""),
+        ("SINGLE", "SINGLE", "B2"),
+        ("INFO", "INFO", "\"release\""),
+    ] {
+        let wanted = results(&format!("={listed}({args})"));
+        assert!(!["", "0", "#NAME?"].contains(&wanted.as_str()), "{listed}");
+        assert_eq!(results(&format!("={name}({args})")), wanted, "{name}");
+        for given in ["LAMBDA([a],[b],[c],0)", "7"] {
+            let input = format!("=LET({name},{given},{name}({args}))");
+            assert_eq!(results(&input), wanted, "{input}");
+        }
+    }
+    // The name in the workbook is no built-in one, and its own value does not know the new one.
+    check(&[("=LET(Twice,LAMBDA(x,Twice(x)+1),Twice(3))", "7")]);
+}
+
+/// A long text that was worked out is in every copy of the functions that use it.
+#[test]
+fn functions_can_keep_long_texts() {
+    let long = "text,REPT(\"ab\",16000)";
+    check(&[
+        (
+            &format!("=LET({long},f,LAMBDA(x,LEN(text)+x),f(1)+f(2))"),
+            "64003",
+        ),
+        (
+            &format!(
+                "=LET({long},f,LAMBDA(x,LEN(text)+x),g,LAMBDA(x,f(f(x))),h,LAMBDA(x,g(x)+g(x)),h(1))"
+            ),
+            "128002",
+        ),
+        (
+            &format!("=LET({long},f,LAMBDA(x,x&LEFT(text,3)),MAP(B2:B4,f))"),
+            "3aba|9aba|5aba",
+        ),
+    ]);
+    // Each function has the one before it twice, and the first one has the text twice.
+    let mut formula = format!("=LET({long},qa,LAMBDA(x,LEN(text)+LEN(text)+x)");
+    let mut last = 'a';
+    for name in 'b'..='z' {
+        formula.push_str(&format!(",q{name},LAMBDA(x,q{last}(q{last}(x)))"));
+        last = name;
+    }
+    formula.push_str(",qz(1))");
+    let start = std::time::Instant::now();
+    assert_eq!(results(&formula), "#LIMIT!");
+    assert!(start.elapsed().as_secs() < 10);
+}
+
 #[test]
 fn calls_and_copies_have_limits() {
     let start = std::time::Instant::now();

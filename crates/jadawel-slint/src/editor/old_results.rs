@@ -139,7 +139,7 @@ impl Editor {
                 return None;
             }
             let url = match args.first()? {
-                Expr::Text(text) => text.clone(),
+                Expr::Text(text) => text.to_string(),
                 Expr::CellRef {
                     sheet: None,
                     row,

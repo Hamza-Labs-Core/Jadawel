@@ -20,45 +20,82 @@ pub(super) fn is_lambda(expr: &Expr) -> bool {
     matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
 }
 
+/// The letters that count as one more part. Long names, and references to tables and files, are
+/// in every copy. Texts and blocks of values are shared by all of them.
+const LETTERS_PER_PART: usize = 64;
+
+/// What a copy of this needs, without the parts in it.
+fn own_parts(expr: &Expr) -> u64 {
+    let letters = match expr {
+        Expr::Name(text) | Expr::ExternalInert(text) | Expr::StructuredRef(text) => text.len(),
+        Expr::CellRef { sheet, .. } | Expr::RangeRef { sheet, .. } => {
+            sheet.as_ref().map_or(0, String::len)
+        }
+        Expr::Call { name, .. } => name.len(),
+        _ => 0,
+    };
+    1 + (letters / LETTERS_PER_PART) as u64
+}
+
 /// How many parts a formula has.
 pub(super) fn parts(expr: &Expr) -> u64 {
-    1 + match expr {
-        Expr::Unary { expr, .. } | Expr::Spilled(expr) => parts(expr),
-        Expr::Binary { left, rest } => {
-            parts(left) + rest.iter().map(|(_, right)| parts(right)).sum::<u64>()
+    own_parts(expr)
+        + match expr {
+            Expr::Unary { expr, .. } | Expr::Spilled(expr) => parts(expr),
+            Expr::Binary { left, rest } => {
+                parts(left) + rest.iter().map(|(_, right)| parts(right)).sum::<u64>()
+            }
+            Expr::Call { args, .. } => args.iter().map(parts).sum(),
+            _ => 0,
         }
-        Expr::Call { args, .. } => args.iter().map(parts).sum(),
-        _ => 0,
+}
+
+/// Whether a formula has at most `left` parts, and none deeper than `depth`. It looks no further
+/// than that, and copies nothing.
+fn is_small(expr: &Expr, left: &mut u64, depth: usize) -> bool {
+    let Some(rest) = left.checked_sub(own_parts(expr)).filter(|_| depth > 0) else {
+        return false;
+    };
+    *left = rest;
+    let depth = depth - 1;
+    match expr {
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => is_small(expr, left, depth),
+        Expr::Binary { left: first, rest } => {
+            is_small(first, left, depth)
+                && rest.iter().all(|(_, right)| is_small(right, left, depth))
+        }
+        Expr::Call { args, .. } => args.iter().all(|arg| is_small(arg, left, depth)),
+        _ => true,
     }
 }
 
-/// Mark the names that a function does not give itself. Returns whether it is small enough.
-fn close(expr: &mut Expr, own: &mut Vec<String>, left: &mut u64, depth: usize) -> bool {
-    if *left == 0 || depth == 0 {
-        return false;
-    }
-    *left -= 1;
-    let depth = depth - 1;
+/// Whether a function is small enough to be copied.
+fn can_copy(function: &Expr, depth: usize) -> bool {
+    let mut left = MOST_PARTS;
+    is_small(function, &mut left, depth)
+}
+
+/// Mark the names that a function does not give itself.
+fn close(expr: &mut Expr, own: &mut Vec<String>) {
     match expr {
         Expr::Name(name) => {
             if !name.ends_with(OUTSIDE) && !own.iter().any(|own| same_name(own, plain(name))) {
                 name.push(OUTSIDE);
             }
-            true
         }
-        Expr::Unary { expr, .. } | Expr::Spilled(expr) => close(expr, own, left, depth),
-        Expr::Binary { left: first, rest } => {
-            close(first, own, left, depth)
-                && rest
-                    .iter_mut()
-                    .all(|(_, right)| close(right, own, left, depth))
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => close(expr, own),
+        Expr::Binary { left, rest } => {
+            close(left, own);
+            for (_, right) in rest {
+                close(right, own);
+            }
         }
         Expr::Call { name, args } => {
             let known = own.len();
             let last = args.len().saturating_sub(1);
             let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
             let mut next = None;
-            let is_small = args.iter_mut().enumerate().all(|(index, arg)| {
+            for (index, arg) in args.iter_mut().enumerate() {
                 let gives = index < last && (is_lambda || is_let && index % 2 == 0);
                 if let (true, Expr::Name(name)) = (gives, &*arg) {
                     let name = plain(name).to_owned();
@@ -67,17 +104,15 @@ fn close(expr: &mut Expr, own: &mut Vec<String>, left: &mut u64, depth: usize) -
                     } else {
                         next = Some(name);
                     }
-                    return true;
+                    continue;
                 }
-                let is_small = close(arg, own, left, depth);
+                close(arg, own);
                 // A value does not know its own name.
                 own.extend(next.take());
-                is_small
-            });
+            }
             own.truncate(known);
-            is_small
         }
-        _ => true,
+        _ => {}
     }
 }
 
@@ -151,18 +186,12 @@ impl EvalCtx<'_, '_> {
 
     /// A `LAMBDA` that can be put in another place of the formula and still means the same.
     pub(super) fn closed(&mut self, function: &Expr) -> Attempt<Expr> {
-        let mut function = function.clone();
-        let mut left = MOST_PARTS;
-        if close(
-            &mut function,
-            &mut Vec::new(),
-            &mut left,
-            self.limits.max_depth,
-        ) {
-            Ok(function)
-        } else {
-            Err(self.hit_limit())
+        if !can_copy(function, self.limits.max_depth) {
+            return Err(self.hit_limit());
         }
+        let mut function = function.clone();
+        close(&mut function, &mut Vec::new());
+        Ok(function)
     }
 
     fn invoke(
@@ -567,5 +596,79 @@ impl EvalCtx<'_, '_> {
             }
         }
         Ok(Grid::new(height, width, cells))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            name: name.into(),
+            args,
+        }
+    }
+
+    /// A function without parameters that gives this.
+    fn function(body: Expr) -> Expr {
+        call("LAMBDA", vec![body])
+    }
+
+    /// `SUM(f,f,...)` with this in the place of each `f`, and the work for it.
+    fn copies(count: usize, value: &Expr) -> (Vec<Expr>, u64) {
+        let mut sum = call("SUM", vec![Expr::Name("f".into()); count]);
+        let mut work = 0;
+        substitute(&mut sum, "f", value, &mut work);
+        let Expr::Call { args, .. } = sum else {
+            unreachable!();
+        };
+        (args, work)
+    }
+
+    #[test]
+    fn copies_of_a_function_share_its_long_text() {
+        let text: Arc<str> = "x".repeat(MAX_CELL_TEXT_CHARS).into();
+        let value = function(literal(&CellValue::Text(text.clone())));
+        // Two owners: this one, and the function.
+        assert_eq!(Arc::strong_count(&text), 2);
+        let (copied, work) = copies(1_000, &value);
+        assert!(work <= MOST_COPIED);
+        assert!(copied.iter().all(|one| *one == value));
+        assert_eq!(Arc::strong_count(&text), 1_002);
+        // Copies of copies have the same text, too.
+        let (again, _) = copies(10, &function(call("SUM", copied[..10].to_vec())));
+        assert_eq!(Arc::strong_count(&text), 1_102);
+        drop((copied, again));
+        assert_eq!(Arc::strong_count(&text), 2);
+    }
+
+    #[test]
+    fn long_names_count_before_they_are_copied() {
+        let long = "x".repeat(8_000);
+        for value in [
+            Expr::Name(long.clone()),
+            Expr::StructuredRef(long.clone()),
+            Expr::ExternalInert(long.clone()),
+            Expr::CellRef {
+                sheet: Some(long.clone()),
+                row: 0,
+                col: 0,
+            },
+        ] {
+            let value = function(value);
+            let each = parts(&value);
+            assert!(each > 8_000 / LETTERS_PER_PART as u64);
+            let (copied, work) = copies(1_000, &value);
+            assert!(work > MOST_COPIED, "the result must not be used");
+            let made = copied.iter().filter(|one| **one == value).count() as u64;
+            assert!(made > 0 && made * each * WORK_PER_COPY <= MOST_COPIED);
+        }
+        // Many of them in one function are refused without a copy.
+        let many = call("SUM", vec![Expr::Name(long); 100]);
+        assert!(!can_copy(&many, 64));
+        let few = call("SUM", vec![Expr::Name("x".into()); 100]);
+        assert!(can_copy(&few, 64));
+        assert!(!can_copy(&few, 1));
     }
 }

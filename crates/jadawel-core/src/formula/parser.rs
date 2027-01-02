@@ -311,9 +311,7 @@ impl Parser {
             return false;
         }
         let name = plain_given(ident);
-        self.given.contains(&name.to_lowercase())
-            && !super::excel_names::is_prefixed(name)
-            && super::functions::function(name).is_none()
+        self.given.contains(&name.to_lowercase()) && super::functions::built_in(name).is_none()
     }
 
     fn arguments(&mut self, ident: &str) -> Result<Vec<Expr>> {
@@ -363,7 +361,7 @@ impl Parser {
             Token::Number(n) => Ok(self
                 .whole_axis(&Token::Number(n), &None)
                 .unwrap_or(Expr::Number(n))),
-            Token::String(s) => Ok(Expr::Text(s)),
+            Token::String(s) => Ok(Expr::Text(s.into())),
             Token::Bool(b) => {
                 // `TRUE()` is the same value, and takes no arguments.
                 if matches!(self.peek(), Token::LParen) {

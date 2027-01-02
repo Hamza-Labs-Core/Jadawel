@@ -210,7 +210,8 @@ impl Grid {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),
-    Text(String),
+    /// Shared, because a formula can have many copies of a long text that was worked out.
+    Text(Arc<str>),
     Bool(bool),
     Error(CellError),
     CellRef {

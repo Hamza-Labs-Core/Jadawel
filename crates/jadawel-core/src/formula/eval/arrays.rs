@@ -680,7 +680,7 @@ pub(super) fn same_name(a: &str, b: &str) -> bool {
 pub(super) fn literal(value: &CellValue) -> Expr {
     match value {
         CellValue::Number(n) => Expr::Number(*n),
-        CellValue::Text(text) => Expr::Text(text.to_string()),
+        CellValue::Text(text) => Expr::Text(text.clone()),
         CellValue::Bool(b) => Expr::Bool(*b),
         CellValue::Error(error) => Expr::Error(*error),
         CellValue::Empty | CellValue::RichText(_) => {
@@ -737,7 +737,9 @@ fn substitute_part(expr: &mut Expr, name: &str, value: (&Expr, u64), work: &mut 
     match expr {
         Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => {
             *work += value.1;
-            *expr = value.0.clone();
+            if value.1 == 0 || *work <= MOST_COPIED {
+                *expr = value.0.clone();
+            }
         }
         Expr::Unary { expr, .. } => substitute(expr, name, value, work),
         Expr::Binary { left, rest } => {

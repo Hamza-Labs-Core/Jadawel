@@ -201,6 +201,44 @@ pub fn function(name: &str) -> Option<&'static Function> {
     at.ok().map(|at| &FUNCTIONS[at])
 }
 
+/// Other names that a formula may call a function by, each with the one in the list.
+const ALIASES: &[(&str, &str)] = &[
+    ("GREGORIAN.FROM.HIJRI", "HIJRI.DATE"),
+    ("HIJRI.TO.GREGORIAN", "HIJRI.DATE"),
+    ("HIJRI_DATE", "HIJRI.DATE"),
+    ("HIJRI_DAY", "HIJRI.DAY"),
+    ("HIJRI_DAYS_IN_MONTH", "HIJRI.DAYS.IN.MONTH"),
+    ("HIJRI_MONTH", "HIJRI.MONTH"),
+    ("HIJRI_MONTH_NAME", "HIJRI.MONTH.NAME"),
+    ("HIJRI_TEXT", "HIJRI.TEXT"),
+    ("HIJRI_TODAY", "HIJRI.TODAY"),
+    ("HIJRI_YEAR", "HIJRI.YEAR"),
+];
+
+/// Functions of Excel that are not offered while typing.
+const NOT_LISTED: &[&str] = &[
+    "ANCHORARRAY",
+    "DETECTLANGUAGE",
+    "FIELDVALUE",
+    "INFO",
+    "SINGLE",
+];
+
+/// The function that a call by this name means, in any case, under the one name that it is
+/// worked out by. The evaluator knows no function without this, and a value that `LET` or
+/// `LAMBDA` gives such a name does not take its calls.
+pub(crate) fn built_in(name: &str) -> Option<&'static str> {
+    let upper = || name.bytes().map(|b| b.to_ascii_uppercase());
+    if let Ok(at) = FUNCTIONS.binary_search_by(|f| f.name.bytes().cmp(upper())) {
+        return Some(FUNCTIONS[at].name);
+    }
+    if let Ok(at) = ALIASES.binary_search_by(|(alias, _)| alias.bytes().cmp(upper())) {
+        return Some(ALIASES[at].1);
+    }
+    let at = NOT_LISTED.binary_search_by(|other| other.bytes().cmp(upper()));
+    at.ok().map(|at| NOT_LISTED[at])
+}
+
 /// A value that an argument can have, with what it means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Choice {
@@ -1330,6 +1368,30 @@ mod tests {
         assert!(function("SUMX").is_none());
         for name in COMMON {
             assert!(function(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_name_of_a_function_is_built_in() {
+        assert!(ALIASES.windows(2).all(|two| two[0].0 < two[1].0));
+        assert!(NOT_LISTED.windows(2).all(|two| two[0] < two[1]));
+        for (alias, name) in ALIASES {
+            assert!(function(alias).is_none(), "{alias}");
+            assert!(function(name).is_some(), "{alias}");
+            assert_eq!(built_in(&alias.to_lowercase()), Some(*name));
+        }
+        for name in NOT_LISTED {
+            assert!(function(name).is_none(), "{name}");
+            assert_eq!(built_in(name), Some(*name));
+        }
+        for function in FUNCTIONS {
+            assert_eq!(built_in(function.name), Some(function.name));
+        }
+        for name in crate::formula::excel_names::PREFIXED {
+            assert_eq!(built_in(name), Some(*name));
+        }
+        for name in ["", "f", "SUMX", "HIJRI_", "HIJRI_YEARS", "ضعف"] {
+            assert_eq!(built_in(name), None, "{name}");
         }
     }
 
