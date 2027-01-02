@@ -1037,40 +1037,17 @@ impl Source {
         }
     }
 
-    /// One row and column of it, or all of them.
+    /// One row and column of it, or all of them. The numbers of `ROW(A:A)` go on after the ones
+    /// that are kept, so each of them is known. Whoever asks looks first whether there is such a
+    /// row and column.
     fn part(&self, row: Option<usize>, col: Option<usize>) -> Self {
-        match self {
+        let grid = match self {
             Self::Cells((sheet, r1, c1, r2, c2)) => {
                 let (r1, r2) = row.map_or((*r1, *r2), |row| (r1 + row as u32, r1 + row as u32));
                 let (c1, c2) = col.map_or((*c1, *c2), |col| (c1 + col as u32, c1 + col as u32));
-                Self::Cells((*sheet, r1, c1, r2, c2))
+                return Self::Cells((*sheet, r1, c1, r2, c2));
             }
-            Self::Block(grid) => {
-                let one = |index: usize, len: usize| {
-                    let index = index.min(len - 1);
-                    (index..index + 1, 0)
-                };
-                let (rows, more_rows) =
-                    row.map_or((0..grid.rows, grid.more_rows), |row| one(row, grid.rows));
-                let (cols, more_cols) =
-                    col.map_or((0..grid.cols, grid.more_cols), |col| one(col, grid.cols));
-                let (height, width) = (rows.len(), cols.len());
-                let cells = rows
-                    .flat_map(|row| cols.clone().map(move |col| grid.at(row, col).clone()))
-                    .collect();
-                Self::Block(Grid {
-                    more_rows,
-                    more_cols,
-                    ..Grid::new(height, width, cells)
-                })
-            }
-        }
-    }
-
-    /// The same with the numbers of `ROW(A:A)` that go on after the ones that are kept.
-    fn part_given(&self, row: Option<usize>, col: Option<usize>) -> Self {
-        let Self::Block(grid) = self else {
-            return self.part(row, col);
+            Self::Block(grid) => grid,
         };
         let (rows, more_rows) = row.map_or((0..grid.rows, grid.more_rows), |row| (row..row + 1, 0));
         let (cols, more_cols) = col.map_or((0..grid.cols, grid.more_cols), |col| (col..col + 1, 0));
@@ -2348,18 +2325,6 @@ impl EvalCtx<'_, '_> {
         self.values(wb, part)
     }
 
-    /// What a lookup found: a row or a column of its results, or one value.
-    fn found(
-        &mut self,
-        wb: &Workbook,
-        results: &Source,
-        row: Option<usize>,
-        col: Option<usize>,
-    ) -> Grid {
-        let part = results.part_given(row, col);
-        self.values(wb, part)
-    }
-
     fn values(&mut self, wb: &Workbook, of: Source) -> Grid {
         match of {
             Source::Cells(range) => self.cells(wb, range),
@@ -2676,8 +2641,8 @@ impl EvalCtx<'_, '_> {
         if wanted.is_one() {
             return Ok(
                 match self.find(wb, &wanted.first(), &list, kind, direction)? {
-                    Some(i) if by_row => self.found(wb, &results, Some(i), None),
-                    Some(i) => self.found(wb, &results, None, Some(i)),
+                    Some(i) if by_row => self.part(wb, &results, Some(i), None),
+                    Some(i) => self.part(wb, &results, None, Some(i)),
                     None => match args.get(3) {
                         Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg),
                         _ => Grid::error(CellError::Na),
@@ -2697,8 +2662,8 @@ impl EvalCtx<'_, '_> {
         self.unsupported |= if by_row { cols > 1 } else { rows > 1 };
         Ok(self.each(&[&wanted], |ctx, values| {
             match ctx.find(wb, &values[0], &list, kind, direction) {
-                Ok(Some(i)) if by_row => ctx.found(wb, &results, Some(i), Some(0)).first(),
-                Ok(Some(i)) => ctx.found(wb, &results, Some(0), Some(i)).first(),
+                Ok(Some(i)) if by_row => ctx.part(wb, &results, Some(i), Some(0)).first(),
+                Ok(Some(i)) => ctx.part(wb, &results, Some(0), Some(i)).first(),
                 Ok(None) => missing.clone(),
                 Err(error) => CellValue::Error(error),
             }
