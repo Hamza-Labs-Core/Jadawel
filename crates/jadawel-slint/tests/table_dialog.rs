@@ -352,7 +352,7 @@ fn a_table_that_would_lose_something_is_refused_with_a_reason() {
         let form = w.global::<TableForm>();
         with(&w, Key::Control, "t");
         assert!(form.get_header());
-        assert!(form.get_preview().size().width > 0);
+        assert!(form.get_preview().size().width > 0, "{input:?}");
         assert!(!form.invoke_apply());
         assert!(w.get_message().contains(english), "{}", w.get_message());
         all_of_it_fits(&w);
