@@ -16,7 +16,8 @@ use crate::model::{
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
-    unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
+    column_key, unique_column_name_against, validate_table_name, Table, TableAutoFilter,
+    TableColumn,
 };
 
 mod check;
@@ -1188,7 +1189,7 @@ fn parse_ods_database_ranges(
             };
             let col_name = unique_column_name_against(header_text.as_deref(), &used_col_names);
             account_bytes(total_bytes, col_name.len(), limits)?;
-            used_col_names.insert(col_name.to_lowercase());
+            used_col_names.insert(column_key(&col_name));
             columns.push(TableColumn::new((i as u32) + 1, col_name));
         }
 

@@ -4,14 +4,17 @@ use std::sync::Arc;
 
 use jadawel_core::calculation::Mode;
 use jadawel_core::edit::{
-    TableSetup, FORMULA_LENGTH_MESSAGE, INPUT_SPILL_MESSAGE, TABLE_CHARACTER_MESSAGE,
-    TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
+    TableSetup, FORMULA_LENGTH_MESSAGE, INPUT_HEADER_MESSAGE, INPUT_SPILL_MESSAGE,
+    TABLE_CHARACTER_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
 };
 use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
-use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
+use jadawel_core::table::{
+    column_key, unique_column_name_against, TableCreateOptions, TableOptionsPatch,
+};
 use jadawel_core::table_xml::{rewrite_structured_refs_in_formula, StructuredRefRewrite};
 use jadawel_core::{
-    parse_bytes, write_xlsx, Cell, CellValue, EditSession, SecurityLimits, StylePatch, Workbook,
+    parse_bytes, write_xlsx, Cell, CellInput, CellValue, CivilDate, EditSession, SecurityLimits,
+    StylePatch, Workbook,
 };
 
 const LINK: &str = "https://example.org/prices";
@@ -979,4 +982,159 @@ fn only_references_to_the_table_get_new_names() {
     ] {
         assert_eq!(rewrite_structured_refs_in_formula(same, &action), same);
     }
+}
+
+/// What a file writes as `_x005F_x0041_` is `_x0041_` in its header, and references find that
+/// in any case.
+#[test]
+fn headers_that_only_a_file_tells_apart_get_a_number() {
+    for (headers, shown, stored) in [
+        (
+            ["_x0041_", "_X0041_"],
+            ["_x0041_", "_X0041_2"],
+            ["_x005F_x0041_", "_X0041_2"],
+        ),
+        (
+            ["_X0041_", "_x0041_"],
+            ["_X0041_", "_x0041_2"],
+            ["_X0041_", "_x005F_x0041_2"],
+        ),
+        // Names that nobody can mix up stay as they are.
+        (["_x0041_", "A"], ["_x0041_", "A"], ["_x005F_x0041_", "A"]),
+        (["_X0041_", "a"], ["_X0041_", "a"], ["_X0041_", "a"]),
+    ] {
+        for way in WAYS {
+            let mut s = book(headers[0]);
+            s.set_cell_input(0, 0, 1, headers[1]).unwrap();
+            way(&mut s).unwrap();
+            let table = s.workbook().sheets[0].tables[0].display_name.clone();
+            for (row, name) in shown.iter().enumerate() {
+                let sum = format!("=SUM({table}[{name}])");
+                s.set_cell_input(0, row as u32, 3, &sum).unwrap();
+            }
+            let check = |wb: &Workbook, sums: [f64; 2]| {
+                assert_eq!(names(wb), stored);
+                for col in [0, 1] {
+                    let at = col as usize;
+                    assert_eq!(value(wb, 0, col), CellValue::text(shown[at]));
+                    let cell = wb.sheets[0].get_cell(col, 3).unwrap();
+                    let wanted = format!("SUM({table}[{}])", shown[at]);
+                    assert_eq!(cell.formula.as_deref(), Some(wanted.as_str()));
+                    assert_eq!(cell.value, CellValue::Number(sums[at]), "{wanted}");
+                }
+            };
+            check(s.workbook(), [4., 6.]);
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            again.recalculate_with_date(None).unwrap();
+            check(again.workbook(), [4., 6.]);
+            // Each column has a sum of its own.
+            again.set_cell_input(0, 1, 1, "10").unwrap();
+            check(again.workbook(), [4., 14.]);
+            again.set_cell_input(0, 1, 0, "20").unwrap();
+            check(again.workbook(), [23., 14.]);
+        }
+    }
+}
+
+#[test]
+fn formulas_stay_with_a_column_that_gets_a_number() {
+    for (first, second, numbered) in [
+        ("_x0041_", "_X0041_", "_X0041_2"),
+        ("_X0041_", "_x0041_", "_x0041_2"),
+    ] {
+        let first_sum = format!("SUM(Sales[{first}])");
+        let second_sum = format!("SUM(Sales[{numbered}])");
+        for (formula, after, old, new) in [
+            ("SUM(Sales[Column1])", &first_sum, 4., 13.),
+            ("SUM(Sales[Column2])", &second_sum, 8., 8.),
+        ] {
+            follows(
+                (first, second),
+                (1, 5, 0),
+                (formula, after.as_str()),
+                (CellValue::Number(old), CellValue::Number(new)),
+            );
+        }
+    }
+}
+
+/// The number has to be free in the same sense.
+#[test]
+fn a_number_is_not_one_that_only_a_file_tells_apart() {
+    let mut s = EditSession::new_blank(false);
+    for (col, text) in ["_x0041_", "_x0041_2", "_X0041_"].into_iter().enumerate() {
+        let col = col as u32;
+        s.set_cell_input(0, 0, col, text).unwrap();
+        s.set_cell_input(0, 1, col, &(3 + 2 * col).to_string())
+            .unwrap();
+    }
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        ..TableCreateOptions::default()
+    };
+    s.create_table(0, 0, 0, 1, 2, options).unwrap();
+    s.set_cell_input(0, 3, 0, "=SUM(Tbl[_X0041_3])").unwrap();
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    again.recalculate_with_date(None).unwrap();
+    for wb in [s.workbook(), again.workbook()] {
+        assert_eq!(names(wb), ["_x005F_x0041_", "_x005F_x0041_2", "_X0041_3"]);
+        assert_eq!(value(wb, 3, 0), CellValue::Number(7.));
+    }
+
+    // The same where a file or a new column gives the names.
+    for (own, wanted, free) in [
+        ("_x0041_", Some("a"), "a2"),
+        ("A", Some("_x0041_"), "_x0041_2"),
+        ("_x0043_olumn1", None, "Column2"),
+    ] {
+        let used = std::iter::once(column_key(own)).collect();
+        assert_eq!(unique_column_name_against(wanted, &used), free);
+    }
+}
+
+/// A table that has headers already: typing takes a number, and many inputs at once are refused.
+#[test]
+fn a_new_header_does_not_take_the_place_of_another_column() {
+    let (mut s, id) = sales("_x0041_", "Price");
+    s.update_table_options(0, id, &ON).unwrap();
+    let values = sums(s.workbook());
+    let old = with_names("_x0041_", "Price");
+    assert_eq!(formulas(s.workbook()), old);
+
+    let before = s.workbook().clone();
+    let typed = [CellInput {
+        row: 0,
+        col: 1,
+        raw: "_X0041_",
+    }];
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let error = s.set_cell_inputs_on(0, &typed, day).unwrap_err();
+    assert!(error.to_string().contains(INPUT_HEADER_MESSAGE), "{error}");
+    for (old, new) in before.sheets.iter().zip(&s.workbook().sheets) {
+        assert!(old.cells == new.cells && old.tables == new.tables);
+    }
+
+    s.set_cell_input(0, 0, 1, "_X0041_").unwrap();
+    let new = with_names("_x0041_", "_X0041_2");
+    for _ in 0..2 {
+        assert_eq!(names(s.workbook()), ["_x005F_x0041_", "_X0041_2"]);
+        assert_eq!(formulas(s.workbook()), new);
+        s.recalculate_in_place_with_date(None).unwrap();
+        assert_eq!(sums(s.workbook()), values);
+        assert!(s.undo());
+        assert_eq!(names(s.workbook()), ["_x005F_x0041_", "Price"]);
+        assert_eq!(formulas(s.workbook()), old);
+        assert!(s.redo());
+    }
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    again.recalculate_with_date(None).unwrap();
+    assert_eq!(names(again.workbook()), ["_x005F_x0041_", "_X0041_2"]);
+    assert_eq!(sums(again.workbook()), values);
+
+    // Once the other column has another name, this one can have it as it is.
+    s.set_cell_input(0, 0, 0, "Price").unwrap();
+    s.set_cell_inputs_on(0, &typed, day).unwrap();
+    assert_eq!(names(s.workbook()), ["Price", "_X0041_"]);
+    assert_eq!(formulas(s.workbook()), with_names("Price", "_X0041_"));
+    assert_eq!(sums(s.workbook()), values);
 }

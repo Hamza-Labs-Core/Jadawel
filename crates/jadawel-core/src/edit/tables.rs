@@ -186,8 +186,8 @@ pub(super) fn check_letters(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The name of a column whose header says `text`: all of it, with a number if the name is
-/// taken. An error if there is no room for that.
+/// The name of a column whose header says `text`: all of it, with a number if its [`column_key`]
+/// is in `used`. An error if there is no room for that.
 pub(super) fn whole_name(text: &str, used: &HashSet<String>) -> Result<String> {
     whole_column_name(&to_column(text), used).ok_or_else(|| {
         tracing::debug!("refused a header that is too long");
@@ -238,7 +238,7 @@ pub(super) fn header_cells<'a>(
         } else {
             whole_name(&text, &used)?
         };
-        used.insert(name.to_lowercase());
+        used.insert(column_key(&name));
         let value = if is_blank {
             CellValue::text(column_text(&name))
         } else {

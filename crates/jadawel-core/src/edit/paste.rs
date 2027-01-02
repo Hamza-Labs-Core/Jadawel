@@ -1429,7 +1429,7 @@ impl NewHeaders {
             let mut used: HashSet<String> = (first..)
                 .zip(&table.columns)
                 .filter(|(col, _)| !written.contains_key(&(row, *col)))
-                .map(|(_, column)| column.name.to_lowercase())
+                .map(|(_, column)| column_key(&column.name))
                 .collect();
             for (&at, cell) in own() {
                 let text = cell.value.to_plain_string();
@@ -1443,7 +1443,7 @@ impl NewHeaders {
                     let value = tables::named(Some(&cell.value), &text, &name)?;
                     (name, value)
                 };
-                used.insert(name.to_lowercase());
+                used.insert(column_key(&name));
                 let from = match links {
                     Links::Kept => sheet.get_cell(at.0, at.1),
                     Links::Written => Some(cell),

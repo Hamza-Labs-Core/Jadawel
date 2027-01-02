@@ -22,8 +22,8 @@ use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
 use crate::table::{
-    column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter,
-    TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
+    column_key, column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table,
+    TableAutoFilter, TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
     TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
     MAX_TABLE_STYLE_ELEMENTS,
 };
@@ -4043,7 +4043,7 @@ fn parse_table_xml(
             (!col.name.trim().is_empty()).then_some(col.name.as_str()),
             &used_col_names,
         );
-        used_col_names.insert(unique.to_lowercase());
+        used_col_names.insert(column_key(&unique));
         if col.name != unique {
             // Another way to write the same name is no repair.
             dirty |= column_text(&col.name) != column_text(&unique);
@@ -4056,7 +4056,7 @@ fn parse_table_xml(
         }
         let unique = unique_column_name_against(None, &used_col_names);
         used_col_ids.insert(next_col_id);
-        used_col_names.insert(unique.to_lowercase());
+        used_col_names.insert(column_key(&unique));
         columns.push(TableColumn::new(next_col_id, unique));
         next_col_id = next_col_id.saturating_add(1);
         dirty = true;

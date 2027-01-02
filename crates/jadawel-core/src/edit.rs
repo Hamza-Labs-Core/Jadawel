@@ -72,7 +72,7 @@ use crate::parser::parse_bytes;
 use crate::rules::SheetRules;
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_text, unique_column_name_against, validate_table_name, whole_column_name,
+    column_key, column_text, unique_column_name_against, validate_table_name, whole_column_name,
     OpaqueTablePart, Table, TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
 };
 use crate::table_xml::{

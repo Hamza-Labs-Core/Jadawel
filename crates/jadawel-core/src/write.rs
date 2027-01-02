@@ -21,8 +21,8 @@ use crate::model::{
 };
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_text, unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart,
-    TableAutoFilter, TableColumn, TableRawPart,
+    column_key, column_text, unique_column_name_against, validate_table_name, DxfStyle,
+    OpaqueTablePart, TableAutoFilter, TableColumn, TableRawPart,
 };
 use crate::table_xml::{
     patch_table_xml, raw_table_has_invalid_dxf_id, rewrite_structured_refs_in_formula,
@@ -750,7 +750,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         }
                     });
                 let col_name = unique_column_name_against(preferred.as_deref(), &used_col_names);
-                used_col_names.insert(col_name.to_lowercase());
+                used_col_names.insert(column_key(&col_name));
                 let mut col = existing
                     .cloned()
                     .unwrap_or_else(|| TableColumn::new(cid, col_name.clone()));

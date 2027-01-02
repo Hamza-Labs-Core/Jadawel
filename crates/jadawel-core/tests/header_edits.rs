@@ -925,3 +925,93 @@ fn a_column_after_a_space_stays_in_its_table() {
         check(&last, [19, 15, 4, 9]);
     }
 }
+
+/// `Tbl` in A1:B2 with one sum for each column. The header in A1 is `_x005F_x0041_` in a file,
+/// so only its text tells that `_X0041_` is the same name for a reference.
+fn with_written_name() -> EditSession {
+    let mut s = session(&[("A1", "_x0041_"), ("B1", "Price"), ("A2", "3"), ("B2", "5")]);
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        ..TableCreateOptions::default()
+    };
+    s.create_table(0, 0, 0, 1, 1, options).unwrap();
+    put(&mut s, "H1", "=SUM(Tbl[_x0041_])");
+    put(&mut s, "H2", "=SUM(Tbl[Price])");
+    s
+}
+
+#[test]
+fn a_new_name_is_not_one_that_finds_another_column() {
+    let more: [(&str, Way); 2] = [
+        ("formulas on a sheet", |s, text| {
+            s.replace("Price", text, with_formulas(), ReplaceIn::Sheet(0))
+                .map(drop)
+        }),
+        ("formulas in the workbook", |s, text| {
+            s.replace("Price", text, with_formulas(), ReplaceIn::Workbook)
+                .map(drop)
+        }),
+    ];
+    for (way, edit) in WAYS.into_iter().chain(more) {
+        let mut s = with_written_name();
+        if way == "many" {
+            // It takes no numbers at all.
+            refused(&mut s, INPUT_HEADER_MESSAGE, |s| edit(s, "_X0041_"));
+            continue;
+        }
+        edit(&mut s, "_X0041_").unwrap();
+        let check = |s: &EditSession, sums: [&str; 2]| {
+            assert_eq!(names(s, 0), ["_x005F_x0041_", "_X0041_2"], "{way}");
+            assert_eq!([shown(s, "A1"), shown(s, "B1")], ["_x0041_", "_X0041_2"]);
+            assert_eq!(formula(s, "H1"), "SUM(Tbl[_x0041_])", "{way}");
+            assert_eq!(formula(s, "H2"), "SUM(Tbl[_X0041_2])", "{way}");
+            assert_eq!([shown(s, "H1"), shown(s, "H2")], sums, "{way}");
+        };
+        for _ in 0..2 {
+            check(&s, ["3", "5"]);
+            s.recalculate_in_place_with_date(None).unwrap();
+            check(&s, ["3", "5"]);
+            assert!(s.undo());
+            assert_eq!(names(&s, 0), ["_x005F_x0041_", "Price"], "{way}");
+            assert_eq!(formula(&s, "H2"), "SUM(Tbl[Price])", "{way}");
+            assert_eq!(shown(&s, "H2"), "5", "{way}");
+            assert!(s.redo());
+        }
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        again.recalculate_with_date(None).unwrap();
+        check(&again, ["3", "5"]);
+        // Each sum has the cells of its own column.
+        put(&mut again, "B2", "9");
+        check(&again, ["3", "9"]);
+        put(&mut again, "A2", "4");
+        check(&again, ["4", "9"]);
+    }
+}
+
+#[test]
+fn a_name_that_only_its_own_column_had_stays_as_it_is_typed() {
+    for (way, edit) in WAYS {
+        // The other column gives its name up first.
+        let mut s = with_written_name();
+        put(&mut s, "A1", "Item");
+        edit(&mut s, "_X0041_").unwrap();
+        assert_eq!(names(&s, 0), ["Item", "_X0041_"], "{way}");
+        assert_eq!(formula(&s, "H2"), "SUM(Tbl[_X0041_])", "{way}");
+        assert_eq!([shown(&s, "H1"), shown(&s, "H2")], ["3", "5"], "{way}");
+    }
+    let mut s = with_written_name();
+    let both = [(0, 0, "_X0041_"), (0, 1, "_x0041_")];
+    refused(&mut s, INPUT_HEADER_MESSAGE, |s| input(s, &both));
+    input(&mut s, &[(0, 0, "Price"), (0, 1, "_X0041_")]).unwrap();
+    for s in [&s, &EditSession::from_workbook(reopened(s.workbook()))] {
+        assert_eq!(names(s, 0), ["Price", "_X0041_"]);
+        assert_eq!(formula(s, "H1"), "SUM(Tbl[Price])");
+        assert_eq!(formula(s, "H2"), "SUM(Tbl[_X0041_])");
+        assert_eq!([shown(s, "H1"), shown(s, "H2")], ["3", "5"]);
+    }
+    // Another way to write its own name needs no number.
+    put(&mut s, "B1", "_x0041_");
+    assert_eq!(names(&s, 0), ["Price", "_x005F_x0041_"]);
+    assert_eq!(formula(&s, "H2"), "SUM(Tbl[_x0041_])");
+    assert_eq!(shown(&s, "H2"), "5");
+}
