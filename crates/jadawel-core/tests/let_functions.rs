@@ -2062,6 +2062,125 @@ fn a_place_with_something_converted_or_rounded_in_it_can_be_a_zero() {
     ]);
 }
 
+/// Checks these places for `i` with the 3 of B2 as what a function is told.
+fn check_told(places: &[(&str, [&'static str; 3], bool)]) {
+    let cases: Vec<Fallback> = places
+        .iter()
+        .map(|&(place, wanted, is_one)| {
+            let formula = format!("@LAMBDA(i,INDEX(B2:B4,{place}))(#)");
+            let formula: &'static str = Box::leak(formula.into_boxed_str());
+            (formula, "B2", wanted, is_one)
+        })
+        .collect();
+    check_fallbacks(&cases);
+}
+
+/// From 15 digits on, rounding leaves a whole number alone and takes digits away from one with
+/// something after the point. So a larger number can have a smaller result.
+#[test]
+fn a_rounded_place_with_more_digits_than_are_kept_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let outside = ["#REF!", "", ""];
+    check_told(&[
+        ("ROUND(1E15+1+ABS(i/4),0)-1E15", all, false),
+        ("ROUND(1E15+1+ABS(i/4),2)-1E15", all, false),
+        ("ROUNDUP(1E15+1+ABS(i/4),0)-1E15", all, false),
+        ("ROUNDDOWN(1E15+1+ABS(i/4),0)-1E15", all, false),
+        ("TRUNC(1E15+1+ABS(i/4))-1E15", all, false),
+        ("1E15+ROUND(-1E15-1-ABS(i/4),0)", all, false),
+        ("ROUND(1E15+ABS(i/4),0)-1E15", all, false),
+        // One more, ten more, or one digit less.
+        ("ROUND(1E15+1+ABS(i/4),0)-1E15+1", first, true),
+        ("1E15+1-ROUND(-1E15-1-ABS(i/4),0)-2E15", first, true),
+        ("ROUND(1E15+11+ABS(i/4),0)-1E15", outside, true),
+        (
+            "ROUND(999999999999998+ABS(i/4),0)-999999999999997",
+            second,
+            true,
+        ),
+        (
+            "ROUND(99999999999998+ABS(i/4),0)-99999999999997",
+            second,
+            true,
+        ),
+        // This one takes no digits away before.
+        ("INT(1E15+1+ABS(i/4))-1E15", first, true),
+        // Nothing else has changed for a place.
+        ("ROUND(0.5+ABS(i/4),0)", first, true),
+        ("ROUND(1+ABS(i/4),2)", first, true),
+    ]);
+    check_places(&[
+        ("ROUND(1E15+1+ABS(i/4),0)-1E15", all, false),
+        ("ROUND(1E15+1+ABS(i/4),0)-1E15+1", first, true),
+    ]);
+}
+
+/// How a formula is written says that something is left of a value, but where a large multiple was
+/// rounded nobody knows how much. What is taken away from that can leave nothing.
+#[test]
+fn a_part_of_a_value_that_rounding_can_hide_is_not_taken_for_certain() {
+    let all = ["3", "9", "5"];
+    let (first, third) = (["3", "", ""], ["5", "", ""]);
+    check_places(&[
+        ("2E15*i-(2E15-1)*i-i", all, false),
+        ("-i+2E15*i-(2E15-1)*i", all, false),
+        ("LET(j,2E15*i,k,(2E15-1)*i,j-k-i)", all, false),
+        ("(2E15*i-(2E15-1)*i-i)*3", all, false),
+        // Something is left here, but not for certain.
+        ("2E15*i-(2E15-1)*i", third, false),
+        // Less than one is left.
+        ("1-(i*0.1*3-i*0.3)", all, false),
+        // All of these numbers have room for each digit.
+        ("1E9*i-999999999*i", third, true),
+        ("1E9*i-999999999*i-i", all, false),
+        ("1E9*i-999999999*i-i+1", first, true),
+        ("i*2^20-i*(2^20-1)", third, true),
+        // A part of a place can be too small for one.
+        ("i/4*4-i+1", first, false),
+    ]);
+}
+
+/// A name has one value however it was worked out, and so have the same steps with it. Another name
+/// for the same formula, or the same name in another place, can have another one.
+#[test]
+fn a_name_for_something_rounded_is_still_one_value() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let same = [
+        ("LET(j,i+1,2+(j-j))", second, true),
+        ("LET(j,i+1,2-(j-j)*5)", second, true),
+        ("LET(j,i+1,j/j)", first, true),
+        ("LET(j,i+1,(j=j)+0)", first, true),
+        ("LET(j,i+1,(j<>j)+1)", first, true),
+        ("LET(j,i*0.1,1+(j-j))", first, true),
+        ("LET(j,i/3,k,j,2-(j-k))", second, true),
+        ("LET(j,i+1,f,LAMBDA(x,j-x),2+f(j))", second, true),
+        ("LET(j,i+1,LET(k,j,i,7,2+(k-j)))", second, true),
+        ("1+(i*0.1-i*0.1)", first, true),
+        ("(i+1)/(i+1)", first, true),
+        // Nothing is left.
+        ("LET(j,i+1,j-j)", all, false),
+        ("LET(j,i*0.1,j-j)", all, false),
+        ("LET(j,i+1,k,j,(j-k)*5)", all, false),
+        ("LET(j,i+1,j<>j)", all, false),
+        ("i*0.1-i*0.1", all, false),
+    ];
+    check_told(&same);
+    check_places(&same);
+    check_told(&[
+        // Each of these is worked out for itself.
+        ("LET(j,i+1,k,i+1,2+(j-k))", second, false),
+        ("LET(j,i+1,2+(j-(i+1)))", second, false),
+        // The inner one has another value.
+        ("LET(j,i+1,LET(j,i+2,j)-j+1)", second, false),
+        ("LET(j,i+1,k,j,LET(j,i-1,k-j))", second, false),
+        ("LET(j,i+1,k,j,LET(j,i+1,k-j))", all, false),
+        // TRUE and the number of it are no equals, and nobody knows that here.
+        ("LET(j,i+1,(j=i)+0)", all, false),
+    ]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
