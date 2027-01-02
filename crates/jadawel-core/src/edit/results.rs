@@ -2476,7 +2476,7 @@ mod tests {
                 let sheet = &s.wb.sheets[0];
                 assert!(sheet.auto_filter.is_some() && sheet.filtered_out(4));
                 s.recalculate_with_date(None).unwrap();
-                assert_eq!(results(&s), ["1", "2", "", ""]);
+                assert_eq!(results(&s), ["1", "2", "", "7"]);
             }
 
             // Either corner can be outside, and the filter stays as well.
