@@ -2475,10 +2475,25 @@ fn a_sum_with_a_large_number_can_be_that_number() {
     cases.extend(captured("SUM(i,1)-i", "j", all, false));
     cases.extend(captured("SUM(i,1)-SUM(1,i)", "j", all, false));
     cases.extend(captured("SUM(i,1,-i)", "j", all, false));
-    for cell in ["=2^53", "9007199254740992"] {
+    // Without the point it would be a text, as every whole number with more than 15 digits is.
+    for cell in ["=2^53", "9007199254740992.0"] {
         check_with_cell(cell, &cases);
         check_with_cell(cell, &in_all_ways(&[("SUM(i,1)-i", all, false, false)]));
     }
+    // `SUM` leaves out a text in a cell, and `-` takes it for its number. So the sum is 1 and
+    // nothing is lost, but the formula is no more certain than before.
+    let (below, past) = (["#VALUE!", "", ""], ["#REF!", "", ""]);
+    let mut cases = Vec::new();
+    for sum in sums.into_iter().filter(|sum| *sum != "SUM(i+1)") {
+        cases.extend(captured(sum, "j-i", below, false));
+        cases.extend(captured(sum, "i-j", past, false));
+        cases.extend(captured(sum, "j", first, true));
+        cases.extend(captured(sum, "j-j+1", first, true));
+    }
+    // Here `+` makes a number of it first.
+    cases.extend(captured("SUM(i+1)", "j-i", all, false));
+    cases.extend(captured("SUM(i+1)", "i-j", all, false));
+    check_with_cell("9007199254740992", &cases);
     // With a place in the cell there is a 1, and the formula is no more certain than before.
     let mut cases = Vec::new();
     for sum in sums {
