@@ -2364,3 +2364,33 @@ fn a_fixed_array_keeps_its_size() {
         assert!(cell.spill.is_none(), "{value}");
     }
 }
+
+/// It has all values for a zero, also out of whole columns, which fill nothing on their own.
+#[test]
+fn a_fixed_array_gets_all_values_for_a_zero() {
+    for (formula, one, all) in [
+        ("INDEX(B:B,A1)", "9|9|9", "3|9|5"),
+        ("INDEX(B:B,A1)*2", "18|18|18", "6|18|10"),
+        ("INDEX(B1:B3,A1)", "9|9|9", "3|9|5"),
+        ("IF(INDEX(B1:B3,A1)>4,1,2)", "1|1|1", "2|1|1"),
+    ] {
+        let mut wb = session(&[("A1", "2"), ("B1", "3"), ("B2", "9"), ("B3", "5")])
+            .workbook()
+            .clone();
+        let cell = Cell {
+            formula: Some(formula.into()),
+            array_range: Some(at("F1:F3")),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 5, cell);
+        let mut s = EditSession::from_workbook(wb);
+        for _ in 0..2 {
+            let steps = [("2", one), ("0", all), ("2", one), ("0", all)];
+            follow_and_repeat(&mut s, formula, &steps);
+            let cell = s.workbook().sheets[0].get_cell(0, 5).unwrap();
+            assert_eq!(cell.array_range, Some(at("F1:F3")), "{formula}");
+            assert!(cell.spill.is_none(), "{formula}");
+            s = EditSession::from_workbook(reopened(s.workbook()));
+        }
+    }
+}

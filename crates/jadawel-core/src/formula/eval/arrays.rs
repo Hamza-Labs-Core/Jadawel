@@ -20,6 +20,7 @@ pub(super) use lambda::{is_lambda, parts, plain};
 use open::Outcome;
 pub(super) use open::{can_be_blank, can_be_error, is_error, is_open_truth};
 pub(crate) use seen::is_always_one;
+pub(super) use seen::may_fill_array;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -453,7 +454,7 @@ fn is_table(expr: &Expr) -> bool {
 }
 
 /// A row or column of `INDEX` that means all of them.
-pub(super) fn is_all(arg: &Expr) -> bool {
+fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
 }
 
