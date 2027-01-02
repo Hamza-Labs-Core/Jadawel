@@ -2063,10 +2063,10 @@ fn replacing_a_part_of_the_formula_decides_again() {
     assert!(!is_marked(&s, "F1"));
 }
 
-/// An OpenDocument file from here does not say which cells belong to a formula. What was in them
-/// may be typed, so it stays, and the message before the save says so.
+/// An OpenDocument file from here says which cells belong to a formula. Other programs do not
+/// change their number, and the message before the save says so. More is in `ods_spills.rs`.
 #[test]
-fn an_open_document_keeps_the_results_as_values_and_that_is_said_before() {
+fn an_open_document_keeps_the_cells_of_a_formula_and_names_what_others_lose() {
     let plain = book("0", "", "=SUM(B2:B4)");
     assert!(!ods_gaps(plain.workbook()).filled_cells);
     let scalar = book("2", "", "=INDEX(B2:B4,A1)");
@@ -2077,9 +2077,12 @@ fn an_open_document_keeps_the_results_as_values_and_that_is_said_before() {
     let bytes = write_ods(s.workbook()).unwrap();
     let wb = parse_bytes(&bytes, Some("again.ods"), &SecurityLimits::default()).unwrap();
     let mut again = EditSession::from_workbook(wb);
-    assert!(!is_marked(&again, "F1"));
-    put(&mut again, "A1", "2");
-    assert_eq!(column(&again, "F", 1..=3), ["9", "9", "5"]);
+    assert!(is_marked(&again, "F1"));
+    follow(
+        &mut again,
+        "an open document",
+        &[("2", "9"), ("0", "3|9|5"), ("3", "5")],
+    );
 }
 
 #[test]

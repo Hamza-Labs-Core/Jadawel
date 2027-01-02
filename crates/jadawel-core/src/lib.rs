@@ -29,6 +29,7 @@ pub mod controls;
 mod custom_view;
 pub use custom_view::{CustomView, MAX_CUSTOM_VIEWS};
 mod named_view;
+mod ods_arrays;
 mod ods_views;
 pub use named_view::{NamedSheetView, SheetSort, MAX_SHEET_VIEWS};
 pub mod decimal;

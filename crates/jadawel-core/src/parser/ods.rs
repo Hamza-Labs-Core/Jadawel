@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use crate::model::{
     FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use crate::ods_arrays::{self, Array, Arrays, Found, Written};
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
@@ -38,6 +40,8 @@ struct OdsTableStyle {
     rtl: bool,
 }
 
+const TEXT: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+
 enum ParsedOdsCellItem {
     Covered {
         repeat: u32,
@@ -46,11 +50,15 @@ enum ParsedOdsCellItem {
         repeat: u32,
         style_id: usize,
         value: CellValue,
+        /// How it is written, if a formula of this sheet needs to know it. See [`Found`].
+        /// Few cells have it, so it does not make all of them larger.
+        written: Option<Box<Written>>,
         formula: Option<Arc<str>>,
         hyperlink: Option<Arc<Hyperlink>>,
         note: Option<(Arc<str>, Arc<str>)>,
         span_cols: u32,
         span_rows: u32,
+        array: Option<Array>,
         frames: Vec<ParsedOdsFrame>,
     },
 }
@@ -557,6 +565,7 @@ fn parse_odf_document(
     let view_map = settings_root.map(parse_ods_views_node).unwrap_or_default();
 
     let mut filter_runs = Vec::new();
+    let mut sheet_arrays = Vec::new();
     let mut total_cells: usize = 0;
     let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
@@ -594,6 +603,7 @@ fn parse_odf_document(
 
         let mut places = crate::validation::Places::default();
         let mut filtered = Vec::new();
+        let mut arrays = Found::new(attr_local(table, "name").is_some_and(|name| !name.is_empty()));
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
         let mut seen_merges: HashSet<MergedRange> = HashSet::new();
@@ -723,6 +733,7 @@ fn parse_odf_document(
                     row,
                     &mut row_cursor,
                     &mut filtered,
+                    &mut arrays,
                     &mut sheet,
                     &style_map,
                     &row_styles,
@@ -777,6 +788,7 @@ fn parse_odf_document(
         }
         crate::what_if::read_operations(&mut sheet);
         filter_runs.push(filtered);
+        sheet_arrays.push(arrays);
         entry_places.push(places);
         wb.sheets.push(sheet);
     }
@@ -792,6 +804,17 @@ fn parse_odf_document(
     }
 
     parse_ods_database_ranges(content_root, &mut wb, &mut total_bytes, limits)?;
+
+    // Merged cells, tables and the values of all rows are there now.
+    let mut arrays = Arrays::new(limits);
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for sheet in &wb.sheets {
+        *names.entry(sheet.name.to_lowercase()).or_default() += 1;
+    }
+    for (sheet, found) in wb.sheets.iter_mut().zip(&sheet_arrays) {
+        let is_only = names.get(&sheet.name.to_lowercase()) == Some(&1);
+        arrays.apply(sheet, found, is_only);
+    }
 
     for (sheet, runs) in wb.sheets.iter_mut().zip(filter_runs) {
         own_filtered_rows(sheet, runs, &mut total_bytes, limits)?;
@@ -1333,8 +1356,10 @@ struct OdsCells {
     lost_drawings: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_ods_cells(
     row_node: Node<'_, '_>,
+    mut has_mark: bool,
     style_map: &HashMap<String, usize>,
     date_style: usize,
     date_1904: bool,
@@ -1402,7 +1427,13 @@ fn read_ods_cells(
         } else {
             None
         };
-        let (value, hyperlink) = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
+        let OdsValue {
+            value,
+            link: hyperlink,
+            address,
+            error,
+            has_more,
+        } = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
         let mut frames = Vec::new();
         for frame in cell_node
@@ -1429,6 +1460,16 @@ fn read_ods_cells(
             .unwrap_or(1)
             .clamp(1, MAX_EXCEL_ROWS);
 
+        // Without a formula it means nothing.
+        let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
+        // The results of a formula come after it.
+        let written = if has_mark {
+            Written::of(cell_node, &value, error, address, has_more).map(Box::new)
+        } else {
+            None
+        };
+        has_mark |= matches!(array, Some(Array::Filling(_)));
+
         if !value.is_empty()
             || formula.is_some()
             || note.is_some()
@@ -1446,11 +1487,13 @@ fn read_ods_cells(
             repeat: repeat_cols,
             style_id,
             value,
+            written,
             formula,
             hyperlink,
             note,
             span_cols,
             span_rows,
+            array,
             frames,
         });
     }
@@ -1521,6 +1564,7 @@ fn parse_ods_row(
     row_node: Node<'_, '_>,
     row_cursor: &mut u32,
     filtered: &mut Vec<(u32, u32)>,
+    arrays: &mut Found,
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
@@ -1562,6 +1606,7 @@ fn parse_ods_row(
         lost_drawings,
     } = read_ods_cells(
         row_node,
+        arrays.has_mark(),
         style_map,
         date_style,
         date_1904,
@@ -1698,11 +1743,13 @@ fn parse_ods_row(
                     repeat,
                     style_id,
                     value,
+                    written,
                     formula,
                     hyperlink,
                     note,
                     span_cols,
                     span_rows,
+                    array,
                     frames,
                 } => {
                     for f in frames {
@@ -1773,6 +1820,16 @@ fn parse_ods_row(
                                 return Err(too_many_cells(limits));
                             }
                         }
+                        let array = match (repeat_rows, *repeat) {
+                            (1, 1) => *array,
+                            _ => array.and_then(Array::repeated),
+                        };
+                        if let Some(array) = array {
+                            arrays.add((r, c), array);
+                        }
+                        if let Some(written) = written {
+                            arrays.write_down((r, c), Written::clone(written));
+                        }
                         if let Some((text, author)) = note {
                             sheet.comments.insert((r, c), text.clone());
                             sheet.note_authors.insert((r, c), author.clone());
@@ -1805,15 +1862,60 @@ fn parse_ods_row(
     Ok(())
 }
 
-fn parse_ods_cell_value(
-    cell_node: Node<'_, '_>,
+/// Where a link of a file goes, as a cell has it.
+pub(crate) fn link_target(href: &str) -> String {
+    let Some(place) = href.strip_prefix('#') else {
+        return href.to_owned();
+    };
+    match place.rsplit_once('.') {
+        Some((name, at)) => format!("{name}!{at}"),
+        None if crate::edit::is_place(place) => place.to_owned(),
+        None => href.to_owned(),
+    }
+}
+
+/// What a cell of a file has in it.
+struct OdsValue<'a> {
+    value: CellValue,
+    link: Option<Arc<Hyperlink>>,
+    /// The address of the link as the file has it, which [`link_target`] changes.
+    address: Option<&'a str>,
+    /// How an error is written, if that is not as here.
+    error: Option<Arc<str>>,
+    /// The cell of the file has something that is in none of these, such as a second link.
+    has_more: bool,
+}
+
+/// Whether a paragraph has nothing beside this part of it, also not in what is around the part, such
+/// as a span. Each of those is looked at once and nothing in them, and there is one such part in a
+/// cell, so this is never more than reading the paragraph.
+fn is_all_of<'a>(part: Node<'a, 'a>, paragraph: Node<'a, 'a>) -> bool {
+    let around = part.ancestors().skip(1);
+    let mut inside = around.take_while(|node| Some(*node) != paragraph.parent());
+    inside.all(|node| {
+        let mut parts = node.children().filter(|n| n.is_element() || n.is_text());
+        parts.nth(1).is_none()
+    })
+}
+
+fn parse_ods_cell_value<'a>(
+    cell_node: Node<'a, 'a>,
     date_1904: bool,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
-) -> Result<(CellValue, Option<Arc<Hyperlink>>)> {
+) -> Result<OdsValue<'a>> {
     let vtype = attr_local(cell_node, "value-type").unwrap_or("");
     let mut link: Option<Arc<Hyperlink>> = None;
+    let mut address = None;
+    let mut error = None;
     let mut text_parts: Vec<String> = Vec::new();
+    // Headings, lists and tables in a cell are not read.
+    let mut has_more = cell_node.children().any(|n| {
+        let name = n.tag_name();
+        (name.namespace() == Some(TEXT) && name.name() != "p") || name.name() == "table"
+    });
+    // Also those without an address.
+    let mut links = 0_usize;
 
     for p in cell_node
         .children()
@@ -1822,6 +1924,7 @@ fn parse_ods_cell_value(
         let mut line = String::new();
         let mut linked = None;
         for d in p.descendants() {
+            links += usize::from(d.is_element() && d.tag_name().name() == "a");
             if d.is_text() {
                 if let Some(t) = d.text() {
                     line.push_str(t);
@@ -1842,18 +1945,10 @@ fn parse_ods_cell_value(
                 if let Some(href) = attr_local(d, "href") {
                     account_bytes(total_bytes, href.len(), limits)?;
                     let is_ext = crate::Workbook::safe_external_link(href);
-                    let internal = href
-                        .strip_prefix('#')
-                        .and_then(|s| s.rsplit_once('.'))
-                        .map(|(name, at)| format!("{name}!{at}"));
-                    let href = internal.as_deref().unwrap_or_else(|| {
-                        href.strip_prefix('#')
-                            .filter(|s| crate::edit::is_place(s))
-                            .unwrap_or(href)
-                    });
                     linked = Some(d);
+                    address = Some(href);
                     link = Some(Arc::new(Hyperlink {
-                        target: Arc::from(href),
+                        target: link_target(href).into(),
                         display: None,
                         tooltip: None,
                         is_external: is_ext,
@@ -1862,31 +1957,38 @@ fn parse_ods_cell_value(
             }
         }
         if let (Some(anchor), Some(link)) = (linked, link.as_mut()) {
-            let display = if p
-                .children()
-                .filter(|n| n.is_element() || n.is_text())
-                .count()
-                == 1
-            {
-                line.as_str()
+            let display = if is_all_of(anchor, p) {
+                Cow::Borrowed(line.as_str())
             } else {
-                anchor.text().unwrap_or_default()
+                // What is beside the link is not in its text.
+                has_more = true;
+                Cow::Owned(line_text(anchor))
             };
             account_bytes(total_bytes, display.len(), limits)?;
-            Arc::make_mut(link).display = Some(display.into());
+            Arc::make_mut(link).display = Some(Arc::from(&*display));
         }
         text_parts.push(line);
+    }
+    has_more |= links != usize::from(link.is_some());
+    if matches!(
+        vtype,
+        "float" | "currency" | "percentage" | "boolean" | "date"
+    ) {
+        // These have their value beside the text. One line is how it is shown.
+        has_more |= text_parts.len() > 1;
     }
     let mut display_text = text_parts.join("\n");
     // `office:string-value` is the cell's real value when present; the paragraphs are
     // only how it is shown (and are often missing altogether).
     if vtype == "string" {
         if let Some(explicit) = attr_local(cell_node, "string-value") {
+            // An empty text shows nothing that could get lost.
+            has_more |= !display_text.is_empty() && display_text != explicit;
             display_text = explicit.to_string();
         }
     }
 
-    let val = match vtype {
+    let value = match vtype {
         "float" | "currency" | "percentage" => {
             if let Some(num) = attr_local(cell_node, "value").and_then(|s| s.parse::<f64>().ok()) {
                 CellValue::Number(num)
@@ -1908,7 +2010,13 @@ fn parse_ods_cell_value(
         "date" => {
             if let Some(iso) = attr_local(cell_node, "date-value") {
                 if let Some(serial) = hijri::parse_iso_datetime_to_serial(iso, date_1904) {
-                    return Ok((CellValue::Number(serial), link));
+                    return Ok(OdsValue {
+                        value: CellValue::Number(serial),
+                        link,
+                        address,
+                        error: None,
+                        has_more,
+                    });
                 }
             }
             account_bytes(total_bytes, display_text.len(), limits)?;
@@ -1916,6 +2024,10 @@ fn parse_ods_cell_value(
         }
         "string" => {
             if let Some(err) = CellError::from_code(&display_text) {
+                if display_text != err.as_str() {
+                    account_bytes(total_bytes, display_text.len(), limits)?;
+                    error = Some(Arc::from(display_text));
+                }
                 CellValue::Error(err)
             } else {
                 account_bytes(total_bytes, display_text.len(), limits)?;
@@ -1929,11 +2041,18 @@ fn parse_ods_cell_value(
         }
     };
 
-    Ok((val, link))
+    Ok(OdsValue {
+        value,
+        link,
+        address,
+        error,
+        has_more,
+    })
 }
 
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)
-/// into standard A1 formula syntax (`SUM(A1:A5)` or `SUM(Sheet2!A1:B2)`).
+/// into standard A1 formula syntax (`SUM(A1:A5)` or `SUM(Sheet2!A1:B2)`). `{1;2|3;4}` is
+/// `{1,2;3,4}` there.
 pub fn convert_ods_formula(raw: &str) -> String {
     convert_expression(raw, None)
 }
@@ -1950,6 +2069,7 @@ pub(crate) fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
     let chars: Vec<char> = stripped.chars().collect();
     let mut i = 0usize;
     let mut in_quotes = false;
+    let mut in_list = false;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -1967,11 +2087,14 @@ pub(crate) fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
                 continue;
             }
         }
-        if !in_quotes && ch == ';' {
-            out.push(',');
-        } else {
-            out.push(ch);
+        if !in_quotes && matches!(ch, '{' | '}') {
+            in_list = ch == '{';
         }
+        out.push(match ch {
+            ';' if !in_quotes => ',',
+            '|' if in_list && !in_quotes => ';',
+            _ => ch,
+        });
         i += 1;
     }
     out

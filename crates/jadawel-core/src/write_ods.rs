@@ -9,8 +9,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::chart_edit::worksheet_pictures::media;
 use crate::model::{
-    BorderEdge, BorderLineStyle, Cell, CellValue, HorizontalAlign, ImagePlaceholder, VerticalAlign,
-    Workbook,
+    BorderEdge, BorderLineStyle, Cell, CellValue, HorizontalAlign, Hyperlink, ImagePlaceholder,
+    VerticalAlign, Workbook,
 };
 use crate::security::{SafeZip, SecurityLimits};
 use crate::validation::{Marks, Part};
@@ -41,30 +41,69 @@ pub(crate) fn escape(s: &str) -> String {
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
-            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
-                out.push('\u{fffd}')
-            }
+            _ if is_lost(c) => out.push('\u{fffd}'),
             _ => out.push(c),
         }
     }
     out
 }
 
+/// Whether XML has no way to write this.
+fn is_lost(c: char) -> bool {
+    matches!(
+        c,
+        '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+    )
+}
+
+/// A text as it comes back after [`escape`].
+pub(crate) fn without_lost(text: &str) -> Cow<'_, str> {
+    if text.contains(is_lost) {
+        text.replace(is_lost, "\u{fffd}").into()
+    } else {
+        text.into()
+    }
+}
+
 fn formula(text: &str) -> String {
     expression(text, false)
+}
+
+/// Where a link goes, as a file has it.
+pub(crate) fn link_address(link: &Hyperlink) -> String {
+    if link.is_external {
+        return link.target.to_string();
+    }
+    let target = link.target.trim_start_matches('#');
+    target.rsplit_once('!').map_or_else(
+        || format!("#{target}"),
+        |(sheet, at)| format!("#{sheet}.{at}"),
+    )
 }
 
 pub(crate) fn expression(text: &str, in_name: bool) -> String {
     let input = format!("={text}");
     let mut out = String::from("of:=");
     let mut at = 1;
-    let operators = |part: &str, out: &mut String| {
+    let (mut in_list, mut brackets) = (false, 0_usize);
+    let mut operators = |part: &str, out: &mut String| {
         let mut quoted = false;
         for c in part.chars() {
-            if c == '"' {
-                quoted = !quoted;
+            match c {
+                '"' => quoted = !quoted,
+                _ if quoted => {}
+                // The names of a table can have braces.
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '{' | '}' if brackets == 0 => in_list = c == '{',
+                _ => {}
             }
-            out.push(if c == ',' && !quoted { ';' } else { c });
+            out.push(match c {
+                ',' if !quoted => ';',
+                // The rows of `{1,2;3,4}`.
+                ';' if in_list && !quoted => '|',
+                _ => c,
+            });
         }
     };
     for reference in crate::formula::reference_spans(&input, true) {
@@ -150,7 +189,7 @@ fn write_names<'a>(
     Ok(())
 }
 
-fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
+pub(crate) fn iso_date(wb: &Workbook, cell: &Cell, n: f64) -> Option<String> {
     if !crate::numfmt::is_calendar_date(wb.format_code_for(cell.style_id)?) {
         return None;
     }
@@ -448,6 +487,7 @@ fn cell_xml(
     operation: Option<&str>,
     span: Option<(u32, u32)>,
     entry: Option<usize>,
+    array: &str,
 ) {
     out.push_str("<table:table-cell");
     out.push_str(&entry_mark(entry));
@@ -463,6 +503,7 @@ fn cell_xml(
         write!(out, r#" table:formula="{operation}""#).unwrap();
     } else if let Some(f) = &cell.formula {
         write!(out, " table:formula=\"{}\"", escape(&formula(f))).unwrap();
+        out.push_str(array);
     }
     let direction = match wb.style(cell.style_id).alignment.reading_order {
         1 => "Left",
@@ -1017,7 +1058,9 @@ fn write_spreadsheet_body(
     let (rules, entries) = crate::validation::write_ods(wb);
     out.push_str(&rules);
     drain.pass(out)?;
+    let mut arrays = crate::ods_arrays::Arrays::new(&wb.limits);
     for (index, sheet) in wb.sheets.iter().enumerate() {
+        arrays.start(sheet);
         let notes = wb.annotations(sheet);
         let direction = if sheet.right_to_left { "rtl" } else { "ltr" };
         let (absolute, pictures) = frames(sheet, paths, embed_binary)?;
@@ -1205,6 +1248,7 @@ fn write_spreadsheet_body(
                 emit_gap(out, next_col, col, covered_here, entries[index].row(row));
             }
             let start = out.len();
+            let array = arrays.attributes(wb, sheet, pos, &cell);
             cell_xml(
                 out,
                 wb,
@@ -1212,6 +1256,7 @@ fn write_spreadsheet_body(
                 operations.get(&pos).map(String::as_str),
                 merge_anchors.get(&pos).copied(),
                 entries[index].at(row, col),
+                &array,
             );
             if note.is_some() || cell.hyperlink.is_some() {
                 let tag = start + out[start..].find('>').unwrap();
@@ -1225,18 +1270,9 @@ fn write_spreadsheet_body(
                     tag + 1
                 };
                 if let Some(link) = &cell.hyperlink {
-                    let href = if link.is_external {
-                        link.target.to_string()
-                    } else {
-                        let target = link.target.trim_start_matches('#');
-                        target.rsplit_once('!').map_or_else(
-                            || format!("#{target}"),
-                            |(sheet, at)| format!("#{sheet}.{at}"),
-                        )
-                    };
                     let open = format!(
                         r#"<text:a xlink:type="simple" xlink:href="{}">"#,
-                        escape(&href)
+                        escape(&link_address(link))
                     );
                     if out[inside..].starts_with("<text:p>") {
                         let end = inside + out[inside..].find("</text:p>").unwrap();
@@ -1670,6 +1706,7 @@ fn view_settings(wb: &Workbook, old: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::formula;
+    use crate::parser::ods::convert_ods_formula;
 
     #[test]
     fn references_and_argument_separators_leave_string_literals_alone() {
@@ -1677,5 +1714,40 @@ mod tests {
             formula(r#"IF($A1>0,"B1,C1",'مبيعات 1'!B$2)"#),
             r#"of:=IF([.$A1]>0;"B1,C1";['مبيعات 1'.B$2])"#
         );
+    }
+
+    /// OpenFormula has `;` between the columns of a list, as between arguments, and `|` between
+    /// its rows.
+    #[test]
+    fn rows_columns_and_arguments_have_their_own_separators_and_come_back() {
+        for (here, there) in [
+            ("{3;9;5}", "{3|9|5}"),
+            ("{3,9,5}", "{3;9;5}"),
+            ("SUM({1,2;3,4},5)", "SUM({1;2|3;4};5)"),
+            ("INDEX({3;9;5},A1)", "INDEX({3|9|5};[.A1])"),
+            (
+                r#"IF(A1,INDEX({"a;b","c,d|e";"{f;g}","h""i;,|j"},1,2),"k;,|{")"#,
+                r#"IF([.A1];INDEX({"a;b";"c,d|e"|"{f;g}";"h""i;,|j"};1;2);"k;,|{")"#,
+            ),
+            (
+                "SUM(MAX({1;2},B1:C2),{-1.5,TRUE;#N/A,2},D1)",
+                "SUM(MAX({1|2};[.B1:.C2]);{-1.5;TRUE|#N/A;2};[.D1])",
+            ),
+        ] {
+            let written = formula(here);
+            assert_eq!(written, format!("of:={there}"));
+            assert_eq!(convert_ods_formula(&written), here);
+        }
+        // Spaces from another program, and `|` where it separates nothing.
+        for (there, here) in [
+            (
+                "of:=SUM({1 ; 2 | 3 ; 4} ; [.A1])",
+                "SUM({1 , 2 ; 3 , 4} , A1)",
+            ),
+            ("oooc:=SUM({1;2|3;4};5)", "SUM({1,2;3,4},5)"),
+            (r#"of:="{1|2}"&{3|4}"#, r#""{1|2}"&{3;4}"#),
+        ] {
+            assert_eq!(convert_ods_formula(there), here);
+        }
     }
 }
