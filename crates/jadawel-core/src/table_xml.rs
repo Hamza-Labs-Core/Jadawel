@@ -2,9 +2,12 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
+use std::ops::Range;
+
 use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
+use crate::formula::tables::{column_named, DeletedColumns, TableNames};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
-use crate::table::{Table, TableAutoFilter, TableColumn};
+use crate::table::{column_text, Table, TableAutoFilter, TableColumn};
 
 /// Operation describing how to rewrite structured references inside a formula.
 #[derive(Debug, Clone)]
@@ -22,11 +25,22 @@ pub enum StructuredRefRewrite<'a> {
         new_col: &'a str,
         rewrite_unqualified: bool,
     },
-    /// Delete a column within `table_name`: replaces any structured reference mentioning
-    /// `deleted_col` (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`.
-    DeleteColumn {
+    /// All columns of `table_name` at once, as the table had them in `old` and has them in
+    /// `new`, in the same order. Each reference stays with the column that it meant before.
+    RenameColumns {
         table_name: &'a str,
-        deleted_col: &'a str,
+        old: &'a [String],
+        new: &'a [String],
+        rewrite_unqualified: bool,
+    },
+    /// Delete columns of a table: replaces any structured reference that meant one of them before
+    /// (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`. `table` is its sheet
+    /// and its place there among the `tables` from before the edit. Another table or column with
+    /// a name that is only alike keeps its references.
+    DeleteColumns {
+        table: (usize, usize),
+        tables: &'a TableNames,
+        columns: &'a DeletedColumns,
         rewrite_unqualified: bool,
     },
     /// Delete a table (or its sheet): replaces any qualified `deleted_table[...]` with `#REF!`.
@@ -286,8 +300,51 @@ pub(crate) fn rewrite_references(
     action: Option<&StructuredRefRewrite<'_>>,
     is_table: impl Fn(&str) -> bool,
 ) -> String {
+    walk_references(formula, action, is_table, |_, _| {})
+}
+
+/// The places of the references in a formula that `is_meant` picks, each from the name of its
+/// table on. It gets that name, if there is one, and the brackets with what is in them. Two of them
+/// with a colon between are one range, and have one place.
+pub(crate) fn find_references(
+    formula: &str,
+    is_meant: impl Fn(Option<&str>, &str) -> bool,
+) -> Vec<Range<usize>> {
+    let mut found: Vec<(Range<usize>, bool)> = Vec::new();
+    walk_references(
+        formula,
+        None,
+        |_| false,
+        |table, place| {
+            let start = table.as_ref().map_or(place.start, |table| table.start);
+            let is_found = is_meant(table.map(|table| &formula[table]), &formula[place.clone()]);
+            match found.last_mut() {
+                Some((before, is_any)) if formula[before.end..start].trim() == ":" => {
+                    before.end = place.end;
+                    *is_any |= is_found;
+                }
+                _ => found.push((start..place.end, is_found)),
+            }
+        },
+    );
+    let found = found.into_iter().filter(|(_, is_found)| *is_found);
+    found.map(|(place, _)| place).collect()
+}
+
+/// Does what [`rewrite_references`] says, and tells `seen` about all brackets of tables:
+/// where the name of the table is, if there is one, and where they are.
+fn walk_references(
+    formula: &str,
+    action: Option<&StructuredRefRewrite<'_>>,
+    is_table: impl Fn(&str) -> bool,
+    mut seen: impl FnMut(Option<Range<usize>>, Range<usize>),
+) -> String {
     let bytes = formula.as_bytes();
     let given = std::cell::OnceCell::new();
+    let is_parameter = |at: usize| {
+        let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
+        given.iter().any(|given| given.is_given_at(at))
+    };
     let is_given = |name: &str, at: usize| {
         let given = given.get_or_init(|| given_names(formula, &OwnFunctions::default()));
         given.iter().any(|given| given.is(name, at))
@@ -363,6 +420,7 @@ pub(crate) fn rewrite_references(
                 .filter(|&end| next == j || !is_external_workbook_ref(formula, end));
             if let Some(end) = end {
                 let bracket_part = &formula[next..end];
+                seen(Some(ident_start..j), next..end);
                 let old = format!("{ident}{bracket_part}");
                 let new = action.map(|a| rewrite_one_sref(Some(ident), bracket_part, a));
                 match new.filter(|new| *new != old) {
@@ -414,20 +472,28 @@ pub(crate) fn rewrite_references(
             continue;
         }
 
-        // 4. Unqualified structured reference: `[...]` (not followed by `!` external workbook ref)
+        // 4. Unqualified structured reference: `[...]`. After a name, it belongs to something in
+        //    another workbook or on a sheet, and a parameter of `LAMBDA` is no reference.
         if bytes[i] == b'[' {
             if let Some(end) = scan_balanced_brackets(formula, i) {
-                let is_external_wb = is_external_workbook_ref(formula, end);
-                if !is_external_wb {
-                    let bracket_part = &formula[i..end];
-                    if let Some(action) = action {
-                        out.push_str(&rewrite_one_sref(None, bracket_part, action));
-                    } else {
-                        out.push_str(&formula[i..end]);
-                    }
-                    i = end;
-                    continue;
+                let rest = &formula[end..];
+                let external = external_ref_len(rest.chars());
+                let more = external.map_or(0, |count| {
+                    rest.chars().take(count).map(char::len_utf8).sum()
+                });
+                let end = end + more;
+                let before = formula[..i].trim_end().chars().next_back();
+                let is_kept =
+                    external.is_some() || before.is_some_and(is_ident_char) || is_parameter(i);
+                if !is_kept {
+                    seen(None, i..end);
                 }
+                match action.filter(|_| !is_kept) {
+                    Some(action) => out.push_str(&rewrite_one_sref(None, &formula[i..end], action)),
+                    None => out.push_str(&formula[i..end]),
+                }
+                i = end;
+                continue;
             }
         }
 
@@ -438,36 +504,42 @@ pub(crate) fn rewrite_references(
     out
 }
 
-pub(crate) fn is_external_workbook_ref(formula: &str, after_bracket: usize) -> bool {
-    // External workbook ref looks like `[1]Sheet1!A1` or `[Book.xlsx]Sheet1!A1`:
-    // immediately followed by a sheet name and `!` (no operators/spaces before `!`).
-    let rest = &formula[after_bracket..];
-    for ch in rest.chars() {
-        if ch == '!' {
-            return true;
+/// How many characters after the brackets in `[1]Sheet1!A1`, `[Book.xlsx]Sheet1!A1` or
+/// `[1]!Sales[Amount]` belong to that reference to another workbook. `None` if it is none: only
+/// the name of a sheet, or of several ones, can be before the `!`.
+pub(crate) fn external_ref_len(rest: impl Iterator<Item = char>) -> Option<usize> {
+    let mut is_external = false;
+    let mut depth = 0usize;
+    let mut is_escaped = false;
+    let mut count = 0;
+    for ch in rest {
+        if depth > 0 {
+            // A part of a table over there can have any letters.
+            match ch {
+                _ if is_escaped => is_escaped = false,
+                '\'' => is_escaped = true,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ';' | ')' | ' ' => {
+                    break;
+                }
+                '[' | ']' | '(' if !is_external => break,
+                '[' => depth = 1,
+                '!' => is_external = true,
+                _ => {}
+            }
         }
-        if matches!(
-            ch,
-            '[' | ']'
-                | '('
-                | ')'
-                | ','
-                | '+'
-                | '-'
-                | '*'
-                | '/'
-                | '='
-                | '<'
-                | '>'
-                | '&'
-                | '^'
-                | ';'
-                | ' '
-        ) {
-            return false;
-        }
+        count += 1;
     }
-    false
+    is_external.then_some(count)
+}
+
+pub(crate) fn is_external_workbook_ref(formula: &str, after_bracket: usize) -> bool {
+    external_ref_len(formula[after_bracket..].chars()).is_some()
 }
 
 fn eq_case_insensitive(a: &str, b: &str) -> bool {
@@ -517,19 +589,17 @@ fn rewrite_one_sref(
             if !matches_table {
                 return original();
             }
-            let Some(new_bracket) =
-                rewrite_bracket_column(bracket_part, old_col, Some(new_col), table_ident.is_some())
-            else {
+            let rename =
+                |item: &str| eq_case_insensitive(item, old_col).then(|| (*new_col).to_owned());
+            let Some(new_bracket) = rewrite_bracket_columns(bracket_part, rename) else {
                 return original();
             };
-            match table_ident {
-                Some(t) => format!("{t}{new_bracket}"),
-                None => new_bracket,
-            }
+            format!("{}{new_bracket}", table_ident.unwrap_or_default())
         }
-        StructuredRefRewrite::DeleteColumn {
+        StructuredRefRewrite::RenameColumns {
             table_name,
-            deleted_col,
+            old,
+            new,
             rewrite_unqualified,
         } => {
             let matches_table = match table_ident {
@@ -539,7 +609,36 @@ fn rewrite_one_sref(
             if !matches_table {
                 return original();
             }
-            if bracket_references_column(bracket_part, deleted_col) {
+            let rename = |item: &str| {
+                if item.is_empty() {
+                    return None;
+                }
+                let index = column_named(old.iter().map(String::as_str), item)?;
+                let name = new.get(index)?;
+                // A column that keeps its name can lose a reference that had it in another way.
+                let is_same = old[index] == *name
+                    && column_named(new.iter().map(String::as_str), item) == Some(index);
+                (!is_same).then(|| column_text(name).into_owned())
+            };
+            let Some(new_bracket) = rewrite_bracket_columns(bracket_part, rename) else {
+                return original();
+            };
+            format!("{}{new_bracket}", table_ident.unwrap_or_default())
+        }
+        StructuredRefRewrite::DeleteColumns {
+            table,
+            tables,
+            columns,
+            rewrite_unqualified,
+        } => {
+            let matches_table = match table_ident {
+                Some(t) => tables.find(t) == Some(*table),
+                None => *rewrite_unqualified,
+            };
+            if !matches_table {
+                return original();
+            }
+            if bracket_references_column(bracket_part, columns) {
                 return "#REF!".to_string();
             }
             original()
@@ -549,28 +648,25 @@ fn rewrite_one_sref(
 
 /// Checks whether a structured-reference bracket expression (`[Cost]`, `['#Data]`,
 /// `[A'[B']]`, `[@Cost]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[[#Data],[Qty]:[Cost]]`,
-/// etc.) references a literal column named `col_name`.
-fn bracket_references_column(bracket_part: &str, col_name: &str) -> bool {
+/// etc.) references one of the deleted `columns`.
+fn bracket_references_column(bracket_part: &str, columns: &DeletedColumns) -> bool {
     let Some(items) = parse_sref_items(bracket_part) else {
         return false;
     };
     items.iter().any(|item| match item {
-        SrefItem::Column(c) => eq_case_insensitive(c, col_name),
+        SrefItem::Column(c) => columns.has(c),
         SrefItem::Special(_) => false,
     })
 }
 
-/// Rewrites occurrences of column `old_col` -> `new_col` inside `bracket_part` using the
+/// Gives the columns inside `bracket_part` the names that `rename` has for them, using the
 /// escape-aware tokenizer so escaped column names (`'#Data`, `A'[B']`, `Joe''s`) are never
 /// confused with special selectors (`#Data`, `#This Row`) or nested bracket delimiters.
 /// Returns `Some(new_bracket_part)` if anything changed, or `None` if untouched.
-fn rewrite_bracket_column(
+fn rewrite_bracket_columns(
     bracket_part: &str,
-    old_col: &str,
-    new_col: Option<&str>,
-    _has_table_prefix: bool,
+    rename: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let new_col = new_col?;
     let inner = bracket_part.strip_prefix('[')?.strip_suffix(']')?;
     if inner.is_empty() {
         return None;
@@ -586,12 +682,9 @@ fn rewrite_bracket_column(
         if is_raw_special_item(item_raw) {
             return None;
         }
-        let item = unescape_sref_item(item_raw);
-        if !eq_case_insensitive(&item, old_col) {
-            return None;
-        }
-        let escaped = escape_sref_item(new_col);
-        let needs_inner = column_name_needs_brackets(new_col);
+        let new_col = rename(&unescape_sref_item(item_raw))?;
+        let escaped = escape_sref_item(&new_col);
+        let needs_inner = column_name_needs_brackets(&new_col);
         return Some(match (has_at, needs_inner) {
             (true, true) => format!("[@[{escaped}]]"),
             (true, false) => format!("[@{escaped}]"),
@@ -604,7 +697,7 @@ fn rewrite_bracket_column(
     // `[[#This Row],[Cost]]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[@[ Cost ]]`, `[[Qty]:[Cost]]`.
     let bytes = inner.as_bytes();
     let mut out = String::with_capacity(inner.len() + 8);
-    let mut changed = false;
+    let mut renamed = None;
     let mut i = 0usize;
     let mut nested_items = 0usize;
     let has_at_prefix = bytes.first() == Some(&b'@');
@@ -622,13 +715,14 @@ fn rewrite_bracket_column(
             if let Some(end) = scan_balanced_brackets(inner, i) {
                 nested_items += 1;
                 let sub_raw = &inner[i + 1..end - 1];
-                if !is_raw_special_item(sub_raw)
-                    && eq_case_insensitive(&unescape_sref_item(sub_raw), old_col)
-                {
-                    changed = true;
+                let new_col = (!is_raw_special_item(sub_raw))
+                    .then(|| rename(&unescape_sref_item(sub_raw)))
+                    .flatten();
+                if let Some(new_col) = new_col {
                     out.push('[');
-                    out.push_str(&escape_sref_item(new_col));
+                    out.push_str(&escape_sref_item(&new_col));
                     out.push(']');
+                    renamed = Some(new_col);
                 } else {
                     out.push_str(&inner[i..end]);
                 }
@@ -640,13 +734,11 @@ fn rewrite_bracket_column(
         out.push(ch);
         i += ch.len_utf8();
     }
-    if !changed {
-        return None;
-    }
+    let new_col = renamed?;
     // Simplify `[[Price]]` -> `[Price]` and `[@[Price]]` -> `[@Price]` when the new column
     // name no longer needs inner brackets (matching Excel's canonical form).
-    if nested_items == 1 && !column_name_needs_brackets(new_col) {
-        let escaped = escape_sref_item(new_col);
+    if nested_items == 1 && !column_name_needs_brackets(&new_col) {
+        let escaped = escape_sref_item(&new_col);
         if has_at_prefix && out == format!("@[{escaped}]") {
             return Some(format!("[@{escaped}]"));
         }
@@ -750,6 +842,20 @@ pub fn escape_xml_attr(s: &str) -> String {
             '\t' | '\n' | '\r' => out.push(' '),
             c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The same for a text whose tabs and line breaks count, such as the name of a column in a
+/// formula. As they are, they would be read as spaces.
+pub(crate) fn escape_xml_attr_exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(['\t', '\n', '\r']) {
+        let text = piece.trim_end_matches(['\t', '\n', '\r']);
+        out.push_str(&escape_xml_attr(text));
+        for ch in piece[text.len()..].chars() {
+            out.push_str(&format!("&#{};", u32::from(ch)));
         }
     }
     out

@@ -325,3 +325,46 @@ fn pictures_of_the_dialog() {
         save("excel");
     }
 }
+
+/// The message of the dialog has lines enough for all of its text, and the preview is below it.
+fn all_of_it_fits(w: &JadawelEditor) {
+    let message = w.get_message();
+    let label = ElementHandle::find_by_accessible_label(w, &message)
+        .find(|label| label.size().width == 520.)
+        .expect("the message in the dialog");
+    // Letters of 11 px are about 6 px wide, and their lines 15 px high.
+    let lines = (label.size().height / 15.).floor();
+    let wanted = message.chars().count() as f32 * 7. / label.size().width;
+    assert!(lines >= wanted.ceil(), "{message}: {lines} lines");
+}
+
+#[test]
+fn a_table_that_would_lose_something_is_refused_with_a_reason() {
+    for (input, english, arabic) in [
+        ("=SEQUENCE(3)", "show results of one formula", "صيغة واحدة"),
+        ("=\"Q\"&1", "turn off the header row", "ألغِ صف العناوين"),
+        ("Net\u{b}Price", "hidden character", "رمز مخفي"),
+    ] {
+        let mut session = EditSession::new_blank(false);
+        write_rows(&mut session, (0, 0), &[&["Name", ""], &["a", ""]]);
+        session.set_cell_input(0, 0, 1, input).unwrap();
+        let w = editor(session);
+        let form = w.global::<TableForm>();
+        with(&w, Key::Control, "t");
+        assert!(form.get_header());
+        assert!(form.get_preview().size().width > 0, "{input:?}");
+        assert!(!form.invoke_apply());
+        assert!(w.get_message().contains(english), "{}", w.get_message());
+        all_of_it_fits(&w);
+        // The dialog is still there, to choose something else.
+        assert!(shown(&w, "Banded rows"));
+        w.set_ui_rtl(true);
+        assert!(!form.invoke_apply());
+        assert!(w.get_message().contains(arabic), "{}", w.get_message());
+        all_of_it_fits(&w);
+        w.set_ui_rtl(false);
+        press(&w, Key::Escape);
+        assert!(!form.get_inside());
+        assert_eq!(typed(&w, 0, 1), input);
+    }
+}

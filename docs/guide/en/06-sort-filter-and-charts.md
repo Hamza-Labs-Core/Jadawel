@@ -112,7 +112,11 @@ Click a cell in the table and press <kbd>Ctrl+T</kbd> again. You can rename it, 
 
 **Convert to range** takes the table away. The cells keep their values and colors, and formulas that used the name of the table use its cells instead.
 
-A table cannot hold merged cells or lie over another table.
+A table cannot hold merged cells or lie over another table. It also cannot hold a formula that fills several cells, or any of its results.
+
+The cells of a header row become text and keep their links. If one holds a formula, a picture, or a number that is shown rounded, Jadawel creates no table and tells you why. Change that cell to text first, or turn off **Header row**. The same happens with a name of more than 255 characters.
+
+To rename a column, type over its header. Formulas that use the column get the new name, and the link of the header stays. It also stays when you replace text, correct its spelling or paste only values. Pasting or filling whole cells brings the link of the copied cell, or removes the old one. If another column has the name already, a number is added. Where the name, with that number, would be longer than 255 characters, nothing changes and Jadawel tells you why.
 
 ## Colors, bars and icons from rules
 

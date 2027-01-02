@@ -205,6 +205,14 @@ impl Headers {
     }
 }
 
+/// What a table header says for a value that is `shown` like this. A text keeps its fonts.
+pub(super) fn as_header(value: &CellValue, shown: String) -> CellValue {
+    match value {
+        CellValue::RichText(_) if value.to_plain_string() == shown => value.clone(),
+        _ => CellValue::text(shown),
+    }
+}
+
 /// A copied cell as a table header takes it: the text that it shows.
 fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell {
     let built_in = crate::numfmt::builtin_format_code(style.num_fmt_id);
@@ -218,9 +226,10 @@ fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell 
         ClipContent::Value(value) => show(value),
     };
     ClipCell {
-        content: ClipContent::Value(match shown {
-            shown if shown.is_empty() => CellValue::Empty,
-            shown => CellValue::text(shown),
+        content: ClipContent::Value(match &copied.content {
+            _ if shown.is_empty() => CellValue::Empty,
+            ClipContent::Value(value) => as_header(value, shown),
+            _ => CellValue::text(shown),
         }),
         formula: None,
         array: None,
@@ -611,6 +620,20 @@ impl EditSession {
         if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
+        let mut named = BTreeMap::new();
+        if mode != PasteMode::Formats {
+            for (at, next) in planned.iter().filter(|(at, _)| headers.contain(at.0, at.1)) {
+                let cell = next.as_ref().map_or_else(Cell::default, |(c, _)| c.clone());
+                named.insert(*at, cell);
+            }
+        }
+        // Only whole cells bring their own link, or none.
+        let links = if formatted {
+            Links::Written
+        } else {
+            Links::Kept
+        };
+        let new_headers = NewHeaders::plan(sheet, &named, links)?;
         // All other plans write what a cell has in it, also if that looks the same now. Cells
         // that are skipped are not in them.
         let old_results = if mode == PasteMode::Formats {
@@ -686,12 +709,8 @@ impl EditSession {
                 }
                 sheet.has_comments = !sheet.comments.is_empty();
             }
-            let mut written = Vec::with_capacity(planned.len());
             let mut last_content = None;
             for (key, next) in planned {
-                if mode != PasteMode::Formats {
-                    written.push(key);
-                }
                 let Some((mut cell, format)) = next else {
                     wb.sheets[sheet_idx].cells.remove(&key);
                     continue;
@@ -715,7 +734,7 @@ impl EditSession {
                 sheet.merged_cells.retain(|&m| !ranges_intersect(m, target));
                 sheet.merged_cells.extend(merges);
             }
-            rename_table_headers(wb, sheet_idx, &written);
+            new_headers.put(wb, sheet_idx);
             if let Some(last) = last_content {
                 let ends = |sheet: &Sheet| -> Vec<u32> {
                     sheet.tables.iter().map(|t| t.range.end_row).collect()
@@ -1269,144 +1288,287 @@ fn format_style(
     }
 }
 
-/// Some names that no column has and that no formula uses, in cells, names, charts or shapes.
-/// They are short, whatever is in the workbook, because each can go into many formulas.
-pub(super) fn unused_names<'a>(
-    wb: &Workbook,
-    gone: impl Iterator<Item = &'a str>,
-    count: usize,
-) -> Vec<String> {
-    const MARK: char = '\u{E000}';
-    // The numbers that are after a mark somewhere.
-    let used = std::cell::RefCell::new(HashSet::<u64>::new());
-    let see = |text: &str| {
-        // An apostrophe in a reference goes away when it is read, so it parts nothing here.
-        let mut rest = text.chars().filter(|&c| c != '\'').peekable();
-        while let Some(c) = rest.next() {
-            if c != MARK {
-                continue;
-            }
-            let mut number = Some(0u64);
-            while let Some(digit) = rest.peek().and_then(|c| c.to_digit(10)) {
-                let longer = |n: u64| n.checked_mul(10)?.checked_add(digit.into());
-                number = number.and_then(longer);
-                rest.next();
-            }
-            // None of the new names has a longer one.
-            used.borrow_mut().extend(number);
-        }
-    };
-    for name in gone {
-        see(&column_text(name));
-    }
-    for sheet in &wb.sheets {
+/// Where a formula is, for what its names mean and for the form that it has in a file.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    /// In a cell or in a name of this sheet.
+    Sheet(usize),
+    /// In a name of the workbook.
+    Workbook,
+    /// In a table, a chart or a shape.
+    Object,
+}
+
+/// Everything in a workbook that can name the columns of tables.
+fn each_formula(wb: &Workbook, see: &dyn Fn(Place, &str)) {
+    let in_object = |formula: &str| see(Place::Object, formula);
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        let on_sheet = |formula: &str| see(Place::Sheet(index), formula);
         for column in sheet.tables.iter().flat_map(|table| &table.columns) {
-            see(&column_text(&column.name));
             let formulas = [
                 &column.calculated_column_formula,
                 &column.totals_row_formula,
             ];
-            formulas.into_iter().flatten().for_each(|f| see(f));
+            formulas.into_iter().flatten().for_each(|f| in_object(f));
         }
         let cells = sheet.cells.busy();
         let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref());
-        cells.for_each(see);
-        sheet.local_names.values().for_each(|f| see(f));
-        crate::chart_parts::each_reference(sheet, see);
+        cells.for_each(on_sheet);
+        sheet.local_names.values().for_each(|f| on_sheet(f));
+        crate::chart_parts::each_reference(sheet, in_object);
     }
-    wb.defined_names.values().for_each(|f| see(f));
-    let used = used.into_inner();
-    let free = (0..).filter(|number| !used.contains(number));
-    free.take(count).map(|n| format!("{MARK}{n}")).collect()
+    let names = wb.defined_names.values();
+    names.for_each(|f| see(Place::Workbook, f));
 }
 
-/// Header cells name the columns of their table: give each a text that no other column
-/// has, and carry new names over to the formulas that use them.
-pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
-    struct Renamed {
-        display: String,
-        internal: String,
-        range: MergedRange,
-        before: String,
-        after: String,
+/// The names of all table columns, by the numbers of their table and of themselves.
+fn column_names(wb: &Workbook) -> HashMap<(u32, u32), &str> {
+    let tables = wb.sheets.iter().flat_map(|sheet| &sheet.tables);
+    let columns = tables.flat_map(|table| table.columns.iter().map(move |c| (table.id, c)));
+    columns
+        .map(|(id, column)| ((id, column.id), column.name.as_str()))
+        .collect()
+}
+
+/// [`check_renamed`] after any edit. Formulas are only read if a column has another name now.
+pub(super) fn check_new_names(before: &Workbook, after: &Workbook) -> Result<()> {
+    let old = column_names(before);
+    let now = column_names(after);
+    let mut names = now.iter();
+    if names.any(|(id, name)| old.get(id).is_some_and(|old| old != name)) {
+        return check_renamed(before, after);
     }
-    let sheet = &mut wb.sheets[sheet_idx];
-    let mut renamed: Vec<Renamed> = Vec::new();
-    for t in 0..sheet.tables.len() {
-        let table = &mut sheet.tables[t];
-        let range = table.range;
-        if !table.header_row {
-            continue;
-        }
-        let is_new = |i: usize| {
-            written
-                .binary_search(&(range.start_row, range.start_col + i as u32))
-                .is_ok()
-        };
-        // Only names that stay are in the way. The others give theirs up.
-        let columns = table.columns.iter().enumerate();
-        let mut used: HashSet<String> = columns
-            .filter(|(i, _)| !is_new(*i))
-            .map(|(_, column)| column.name.to_lowercase())
-            .collect();
-        for i in (0..table.columns.len()).filter(|&i| is_new(i)) {
-            let at = (range.start_row, range.start_col + i as u32);
-            let old = sheet.cells.get(&at);
-            let text = old.map_or(String::new(), |cell| cell.value.to_plain_string());
-            let style_id = old.map_or(0, |cell| cell.style_id);
-            let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
-            let name = unique_column_name_against(wanted.as_deref(), &used);
-            used.insert(name.to_lowercase());
-            let column = &mut table.columns[i];
-            if column.name != name {
-                let before = std::mem::replace(&mut column.name, name.clone());
-                table.dirty = true;
-                renamed.push(Renamed {
-                    display: table.display_name.clone(),
-                    internal: table.name.clone(),
-                    range,
-                    before,
-                    after: name.clone(),
+    Ok(())
+}
+
+/// After columns got new names, an error if a formula that uses them is longer than Excel
+/// allows in a file. One that was too long `before` is not the fault of the names.
+pub(super) fn check_renamed(before: &Workbook, after: &Workbook) -> Result<()> {
+    let too_long = |wb: &Workbook| {
+        let tables = wb.sheets.iter().flat_map(|sheet| &sheet.tables);
+        let tables = tables.flat_map(|t| [t.name.as_str(), t.display_name.as_str()]);
+        let tables = crate::write::bare_table_names(wb, tables);
+        let found = std::cell::RefCell::new(HashSet::<(Place, String)>::new());
+        each_formula(wb, &|place, formula| {
+            let own = &wb.own_functions;
+            if !formula.contains('[') {
+                return;
+            }
+            let checked = check_written_length(formula, |formula| match place {
+                Place::Sheet(index) => {
+                    let sheet = Some(&wb.sheets[index]);
+                    crate::write::encode_formula(formula, &tables, sheet, own)
+                }
+                Place::Workbook => crate::write::encode_formula(formula, &tables, None, own),
+                Place::Object => crate::formula::excel_names::to_file(formula, own),
+            });
+            if checked.is_err() {
+                found.borrow_mut().insert((place, formula.to_owned()));
+            }
+        });
+        found.into_inner()
+    };
+    let now = too_long(after);
+    if now.is_empty() || now.is_subset(&too_long(before)) {
+        return Ok(());
+    }
+    tracing::debug!("refused names that make a formula too long");
+    refuse(FORMULA_LENGTH_MESSAGE)
+}
+
+/// A column with a new name, and the names and the cells of its table.
+pub(super) struct Renamed {
+    pub display: String,
+    pub internal: String,
+    pub range: MergedRange,
+    pub before: String,
+    pub after: String,
+}
+
+struct NewHeader {
+    at: (u32, u32),
+    table: usize,
+    column: usize,
+    name: String,
+    value: CellValue,
+    hyperlink: Option<Arc<Hyperlink>>,
+}
+
+/// Where the links of new headers come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Links {
+    /// Only the text is new. Each cell keeps its own link.
+    Kept,
+    /// The cells that are written bring theirs, or none.
+    Written,
+}
+
+/// Header cells name the columns of their table, so each needs a text that no other column
+/// has. An edit works this out before it changes anything, because a name can be refused.
+pub(super) struct NewHeaders(Vec<NewHeader>);
+
+impl NewHeaders {
+    /// What the headers among these cells become, when all of them are written at once. A
+    /// blank one gets a new name, and a name that is taken gets a number. Fonts are those
+    /// of `written`. An error if a name would be cut, also to make room for the number, or
+    /// if formulas in a file cannot have it.
+    pub fn plan(sheet: &Sheet, written: &BTreeMap<(u32, u32), Cell>, links: Links) -> Result<Self> {
+        let mut out = Vec::new();
+        for (t, table) in sheet.tables.iter().enumerate() {
+            let MergedRange {
+                start_row: row,
+                start_col: first,
+                end_col: last,
+                ..
+            } = table.range;
+            let own = || written.range((row, first)..=(row, last.max(first)));
+            if !table.header_row || own().next().is_none() {
+                continue;
+            }
+            let texts = own().map(|(_, cell)| {
+                let text = cell.value.to_plain_string();
+                // A blank one has no name of its own.
+                if !text.trim().is_empty() {
+                    tables::check_letters(&text)?;
+                }
+                let column = to_column(&text).into_owned();
+                Ok((text, column))
+            });
+            let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
+            // Only names that stay are in the way. The others give theirs up.
+            let is_new = |col: u32| written.contains_key(&(row, col));
+            let mut new = texts.iter();
+            let wanted = (first..=last).enumerate().map(|(i, col)| {
+                let text = if is_new(col) { new.next() } else { None };
+                let kept = || {
+                    table
+                        .columns
+                        .get(i)
+                        .map_or("", |column| column.name.as_str())
+                };
+                text.map_or_else(|| Wanted::Kept(kept()), |(_, text)| Wanted::Own(text))
+            });
+            let wanted: Vec<Wanted<'_>> = wanted.collect();
+            let names = (first..).zip(tables::whole_names(&wanted)?);
+            let names = names.filter(|(col, _)| is_new(*col)).map(|(_, name)| name);
+            for (((&at, cell), (text, _)), name) in own().zip(&texts).zip(names) {
+                let value = if text.trim().is_empty() {
+                    CellValue::text(column_text(&name))
+                } else {
+                    tables::named(Some(&cell.value), text, &name)?
+                };
+                let from = match links {
+                    Links::Kept => sheet.get_cell(at.0, at.1),
+                    Links::Written => Some(cell),
+                };
+                let mut hyperlink = from.and_then(|from| from.hyperlink.clone());
+                if let Some((from, link)) = from.zip(hyperlink.as_mut()) {
+                    // A link that says what its own cell says still does. Any other label stays,
+                    // also if it happens to be the text of another header.
+                    let said = from.value.to_plain_string();
+                    let new = value.to_plain_string();
+                    if new != said && link.display.as_deref() == Some(said.as_str()) {
+                        Arc::make_mut(link).display = Some(new.into());
+                    }
+                }
+                out.push(NewHeader {
+                    at,
+                    table: t,
+                    column: (at.1 - first) as usize,
+                    name,
+                    value,
+                    hyperlink,
                 });
             }
+        }
+        Ok(Self(out))
+    }
+
+    /// Write the headers in cells that have their formats already, and carry new names over
+    /// to the formulas that use the old ones.
+    pub fn put(self, wb: &mut Workbook, sheet_idx: usize) {
+        let sheet = &mut wb.sheets[sheet_idx];
+        let mut renamed: Vec<Renamed> = Vec::new();
+        for new in self.0 {
+            let table = &mut sheet.tables[new.table];
+            let column = table.columns.get_mut(new.column);
+            if let Some(column) = column.filter(|column| column.name != new.name) {
+                let before = std::mem::replace(&mut column.name, new.name.clone());
+                table.dirty = true;
+                if !before.is_empty() {
+                    renamed.push(Renamed {
+                        display: table.display_name.clone(),
+                        internal: table.name.clone(),
+                        range: table.range,
+                        before,
+                        after: new.name,
+                    });
+                }
+            }
+            let (row, col) = new.at;
             let cell = Cell {
-                value: CellValue::text(column_text(&name)),
+                value: new.value,
+                style_id: sheet.get_cell(row, col).map_or(0, |cell| cell.style_id),
+                hyperlink: new.hyperlink,
+                ..Cell::default()
+            };
+            sheet.set_cell(row, col, cell);
+        }
+        if !renamed.is_empty() {
+            carry_names(wb, sheet_idx, &renamed);
+        }
+    }
+
+    /// The same for headers that somebody typed or replaced. They keep their own formats, but
+    /// need no apostrophe to be a text.
+    pub fn put_typed(self, wb: &mut Workbook, sheet_idx: usize) {
+        for &NewHeader { at: (row, col), .. } in &self.0 {
+            let mut style_id = format::base_style(wb, &wb.sheets[sheet_idx], row, col);
+            if wb.style(style_id).quote_prefix {
+                let mut next = wb.style(style_id).clone();
+                next.quote_prefix = false;
+                style_id = intern_style_in(wb, next);
+            }
+            let cell = Cell {
                 style_id,
                 ..Cell::default()
             };
-            sheet.cells.insert(at, cell);
+            wb.sheets[sheet_idx].set_cell(row, col, cell);
         }
+        self.put(wb, sheet_idx);
     }
-    // Columns that swap their names need a name in between that nobody has.
-    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
-    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
-    let between = (renamed.iter().any(swaps)).then(|| {
-        let gone = renamed.iter().map(|r| r.before.as_str());
-        unused_names(wb, gone, renamed.len())
-    });
-    let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
-        let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
+}
+
+/// Put the new names of columns in the formulas that use the old ones. The tables, which are on
+/// this sheet, have the new names already. Each reference goes by the names from before, which
+/// its formula was calculated with, so two columns can also swap theirs.
+pub(super) fn carry_names(wb: &mut Workbook, sheet_idx: usize, renamed: &[Renamed]) {
+    let mut changes = Vec::new();
+    for table in &wb.sheets[sheet_idx].tables {
+        let range = table.range;
+        let own = || renamed.iter().filter(move |r| r.range == range);
+        let Some(first) = own().next() else {
+            continue;
+        };
+        let before: HashMap<&str, &String> = own().map(|r| (&*r.after, &r.before)).collect();
+        let new: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let old = new
+            .iter()
+            .map(|name| before.get(&**name).copied().unwrap_or(name));
+        let old: Vec<String> = old.cloned().collect();
+        changes.push((first, old, new));
+    }
+    for (table, old, new) in &changes {
+        let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumns {
             table_name,
-            old_col,
-            new_col,
+            old,
+            new,
             rewrite_unqualified,
         };
-        let home = Some((sheet_idx, r.range));
-        rewrite_workbook_structured_refs(wb, home, &rename(&r.display, true));
-        if !r.internal.eq_ignore_ascii_case(&r.display) {
-            rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
-        }
-    };
-    if let Some(between) = between {
-        for (r, name) in renamed.iter().zip(&between) {
-            rename(r, &r.before, name);
-        }
-        for (r, name) in renamed.iter().zip(&between) {
-            rename(r, name, &r.after);
-        }
-    } else {
-        for r in &renamed {
-            rename(r, &r.before, &r.after);
+        let home = Some((sheet_idx, table.range));
+        rewrite_workbook_structured_refs(wb, home, &rename(&table.display, true));
+        if !table.internal.eq_ignore_ascii_case(&table.display) {
+            rewrite_workbook_structured_refs(wb, None, &rename(&table.internal, false));
         }
     }
 }

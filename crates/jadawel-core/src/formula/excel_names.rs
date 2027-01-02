@@ -281,6 +281,11 @@ impl Given<'_> {
         (self.at == at || self.known.contains(&at))
             && self.name.to_lowercase() == name.to_lowercase()
     }
+
+    /// Whether this one is given in that place, where `[rate]` is no column.
+    pub(crate) fn is_given_at(&self, at: usize) -> bool {
+        self.at == at
+    }
 }
 
 /// The names that `LET` and `LAMBDA` give in a formula, which are calculated in the same way:
@@ -808,6 +813,28 @@ mod tests {
         assert_eq!(formula, before);
     }
 
+    #[test]
+    fn parameters_are_told_from_columns() {
+        // `[p]` is one, and `[c]` is a column.
+        for formula in [
+            "LAMBDA(x,[p],x+p)(1,[c])",
+            "_xlfn.lambda ( [p] ; [p] , [c]+SUM([c],[c]) )",
+            "SUM([c],[c])+LAMBDA([c])()+LET(x,[c],x)",
+            "LAMBDA([p],SUM([c],1)+LAMBDA([p],[c])(2))",
+            "LAMBDA(SUM([c],2),x,[c]+1)&\"LAMBDA([c],1)\"",
+            "'LAMBDA('!A1+([c])+T[c]",
+            "LAMBDA(([p]), ( ( [p] ) ) ,([c]))(([c]),[c])",
+            "LAMBDA(x,LAMBDA(([p]),([c]))([c]),[c])",
+            "LAMBDA(([c])+1,SUM(([c]),1),([c],1),-([c]),T [c],[c])",
+        ] {
+            let given = given_names(formula, &OwnFunctions::default());
+            for (at, _) in formula.match_indices('[') {
+                let is_parameter = given.iter().any(|name| name.is_given_at(at));
+                assert_eq!(is_parameter, formula[at..].starts_with("[p]"), "{formula}");
+            }
+        }
+    }
+
     /// Each `T` that is the table is marked, and no other one. With brackets it always is.
     #[test]
     fn names_are_known_where_they_are_calculated() {
@@ -1042,6 +1069,15 @@ mod tests {
             (
                 "LAMBDA((a),([b]),a+b)(1)",
                 "_xlfn.LAMBDA((_xlpm.a),(_xlop.b),_xlpm.a+_xlpm.b)(1)",
+            ),
+            // The last argument is the result, and not a parameter.
+            (
+                "SUM(LAMBDA(x,[x])(42))+SUM(LAMBDA(x,([x]))(42))",
+                "SUM(_xlfn.LAMBDA(_xlpm.x,[x])(42))+SUM(_xlfn.LAMBDA(_xlpm.x,([x]))(42))",
+            ),
+            (
+                "LAMBDA([a],LAMBDA( ( ([b]) ) ,[b])(a))(1)",
+                "_xlfn.LAMBDA(_xlop.a,_xlfn.LAMBDA( ( (_xlop.b) ) ,[b])(_xlpm.a))(1)",
             ),
             (
                 "LET (T,1,SUM(T [a])+T)",

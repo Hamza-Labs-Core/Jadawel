@@ -2,7 +2,9 @@
 //! Replace what a search finds: in one cell, a sheet or the whole workbook.
 use super::results::Coverage;
 use super::*;
+use crate::formula::tables::column_named;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
+use crate::table_xml::{find_references, parse_sref_items, SrefItem};
 use std::ops::Range;
 
 /// The most text that one command writes.
@@ -16,6 +18,39 @@ pub enum ReplaceIn {
     Sheet(usize),
     /// Every sheet that is not hidden.
     Workbook,
+}
+
+/// A column whose header a command replaces.
+struct NamedColumn<'a> {
+    sheet: usize,
+    table: &'a Table,
+    column: usize,
+}
+
+/// The places in the formula of a cell that name one of these columns. Such a reference follows
+/// its column to the new name, which can have a number or be the old name of another column. The
+/// name of its table is a part of it: with another one it would mean a column over there.
+fn places_of(text: &str, at: (usize, u32, u32), columns: &[NamedColumn<'_>]) -> Vec<Range<usize>> {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    find_references(text, |table, brackets| {
+        columns.iter().any(|column| {
+            let own = column.table;
+            let is_own = match table {
+                Some(name) => [&own.display_name, &own.name]
+                    .iter()
+                    .any(|own| own.to_lowercase() == name.to_lowercase()),
+                None => column.sheet == at.0 && own.range.contains(at.1, at.2),
+            };
+            let is_meant = |item: &SrefItem| {
+                let names = own.columns.iter().map(|c| c.name.as_str());
+                matches!(item, SrefItem::Column(name)
+                    if column_named(names, name) == Some(column.column))
+            };
+            is_own && parse_sref_items(brackets).is_some_and(|items| items.iter().any(is_meant))
+        })
+    })
 }
 
 /// What a command did.
@@ -33,7 +68,7 @@ type Typed = (Cell, Option<String>);
 pub(super) enum Change {
     Cell(Typed),
     /// The text of a table header, which names a column.
-    Header(usize, String),
+    Header(Cell),
 }
 
 /// The state before a command, and the steps before it.
@@ -170,6 +205,11 @@ impl EditSession {
             }
             ReplaceIn::Workbook => 0..self.wb.sheets.len(),
         };
+        let named = if options.formulas {
+            self.named_columns(sheets.clone(), place, &mut matcher, with, options)?
+        } else {
+            Vec::new()
+        };
         for index in sheets {
             let sheet = &self.wb.sheets[index];
             if place == ReplaceIn::Workbook && !sheet.is_visible() {
@@ -202,7 +242,7 @@ impl EditSession {
                 {
                     None
                 } else {
-                    self.replace_in(&cell, &matcher, with, options)?
+                    self.replace_in(&cell, (index, row, col), &matcher, with, options, &named)?
                 };
                 // Typed content in place of a formula among the results of another one could
                 // be lost with them.
@@ -234,17 +274,23 @@ impl EditSession {
                 let header = sheet
                     .tables
                     .iter()
-                    .position(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
-                let change = match header {
-                    Some(table) => {
-                        // A name of a column is a text, whatever it looks like.
-                        let text = cell.value.to_plain_string();
-                        let found = matcher.ranges(&text);
-                        check_size(&text, &found, with)?;
-                        let text = replaced(&text, &found, with);
-                        Change::Header(table, format!("'{text}"))
-                    }
-                    None => Change::Cell((change, format)),
+                    .any(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
+                let change = if header {
+                    // A name of a column is a text, whatever it looks like.
+                    let text = cell.value.to_plain_string();
+                    let found = matcher.ranges(&text);
+                    check_size(&text, &found, with)?;
+                    Change::Header(Cell {
+                        value: match &cell.value {
+                            CellValue::RichText(runs) => {
+                                CellValue::RichText(replaced_runs(runs, &found, with).into())
+                            }
+                            _ => CellValue::text(replaced(&text, &found, with)),
+                        },
+                        ..Cell::default()
+                    })
+                } else {
+                    Change::Cell((change, format))
                 };
                 report.cells += 1;
                 plan.push(((index, row, col), change));
@@ -273,6 +319,55 @@ impl EditSession {
         Ok(report)
     }
 
+    /// The columns whose header [`Self::replace`] changes.
+    fn named_columns(
+        &self,
+        sheets: Range<usize>,
+        place: ReplaceIn,
+        matcher: &mut FindMatcher,
+        with: &str,
+        options: FindOptions,
+    ) -> Result<Vec<NamedColumn<'_>>> {
+        let mut named = Vec::new();
+        for index in sheets {
+            let sheet = &self.wb.sheets[index];
+            if place == ReplaceIn::Workbook && !sheet.is_visible() {
+                continue;
+            }
+            for table in sheet.tables.iter().filter(|table| table.header_row) {
+                let row = table.range.start_row;
+                if sheet.filtered_out(row) {
+                    continue;
+                }
+                for (column, col) in (0..table.columns.len()).zip(table.range.start_col..) {
+                    let is_there = match place {
+                        ReplaceIn::Cell(_, r, c) => (r, c) == (row, col),
+                        _ => true,
+                    };
+                    let Some(cell) = sheet.get_cell(row, col).filter(|_| is_there) else {
+                        continue;
+                    };
+                    let is_hidden = sheet.hides_formula(&self.wb, cell);
+                    let is_locked = sheet.protected && !self.wb.style(cell.style_id).unlocked;
+                    if is_hidden || is_locked || !matcher.matches_visible(cell, &self.wb, is_hidden)
+                    {
+                        continue;
+                    }
+                    let at = (index, row, col);
+                    let new = self.replace_in(cell, at, matcher, with, options, &[])?;
+                    if new.is_some() {
+                        named.push(NamedColumn {
+                            sheet: index,
+                            table,
+                            column,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(named)
+    }
+
     pub(super) fn apply_replacements(
         &mut self,
         plan: Vec<Planned>,
@@ -280,29 +375,40 @@ impl EditSession {
         other: impl FnOnce(&mut Workbook),
     ) -> Result<()> {
         let rows: BTreeSet<(usize, u32)> = plan.iter().map(|((s, r, _), _)| (*s, *r)).collect();
+        let mut cells = Vec::new();
+        let mut named: BTreeMap<usize, BTreeMap<(u32, u32), Cell>> = BTreeMap::new();
+        for ((sheet, row, col), change) in plan {
+            match change {
+                Change::Cell(typed) => cells.push(((sheet, row, col), typed)),
+                Change::Header(cell) => {
+                    named.entry(sheet).or_default().insert((row, col), cell);
+                }
+            }
+        }
+        // One name that does not fit keeps all of the sheets as they are.
+        let mut headers = Vec::new();
+        for (sheet, named) in &named {
+            let new = paste::NewHeaders::plan(&self.wb.sheets[*sheet], named, paste::Links::Kept)?;
+            headers.push((*sheet, new));
+        }
         let history = self.keep_history();
         let result = self.run_recalc_transaction(projection, |wb| {
             other(wb);
-            let mut headers = Vec::new();
             // Many cells usually get the same few formats.
             let mut styles = BTreeMap::new();
-            for ((sheet, row, col), change) in plan {
-                match change {
-                    Change::Cell((mut cell, format)) => {
-                        if let Some(format) = format {
-                            let old = cell.style_id;
-                            cell.style_id = *styles
-                                .entry((old, format))
-                                .or_insert_with_key(|(old, format)| with_format(wb, *old, format));
-                        }
-                        wb.sheets[sheet].set_cell(row, col, cell);
-                    }
-                    Change::Header(table, text) => headers.push((sheet, table, row, col, text)),
+            for ((sheet, row, col), (mut cell, format)) in cells {
+                if let Some(format) = format {
+                    let old = cell.style_id;
+                    cell.style_id = *styles
+                        .entry((old, format))
+                        .or_insert_with_key(|(old, format)| with_format(wb, *old, format));
                 }
+                wb.sheets[sheet].set_cell(row, col, cell);
             }
-            // The new names go to the formulas that were just replaced, too.
-            for (sheet, table, row, col, text) in headers {
-                rename_table_header(wb, sheet, table, row, col, &text);
+            // The new names go to the formulas that were just replaced, too. Their references to
+            // these columns still have the old ones, see [`places_of`].
+            for (sheet, new) in headers {
+                new.put_typed(wb, sheet);
             }
         });
         if let Err(error) = result {
@@ -384,18 +490,38 @@ impl EditSession {
     }
 
     /// The cell with its text replaced, or `None` when the text is not one that is typed.
+    /// References to the columns in `named` stay as they are, and get the new name later.
     fn replace_in(
         &self,
         cell: &Cell,
+        at: (usize, u32, u32),
         matcher: &FindMatcher,
         with: &str,
         options: FindOptions,
+        named: &[NamedColumn<'_>],
     ) -> Result<Option<Typed>> {
         if cell.formula.is_some() && !options.formulas {
             return Ok(None);
         }
         let old = self.wb.input_text(cell);
-        let found = matcher.ranges(&old);
+        let mut found = matcher.ranges(&old);
+        if cell.formula.is_some() && !found.is_empty() {
+            let places = places_of(&old, at, named);
+            let is_in =
+                |r: &Range<usize>| places.iter().any(|p| p.start <= r.start && r.end <= p.end);
+            found.retain(|range| !is_in(range));
+            if found.is_empty() {
+                return Ok(Some((cell.clone(), None)));
+            }
+            let is_across =
+                |r: &Range<usize>| places.iter().any(|p| p.start < r.end && r.start < p.end);
+            if found.iter().any(is_across) {
+                // Only a part of the reference would stay, and nobody could tell which column
+                // it is for.
+                tracing::debug!("left a formula with a place that is half in a reference");
+                return Ok(None);
+            }
+        }
         check_size(&old, &found, with)?;
         let new = (!found.is_empty()).then(|| replaced(&old, &found, with));
         if options.formulas || !matches!(cell.value, CellValue::Number(_)) {

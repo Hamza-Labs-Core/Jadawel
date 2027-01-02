@@ -328,8 +328,9 @@ impl EditSession {
     ///   not taken back for this edit: the workbook is only calculated on request, or they are
     ///   too many to work out again,
     /// - table headers that would get another name than the typed one, because it is empty or
-    ///   another column has it. Columns can swap their names. New formulas in the same call
-    ///   see the new names,
+    ///   another column has it, and those that are too long, as [`TABLE_NAME_MESSAGE`].
+    ///   Columns can swap their names. New formulas in the same call see the new names. The
+    ///   links of the headers stay,
     /// - what undo or redo could not keep, as [`INPUT_HISTORY_MESSAGE`]. The oldest steps make
     ///   room first, as for any edit. Inside [`Self::as_one_step`] only that step counts.
     ///
@@ -479,6 +480,7 @@ impl EditSession {
             recompute_sheet_extents(&mut self.wb.sheets[sheet_idx]);
         }
         totals.follow(&mut self.wb);
+        paste::check_new_names(&old, &self.wb)?;
         self.check_cell_count()?;
         if approx_workbook_bytes(&self.wb) > MAX_HISTORY_BYTES {
             // Say no to arrays that fill too many cells before anything is worked out.
@@ -570,18 +572,34 @@ impl EditSession {
         if typed.values().any(|text| text.trim().is_empty()) {
             return Err(refused());
         }
-        let mut styles = InputStyles::default();
-        for (&(row, col), &text) in &typed {
-            let style = format::base_style(old, &old.sheets[sheet_idx], row, col);
+        let is_long = |text: &&str| text.encode_utf16().count() > crate::table::MAX_COLUMN_NAME;
+        if typed.values().any(is_long) {
+            return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+        }
+        for text in typed.values() {
+            tables::check_letters(text)?;
+        }
+        let before = &old.sheets[sheet_idx];
+        let named = typed.iter().map(|(&(row, col), &text)| {
             let cell = Cell {
                 value: CellValue::text(text),
+                ..Cell::default()
+            };
+            ((row, col), cell)
+        });
+        // Here only a number after a name that is taken can make it too long.
+        let headers = paste::NewHeaders::plan(before, &named.collect(), paste::Links::Kept);
+        let headers = headers.map_err(|_| refused())?;
+        let mut styles = InputStyles::default();
+        for &(row, col) in typed.keys() {
+            let style = format::base_style(old, before, row, col);
+            let cell = Cell {
                 style_id: styles.quoted(&mut self.wb, style, false),
                 ..Cell::default()
             };
             self.wb.sheets[sheet_idx].set_cell(row, col, cell);
         }
-        let places: Vec<_> = typed.keys().copied().collect();
-        paste::rename_table_headers(&mut self.wb, sheet_idx, &places);
+        headers.put(&mut self.wb, sheet_idx);
         let sheet = &self.wb.sheets[sheet_idx];
         let is_kept = |(&(row, col), &text): (&(u32, u32), &&str)| {
             let cell = sheet.get_cell(row, col);
@@ -590,7 +608,7 @@ impl EditSession {
         if !typed.iter().all(is_kept) {
             return Err(refused());
         }
-        Ok(places.into_iter().collect())
+        Ok(typed.into_keys().collect())
     }
 
     fn check_cell_count(&self) -> Result<()> {
@@ -1039,30 +1057,6 @@ mod tests {
             let last = sheet.get_cell(2, 0).map(|cell| cell.value.clone());
             assert_eq!(last, Some(CellValue::Number(3.)), "{mode:?}");
         }
-    }
-
-    #[test]
-    fn names_on_the_way_to_others_stay_short() {
-        let mut s = EditSession::new_blank(false);
-        let marks = "\u{E000}".repeat(5000);
-        let sheet = &mut s.wb.sheets[0];
-        let formulas = [
-            format!("LEN(\"{marks}\")"),
-            // Three names that are taken. The apostrophe in the second one says nothing.
-            "SUM(Sales[\u{E000}1],Sales[\u{E000}1'2],Sales[\u{E000}3])".into(),
-            format!("Sales[\u{E000}{}]", "9".repeat(50)),
-        ];
-        for (row, formula) in (0..).zip(formulas) {
-            let cell = Cell {
-                formula: Some(formula.into()),
-                ..Cell::default()
-            };
-            sheet.set_cell(row, 0, cell);
-        }
-        let gone = ["\u{E000}2", "a"];
-        let names = paste::unused_names(&s.wb, gone.into_iter(), 9);
-        let numbers = [4, 5, 6, 7, 8, 9, 10, 11, 13];
-        assert_eq!(names, numbers.map(|n| format!("\u{E000}{n}")));
     }
 
     #[test]

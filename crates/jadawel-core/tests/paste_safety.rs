@@ -2,6 +2,7 @@
 //! A paste never changes a value silently, never makes a file that Excel refuses, and
 //! never takes long or much memory, whatever is on the clipboard.
 use jadawel_core::{
+    edit::TABLE_NAME_MESSAGE,
     model::{CellError, CellValue, MergedRange},
     table::TableCreateOptions,
     write_xlsx, Clip, EditSession, FillDirection, PasteMode,
@@ -533,11 +534,28 @@ fn header_names_fit_into_a_file() {
             }
             s
         };
-        assert_eq!(header(&enter(&"x".repeat(256))), "x".repeat(255));
-        assert_eq!(header(&enter(&"😀".repeat(200))), "😀".repeat(127));
-        // A name that is taken gets a number, and is still not too long.
-        let mut s = enter(&"x".repeat(300));
-        put(&mut s, "A1", &"x".repeat(300));
+        // A longer name is refused, and not cut.
+        for text in ["x".repeat(256), "😀".repeat(128)] {
+            let mut s = sales();
+            let error = if typed {
+                let before = saved(&s);
+                let error = s.set_cell_input(0, 0, 1, &text).unwrap_err();
+                assert!(before == saved(&s));
+                error.to_string()
+            } else {
+                refused(&mut s, "B1", &Clip::from_text(&text).unwrap())
+            };
+            assert!(error.contains(TABLE_NAME_MESSAGE), "{error}");
+            assert_eq!((header(&s), shown(&s, "B1")), ("Price", "Price".into()));
+        }
+        assert_eq!(header(&enter(&"x".repeat(255))), "x".repeat(255));
+        assert_eq!(
+            header(&enter(&("😀".repeat(127) + "x"))),
+            "😀".repeat(127) + "x"
+        );
+        // A name that is taken gets a number, if there is room for it.
+        let mut s = enter(&"x".repeat(254));
+        put(&mut s, "A1", &"x".repeat(254));
         let first = &s.workbook().sheets[0].tables[0].columns[0].name;
         assert_eq!(*first, "x".repeat(254) + "2");
 
