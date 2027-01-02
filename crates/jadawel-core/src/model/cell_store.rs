@@ -32,6 +32,7 @@ fn is_busy(cell: &Cell) -> bool {
         || cell.spill.is_some()
         || cell.picture.is_some()
         || cell.worked_out.0
+        || cell.unresolved
         || cell.inputs.0 != 0
 }
 

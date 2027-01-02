@@ -2,45 +2,102 @@
 //! A trial uses the same clock, random seed, spill logic and remaining budget
 //! as the parent calculation. Never recurse into another table from a trial.
 use super::inputs::{has_changed, Inputs};
+use super::old_results::{has_result, OldResult, OldResults};
 use super::{
     recalculate_once, spill, CellCoord, CellError, CellValue, EvalLimits, MonotonicDeadline,
     NaiveDateTime, RecalcReport, Result, Workbook,
 };
-use crate::model::Cell;
 use crate::what_if::{set_value, DataTable};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-/// Whether a cell of a table says itself that it has no result.
-fn says_so(cell: &Cell) -> bool {
-    match cell.value {
-        CellValue::Error(CellError::Name) => cell.worked_out.0,
-        CellValue::Error(error) => error.is_ours(),
-        _ => false,
+/// Whether the value of a cell says itself that there is no result. `#NAME?` does not: it can be
+/// the result of a formula with that error in it.
+fn says_so(value: &CellValue) -> bool {
+    matches!(value, CellValue::Error(error) if error.is_ours())
+}
+
+/// The tables of a workbook, each with the number of its sheet.
+fn tables(wb: &Workbook) -> Vec<(usize, DataTable)> {
+    let sheets = wb.sheets.iter().enumerate();
+    let found = sheets.flat_map(|(index, sheet)| {
+        let cells = sheet.cells.busy();
+        let tables = cells.filter_map(|(_, cell)| DataTable::of(cell));
+        tables.map(move |table| (index, table))
+    });
+    found.collect()
+}
+
+/// The cells of tables without a result. While the tables are not worked out, nothing else tells
+/// what reads them that there is none.
+pub(super) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
+    let mut found = BTreeSet::new();
+    for (index, table) in tables(wb) {
+        let cells = table.positions().filter(|at| {
+            let cell = wb.sheets[index].cells.get(at);
+            cell.is_some_and(|cell| cell.unresolved || says_so(&cell.value))
+        });
+        found.extend(cells.map(|(row, col)| (index, row, col)));
+    }
+    found
+}
+
+/// Mark the cells of tables that show an older result and have no new one. `told` has all cells
+/// of tables without a result, and `reasons` what was missing for them.
+pub(super) fn mark_kept(
+    wb: &Workbook,
+    told: &BTreeSet<CellCoord>,
+    reasons: &BTreeMap<CellCoord, OldResult>,
+    report: &mut RecalcReport,
+) {
+    if told.is_empty() {
+        return;
+    }
+    let mut kept = BTreeMap::new();
+    for (index, table) in tables(wb) {
+        for at in table.positions() {
+            let cell = (index, at.0, at.1);
+            if !told.contains(&cell) || !has_result(wb, cell) {
+                continue;
+            }
+            let value = wb.sheets[index].get_cell(at.0, at.1).map(|c| &c.value);
+            if value == Some(&CellValue::Error(CellError::Name)) {
+                continue;
+            }
+            let (row, col) = table.source(at);
+            let why = reasons.get(&cell).cloned();
+            kept.insert(cell, why.unwrap_or(OldResult::Reads((index, row, col))));
+        }
+    }
+    if !kept.is_empty() {
+        let old: &mut OldResults = &mut report.old_results;
+        Arc::make_mut(old).extend(kept);
     }
 }
 
-/// The cells of tables that say so. While the tables are not worked out, nothing else tells what
-/// reads them that there is no result.
-pub(super) fn without_result(wb: &Workbook) -> BTreeSet<CellCoord> {
-    let mut found = BTreeSet::new();
-    for (index, sheet) in wb.sheets.iter().enumerate() {
-        let tables = sheet.cells.busy();
-        for table in tables.filter_map(|(_, cell)| DataTable::of(cell)) {
-            let cells = table.positions().filter(|at| {
-                let cell = sheet.cells.get(at);
-                cell.is_some_and(says_so)
-            });
-            found.extend(cells.map(|(row, col)| (index, row, col)));
+/// Keep with each cell of a table whether it has a result, for a calculation without tables.
+fn note_unresolved(wb: &mut Workbook, told: &BTreeSet<CellCoord>) {
+    for (index, table) in tables(wb) {
+        let cells = &mut wb.sheets[index].cells;
+        for at in table.positions() {
+            let unresolved = told.contains(&(index, at.0, at.1));
+            // Most cells stay as they are, in pages that copies share.
+            let is_same = |cell: &crate::model::Cell| cell.unresolved == unresolved;
+            if cells.get(&at).is_none_or(is_same) {
+                continue;
+            }
+            if let Some(cell) = cells.get_mut(&at) {
+                cell.unresolved = unresolved;
+            }
         }
     }
-    found
 }
 
 /// Whether the cell of a table that gets no new result still has the one of its file, and that of
 /// the same numbers and formulas. Then it counts like that of any formula that is not known here.
 fn is_still_true(inputs: &mut Inputs<'_>, wb: &Workbook, table: CellCoord, at: CellCoord) -> bool {
     let cell = wb.sheets[at.0].cells.get(&(at.1, at.2));
-    cell.is_some_and(|cell| !cell.value.is_empty() && !cell.worked_out.0 && !says_so(cell))
+    cell.is_some_and(|cell| !cell.value.is_empty() && !cell.worked_out.0 && !says_so(&cell.value))
         && !has_changed(inputs, table)
 }
 
@@ -51,17 +108,7 @@ pub(super) fn calculate(
     seed: u64,
     deadline: &mut MonotonicDeadline<'_>,
 ) -> Result<RecalcReport> {
-    let tables: Vec<_> = wb
-        .sheets
-        .iter()
-        .enumerate()
-        .flat_map(|(i, s)| {
-            s.cells
-                .busy()
-                .filter_map(|(_, cell)| DataTable::of(cell))
-                .map(move |t| (i, t))
-        })
-        .collect();
+    let tables = tables(wb);
     let mut budget = limits.clone();
     // `told` has the cells that have no result before the pass. It also gives the formulas that
     // have none after it.
@@ -97,6 +144,8 @@ pub(super) fn calculate(
     let mut done = BTreeSet::new();
     // Cells of tables for which the last trial had no result.
     let mut unresolved = BTreeSet::new();
+    // What was missing for a cell of a table.
+    let mut reasons = BTreeMap::new();
     let cells: usize = wb.sheets.iter().map(|s| s.cells.len()).sum();
     let mut room = wb.max_cells().saturating_sub(cells);
     for _ in 0..tables.len() {
@@ -116,6 +165,7 @@ pub(super) fn calculate(
             for at in t.positions() {
                 let sheet = &staged.sheets[index];
                 let mut told_here = told.clone();
+                let mut has_headers = true;
                 for (input, header) in t.substitutions(at) {
                     // The input has the value of the header, and is known if that one is.
                     let from = (index, header.0, header.1);
@@ -125,6 +175,7 @@ pub(super) fn calculate(
                         || report.old_results.contains_key(&from)
                     {
                         told_here.insert(to);
+                        has_headers = false;
                     } else {
                         told_here.remove(&to);
                     }
@@ -155,7 +206,13 @@ pub(super) fn calculate(
                 {
                     unresolved.insert((index, at.0, at.1));
                     done.remove(&(index, at.0, at.1));
-                    let is_known = is_still_true(&mut inputs, &staged, table, (index, at.0, at.1))
+                    let why = result.old_results.get(&coord).cloned();
+                    reasons.insert((index, at.0, at.1), why.unwrap_or(OldResult::Reads(coord)));
+                    // A header or the formula can show the same as in the file, and still not have
+                    // it from what the other cells are now.
+                    let is_known = has_headers
+                        && !report.old_results.contains_key(&coord)
+                        && is_still_true(&mut inputs, &staged, table, (index, at.0, at.1))
                         && *same_sources
                             .entry(coord)
                             .or_insert_with(|| !has_changed(&mut inputs, coord));
@@ -234,6 +291,8 @@ pub(super) fn calculate(
     report.evaluated_coords.extend(done);
     report.evaluated_cells = report.evaluated_coords.len();
     report.unsupported_cells = report.unsupported_coords.len();
+    note_unresolved(&mut staged, &told);
+    mark_kept(&staged, &told, &reasons, &mut report);
     *wb = staged;
     Ok(report)
 }

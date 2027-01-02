@@ -1881,6 +1881,55 @@ fn an_error_out_of_a_list_has_no_size() {
     assert_eq!(filled(&s), "1");
 }
 
+/// What keeps all of a list, or several values of it, has the same size whatever they are. So a
+/// formula in the cells of the list can read it.
+#[test]
+fn a_cell_of_a_list_can_read_the_size_of_all_of_it() {
+    for (name, whole, one) in [
+        ("ROWS", "INDEX(#,0)", "INDEX(#,1)"),
+        ("ROWS", "INDEX(#,0,0)", "INDEX(#,1,1)"),
+        ("ROWS", "INDEX(#,0,A1)", "INDEX(#,A1,A1)"),
+        ("ROWS", "INDEX(INDEX(#,0),0)", "INDEX(INDEX(#,0),1)"),
+        ("COLUMNS", "INDEX(#,0)", "INDEX(#,1)"),
+        ("COLUMNS", "INDEX(#,0,0)", "INDEX(#,1,1)"),
+        ("COLUMNS", "INDEX(#,A1,0)", "INDEX(#,A1,A1)"),
+        ("COLUMNS", "INDEX(INDEX(#,0),0)", "INDEX(INDEX(#,0),1)"),
+        (
+            "COLUMNS",
+            "INDEX(INDEX(B2:D4,{1;2},{1,2}),A1)",
+            "INDEX(#,A1)",
+        ),
+    ] {
+        let list = match name {
+            "ROWS" => "INDEX(B2:B4,{1;2})",
+            _ => "INDEX(B2:D2,{1,2})",
+        };
+        let whole = format!("={name}({})", whole.replace('#', list));
+        let one = format!("={name}({})", one.replace('#', list));
+        let mut s = book("1", "", &whole);
+        assert_eq!(shown(&s, "F1"), "2", "{whole}");
+        for _ in 0..2 {
+            put(&mut s, "B2", "=F1");
+            assert_eq!(s.recalc_report().circular_cells, 0, "{whole}");
+            assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["2", "2"]);
+            // An error is one of the values, and no error of the list.
+            put(&mut s, "B2", "=1/0");
+            assert_eq!(shown(&s, "F1"), "2", "{whole}");
+            // A single value is read.
+            put(&mut s, "F1", &one);
+            assert_eq!(shown(&s, "F1"), "#DIV/0!", "{one}");
+            put(&mut s, "B2", "7");
+            assert_eq!(shown(&s, "F1"), "1", "{one}");
+            put(&mut s, "B2", "=F1");
+            assert!(s.recalc_report().circular_cells > 0, "{one}");
+            put(&mut s, "F1", &whole);
+            assert_eq!(s.recalc_report().circular_cells, 0, "{whole}");
+            assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["2", "2"]);
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{whole}");
+        }
+    }
+}
+
 /// Where the size does depend on these cells, or a value in them is read, the formulas still wait
 /// for each other.
 #[test]
@@ -1893,6 +1942,7 @@ fn an_index_that_needs_its_own_size_is_circular() {
         // The values are read.
         "=SUM(INDEX(B2:B4,A1))",
         "=ROWS(INDEX(INDEX(B2:B4,{1;2}),1))",
+        "=ROWS(INDEX(INDEX(INDEX(B2:B4,{1;2}),0),1))",
         "=ROWS(INDEX(B2:B4,A1))+INDEX(B2:B4,A1)",
         "=ROWS(INDEX(FILTER(B2:B4,B2:B4>0),0))",
         // A list as long as the number in a cell.

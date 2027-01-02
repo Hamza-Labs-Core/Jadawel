@@ -2,7 +2,7 @@
 //! What a formula reads, as one number. A result that cannot be worked out here belongs to
 //! the values that the formula read when the file was opened, and is out of date once these
 //! are others.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::formula::ast::{asks_where, CellCoord, Expr};
 use crate::formula::cells::RangeKey;
@@ -326,6 +326,8 @@ type Column = Vec<(u32, u64)>;
 pub(super) struct Inputs<'a> {
     wb: &'a Workbook,
     sheets: HashMap<(usize, bool), BTreeMap<u32, Column>>,
+    /// The rows of each column with a cell that has no result, whatever it shows.
+    unresolved: BTreeMap<(usize, u32), Vec<u32>>,
     left: usize,
 }
 
@@ -372,8 +374,39 @@ impl<'a> Inputs<'a> {
         Self {
             wb,
             sheets: HashMap::new(),
+            unresolved: BTreeMap::new(),
             left: MAX_WORK,
         }
+    }
+
+    /// These cells have no result. They can show the value that they had in the file, and still
+    /// nothing that reads them has the inputs of then.
+    pub(super) fn without(mut self, cells: &BTreeSet<CellCoord>) -> Self {
+        for &(sheet, row, col) in cells {
+            // They come in the order of their rows.
+            self.unresolved.entry((sheet, col)).or_default().push(row);
+        }
+        self
+    }
+
+    fn unresolved_in(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<CellCoord> {
+        let mut columns = self.unresolved.range((sheet, c1)..=(sheet, c2));
+        columns.find_map(|(&(_, col), rows)| {
+            let next = rows.partition_point(|&row| row < r1);
+            let row = rows.get(next).filter(|&&row| row <= r2);
+            row.map(|&row| (sheet, row, col))
+        })
+    }
+
+    /// The first of the cells without a result that the formula in a cell reads.
+    pub(super) fn unresolved_for(&self, at: CellCoord) -> Option<CellCoord> {
+        if self.unresolved.is_empty() {
+            return None;
+        }
+        let cell = self.wb.sheets.get(at.0)?.get_cell(at.1, at.2)?;
+        let reads = Reads::of(self.wb, at, cell.formula.as_deref()?);
+        let mut ranges = reads.ranges.into_iter();
+        ranges.find_map(|range| self.unresolved_in(range))
     }
 
     fn spend(&mut self, work: usize) -> bool {
@@ -396,6 +429,10 @@ impl<'a> Inputs<'a> {
         };
         // A mark too many is better than an old number without one.
         if reads.is_volatile || reads.has_gap || reads.is_unread && reads.ranges.is_empty() {
+            return ANY_EDIT;
+        }
+        let mut ranges = reads.ranges.iter();
+        if ranges.any(|&range| self.unresolved_in(range).is_some()) {
             return ANY_EDIT;
         }
         let mut hash = 0;
@@ -490,7 +527,11 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
             let is_new = match cell.inputs.0 {
                 0 => is_array(cell) || !cell.worked_out.0 && !cell.value.is_empty(),
                 // It had a new result since.
-                WAS_OLD => !old(at),
+                WAS_OLD => {
+                    // Only the first cell of a table has a formula, for all of them.
+                    let mut cells = DataTable::of(cell).into_iter().flat_map(|t| t.positions());
+                    !old(at) && !cells.any(|(row, col)| old((index, row, col)))
+                }
                 _ => false,
             };
             if is_new {
