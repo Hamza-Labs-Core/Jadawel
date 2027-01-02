@@ -2457,18 +2457,20 @@ fn a_sum_with_a_large_number_can_be_that_number() {
         "POWER(SUM(i,1),1)",
         "SUM(i+1)",
     ];
+    let (below, past) = (["#VALUE!", "", ""], ["#REF!", "", ""]);
+    // What each of them gives if the sum is 1 and only the other number is large.
     let lost = [
-        "j-i",
-        "i-j",
-        "-i+j",
-        "(j-i)*2",
-        "j*1-i/1",
-        "SUM(j,-i)",
-        "SUM(-i,j)",
+        ("j-i", below),
+        ("i-j", past),
+        ("-i+j", below),
+        ("(j-i)*2", below),
+        ("j*1-i/1", below),
+        ("SUM(j,-i)", below),
+        ("SUM(-i,j)", below),
     ];
     let mut cases = Vec::new();
     for sum in sums {
-        for place in lost {
+        for (place, _) in lost {
             cases.extend(captured(sum, place, all, false));
         }
     }
@@ -2482,17 +2484,31 @@ fn a_sum_with_a_large_number_can_be_that_number() {
     }
     // `SUM` leaves out a text in a cell, and `-` takes it for its number. So the sum is 1 and
     // nothing is lost, but the formula is no more certain than before.
-    let (below, past) = (["#VALUE!", "", ""], ["#REF!", "", ""]);
     let mut cases = Vec::new();
-    for sum in sums.into_iter().filter(|sum| *sum != "SUM(i+1)") {
-        cases.extend(captured(sum, "j-i", below, false));
-        cases.extend(captured(sum, "i-j", past, false));
-        cases.extend(captured(sum, "j", first, true));
-        cases.extend(captured(sum, "j-j+1", first, true));
+    for sum in sums {
+        // Here `+` makes a number of it first, and the 1 is lost in that.
+        let is_number = sum == "SUM(i+1)";
+        for (place, of_one) in lost {
+            let wanted = if is_number { all } else { of_one };
+            cases.extend(captured(sum, place, wanted, false));
+        }
+        if !is_number {
+            cases.extend(captured(sum, "j", first, true));
+            cases.extend(captured(sum, "j-j+1", first, true));
+        }
     }
-    // Here `+` makes a number of it first.
-    cases.extend(captured("SUM(i+1)", "j-i", all, false));
-    cases.extend(captured("SUM(i+1)", "i-j", all, false));
+    cases.extend(captured("SUM(i,1)-i", "j", below, false));
+    cases.extend(captured("SUM(i,1,-i)", "j", below, false));
+    // The text is in neither of these, so this is 1-1.
+    cases.extend(captured("SUM(i,1)-SUM(1,i)", "j", all, false));
+    let mut ways = in_all_ways(&[("SUM(i,1)-i", below, false, false)]);
+    for (formula, wanted, _) in &mut ways {
+        // In this way `i` is a number, which `+` made of the text.
+        if formula.contains("i,a+0,") {
+            *wanted = all;
+        }
+    }
+    cases.extend(ways);
     check_with_cell("9007199254740992", &cases);
     // With a place in the cell there is a 1, and the formula is no more certain than before.
     let mut cases = Vec::new();
