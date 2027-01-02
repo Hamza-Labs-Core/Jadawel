@@ -265,6 +265,10 @@ fn a_cell_in_the_place_of_an_error_still_says_how_many_rows_a_fallback_has() {
             "MOD(#(NA(),A2),3)",
             "#(NA(),IF(A2>0,A2,0))*1",
             "IF(#(NA(),A2)>0,2,0)",
+            "#(NA(),A2)*0.5",
+            "ABS(#(NA(),A2))/2+0",
+            "ROUND(#(NA(),A2)*0.5,0)",
+            "ABS(#(NA(),A2))=2",
         ] {
             let place = place.replace('#', name);
             for formula in [

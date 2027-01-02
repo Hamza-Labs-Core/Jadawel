@@ -1648,6 +1648,135 @@ fn a_cell_in_the_place_of_an_error_stays_one_on_its_way() {
     ]);
 }
 
+/// Checks the formulas with what is in the place of an error, a cell each time, for `i`. What is
+/// said about an error stays with that cell, whichever way it is found.
+fn check_places_with_a_cell(places: &[(&str, [&'static str; 3], bool)]) {
+    let cells = [
+        "IFERROR(f(1,2),B2)",
+        "IFNA(NA(),B2)",
+        "IF(ISERROR(f(1,2)),B2,0)",
+        "INDEX(IFERROR(f(1,2),B2:B4),1)",
+    ];
+    let mut cases: Vec<Fallback> = Vec::new();
+    for cell in cells {
+        for &(place, wanted, is_one) in places {
+            let formula = format!("LET(f,LAMBDA(x,1),@LET(i,{cell},INDEX(B2:B4,{place})))");
+            let formula: &'static str = Box::leak(formula.into_boxed_str());
+            cases.push((formula, "", wanted, is_one));
+        }
+    }
+    check_fallbacks(&cases);
+}
+
+/// `INDEX` leaves out what comes after the point. A part of a cell can be a zero for it, whatever
+/// is made of that part afterwards.
+#[test]
+fn a_part_of_a_cell_in_the_place_of_an_error_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let zeros = [
+        // Nothing is divided.
+        "0/i",
+        "0/i+0",
+        "ABS(0/i)",
+        "i*0",
+        // A cell is made smaller.
+        "i*0.1",
+        "0.1*i",
+        "i/10",
+        "i%",
+        "i/B3",
+        "1/i",
+        "i^-1",
+        "0.5^i",
+        "2^(-i)",
+        // That stays so.
+        "i*0.1+0",
+        "-(i*0.1)",
+        "i*0.1*1",
+        "ABS(i*0.1)",
+        "ABS(i)*0.1",
+        "TRUNC(i/10)",
+        "INT(i%)",
+        "ROUND(i*0.1,0)",
+        "ROUND(i,-1)",
+        "ROUNDDOWN(i,0-1)",
+        // The number in the place of the error is not in the same part.
+        "IFERROR(f(1,2),1)-1+B2*0.1",
+        "IFERROR(f(1,2),1)-1+0/B2",
+    ];
+    check_places_with_a_cell(&zeros.map(|place| (place, all, false)));
+    // It is no zero with this cell, but it could be.
+    check_places_with_a_cell(&[
+        ("i/2", ["3", "", ""], false),
+        ("i*0.5", ["3", "", ""], false),
+        ("6/i", ["9", "", ""], false),
+        ("i*0.1*10", ["5", "", ""], false),
+    ]);
+}
+
+/// What is said about a cell in the place of an error is no cell, also after a step that leaves the
+/// cell as it is.
+#[test]
+fn a_test_of_a_cell_in_the_place_of_an_error_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let same = ["i", "ABS(i)", "ROUND(i,0)", "SIGN(i)", "(-i)", "(i*1)"];
+    let tests = [
+        "#=\"x\"",
+        "#=0",
+        "NOT(#)",
+        "#&\"\"=\"x\"",
+        "IF(#=\"x\",1,0)",
+    ];
+    let places: Vec<String> = same
+        .iter()
+        .flat_map(|cell| tests.map(|test| test.replace('#', cell)))
+        .collect();
+    let places: Vec<_> = places
+        .iter()
+        .map(|place| (place.as_str(), all, false))
+        .collect();
+    check_places_with_a_cell(&places);
+    let made = [
+        "LEN(i)-1",
+        "LEN(ABS(i))-1",
+        "LEN(i*1)-1",
+        "ISEVEN(ABS(i))",
+        "MOD(ABS(i),3)",
+    ];
+    check_places_with_a_cell(&made.map(|place| (place, all, false)));
+    check_places_with_a_cell(&[("ABS(i)=3", ["3", "", ""], false)]);
+}
+
+/// The same cell after steps that make it no smaller is still the one that somebody wants.
+#[test]
+fn a_cell_in_the_place_of_an_error_that_is_not_made_smaller_is_one_place() {
+    let third = ["5", "", ""];
+    let same = [
+        "i",
+        "i*1",
+        "i/1",
+        "i^1",
+        "ABS(i)+0",
+        "ABS(-i)*1",
+        "ROUND(ABS(i),0)/1",
+        "INT(i)^1",
+    ];
+    check_places_with_a_cell(&same.map(|place| (place, third, true)));
+    check_places_with_a_cell(&[
+        ("SIGN(i)", ["3", "", ""], true),
+        ("i*2-4", ["9", "", ""], true),
+        // A position is never a zero.
+        ("IFERROR(f(1,2),MATCH(9,B2:B4,0))+0", ["9", "", ""], true),
+    ]);
+    // Nothing is in the place of an error here, and a part of a cell is as ordinary as it was.
+    let plain = ["B2/2", "B2*0.5", "ABS(B2*0.5)"];
+    for place in plain {
+        let formula = format!("LET(f,LAMBDA(x,1),@INDEX(B2:B4,{place}))");
+        let formula: &'static str = Box::leak(formula.into_boxed_str());
+        check_fallbacks(&[(formula, "", ["3", "", ""], true)]);
+    }
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]
