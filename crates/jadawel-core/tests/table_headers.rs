@@ -1627,7 +1627,17 @@ fn long_headers() -> Vec<Long> {
     let (second, last) = (format!("k{middle}z2"), format!("{like}9"));
     let headers = [numbered(&like), two(&own).to_vec()].concat();
     let sign = Long::new(headers, 9, &[(&*second, 0), (&*last, 7)]);
-    vec![prices, before, after, sign]
+
+    // Two long names with one number that both could have, and only one of them another one.
+    let short = "n".repeat(253);
+    let long = format!("{short}1");
+    let others = (2..20).filter(|i| *i != 12).map(|i| format!("{short}{i}"));
+    let headers = two(&short).into_iter().chain(two(&long)).chain(others);
+    let other = format!("{short}13");
+    let refs = [(&*short, 0), (&*other, 14)];
+    let mut both = Long::new(headers.collect(), 3, &refs);
+    both.shown[1] += "20";
+    vec![prices, before, after, sign, both]
 }
 
 /// The long header after so many others that not all of them can be compared with each other.

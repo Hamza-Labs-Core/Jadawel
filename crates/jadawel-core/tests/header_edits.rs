@@ -1165,7 +1165,13 @@ fn long_headers_that_are_pasted_together_keep_their_last_letter() {
     let own = two(&format!("_X0041_{middle}Z"));
     let pairs = (0..1_000).flat_map(|i| two(&format!("_X0041_v{i}q2")));
     let many = [pairs.collect(), own, numbered("Price", 3)].concat();
+    // One number is left for two long names, and only the shorter one can have another one.
+    let short = "n".repeat(253);
+    let long = format!("{short}1");
+    let others = (2..20).filter(|i| *i != 12).map(|i| format!("{short}{i}"));
+    let scarce = [two(&short), two(&long), others.collect()].concat();
     for (headers, at) in [
+        (scarce, 3),
         ([kelvin.clone(), ascii.clone()].concat(), 1),
         ([ascii, kelvin].concat(), 9),
         (many, 2_001),
