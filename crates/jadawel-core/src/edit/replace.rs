@@ -4,7 +4,7 @@ use super::results::Coverage;
 use super::*;
 use crate::formula::tables::column_named;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
-use crate::table_xml::{find_brackets, parse_sref_items, SrefItem};
+use crate::table_xml::{find_references, parse_sref_items, SrefItem};
 use std::ops::Range;
 
 /// The most text that one command writes.
@@ -28,12 +28,13 @@ struct NamedColumn<'a> {
 }
 
 /// The places in the formula of a cell that name one of these columns. Such a reference follows
-/// its column to the new name, which can have a number or be the old name of another column.
+/// its column to the new name, which can have a number or be the old name of another column. The
+/// name of its table is a part of it: with another one it would mean a column over there.
 fn places_of(text: &str, at: (usize, u32, u32), columns: &[NamedColumn<'_>]) -> Vec<Range<usize>> {
     if columns.is_empty() {
         return Vec::new();
     }
-    find_brackets(text, |table, brackets| {
+    find_references(text, |table, brackets| {
         columns.iter().any(|column| {
             let own = column.table;
             let is_own = match table {

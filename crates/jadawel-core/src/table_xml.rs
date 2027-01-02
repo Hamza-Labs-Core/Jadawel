@@ -298,24 +298,32 @@ pub(crate) fn rewrite_references(
     walk_references(formula, action, is_table, |_, _| {})
 }
 
-/// The places in a formula of the brackets that `is_meant` picks. It gets the name of the table
-/// before them, if there is one, and the brackets with what is in them.
-pub(crate) fn find_brackets(
+/// The places of the references in a formula that `is_meant` picks, each from the name of its
+/// table on. It gets that name, if there is one, and the brackets with what is in them. Two of them
+/// with a colon between are one range, and have one place.
+pub(crate) fn find_references(
     formula: &str,
     is_meant: impl Fn(Option<&str>, &str) -> bool,
 ) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
+    let mut found: Vec<(Range<usize>, bool)> = Vec::new();
     walk_references(
         formula,
         None,
         |_| false,
         |table, place| {
-            if is_meant(table, &formula[place.clone()]) {
-                found.push(place);
+            let is_found = is_meant(table, &formula[place.clone()]);
+            let start = place.start - table.map_or(0, str::len);
+            match found.last_mut() {
+                Some((before, is_any)) if formula[before.end..start].trim() == ":" => {
+                    before.end = place.end;
+                    *is_any |= is_found;
+                }
+                _ => found.push((start..place.end, is_found)),
             }
         },
     );
-    found
+    let found = found.into_iter().filter(|(_, is_found)| *is_found);
+    found.map(|(place, _)| place).collect()
 }
 
 /// Does what [`rewrite_references`] says, and tells `seen` about all brackets of tables.

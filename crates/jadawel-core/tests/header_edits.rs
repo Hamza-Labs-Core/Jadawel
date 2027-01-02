@@ -714,3 +714,120 @@ fn a_reference_in_the_way_of_a_file_follows_its_header() {
         assert_eq!(formula(&s, "H2"), input.trim_start_matches('='));
     }
 }
+
+/// What is searched for is in the name of the table, too, and with the new text that is the name
+/// of another one. Both tables have all three names, so a wrong reference has a value as well.
+#[test]
+fn a_replaced_column_stays_in_its_table() {
+    let book = || {
+        let mut s = session(&[("A1", "OldPrice"), ("B1", "Qty"), ("A2", "3"), ("B2", "5")]);
+        s.add_sheet("Other", false).unwrap();
+        for (row, cells) in [["OldPrice", "NewPrice", "Qty"], ["70", "80", "200"]]
+            .iter()
+            .enumerate()
+        {
+            for (col, text) in cells.iter().enumerate() {
+                s.set_cell_input(1, row as u32, col as u32, text).unwrap();
+            }
+        }
+        for (sheet, name, last) in [(0, "OldData", 1), (1, "NewData", 2)] {
+            let options = TableCreateOptions {
+                name: Some(name.into()),
+                ..TableCreateOptions::default()
+            };
+            s.create_table(sheet, 0, 0, 1, last, options).unwrap();
+        }
+        for (cell, input) in [
+            ("H1", "=SUM(OldData[OldPrice])"),
+            (
+                "H2",
+                "=SUM(olddata[[#Data],[OldPrice]])&\" Old OldData[OldPrice]\"",
+            ),
+            ("H3", "=SUM(OldData[[OldPrice]:[Qty]])"),
+            ("H4", "=SUM(OldData[OldPrice]:OldData[Qty])"),
+            ("H5", "=SUM(OldData[OldPrice])+SUM(OldData[Qty])"),
+            ("H6", "=SUM(NewData[OldPrice])"),
+        ] {
+            put(&mut s, cell, input);
+        }
+        let other = "=SUM(OldData[OldPrice])";
+        s.set_cell_input(1, 0, 7, other).unwrap();
+        s
+    };
+    let on_other = |s: &EditSession| {
+        let cell = s.workbook().sheets[1].get_cell(0, 7).unwrap();
+        let text = cell.formula.as_deref().unwrap().to_owned();
+        (text, cell.value.clone())
+    };
+    let shows = |s: &EditSession| ["H1", "H2", "H3", "H4", "H5", "H6"].map(|cell| shown(s, cell));
+    let formulas = |s: &EditSession| ["H1", "H2", "H3", "H4", "H5", "H6"].map(|c| formula(s, c));
+    let before = ["3", "3 Old OldData[OldPrice]", "8", "8", "8", "70"];
+
+    for (place, count, others, last) in [
+        // The header on the other sheet stays, so the formula for it is only a text.
+        (
+            ReplaceIn::Sheet(0),
+            7,
+            ["OldPrice", "NewPrice", "Qty"],
+            ("SUM(NewData[NewPrice])", "80"),
+        ),
+        (
+            ReplaceIn::Workbook,
+            9,
+            ["NewPrice2", "NewPrice", "Qty"],
+            ("SUM(NewData[NewPrice2])", "70"),
+        ),
+    ] {
+        let mut s = book();
+        assert_eq!(shows(&s), before);
+        let old = formulas(&s);
+        let report = s.replace("Old", "New", with_formulas(), place).unwrap();
+        assert_eq!((report.cells, report.left), (count, 0));
+        let check = |s: &EditSession| {
+            assert_eq!(names(s, 0), ["NewPrice", "Qty"]);
+            assert_eq!(names(s, 1), others);
+            // `Qty` keeps its name, so a reference to only that one is a text like any other.
+            let now = [
+                "SUM(OldData[NewPrice])",
+                "SUM(olddata[[#Data],[NewPrice]])&\" New NewData[NewPrice]\"",
+                "SUM(OldData[[NewPrice]:[Qty]])",
+                "SUM(OldData[NewPrice]:OldData[Qty])",
+                "SUM(OldData[NewPrice])+SUM(NewData[Qty])",
+                last.0,
+            ];
+            for (at, (now, wanted)) in formulas(s).iter().zip(now).enumerate() {
+                assert_eq!(now, wanted, "H{}", at + 1);
+            }
+            let values = ["3", "3 New NewData[NewPrice]", "8", "8", "203", last.1];
+            assert_eq!(shows(s), values);
+            let wanted = ("SUM(OldData[NewPrice])".to_owned(), CellValue::Number(3.));
+            assert_eq!(on_other(s), wanted);
+        };
+        check(&s);
+        let mut again = EditSession::from_workbook(reopened(s.workbook()));
+        check(&again);
+        // These are calculated, and do not come from the file.
+        put(&mut again, "A2", "4");
+        again.set_cell_input(1, 1, 0, "71").unwrap();
+        again.set_cell_input(1, 1, 1, "81").unwrap();
+        assert_eq!(shown(&again, "H1"), "4");
+        assert_eq!(shown(&again, "H3"), "9");
+        assert_eq!(shown(&again, "H4"), "9");
+        assert_eq!(shown(&again, "H5"), "204");
+        let wanted = if last.1 == "80" { "81" } else { "71" };
+        assert_eq!(shown(&again, "H6"), wanted);
+        assert_eq!(on_other(&again).1, CellValue::Number(4.));
+
+        assert!(s.undo());
+        assert_eq!(names(&s, 0), ["OldPrice", "Qty"]);
+        assert_eq!((formulas(&s), shows(&s)), (old, before.map(String::from)));
+        assert!(s.redo());
+        check(&s);
+
+        // One name that is too long keeps the formulas as they are, too.
+        let long = "n".repeat(255);
+        refused(&mut book(), TABLE_NAME_MESSAGE, |s| {
+            s.replace("Old", &long, with_formulas(), place).map(drop)
+        });
+    }
+}
