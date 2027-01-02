@@ -130,16 +130,10 @@ fn arrays(sheet: &Sheet) -> impl Iterator<Item = MergedRange> + '_ {
 }
 
 /// A total row cannot have results of a formula in it: the table would say that they are totals
-/// of its own, and take some of them away with the row. `goes` tells which formulas go away.
-/// An older array formula can be in the row as a whole.
-pub(super) fn check_no_results(
-    sheet: &Sheet,
-    line: MergedRange,
-    goes: impl Fn((u32, u32)) -> bool,
-) -> Result<()> {
-    let is_there = |(at, area): ((u32, u32), MergedRange)| {
-        spill::size_of(area) > 1 && ranges_intersect(area, line) && !goes(at)
-    };
+/// of its own, and take some of them away with the row. An older array formula can be in the
+/// row as a whole.
+pub(super) fn check_no_results(sheet: &Sheet, line: MergedRange) -> Result<()> {
+    let is_there = |(_, area)| spill::size_of(area) > 1 && ranges_intersect(area, line);
     let is_torn = |area| ranges_intersect(area, line) && !cut::holds(line, area);
     if spill::claims(sheet).into_iter().any(is_there) || arrays(sheet).any(is_torn) {
         tracing::debug!("refused a row of a table over results");
@@ -1586,17 +1580,101 @@ mod tests {
         for mut s in books() {
             refused(&mut s, INPUT_SPILL_MESSAGE, |s| create(s, "E2:F4"));
             refused(&mut s, INPUT_SPILL_MESSAGE, |s| create(s, "D3:F6"));
-            // The header takes the place of the formula, and its results go as well.
-            create(&mut s, "D1:F3").unwrap();
-            assert_eq!(results(&s), ["1", "", "", ""]);
-            assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
-            assert!(s.undo());
-            assert_eq!(results(&s), ["1", "2", "3", ""]);
-            assert!(s.redo());
+            // Nor in place of the formula with all of its results.
+            refused(&mut s, INPUT_SPILL_MESSAGE, |s| create(s, "D1:F3"));
             work_out(&mut s);
-            assert_eq!(results(&s), ["1", "", "", ""]);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
             assert_eq!(column(&s, 0, 3), ["42", "50", "60"]);
         }
+    }
+
+    #[test]
+    fn a_new_table_takes_no_results_in_any_mode() {
+        for mode in [Mode::Automatic, Mode::Manual] {
+            let mut s = EditSession::new_blank(false);
+            type_in(
+                &mut s,
+                &[("D1", "Name"), ("E1", "Count"), ("E2", "=SEQUENCE(3)")],
+            );
+            s.wb.calculation.mode = mode;
+            let shown = ["Count", "1", "2", "3"];
+            assert_eq!(results(&s), shown);
+            // All of them, the formula alone, some of them, and beside other cells.
+            for name in ["E1:E4", "E2:E4", "E2:E3", "E3:E4", "D4:F6", "D1:F2"] {
+                for header in [true, false] {
+                    refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+                        create_with(s, name, header, false)
+                    });
+                }
+                table_refused(&mut s, |s| format_with_header(s, name));
+            }
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), shown);
+            // Right beside them is fine.
+            create_with(&mut s, "F1:G4", true, false).unwrap();
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(results(&s), shown);
+
+            // An older array stays as well, and Excel opens no table with one.
+            let mut s = with_array("A5:A7*2", "E5:E7", mode);
+            for (name, header) in [("E4:F8", true), ("E5:F7", false), ("E7:F8", false)] {
+                refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+                    create_with(s, name, header, false)
+                });
+            }
+            let first = s.wb.sheets[0].get_cell(4, 4).unwrap();
+            assert_eq!(first.fixed_array(), Some(area("E5:E7")));
+        }
+    }
+
+    #[test]
+    fn a_formula_that_is_not_worked_out_yet_gets_no_table_over_it() {
+        for mode in [Mode::Automatic, Mode::Manual] {
+            // With a name in G2, it has one more result.
+            let mut s = EditSession::new_blank(false);
+            type_in(
+                &mut s,
+                &[("F2", "a"), ("E3", "=SEQUENCE(1+COUNTA(G2))"), ("F3", "5")],
+            );
+            s.wb.calculation.mode = mode;
+            assert_eq!(text_at(&s, "E3"), "1");
+            table_refused(&mut s, |s| create_with(s, "E2:G3", true, false));
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(text_at(&s, "E3"), "1");
+        }
+    }
+
+    #[test]
+    fn a_picture_does_not_become_a_header() {
+        let picture = crate::picture::CellPicture {
+            index: 1,
+            picture: crate::picture::Picture::new(vec![1, 2, 3].into()),
+            description: None,
+        };
+        let picture = Cell {
+            value: CellValue::Error(CellError::Value),
+            picture: Some(Arc::new(picture)),
+            ..Cell::default()
+        };
+        let mut s = EditSession::new_blank(false);
+        type_in(&mut s, &[("F1", "b"), ("E2", "1"), ("F2", "2")]);
+        s.wb.sheets[0].set_cell(0, 4, picture);
+        refused(&mut s, TABLE_HEADER_MESSAGE, |s| {
+            create_with(s, "E1:F2", true, false)
+        });
+        create_with(&mut s, "E1:F2", false, false).unwrap();
+        let (id, header) = (
+            s.wb.sheets[0].tables[0].id,
+            TableOptionsPatch {
+                header_row: Some(true),
+                ..Default::default()
+            },
+        );
+        refused(&mut s, TABLE_HEADER_MESSAGE, |s| {
+            s.update_table_options(0, id, &header)
+        });
+        let cell = s.wb.sheets[0].get_cell(0, 4).unwrap();
+        assert!(cell.picture().is_some());
     }
 
     /// The edit of a table is refused, and nothing is different afterwards.
@@ -1664,17 +1742,13 @@ mod tests {
     }
 
     #[test]
-    fn a_header_can_replace_a_formula_with_results_in_the_total_row() {
+    fn a_header_replaces_no_formula_with_results_in_the_total_row() {
         for mut s in books() {
-            create_with(&mut s, "D1:F3", true, true).unwrap();
-            assert_eq!(results(&s), ["1", "", "", ""]);
-            assert!(s.undo());
-            assert_eq!(results(&s), ["1", "2", "3", ""]);
-            assert!(s.redo());
-            set_table(&mut s, true, false).unwrap();
+            refused(&mut s, INPUT_SPILL_MESSAGE, |s| {
+                create_with(s, "D1:F3", true, true)
+            });
             work_out(&mut s);
-            assert_eq!(results(&s), ["1", "", "", ""]);
-            assert_eq!(column(&s, 0, 3), ["42", "50", ""]);
+            assert_eq!(results(&s), ["1", "2", "3", ""]);
         }
     }
 
@@ -2685,9 +2759,13 @@ mod tests {
             assert!(old.cells == new.cells && old.tables == new.tables);
             assert_eq!(history(&s), steps);
 
-            // One that is in the row as a whole comes and goes with it.
+            // One of a file that is in the row as a whole goes with it. No new table has one.
             let mut s = with_array("A5:B5*2", "E5:F5", mode);
-            create_with(&mut s, "E3:F5", true, true).unwrap();
+            table_refused(&mut s, |s| create_with(s, "E3:F5", true, true));
+            create_with(&mut s, "E3:F4", true, false).unwrap();
+            let table = &mut s.wb.sheets[0].tables[0];
+            table.range = area("E3:F5");
+            table.total_row = true;
             assert_eq!(array(&s, "E5"), Some(area("E5:F5")));
             set_table(&mut s, true, false).unwrap();
             assert_eq!(["E5", "F5"].map(|name| text_at(&s, name)), ["", ""]);

@@ -120,7 +120,10 @@ pub use sort_filter::{
     SortLevel, SortOn, SortOptions, FILTER_KEPT_MESSAGE, FILTER_NUMBERS_MESSAGE,
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
-pub use tables::{TableSetup, SHEET_END_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
+pub use tables::{
+    TableSetup, SHEET_END_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE, TABLE_ROOM_MESSAGE,
+    TABLE_ROWS_MESSAGE,
+};
 pub use views::{
     AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
     VIEW_SIZE_MESSAGE,
@@ -3625,7 +3628,9 @@ impl EditSession {
     /// Format an inclusive rectangular range as a worksheet [`Table`], returning its
     /// workbook-unique positive table ID.
     ///
-    /// Refuses ranges that overlap an existing table or any merged cell.
+    /// Refuses ranges that overlap an existing table, any merged cell or the results of a formula
+    /// in several cells, which have no place in a table. The cells of a header row keep their
+    /// links and the fonts of their text. One that would lose more than that is refused.
     pub fn create_table(
         &mut self,
         sheet_idx: usize,
@@ -3694,6 +3699,16 @@ impl EditSession {
                 TABLE_MERGE_MESSAGE.to_string(),
             ));
         }
+        // In any mode, also where somebody selected them: the next calculation would take them
+        // away. Excel does not open a table with an older array formula.
+        let has_results = |wb: &Workbook| {
+            let areas = results::filled_areas(&wb.sheets[sheet_idx]);
+            areas.into_iter().any(|area| ranges_intersect(area, range))
+        };
+        if has_results(&self.wb) || start.is_some_and(has_results) {
+            tracing::debug!("refused a table over results");
+            return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+        }
         if opts.header_row {
             self.check_content_edit(
                 sheet_idx,
@@ -3732,19 +3747,18 @@ impl EditSession {
         };
         let table_id = self.wb.next_table_id();
 
-        let mut columns = Vec::with_capacity(width);
-        let mut used_col_names = HashSet::new();
-        for (i, c) in (range.start_col..=range.end_col).enumerate() {
-            let preferred = if opts.header_row {
-                let txt = shown_text(&self.wb, sheet_idx, range.start_row, c);
-                (!txt.trim().is_empty()).then(|| to_column(&txt).into_owned())
-            } else {
-                None
-            };
-            let cname = unique_column_name_against(preferred.as_deref(), &used_col_names);
-            used_col_names.insert(cname.to_lowercase());
-            columns.push(TableColumn::new((i as u32) + 1, cname));
-        }
+        let (names, header_cells): (Vec<String>, Vec<Cell>) = if opts.header_row {
+            let cols = range.start_col..=range.end_col;
+            tables::header_cells(&self.wb, sheet_idx, range.start_row, cols, |_| None)?
+                .into_iter()
+                .unzip()
+        } else {
+            let names = (1..=width).map(|n| format!("Column{n}"));
+            (names.collect(), Vec::new())
+        };
+        let columns = (1..).zip(names);
+        let columns = columns.map(|(id, name)| TableColumn::new(id, name));
+        let columns = columns.collect();
 
         let autofilter = opts.header_row.then(|| {
             let af_end_row = if opts.total_row {
@@ -3784,58 +3798,15 @@ impl EditSession {
             dirty: true,
         };
 
-        if table.total_row {
-            let line = MergedRange {
-                start_row: range.end_row,
-                ..range
-            };
-            let header = MergedRange {
-                end_row: range.start_row,
-                ..range
-            };
-            // The header takes the place of a formula, and its results go with it.
-            let goes = |(row, col)| table.header_row && header.contains(row, col);
-            results::check_no_results(&self.wb.sheets[sheet_idx], line, goes)?;
-        }
-        let old_results = if table.header_row {
-            let cols = range.start_col..=range.end_col;
-            self.check_results(sheet_idx, || {
-                cols.map(|col| (range.start_row, col)).collect()
-            })?
-        } else {
-            results::OldResults::default()
-        };
         let change = |wb: &mut Workbook| {
-            if !old_results.is_empty() {
-                old_results.take_away(wb);
-            }
-            if table.header_row {
-                for (i, col) in table.columns.iter().enumerate() {
-                    let c = table.range.start_col.saturating_add(i as u32);
-                    let existing_style = wb.sheets[sheet_idx]
-                        .get_cell(table.range.start_row, c)
-                        .map_or(0, |cell| cell.style_id);
-                    wb.sheets[sheet_idx].set_cell(
-                        table.range.start_row,
-                        c,
-                        Cell {
-                            value: CellValue::text(column_text(&col.name)),
-                            formula: None,
-                            style_id: existing_style,
-                            ..Cell::default()
-                        },
-                    );
-                }
+            for (col, cell) in (range.start_col..).zip(header_cells) {
+                wb.sheets[sheet_idx].set_cell(range.start_row, col, cell);
             }
             wb.sheets[sheet_idx].tables.push(table);
         };
         let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {
             let before = start.unwrap_or(before);
-            // Somebody who selects results makes a table of them, and the formula says so.
-            let mut selected = spill::claims(&before.sheets[sheet_idx]);
-            selected.retain(|(_, area)| ranges_intersect(*area, range));
-            let selected = selected.into_iter().map(|(at, _)| at).collect();
-            edit.check_room(sheet_idx, before, report, &selected, |at| at)
+            edit.check_room(sheet_idx, before, report, &HashSet::new(), |at| at)
         };
         self.run_checked_transaction(ArrayBudgetProjection::None, change, check)?;
         Ok(table_id)
@@ -3977,7 +3948,7 @@ impl EditSession {
                         TABLE_MERGE_MESSAGE.to_string(),
                     ));
                 }
-                results::check_no_results(&self.wb.sheets[sheet_idx], added_row, |_| false)?;
+                results::check_no_results(&self.wb.sheets[sheet_idx], added_row)?;
                 next.range.end_row = new_end_row;
                 next.total_row = true;
                 next.totals_row_shown = true;
@@ -4062,38 +4033,26 @@ impl EditSession {
                     "workbook cell budget exceeded".to_string(),
                 ));
             }
-            let cols = next.range.start_col..=next.range.end_col;
-            let header = next.range.start_row;
-            let old_results =
-                self.check_results(sheet_idx, || cols.map(|col| (header, col)).collect())?;
+            let header = MergedRange {
+                end_row: next.range.start_row,
+                ..next.range
+            };
+            let areas = results::filled_areas(&self.wb.sheets[sheet_idx]);
+            if areas.iter().any(|area| ranges_intersect(*area, header)) {
+                tracing::debug!("refused a header over results");
+                return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
+            }
+            let cols = header.start_col..=header.end_col;
+            let cells =
+                tables::header_cells(&self.wb, sheet_idx, header.start_row, cols, |index| {
+                    next.columns.get(index).map(|column| &*column.name)
+                })?;
             let pass = self.filter_pass(Pass::AFTER_EDIT);
             let change = |wb: &mut Workbook| {
-                if !old_results.is_empty() {
-                    old_results.take_away(wb);
-                }
-                let mut used = HashSet::new();
-                for (i, col) in next.columns.iter_mut().enumerate() {
-                    let c = next.range.start_col.saturating_add(i as u32);
-                    let txt = shown_text(wb, sheet_idx, next.range.start_row, c);
-                    let pref = (!txt.trim().is_empty())
-                        .then(|| to_column(&txt))
-                        .or_else(|| (!col.name.trim().is_empty()).then(|| (&*col.name).into()));
-                    let cname = unique_column_name_against(pref.as_deref(), &used);
-                    used.insert(cname.to_lowercase());
-                    col.name = cname.clone();
-                    let style_id = wb.sheets[sheet_idx]
-                        .get_cell(next.range.start_row, c)
-                        .map_or(0, |cell| cell.style_id);
-                    wb.sheets[sheet_idx].set_cell(
-                        next.range.start_row,
-                        c,
-                        Cell {
-                            value: CellValue::text(column_text(&cname)),
-                            formula: None,
-                            style_id,
-                            ..Cell::default()
-                        },
-                    );
+                let places = (header.start_col..).zip(&mut next.columns);
+                for ((col, column), (name, cell)) in places.zip(cells) {
+                    column.name = name;
+                    wb.sheets[sheet_idx].set_cell(header.start_row, col, cell);
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
                 sort_filter::refresh_visibility(wb, sheet_idx, pass);
@@ -5110,14 +5069,6 @@ fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
             );
         }
     }
-}
-
-/// What a cell shows here, which becomes the name of a column.
-fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
-    let cell = wb.sheets[sheet].get_cell(row, col);
-    cell.map_or_else(String::new, |cell| {
-        wb.format_cell_value(&cell.value, cell.style_id)
-    })
 }
 
 /// This style with another format for numbers.

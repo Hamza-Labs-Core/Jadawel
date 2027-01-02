@@ -653,6 +653,11 @@ impl Editor {
                 if let Some(cell) = sheet.get_cell(row, col) {
                     let mut cell = cell.clone();
                     cell.formula = None;
+                    if table.is_none() && header && r == 0 && !cell.value.is_empty() {
+                        // Whether it can be a header is said when the table is made.
+                        let text = book.format_cell_value(&cell.value, cell.style_id);
+                        cell.value = CellValue::text(text.chars().take(100).collect::<String>());
+                    }
                     page.set_cell(r as u32, c as u32, cell);
                 }
             }

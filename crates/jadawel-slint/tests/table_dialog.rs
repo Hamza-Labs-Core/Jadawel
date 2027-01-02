@@ -325,3 +325,35 @@ fn pictures_of_the_dialog() {
         save("excel");
     }
 }
+
+#[test]
+fn a_table_that_would_lose_something_is_refused_with_a_reason() {
+    for (input, english, arabic) in [
+        ("=SEQUENCE(3)", "show results of one formula", "صيغة واحدة"),
+        (
+            "=\"Q\"&1",
+            "make the table without a header row",
+            "صف عناوين",
+        ),
+    ] {
+        let mut session = EditSession::new_blank(false);
+        write_rows(&mut session, (0, 0), &[&["Name", ""], &["a", ""]]);
+        session.set_cell_input(0, 0, 1, input).unwrap();
+        let w = editor(session);
+        let form = w.global::<TableForm>();
+        with(&w, Key::Control, "t");
+        assert!(form.get_header());
+        assert!(form.get_preview().size().width > 0);
+        assert!(!form.invoke_apply());
+        assert!(w.get_message().contains(english), "{}", w.get_message());
+        // The dialog is still there, to choose something else.
+        assert!(shown(&w, "Banded rows"));
+        w.set_ui_rtl(true);
+        assert!(!form.invoke_apply());
+        assert!(w.get_message().contains(arabic), "{}", w.get_message());
+        w.set_ui_rtl(false);
+        press(&w, Key::Escape);
+        assert!(!form.get_inside());
+        assert_eq!(typed(&w, 0, 1), input);
+    }
+}

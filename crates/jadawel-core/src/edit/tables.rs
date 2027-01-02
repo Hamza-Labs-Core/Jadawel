@@ -11,6 +11,7 @@ use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
     is_ident_start, scan_balanced_brackets,
 };
+use std::borrow::Cow;
 
 /// Shown for a table that has only a header.
 pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
@@ -20,6 +21,14 @@ pub const TABLE_ROOM_MESSAGE: &str =
 /// Shown when a table that ends in the last row of a sheet is to get a total row.
 pub const SHEET_END_MESSAGE: &str =
     "The table ends in the last row of the sheet, so there is no room for a total row.";
+
+/// Shown when a cell of a new header is more than its text says, such as a formula, a picture,
+/// or a number that is shown with fewer digits.
+pub const TABLE_HEADER_MESSAGE: &str =
+    "A cell in the header row would lose its formula, picture or exact value. Change it to text, or make the table without a header row.";
+/// Shown when a header is too long for the name of a column.
+pub const TABLE_NAME_MESSAGE: &str =
+    "A column name can have up to 255 characters. Shorten the header first.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -79,6 +88,102 @@ fn total_formula(table: &Table, column: &str, code: u32) -> String {
     } else {
         format!("SUBTOTAL({code},{name}[{item}])")
     }
+}
+
+/// Whether a number, or another value that is no text, can be read from `shown` again.
+fn says(wb: &Workbook, value: &CellValue, shown: &str) -> bool {
+    match (value, crate::typing::typed(wb, 0, shown).0) {
+        // The last digit of a time can be another one.
+        (CellValue::Number(n), CellValue::Number(read)) => (n - read).abs() <= n.abs() * 1e-14,
+        (CellValue::Number(_), _) => false,
+        (value, read) => *value == read || shown == value.to_plain_string(),
+    }
+}
+
+/// What a cell says as a header. An error if that is not all there is to it.
+fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
+    let Some(cell) = cell else {
+        return Ok(String::new());
+    };
+    let refused = || {
+        tracing::debug!("refused a header that would lose its content");
+        Err(JadawelError::MalformedContent(TABLE_HEADER_MESSAGE.into()))
+    };
+    if cell.formula.is_some() || cell.picture().is_some() {
+        return refused();
+    }
+    match &cell.value {
+        CellValue::Empty => Ok(String::new()),
+        text @ (CellValue::Text(_) | CellValue::RichText(_)) => Ok(text.to_plain_string()),
+        value => {
+            let shown = wb.format_cell_value(value, cell.style_id);
+            if says(wb, value, &shown) {
+                Ok(shown)
+            } else {
+                refused()
+            }
+        }
+    }
+}
+
+/// The cells of `row` as the header of a table, each with the name that its column gets. A blank
+/// one gets the name in `names` or a new one. Where a name is there already, a number is added.
+///
+/// The cells keep their links, their formats and the fonts of their text. An error if anything
+/// else would be lost.
+pub(super) fn header_cells<'a>(
+    wb: &Workbook,
+    sheet: usize,
+    row: u32,
+    cols: std::ops::RangeInclusive<u32>,
+    names: impl Fn(usize) -> Option<&'a str>,
+) -> Result<Vec<(String, Cell)>> {
+    // As the names of columns have them.
+    let with_breaks = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut used = HashSet::new();
+    let mut out = Vec::new();
+    for (index, col) in cols.enumerate() {
+        let old = wb.sheets[sheet].get_cell(row, col);
+        let text = header_text(wb, old)?;
+        let is_blank = text.trim().is_empty();
+        let wanted = if is_blank {
+            names(index).map(Cow::Borrowed)
+        } else {
+            Some(to_column(&text))
+        };
+        let name = unique_column_name_against(wanted.as_deref(), &used);
+        used.insert(name.to_lowercase());
+        let shown = column_text(&name);
+        let mut value = CellValue::text(&*shown);
+        if !is_blank {
+            let Some(added) = shown.strip_prefix(with_breaks(&text).as_str()) else {
+                tracing::debug!("refused a header that is too long");
+                return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+            };
+            if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
+                let mut runs = runs.to_vec();
+                for run in &mut runs {
+                    run.text = with_breaks(&run.text).into();
+                }
+                if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
+                    last.text = format!("{}{added}", last.text).into();
+                }
+                value = CellValue::RichText(runs.into());
+                // A line break that two fonts share is one in the name.
+                if value.to_plain_string() != *shown {
+                    value = CellValue::text(&*shown);
+                }
+            }
+        }
+        let cell = Cell {
+            value,
+            style_id: old.map_or(0, |cell| cell.style_id),
+            hyperlink: old.and_then(|cell| cell.hyperlink.clone()),
+            ..Cell::default()
+        };
+        out.push((name, cell));
+    }
+    Ok(out)
 }
 
 /// The cells of a row that has just become part of this table look like those above them.
@@ -505,7 +610,7 @@ impl EditSession {
             end_row: row,
             ..table.range
         };
-        results::check_no_results(&self.wb.sheets[sheet], line, |_| false)
+        results::check_no_results(&self.wb.sheets[sheet], line)
     }
 
     /// Before a header or a total goes away with its cells. An array formula goes as a whole or
@@ -668,16 +773,15 @@ impl EditSession {
             for (index, name) in names.into_iter().enumerate() {
                 let col = first + index as u32;
                 if on {
-                    let style_id = page.get_cell(row, col).map_or(0, |cell| cell.style_id);
-                    page.set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(column_text(&name)),
-                            style_id,
-                            ..Cell::default()
-                        },
-                    );
+                    // The cell is blank, but it can have a link.
+                    let old = page.get_cell(row, col);
+                    let cell = Cell {
+                        value: CellValue::text(column_text(&name)),
+                        style_id: old.map_or(0, |cell| cell.style_id),
+                        hyperlink: old.and_then(|cell| cell.hyperlink.clone()),
+                        ..Cell::default()
+                    };
+                    page.set_cell(row, col, cell);
                 } else {
                     page.cells.remove(&(row, col));
                 }
