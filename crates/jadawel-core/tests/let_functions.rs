@@ -2729,6 +2729,35 @@ fn an_average_that_is_known_says_whether_it_is_a_zero() {
     check_with_cell("1", &captured("AVERAGE(2^53,i,-(2^53))", "j", all, false));
 }
 
+/// Although something can be taken away or lost in these, they are never less than one.
+#[test]
+fn a_sum_that_is_never_less_than_one_is_no_zero() {
+    let first = ["3", "", ""];
+    let mut cases = Vec::new();
+    for place in [
+        "SUM(MAX(i,2),-(i^0))",
+        "SUM(-(i^0),MAX(i,2))",
+        "AVERAGE(2^53,ABS(i),-(2^53),4)",
+        "AVERAGE(ABS(i),2^53,-(2^53),4)",
+    ] {
+        cases.extend(captured(place, "j", first, true));
+    }
+    for cell in ["2", "0.5"] {
+        check_with_cell(cell, &cases);
+    }
+    // These can be less for another number in the cell.
+    let mut cases = Vec::new();
+    for place in [
+        "SUM(MAX(i,1),-(i^0))",
+        "SUM(-(i^0),MAX(i,1))",
+        "AVERAGE(2^53,ABS(i),-(2^53),3)",
+        "AVERAGE(ABS(i),2^53,-(2^53),3)",
+    ] {
+        cases.extend(captured(place, "j", first, false));
+    }
+    check_with_cell("2", &cases);
+}
+
 /// A text or TRUE in a cell is no number for an average, and without any it is an error.
 #[test]
 fn an_average_leaves_out_a_text_in_a_cell_with_a_name() {
