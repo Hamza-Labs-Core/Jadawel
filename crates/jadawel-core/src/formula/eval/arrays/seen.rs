@@ -196,10 +196,11 @@ impl Seen {
         }
     }
 
-    /// Whether the total changes if this is there more than once, and it can be. Nothing for a sum
+    /// Whether the total changes if this one value is there more than once, and it can be. Nothing for a sum
     /// and a one for a product stay that, and the largest of some numbers is the same one.
     fn repeats(self, name: &str) -> bool {
         self.can_repeat
+            && !self.fills()
             && !match name {
                 "SUM" => self.fixed() == Some(0.),
                 "PRODUCT" => matches!(self.fixed(), Some(0. | 1.)),
@@ -2798,8 +2799,11 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     let is_nothing = total.is_some_and(Range::is_all_zero);
     let proven = Range::proven(name, seen, false);
     // What is only certain for one of each can be a zero with more of them. So can a sum with
-    // something that is not looked at. One of cells alone stays as ordinary as they are.
-    let is_open = |value: &Seen| value.repeats(name) && !value.number.is_of_cells();
+    // something that is not looked at, if that can be taken away from the others. One of cells alone
+    // stays as ordinary as they are.
+    let is_open = |value: &Seen| {
+        value.repeats(name) && !value.number.is_of_cells() && value.number.range().least < 0.
+    };
     let is_lost = repeats
         && proven.is_none()
         && (known.is_some()
