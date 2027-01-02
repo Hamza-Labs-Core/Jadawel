@@ -656,7 +656,12 @@ impl Editor {
                     if table.is_none() && header && r == 0 && !cell.value.is_empty() {
                         // Whether it can be a header is said when the table is made.
                         let text = book.format_cell_value(&cell.value, cell.style_id);
-                        cell.value = CellValue::text(text.chars().take(100).collect::<String>());
+                        let text = text.chars().take(100);
+                        // A hidden character would be refused here, too.
+                        let hidden =
+                            |c: char| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}');
+                        let text = text.map(|c| if hidden(c) { ' ' } else { c });
+                        cell.value = CellValue::text(text.collect::<String>());
                     }
                     page.set_cell(r as u32, c as u32, cell);
                 }
