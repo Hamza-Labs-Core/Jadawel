@@ -860,6 +860,19 @@ fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
                 "1|9|77",
                 "5000|9",
             ),
+            // This one can be an error, and the last part of `FILTER` is then needed.
+            ("TOCOL(HSTACK(1/(@-5000),5,77),2)", "1|9|77", "5000|9"),
+            (
+                "TRANSPOSE(TOROW(HSTACK(1/(@-5000),5,77),3))",
+                "1|9|77",
+                "5000|9",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(COUNT(HSTACK(1/(@-5000),1))=2),C2:C4)",
+                "1|9",
+                "5000|9|50",
+            ),
+            ("SEQUENCE(IFERROR(ROWS(1/(@-5000)),3))", "1|9", "5000|9|3"),
             (
                 "FILTER({1;2},{1;1}*(@<>5000),C2:C4)+#",
                 "1|9",
@@ -907,7 +920,11 @@ fn a_size_that_an_unknown_error_or_filter_decides_makes_no_result() {
                 check(&s, true);
                 let mut next = EditSession::from_workbook(reopened(s.workbook()));
                 next.recalculate_with_date(None).unwrap();
-                assert!(is_known || !filled(&next).starts_with("5000"), "{formula}");
+                if is_known {
+                    assert_eq!(filled(&next), wanted, "{formula} opened again");
+                } else {
+                    assert!(!filled(&next).starts_with("5000"), "{formula}");
+                }
                 let count = usize::from(!is_known);
                 assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
                 // Another result, and then none again.
@@ -945,6 +962,34 @@ fn a_certain_size_beside_open_values_needs_no_unused_part() {
             // The sizes do not go together, which is an error for any values.
             ("FILTER({1;2}+#,{0;0;0},{7;8;77})", ""),
             ("IFERROR({1;2}+#,SUM(SEQUENCE(200001)))", ""),
+            // It is an error for any number, and only which one depends on it.
+            ("TOCOL(HSTACK(1/(@-5000)+NA(),5,77),2)", ""),
+            ("TOCOL(HSTACK(1/(@-5000)+NA(),5,77),3)", ""),
+            ("TRANSPOSE(TOROW(HSTACK(1/(@-5000)+NA(),5,77),2))", ""),
+            ("TOCOL(HSTACK(-ABS(1/(@-5000)+NA()),5,77),2)", ""),
+            ("TOCOL(HSTACK(IF(1/(@-5000)+NA(),1,2),5,77),2)", ""),
+            ("TOCOL(HSTACK(@/0,5,77),2)", ""),
+            ("IFERROR(1/(@-5000)+NA(),{7;8;77})", "|77"),
+            (
+                "FILTER({1;2},{1;1}*(COUNT(HSTACK(1/(@-5000)+NA(),1))=1),C2:C4)",
+                "",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(COUNT(HSTACK(1/(@-5000)+NA(),1))=1),SEQUENCE(200001))",
+                "",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(COUNTA(HSTACK(1/(@-5000)+NA(),1))=2),C2:C4)",
+                "",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(AGGREGATE(14,6,HSTACK(1/(@-5000)+NA(),1),1)=1),C2:C4)",
+                "",
+            ),
+            // No error is blank, and a number that is not known is a number.
+            ("TOCOL(HSTACK(1/(@-5000),5,77),1)", "|77"),
+            ("TOCOL(HSTACK(@,5,77),2)", "|77"),
+            ("FILTER({1;2},{1;1}*(COUNT(HSTACK(@,1))=2),C2:C4)", ""),
         ] {
             let fallback = fallback
                 .replace('#', "SUM(INDEX(v,B2))")
@@ -968,6 +1013,35 @@ fn a_certain_size_beside_open_values_needs_no_unused_part() {
                 next.recalculate_with_date(None).unwrap();
                 assert_eq!(filled(&next), format!("5000|9{third}"), "{formula}");
                 assert_eq!(next.recalc_report().unsupported_cells, 0, "{formula}");
+            }
+        }
+    }
+}
+
+/// One over the number of a row is a number in every row, so the blank cells after the data add
+/// nothing. Where the divisor can be a zero nobody knows that.
+#[test]
+fn a_part_for_each_row_counts_only_beside_the_data() {
+    for (formula, wanted) in [
+        ("=SUMPRODUCT(B:B,1/ROW(A:A))", Some("3.5")),
+        ("=SUMPRODUCT(1/ROW(A:A),B:B)", Some("3.5")),
+        ("=SUMPRODUCT(B:B,1/(2*ROW(A:A)))", Some("1.75")),
+        ("=SUMPRODUCT(B:B,-1/ROW(A:A))", Some("-3.5")),
+        ("=SUMPRODUCT(B:B/ROW(A:A))", Some("3.5")),
+        // There is an error in one of the rows.
+        ("=SUMPRODUCT(B:B,1/(ROW(A:A)-5000))", None),
+        ("=SUMPRODUCT(B:B,1/MOD(ROW(A:A),5000))", None),
+    ] {
+        let new = session(&[("B2", "1"), ("B3", "9"), ("D1", formula)]);
+        let again = EditSession::from_workbook(reopened(new.workbook()));
+        for mut s in [new, again] {
+            for _ in 0..2 {
+                if let Some(wanted) = wanted {
+                    assert_eq!(shown(&s, "D1"), wanted, "{formula}");
+                }
+                s.recalculate_with_date(None).unwrap();
+                let count = usize::from(wanted.is_none());
+                assert_eq!(s.recalc_report().unsupported_cells, count, "{formula}");
             }
         }
     }
