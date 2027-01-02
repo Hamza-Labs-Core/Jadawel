@@ -5,6 +5,7 @@ use jadawel_core::formula::audit;
 use jadawel_core::validation::{EntryRule, EntryTest};
 use jadawel_core::{evaluate_formula_str, CellError, EditSession, EvalLimits, OldResult};
 use jadawel_core::{model::CellValue, Cell, SecurityLimits, Workbook};
+use jadawel_core::{parse_bytes, recalculate_workbook};
 
 mod cells;
 mod package;
@@ -433,6 +434,36 @@ fn results_fill_the_last_cells_that_there_may_be() {
         put(&mut s, "C1", "=A1:A3*2");
         let all = column(&s, "C", 1..=3);
         assert_eq!(all == ["2", "4", "6"], fits, "{most}: {all:?}");
+    }
+}
+
+/// An older array formula adds a cell for D2, and with that the other one fills three. Both of them
+/// count what the other one has added.
+#[test]
+fn older_and_newer_results_share_the_cells_that_there_may_be() {
+    let s = session(&[("D1", "2"), ("F1", "=SEQUENCE(3)")]);
+    let file = Package::read_all(&saved(&s));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">1+1</f><v>2</v></c>";
+    let file = file.replace(SALES, "<c r=\"D1\"><v>2</v></c>", array);
+    let file = file.replace(SALES, "SEQUENCE(3)", "SEQUENCE(D2+1)");
+    let bytes = file.bytes();
+    for most in [4, 5, 6] {
+        let limits = SecurityLimits {
+            max_materialized_cells: most,
+            ..Default::default()
+        };
+        let mut wb = parse_bytes(&bytes, Some("a.xlsx"), &limits).unwrap();
+        let count = |wb: &Workbook| wb.sheets.iter().map(|s| s.cells.len()).sum::<usize>();
+        assert_eq!(count(&wb), 4);
+        for round in 0..3 {
+            recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert!(count(&wb) <= most, "{most}, {round}: {}", count(&wb));
+            if most > 4 {
+                let s = EditSession::from_workbook(wb.clone());
+                assert_eq!(column(&s, "D", 1..=2), ["2", "2"], "{most}, {round}");
+                assert_eq!(column(&s, "F", 1..=3), ["1", "2", "3"], "{most}, {round}");
+            }
+        }
     }
 }
 

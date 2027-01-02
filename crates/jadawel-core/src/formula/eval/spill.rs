@@ -311,8 +311,10 @@ pub(super) struct Spills {
     held: BTreeMap<CellCoord, Held>,
     /// Older array formulas, which own their cells.
     fixed: Vec<(usize, MergedRange)>,
-    /// Cells that may still be added.
-    room: usize,
+    /// The cells that there are now, and the most that there may be. Whatever adds one while a
+    /// workbook is worked out, or takes one away, counts it here.
+    cells: usize,
+    most_cells: usize,
     /// A result over a result of a formula further up has to give way next time.
     again: bool,
     /// Whether the last formula left other values around it than before.
@@ -364,8 +366,24 @@ impl Spills {
                 held.told = free_cells(wb, at, held.most, &out.fixed);
             }
         }
-        out.room = wb.max_cells().saturating_sub(cells);
+        out.cells = cells;
+        out.most_cells = wb.max_cells();
         out
+    }
+
+    /// How many cells may still be added.
+    pub(super) fn room(&self) -> usize {
+        self.most_cells.saturating_sub(self.cells)
+    }
+
+    /// An older array formula has one more cell for its values.
+    pub(super) fn adds_cell(&mut self) {
+        self.cells = self.cells.saturating_add(1);
+    }
+
+    /// It has one less.
+    pub(super) fn drops_cell(&mut self) {
+        self.cells = self.cells.saturating_sub(1);
     }
 
     pub(super) fn is_circular(&mut self, at: CellCoord) {
@@ -432,7 +450,7 @@ impl Spills {
             };
             let before = sheet.cells.len();
             last = take(sheet, (at.1, at.2), range);
-            self.room += before - sheet.cells.len();
+            self.cells = self.cells.saturating_sub(before - sheet.cells.len());
             if let Some(cell) = sheet.cells.get_mut(&(at.1, at.2)) {
                 cell.array_range = None;
             }
@@ -716,7 +734,7 @@ impl Spills {
         };
         let before = sheet.cells.len();
         put(sheet, (at.1, at.2), range, values);
-        self.room = self.room.saturating_sub(sheet.cells.len() - before);
+        self.cells = self.cells.saturating_add(sheet.cells.len() - before);
         if let Some(cell) = sheet.get_cell_mut(at.1, at.2) {
             cell.array_range = Some(range);
         }
@@ -798,7 +816,7 @@ impl Spills {
             let place = (r - row) as usize * cols as usize + (c - col) as usize;
             added -= usize::from(values.get(place).is_some_and(|value| !value.is_empty()));
         }
-        if added > self.room {
+        if added > self.room() {
             return Some(CellError::Limit);
         }
         None

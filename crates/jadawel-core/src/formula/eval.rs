@@ -818,12 +818,6 @@ fn recalculate_once(
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
                 let mut discarded_sheets: HashSet<usize> = HashSet::new();
-                let most_cells = wb.max_cells();
-                let mut live_total_cells: usize = wb
-                    .sheets
-                    .iter()
-                    .map(|s| s.cells.len())
-                    .fold(0usize, usize::saturating_add);
                 let max_passes = parsed_anchors.len().saturating_add(1).min(33);
                 let mut converged = false;
 
@@ -898,7 +892,7 @@ fn recalculate_once(
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
-                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        spills.drops_cell();
                                         discarded_sheets.insert(s);
                                         ctx.limit_coords.insert((s, r, c));
                                         unsupported_coords.insert((s, r, c));
@@ -927,7 +921,7 @@ fn recalculate_once(
                                         if !was_limited {
                                             any_array_changed = true;
                                         }
-                                    } else if live_total_cells < most_cells {
+                                    } else if spills.room() > 0 {
                                         ctx.limit_coords.remove(&(s, r, c));
                                         if ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));
@@ -944,7 +938,7 @@ fn recalculate_once(
                                             },
                                         );
                                         materialized_followers.insert((s, r, c));
-                                        live_total_cells = live_total_cells.saturating_add(1);
+                                        spills.adds_cell();
                                         any_array_changed = true;
                                     }
                                 }
