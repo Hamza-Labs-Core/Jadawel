@@ -2535,21 +2535,18 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             };
         }
     }
-    // What is nothing at all is not one of the numbers that an average is made of.
-    let is_counted = |value: &&Seen| name != "AVERAGE" || value.number.kind != Kind::Blank;
     let made_of = |one: fn(Seen) -> Option<f64>| {
-        let counted = seen.iter().filter(is_counted);
-        let numbers: Option<Vec<f64>> = counted.map(|value| one(*value)).collect();
+        let numbers: Option<Vec<f64>> = seen.iter().map(|value| one(*value)).collect();
         numbers.and_then(|numbers| worked_out(name, &numbers))
     };
     let is = made_of(Seen::known);
-    // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, and an
-    // average is without it.
+    // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, but
+    // whether it counts for an average is not described, see [`known_gaps`].
     let can_be_left_out = |value: &Seen| {
         let kind = value.number.kind;
         value.known().is_some_and(f64::is_finite)
             && kind != Kind::Number
-            && !(kind == Kind::Blank && matches!(name, "SUM" | "AVERAGE"))
+            && !(kind == Kind::Blank && name == "SUM")
     };
     let is_unsure = adds_up(name) && seen.iter().any(can_be_left_out);
     if let Some(is) = is.filter(|is| !is_unsure || is.is_nan()) {
@@ -2577,7 +2574,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         let Range { least, most } = Range::total(seen);
         // An average is this part of what they add up to.
         let parts = match name {
-            "AVERAGE" => seen.iter().filter(is_counted).count().max(1) as f64,
+            "AVERAGE" => seen.len() as f64,
             _ => 1.,
         };
         Range {

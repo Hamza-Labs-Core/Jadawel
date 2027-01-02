@@ -2651,6 +2651,7 @@ fn a_number_that_is_the_same_for_every_value_can_be_taken_away_in_a_function() {
 #[test]
 fn an_average_that_is_known_says_whether_it_is_a_zero() {
     let all = ["3", "9", "5"];
+    let open = ["#UNKNOWN!", "", ""];
     let (first, second) = (["3", "", ""], ["9", "", ""]);
     let places = [
         ("AVERAGE(1,-1)", all, false),
@@ -2693,10 +2694,15 @@ fn an_average_that_is_known_says_whether_it_is_a_zero() {
         ("AVERAGE(#,3)", second, true),
         ("AVERAGE(3,#)", second, true),
         ("AVERAGE(#,PRODUCT(#))", first, true),
-        // What is left out between the commas is no number.
-        ("AVERAGE(1,)", first, true),
-        ("AVERAGE(#,)", first, true),
-        ("AVERAGE(1,-1,)", all, false),
+        // Whether one that is left out counts is not known, also if this is used.
+        ("AVERAGE(1,)", open, false),
+        ("AVERAGE(3,)", open, false),
+        ("AVERAGE(,3)", open, false),
+        ("AVERAGE(#,)", open, false),
+        ("AVERAGE(1,-1,)", open, false),
+        // For a sum it makes no difference.
+        ("SUM(1,)", first, true),
+        ("SUM(1,-1,)", all, false),
         // An error stays one.
         ("AVERAGE(1/0,1)", ["#DIV/0!", "", ""], true),
         ("AVERAGE(1,-1,1/0)", ["#DIV/0!", "", ""], true),
