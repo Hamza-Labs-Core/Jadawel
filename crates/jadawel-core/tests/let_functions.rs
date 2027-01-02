@@ -606,8 +606,8 @@ fn a_look_at_a_fallback_has_an_end() {
 /// The names of functions that a value has as well, in a file and after an edit.
 #[test]
 fn calls_of_functions_that_share_a_name_survive_a_file() {
-    let release = results("=INFO(\"release\")");
-    let with = |number: &str| format!("{release}{number}");
+    // What `INFO` says about a computer is not known. Without a guess, it is an error.
+    let unknown = || [String::new(), String::new()];
     let formulas = [
         (
             "LET(Twice,LAMBDA(x,Twice(x)+1),Twice(3))",
@@ -633,11 +633,8 @@ fn calls_of_functions_that_share_a_name_survive_a_file() {
             "LET(HIJRI_YEAR,LAMBDA(x,0),hijri_year(46071)+A1)",
             ["1450".to_owned(), "1451".to_owned()],
         ),
-        ("LET(INFO,A1,INFO(\"release\")&INFO)", ["3", "4"].map(with)),
-        (
-            "LAMBDA(INFO,INFO(\"release\")&INFO)(A1)",
-            ["3", "4"].map(with),
-        ),
+        ("LET(INFO,A1,INFO(\"release\")&INFO)", unknown()),
+        ("LAMBDA(INFO,INFO(\"release\")&INFO)(A1)", unknown()),
     ];
     let cell = |index: usize| format!("E{}", index + 1);
     let mut s = book();
@@ -648,7 +645,14 @@ fn calls_of_functions_that_share_a_name_survive_a_file() {
     let check = |s: &EditSession, at: usize| {
         for (index, (input, wanted)) in formulas.iter().enumerate() {
             assert_eq!(shown_formula(&formula(s, &cell(index))), *input);
-            assert_eq!(shown(s, &cell(index)), wanted[at], "{input}");
+            let found = shown(s, &cell(index));
+            if wanted[at].is_empty() {
+                // A file has the other one.
+                let errors = ["#UNKNOWN!", "#N/A"];
+                assert!(errors.contains(&found.as_str()), "{input}: {found}");
+            } else {
+                assert_eq!(found, wanted[at], "{input}");
+            }
         }
     };
     check(&s, 0);
