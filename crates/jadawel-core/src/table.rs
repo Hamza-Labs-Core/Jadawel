@@ -424,6 +424,8 @@ const WRITTEN_LETTER: usize = 7;
 
 /// The letter that a text means with the `_x0041_` that it starts with.
 fn written_letter(text: &str) -> Option<char> {
+    #[cfg(test)]
+    tests::PREFIXES.with(|count| count.set(count.get() + 1));
     let hex = text.strip_prefix("_x")?.get(..4)?;
     let is_hex = text[6..].starts_with('_') && hex.bytes().all(|b| b.is_ascii_hexdigit());
     char::from_u32(u32::from_str_radix(hex, 16).ok().filter(|_| is_hex)?)
@@ -1206,6 +1208,25 @@ struct Stem {
     digits: u32,
 }
 
+impl Stem {
+    fn start(&self) -> Start<'_> {
+        Start {
+            key: &self.key,
+            is_ascii: self.is_ascii,
+            is_written: self.is_written,
+        }
+    }
+}
+
+/// What comes before a number, which is looked at once for all numbers.
+#[derive(Clone, Copy)]
+struct Start<'a> {
+    key: &'a str,
+    is_ascii: bool,
+    /// It [`is_written`].
+    is_written: bool,
+}
+
 /// The number that a column has for now. Another name with room for fewer numbers can need it.
 struct Given {
     stem: Rc<Stem>,
@@ -1343,28 +1364,32 @@ impl Names {
     /// now. If it `has_twin`, which is an earlier one in ASCII with the same key, then that one
     /// keeps everything that is written in ASCII.
     fn is_meant(&mut self, key: &str, has_twin: bool) -> bool {
-        // To read it takes long as well, so that is not for nothing.
-        if !is_written(key) {
-            return false;
-        }
+        is_written(key) && self.follow(key, has_twin)
+    }
+
+    /// The same for a key that [`is_written`].
+    fn follow(&mut self, key: &str, has_twin: bool) -> bool {
         if self.is_spent() {
             return true;
         }
         let Some(written) = Written::new(key) else {
             return false;
         };
-        let work = 1 + written.letters.len() + key.len() / 64;
+        // To read it takes long as well, also where a `_x` starts no letter.
+        let work = 1 + key.matches("_x").count() + key.len() / 64;
         self.prepared += work as u64;
         self.followed += work as u64;
         let index = self.index.get_or_insert_with(|| Index::new(&self.others));
         index.has(&written, !has_twin, &mut self.followed)
     }
 
-    /// The same for the key of a name with a number after it. All its letters are before that.
-    fn is_number_meant(&mut self, start: &str, number: u32, has_twin: bool) -> bool {
-        if !is_written(start) {
+    /// The same for the key of a name with a number after it. All its letters are before that, so
+    /// it is not read again for each number.
+    fn is_number_meant(&mut self, start: Start<'_>, number: u32, has_twin: bool) -> bool {
+        if !start.is_written {
             return false;
         }
+        let start = start.key;
         let known = self.meant.get(start);
         if let Some(is_meant) = known.and_then(|known| known.get(&(number, has_twin))) {
             return *is_meant;
@@ -1372,7 +1397,7 @@ impl Names {
         if self.is_spent() {
             return true;
         }
-        let is_meant = self.is_meant(&format!("{start}{number}"), has_twin);
+        let is_meant = self.follow(&format!("{start}{number}"), has_twin);
         let known = self.meant.entry(start.to_owned()).or_default();
         known.insert((number, has_twin), is_meant);
         is_meant
@@ -1395,9 +1420,10 @@ impl Names {
 
     /// Whether the column at `at` can get the name with this key and number, so that every
     /// reference still finds the column that it finds now.
-    fn place(&mut self, at: usize, start: &str, is_ascii: bool, number: u32) -> Place {
+    fn place(&mut self, at: usize, start: Start<'_>, number: u32) -> Place {
         self.looks += 1;
-        let twins = self.used.get(&format!("{start}{number}"));
+        let is_ascii = start.is_ascii;
+        let twins = self.used.get(&format!("{}{number}", start.key));
         // Only after a name in ASCII, one with other letters is another name.
         if twins.is_some_and(|twins| is_ascii || twins.iter().any(|(_, is_ascii)| !is_ascii)) {
             return Place::Taken;
@@ -1417,11 +1443,11 @@ impl Names {
     }
 
     /// The first number with so many digits that is free after the name with this key.
-    fn next_number(&mut self, at: usize, key: &str, is_ascii: bool, digits: u32) -> Option<u32> {
-        let tried = (key.to_owned(), is_ascii, digits);
+    fn next_number(&mut self, at: usize, start: Start<'_>, digits: u32) -> Option<u32> {
+        let tried = (start.key.to_owned(), start.is_ascii, digits);
         let numbers = self.numbers.remove(&tried);
         let mut numbers = numbers.unwrap_or_else(|| Numbers::new(digits));
-        let number = numbers.take(at, |number| self.place(at, key, is_ascii, number));
+        let number = numbers.take(at, |number| self.place(at, start, number));
         self.numbers.insert(tried, numbers);
         number
     }
@@ -1432,8 +1458,13 @@ impl Names {
         // With fewer digits it would be whole, and there is no such number.
         for digits in (1..=9).filter(|digits| length + *digits as usize > MAX_COLUMN_NAME) {
             let start = column_name(name, MAX_COLUMN_NAME - digits as usize);
-            let (key, is_ascii) = (column_key(&start), column_text(&start).is_ascii());
-            if let Some(number) = self.next_number(at, &key, is_ascii, digits) {
+            let key = column_key(&start);
+            let found = Start {
+                key: &key,
+                is_ascii: column_text(&start).is_ascii(),
+                is_written: is_written(&key),
+            };
+            if let Some(number) = self.next_number(at, found, digits) {
                 let name = format!("{start}{number}");
                 self.take(column_key(&name), at, column_text(&name).is_ascii());
                 return Some(name);
@@ -1475,8 +1506,8 @@ impl Names {
                 if is_search {
                     self.looks += u64::from(stem.digits);
                 }
-                let free = (1..=stem.digits)
-                    .find_map(|digits| self.next_number(at, &stem.key, stem.is_ascii, digits));
+                let free =
+                    (1..=stem.digits).find_map(|digits| self.next_number(at, stem.start(), digits));
                 free.map_or_else(|| self.next_given(at, &stem), |number| (number, Way::Free))
             };
             match way {
@@ -1621,7 +1652,7 @@ impl Names {
                 return Way::Taken;
             }
         }
-        if self.is_number_meant(&stem.key, number, has_twin) {
+        if self.is_number_meant(stem.start(), number, has_twin) {
             return Way::Taken;
         }
         given.map_or(Way::Free, Way::Given)
@@ -3385,6 +3416,11 @@ pub fn ods_table_loss_warning(wb: &Workbook, arabic: bool) -> String {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many times a test looked whether a `_x` starts a letter.
+        pub(super) static PREFIXES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn many_columns_with_one_name_take_no_long_time() {
         let start = std::time::Instant::now();
@@ -4186,6 +4222,96 @@ mod tests {
         }
         // An edit does not cut any of them.
         assert_eq!(whole_column_names(&wanted), None);
+    }
+
+    /// A name can have many `_x` that start no letter before one that does. They are looked at for
+    /// each name, and not again for each number that a search asks about.
+    #[test]
+    fn a_search_does_not_read_a_name_again_for_each_number() {
+        let middle = format!("{}nn", "_X".repeat(121));
+        let own = format!("\u{212a}{middle}_X0041_");
+        assert_eq!(units(&own), 252);
+        let taken = (3..1_000).map(|number| format!("K{middle}A{number}"));
+        let texts: Vec<String> = vec![own.clone(); 3_098]
+            .into_iter()
+            .chain([format!("K{middle}_X0041_2")])
+            .chain(taken)
+            .chain(["Price", "Price"].map(String::from))
+            .collect();
+        assert_eq!(texts.len(), 4_098);
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        PREFIXES.with(|count| count.set(0));
+        let found = assign_all(&HashSet::new(), &wanted, false);
+        let prefixes = PREFIXES.with(std::cell::Cell::get);
+        // The searches start again each time, up to their limit.
+        assert!(found.looks > MOST_LOOKS, "{}", found.looks);
+        assert!(found.looks < MOST_LOOKS + 20_000, "{}", found.looks);
+        // A few times 122 for each name, where each number made it more than 200 million.
+        assert!(prefixes < 8 * 122 * texts.len() as u64, "{prefixes}");
+
+        let names = found.names.unwrap();
+        assert_eq!(names[0], own);
+        let cut = &own[..own.len() - 1];
+        for (number, name) in (1_000..).zip(&names[1..3_098]) {
+            assert_eq!(*name, format!("{cut}{number}"));
+        }
+        assert_eq!(names[3_098..4_097], texts[3_098..4_097]);
+        assert_eq!(names[4_097], "Price2");
+        for at in (0..texts.len()).step_by(97) {
+            assert_eq!(find(&names, &names[at]), Some(at));
+            assert_eq!(find(&names, &texts[at]), find(&texts, &texts[at]));
+        }
+        for number in [3, 500, 999] {
+            // This means `A3` and so on.
+            let text = format!("K{middle}_x0041_{number}");
+            assert_eq!(find(&texts, &text), Some(3_096 + number));
+            assert_eq!(find(&names, &text), Some(3_096 + number));
+        }
+        assert_eq!(whole_column_names(&wanted), None);
+    }
+
+    /// Wherever a search stops at its limit, each column that it moved is back at its own number.
+    #[test]
+    fn a_search_that_stops_leaves_every_number_where_it_was() {
+        let end = "n".repeat(252);
+        let (short, kelvin) = (format!("K{end}"), format!("\u{212a}{end}"));
+        let long = format!("{short}1");
+        let others = (3..100)
+            .filter(|number| !(12..14).contains(number))
+            .map(|number| format!("{short}{number}"));
+        // The search for the last one goes through several others.
+        let first = [&short, &long, &long, &kelvin, &kelvin, &short, &long].map(String::clone);
+        let texts: Vec<String> = first.into_iter().chain(others).collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        // So many looks are left before the limit.
+        let named = |left: u64| {
+            let mut names = Names::new(&HashSet::new());
+            names.looks = MOST_LOOKS - left;
+            let found = assign_names(&mut names, &wanted, false, false, &mut false).unwrap();
+            assert!(names.moving.is_empty());
+            assert_eq!(
+                names.used.values().map(Vec::len).sum::<usize>(),
+                found.len()
+            );
+            for (at, name) in found.iter().enumerate() {
+                let columns = &names.used[&column_key(name)];
+                assert!(columns.iter().any(|(column, _)| *column == at), "{name}");
+            }
+            assert_eq!(found[7..], texts[7..]);
+            for at in 0..7 {
+                assert_eq!(find(&found, &found[at]), Some(at), "{left} left");
+            }
+            (found, names.looks - (MOST_LOOKS - left))
+        };
+        let (all, looks) = named(MOST_LOOKS);
+        assert!(all.iter().zip(&texts).all(|(a, b)| a.starts_with(&**b)));
+        let mut is_cut = false;
+        for left in (0..=looks).step_by(1 + looks as usize / 400) {
+            let (found, _) = named(left);
+            is_cut |= found.iter().zip(&texts).any(|(a, b)| !a.starts_with(&**b));
+        }
+        assert!(is_cut);
+        assert_eq!(named(looks).0, all);
     }
 
     /// Hundreds of names each need a number that another one has.
