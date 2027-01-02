@@ -763,7 +763,9 @@ fn a_choice_on_the_way_to_a_fallback_can_be_a_zero() {
         // Which one of them it is, is not looked at.
         (listed, "2", second, false),
         (counted, "1", first, true),
-        (counted, "B2-1", second, true),
+        // `x` could be a zero, and then all of the block is asked for.
+        (counted, "2", second, true),
+        (counted, "B2-1", second, false),
         (which, "1", all, false),
         (which, "B2-2", all, false),
         (which, "2", first, true),
@@ -826,7 +828,8 @@ fn a_known_comparison_in_a_fallback_is_no_zero() {
     let plain = "@LET(t,B2:B4,INDEX(t,#))";
     let called = "LET(f,LAMBDA(t,INDEX(t,#)),@f(B2:B4))";
     let mut cases = Vec::new();
-    for formula in [plain, called] {
+    // Without a function, a formula that only turns out to be a block has no certain result.
+    for (formula, all) in [(plain, ["#UNKNOWN!", "", ""]), (called, all)] {
         for test in ["1>0", "0<=0", "0<>1", "TRUE>5", "IF(0<1,1,0)", "COS(0)"] {
             cases.push((formula, test, first, true));
         }
@@ -834,6 +837,195 @@ fn a_known_comparison_in_a_fallback_is_no_zero() {
             cases.push((formula, test, all, false));
         }
     }
+    check_fallbacks(&cases);
+}
+
+/// A sum counts TRUE and a text with a number where they are written, but not in a block, and all
+/// that a function is told is one.
+#[test]
+fn a_sum_on_the_way_to_a_fallback_leaves_out_what_is_no_number() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let compared = "LET(f,LAMBDA(x,INDEX(B2:B4,SUM(x>0))),@f(#))";
+    let sum = "LET(f,LAMBDA(x,INDEX(B2:B4,SUM(x))),@f(#))";
+    let cases = [
+        (compared, "2", all, false),
+        (compared, "-2", all, false),
+        (sum, "TRUE", all, false),
+        (sum, "\"2\"", all, false),
+        (sum, "2", second, true),
+        (sum, "1/0", ["#DIV/0!", "", ""], true),
+        // These are numbers.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,SUM(--(x>0)))),@f(#))",
+            "2",
+            first,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,SUM((x>0)*2))),@f(#))",
+            "2",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,SUM(ABS(x>0)))),@f(#))",
+            "2",
+            first,
+            true,
+        ),
+        // This is written in the sum.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,SUM(1>0,x))),@f(#))",
+            "1",
+            second,
+            true,
+        ),
+        ("@LET(x,#,INDEX(B2:B4,SUM(x>1)))", "2", first, true),
+        ("@LET(x,#,INDEX(B2:B4,SUM(x)))", "\"2\"", second, true),
+        // A name has the one value of a block, which is not looked at.
+        (
+            "LET(f,LAMBDA(x,LET(y,x>0,INDEX(B2:B4,SUM(y)))),@f(#))",
+            "2",
+            first,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,MAX(x>0))),@f(#))",
+            "2",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,MAX(1,x>0))),@f(#))",
+            "2",
+            first,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,MIN(x>0,2)-2)),@f(#))",
+            "2",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,PRODUCT(x>0,2)-2)),@f(#))",
+            "0",
+            all,
+            false,
+        ),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A text with a number is no test: `IFS` goes on, and `IF` has an error.
+#[test]
+fn a_test_on_the_way_to_a_fallback_is_no_number() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let tests = "LET(f,LAMBDA(x,INDEX(B2:B4,IFS(x,1,TRUE,0))),@f(#))";
+    let others = "LET(f,LAMBDA(x,INDEX(B2:B4,IFS(x,0,TRUE,2))),@f(#))";
+    let test = "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x,1,2))),@f(#))";
+    let caught = "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(IF(x,1,2),0))),@f(#))";
+    let cases = [
+        (tests, "\"1\"", all, false),
+        (tests, "1", first, true),
+        (tests, "TRUE", first, true),
+        (tests, "0", all, false),
+        (tests, "FALSE", all, false),
+        // Not looked at.
+        (tests, "\"TRUE\"", first, false),
+        (others, "\"1\"", second, true),
+        (others, "1", all, false),
+        (others, "FALSE", second, true),
+        (test, "\"1\"", ["#VALUE!", "", ""], true),
+        (test, "1", first, true),
+        (test, "FALSE", second, true),
+        (caught, "\"1\"", all, false),
+        (caught, "1", first, true),
+        // As a number, a text with one is one.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,x)),@f(#))",
+            "\"2\"",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,x-2)),@f(#))",
+            "\"2\"",
+            all,
+            false,
+        ),
+        // A word that only looks like a number is none.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x=1,1,0))),@f(#))",
+            "\"inf\"",
+            all,
+            false,
+        ),
+        // One argument is missing or has nothing to go with.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(IFS(x,1,2),0))),@f(#))",
+            "1",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(SWITCH(x,2),0))),@f(#))",
+            "1",
+            all,
+            false,
+        ),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A call with too many or too few values is an error, whatever the function would give.
+#[test]
+fn a_wrong_call_on_the_way_to_a_fallback_is_an_error() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let one = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),0)))";
+    let two = "LET(f,LAMBDA(x,y,1),@INDEX(B2:B4,IFERROR(f(#),0)))";
+    let optional = "LET(f,LAMBDA(x,[y],1),@INDEX(B2:B4,IFERROR(f(#),0)))";
+    let handed = "LET(f,LAMBDA(x,1),g,LAMBDA(h,IFERROR(h(#),0)),@INDEX(B2:B4,g(f)))";
+    let direct = "@INDEX(B2:B4,IFERROR(LAMBDA(x,1)(#),0))";
+    let cases = [
+        (one, "1,2", all, false),
+        (one, "1", first, true),
+        (two, "1", all, false),
+        (two, "1,2", first, true),
+        (two, "1,2,3", all, false),
+        (optional, "1", first, true),
+        (optional, "1,2", first, true),
+        (optional, "1,2,3", all, false),
+        (handed, "1,2", all, false),
+        (handed, "1", first, true),
+        (direct, "1,2", all, false),
+        (direct, "1", first, true),
+        ("@INDEX(B2:B4,IFERROR(Twice(#),0))", "1,2", all, false),
+        ("@INDEX(B2:B4,IFERROR(Twice(#),0))", "1", second, true),
+        // The other one is there instead.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),2)))",
+            "1,2",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,f(#)))",
+            "1,2",
+            ["#VALUE!", "", ""],
+            true,
+        ),
+        // Nobody asks for the wrong call.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IF(#,1,f(1,2))))",
+            "TRUE",
+            first,
+            true,
+        ),
+    ];
     check_fallbacks(&cases);
 }
 

@@ -143,6 +143,31 @@ pub(in crate::formula::eval) fn named_lambda(
     matches!(&def, Expr::Call { name, .. } if name == "LAMBDA").then_some((scope, def))
 }
 
+/// What a `LAMBDA` works out and the names of its parameters, if it can be called with this many
+/// values.
+pub(super) fn signature(function: &Expr, given: usize) -> Attempt<(&Expr, Vec<&str>)> {
+    let Expr::Call { name, args } = function else {
+        return Err(CellError::Value);
+    };
+    let (body, params) = args.split_last().ok_or(CellError::Value)?;
+    if name != "LAMBDA" || given > params.len() || params.len() > 253 {
+        return Err(CellError::Value);
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(params.len());
+    for (index, param) in params.iter().enumerate() {
+        let Expr::Name(name) = param else {
+            return Err(CellError::Value);
+        };
+        let is_left_out = index >= given && !name.starts_with("_xlop.");
+        let is_there = |other: &&str| same_name(plain(name), plain(other));
+        if is_left_out || names.iter().any(is_there) {
+            return Err(CellError::Value);
+        }
+        names.push(name);
+    }
+    Ok((body, names))
+}
+
 fn array(grid: Grid) -> Expr {
     Expr::Array(Arc::new(grid))
 }
@@ -258,31 +283,11 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
         is_placed: bool,
     ) -> Attempt<Expr> {
-        let Expr::Call {
-            name,
-            args: definition,
-        } = function
-        else {
-            return Err(CellError::Value);
-        };
-        let (body, params) = definition.split_last().ok_or(CellError::Value)?;
-        if name != "LAMBDA" || args.len() > params.len() || params.len() > 253 {
-            return Err(CellError::Value);
-        }
+        let (body, params) = signature(function, args.len())?;
         let mut body = body.clone();
         let mut work = 0;
-        for (i, param) in params.iter().enumerate() {
-            let Expr::Name(n) = param else {
-                return Err(CellError::Value);
-            };
-            if params[..i]
-                .iter()
-                .any(|p| matches!(p,Expr::Name(other) if same_name(plain(n),plain(other))))
-            {
-                return Err(CellError::Value);
-            }
+        for (i, n) in params.into_iter().enumerate() {
             let value = match args.get(i) {
-                None if !n.starts_with("_xlop.") => return Err(CellError::Value),
                 None | Some(Expr::Missing) => Expr::Missing,
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
                 Some(arg) if is_lambda(arg) => self.closed(arg)?,

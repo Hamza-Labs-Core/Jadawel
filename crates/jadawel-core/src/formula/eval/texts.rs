@@ -202,7 +202,7 @@ fn places_of(text: &[char], marks: &[Vec<char>]) -> Option<Vec<(usize, usize)>> 
 /// Formula text only. File numbers and formula tokens always use a point.
 /// Microsoft Support, "TRIM function", distinguishes ASCII space from NBSP (160).
 /// VALUE doesn't specify trimming fixed spaces. Only trust them as known group marks.
-fn regional_number(wb: &Workbook, text: &str) -> Option<Attempt<f64>> {
+pub(super) fn regional_number(wb: &Workbook, text: &str) -> Option<Attempt<f64>> {
     let [decimal, group] = own_signs(wb);
     let text = text.trim_matches(' ');
     let digits = dates::plain_digits(text);
