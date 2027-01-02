@@ -269,10 +269,40 @@ fn a_formula_that_cannot_be_read_keeps_them_too() {
             put(&mut s, cell, input);
             assert_eq!(value(&s, "F1"), CellValue::Empty);
             assert_eq!(column(&s, "F", 2..=3), ["8", "9"]);
+            stays(&s, input);
         }
         assert!(s.old_result(0, 0, 5).is_some(), "A1 is another number");
+        check(&s, true, "another number");
         s = again(&s);
     }
+}
+
+/// The others are worked out from the results of such a formula and not from empty cells, also
+/// if its own cell has one.
+#[test]
+fn a_formula_that_cannot_be_read_has_its_results_before_the_others() {
+    let bytes = saved(&file(UNREAD, true));
+    let file = Package::read_all(&bytes);
+    let old = first(file.text(SALES)).to_owned();
+    let new = old.replace("</f>", "</f><v>7</v>");
+    let mut s = open(&file.replace(SALES, &old, &new).bytes());
+    // One of these fills cells itself.
+    put(&mut s, "L1", "=F1:F3*2");
+    put(&mut s, "M1", "=SUM(F2:F3)");
+    for input in ["1", "2"] {
+        put(&mut s, "Z9", input);
+        assert_eq!(column(&s, "F", 1..=4), ["7", "8", "9", ""], "{input}");
+        assert_eq!(column(&s, "L", 1..=4), ["14", "16", "18", ""], "{input}");
+        assert_eq!([shown(&s, "J1"), shown(&s, "K1")], ["24", "10"], "{input}");
+        assert_eq!(shown(&s, "M1"), "17", "{input}");
+    }
+    // What is typed over one of them takes the others out of sight, and then they come back.
+    put(&mut s, "F3", "50");
+    assert_eq!([shown(&s, "F2"), shown(&s, "F3")], ["", "50"]);
+    assert_eq!([shown(&s, "K1"), shown(&s, "M1")], ["51", "50"]);
+    assert!(s.undo());
+    assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
+    assert_eq!([shown(&s, "K1"), shown(&s, "M1")], ["10", "17"]);
 }
 
 /// If the file has no result at all, there is nothing to keep, and the cell says so.

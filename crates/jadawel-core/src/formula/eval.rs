@@ -504,6 +504,7 @@ fn recalculate_once(
     let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
     let mut unknown_coords: BTreeSet<CellCoord> = BTreeSet::new();
     for ((s, r, c), err) in parse_errors {
+        spills.leave_unread(wb, (s, r, c));
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.lacks_first_result() {
                 unknown_coords.insert((s, r, c));

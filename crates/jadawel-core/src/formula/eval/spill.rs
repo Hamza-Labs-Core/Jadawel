@@ -647,20 +647,42 @@ impl Spills {
             .map(|(&at, _)| at)
             .collect();
         for at in rest {
-            let saved = self.held[&at].saved.clone();
-            if saved.values.is_empty() {
-                continue;
-            }
-            let size = (saved.rows, saved.cols);
-            if let Some(error) = self.blocked(wb, at, size, &mut |_| false) {
+            if let Some(error) = self.leave(wb, at) {
                 self.keep(at);
                 if let Some(held) = self.held.get_mut(&at) {
                     held.blocked = error == CellError::Spill;
                 }
-            } else {
-                self.fill(wb, at, size, &saved.values);
-                self.restored(at);
             }
+        }
+    }
+
+    /// Put the result that a formula had back in its cells, or say why that cannot be.
+    fn leave(&mut self, wb: &mut Workbook, at: CellCoord) -> Option<CellError> {
+        let saved = self.held.get(&at)?.saved.clone();
+        if saved.values.is_empty() {
+            return None;
+        }
+        let size = (saved.rows, saved.cols);
+        let error = self.blocked(wb, at, size, &mut |_| false);
+        if error.is_none() {
+            self.fill(wb, at, size, &saved.values);
+            self.restored(at);
+        }
+        error
+    }
+
+    /// A formula that cannot be read has no turn among the others, and those that read its
+    /// cells need them before. What has no place now gets another try after them.
+    pub(super) fn leave_unread(&mut self, wb: &mut Workbook, at: CellCoord) {
+        let Some(held) = self.held.get(&at) else {
+            return;
+        };
+        let size = (held.saved.rows, held.saved.cols);
+        if held.forced.is_some() || held.saved.values.is_empty() || self.leave(wb, at).is_some() {
+            return;
+        }
+        if let Some(held) = self.held.get_mut(&at) {
+            held.found = Some(size);
         }
     }
 
