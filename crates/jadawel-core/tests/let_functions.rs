@@ -1651,9 +1651,10 @@ fn a_cell_in_the_place_of_an_error_stays_one_on_its_way() {
 /// Checks the formulas with what is in the place of an error, a cell each time, for `i`. What is
 /// said about an error stays with that cell, whichever way it is found.
 fn check_places_with_a_cell(places: &[(&str, [&'static str; 3], bool)]) {
+    // Each of them calls the function. Without a call, a zero that comes from a cell gives no block.
     let cells = [
         "IFERROR(f(1,2),B2)",
-        "IFNA(NA(),B2)",
+        "IFNA(IF(ISERROR(f(1,2)),NA(),1),B2)",
         "IF(ISERROR(f(1,2)),B2,0)",
         "INDEX(IFERROR(f(1,2),B2:B4),1)",
     ];
