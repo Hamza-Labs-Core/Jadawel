@@ -24,8 +24,22 @@ pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     let mut left = MOST_SEEN;
     // [`block`] knows nothing about what a function is told. Without one, what it says stays.
     look.part(at, expr, 0).fills()
+        || (look.adds_up && fills_without_texts(wb, at, expr, look.seen))
         || (!has_function(wb, at, expr, 0, &mut left)
             && block(wb, at, expr, &mut Vec::new(), 0, true))
+}
+
+/// The same with what is in the cells now, where `SUM` leaves out a text: `SUM(A1,1)-1` is as
+/// ordinary as `A1` for a number, and a zero for any text. This only adds to what was seen before.
+/// Both together look at no more than [`MOST_SEEN`] parts, of which `seen` were looked at already.
+/// Without room for all of them, nothing is added.
+fn fills_without_texts(wb: &Workbook, at: CellCoord, expr: &Expr, seen: u64) -> bool {
+    let mut look = Look {
+        leaves_out: true,
+        seen,
+        ..Look::new(wb)
+    };
+    look.part(at, expr, 0).fills() && look.seen <= MOST_SEEN
 }
 
 /// Whether the result is a block because an `INDEX` in it gets a zero that is worked out, as in
@@ -743,6 +757,9 @@ struct Number {
     is_cell: bool,
     /// It is not known, and what is in cells has a part in it, also if something else has.
     has_cell: bool,
+    /// It is what is in cells that have a text, TRUE or FALSE now, and no number. What adds up
+    /// leaves that out. See [`Look::leaves_out`].
+    is_text: bool,
     /// It is not known, and can be less than one with cells that are good places, as a tenth of
     /// one is. `INDEX` leaves out what comes after the point, and then it is a zero. What is made
     /// of it stays that.
@@ -837,6 +854,7 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
+            is_text: false,
             is_small: false,
             line: None,
             own: None,
@@ -888,6 +906,7 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
+            is_text: false,
             is_small: false,
             line: None,
             own: None,
@@ -1439,6 +1458,10 @@ struct Look<'a> {
     cells: HashMap<RangeKey, u64>,
     /// This is in a `LET`.
     is_named: bool,
+    /// Something in it adds up. See [`adds_up`].
+    adds_up: bool,
+    /// What is in the cells now says what is left out there.
+    leaves_out: bool,
 }
 
 impl<'a> Look<'a> {
@@ -1456,6 +1479,8 @@ impl<'a> Look<'a> {
             read: 0,
             cells: HashMap::new(),
             is_named: false,
+            adds_up: false,
+            leaves_out: false,
         }
     }
 }
@@ -1496,10 +1521,49 @@ impl Look<'_> {
     fn cell(&mut self, at: CellCoord, sheet: Option<&str>, row: u32, col: u32) -> Number {
         let found = self.range(at, sheet, (row, col, row, col));
         Number {
+            is_text: self.has_only_texts(at, sheet, (row, col, row, col)),
             line: found.map(|(of, _)| Line::value(of)),
             sources: found.map_or(0, |(_, sources)| sources),
             ..Number::cell()
         }
+    }
+
+    /// See [`Number::is_text`]. The values of a large range are not looked at.
+    fn has_only_texts(
+        &mut self,
+        at: CellCoord,
+        sheet: Option<&str>,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+    ) -> bool {
+        if !self.leaves_out {
+            return false;
+        }
+        let sheet = match sheet {
+            Some(name) => self.wb.sheet_index_by_name(name),
+            None => Some(at.0),
+        };
+        let Some(sheet) = sheet.and_then(|index| self.wb.sheets.get(index)) else {
+            return false;
+        };
+        let (rows, cols) = (r1.min(r2)..=r1.max(r2), c1.min(c2)..=c1.max(c2));
+        let count = (u64::from(r1.abs_diff(r2)) + 1) * (u64::from(c1.abs_diff(c2)) + 1);
+        if count > MOST_VALUES as u64 {
+            return false;
+        }
+        self.seen = self.seen.saturating_add(count / 16);
+        let mut has_text = false;
+        for row in rows {
+            for col in cols.clone() {
+                match sheet.get_cell(row, col).map(|cell| &cell.value) {
+                    None | Some(CellValue::Empty) => {}
+                    Some(CellValue::Text(_) | CellValue::RichText(_) | CellValue::Bool(_)) => {
+                        has_text = true;
+                    }
+                    Some(CellValue::Number(_) | CellValue::Error(_)) => return false,
+                }
+            }
+        }
+        has_text
     }
 
     /// The number of the values in these cells and their [`Number::sources`], in a function or
@@ -1700,6 +1764,7 @@ impl Look<'_> {
                     let cells = (*start_row, *start_col, *end_row, *end_col);
                     let found = self.range(at, sheet.as_deref(), cells);
                     Number {
+                        is_text: self.has_only_texts(at, sheet.as_deref(), cells),
                         sources: found.map_or(0, |(_, sources)| sources),
                         ..Number::cell()
                     }
@@ -1737,6 +1802,7 @@ impl Look<'_> {
                     UnaryOp::Percent => n / 100.,
                 });
                 number.kind = Kind::Number;
+                number.is_text = false;
                 number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
                 let by = match op {
                     UnaryOp::Neg => -1.,
@@ -1925,6 +1991,10 @@ impl Look<'_> {
                             value.number.kind = Kind::Number;
                         }
                     }
+                    self.adds_up = true;
+                    if seen.iter().any(|value| value.number.is_text) {
+                        return self.without_texts(name, seen);
+                    }
                 }
                 self.is_barred |= match (name, seen.as_slice()) {
                     // With blocks all of their parts are worked out.
@@ -1952,6 +2022,18 @@ impl Look<'_> {
                 found
             }
         }
+    }
+
+    /// What is left for something that adds up without the cells that have no number now.
+    fn without_texts(&self, name: &str, mut seen: Vec<Seen>) -> Seen {
+        seen.retain(|value| !value.number.is_text);
+        if seen.is_empty() {
+            return Seen::one(Number::of(0.));
+        }
+        let numbers: Vec<Number> = seen.iter().map(|value| value.number).collect();
+        let mut number = number(name, &seen, &numbers);
+        number.is_told |= self.is_inside && number.is.is_none();
+        Seen::one(number)
     }
 
     /// Whether `SUM` gets the one value of this as if it was written there. Then TRUE and a text
