@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1886,6 +1887,18 @@ struct OdsValue<'a> {
     has_more: bool,
 }
 
+/// Whether a paragraph has nothing beside this part of it, also not in what is around the part, such
+/// as a span. Each of those is looked at once and nothing in them, and there is one such part in a
+/// cell, so this is never more than reading the paragraph.
+fn is_all_of<'a>(part: Node<'a, 'a>, paragraph: Node<'a, 'a>) -> bool {
+    let around = part.ancestors().skip(1);
+    let mut inside = around.take_while(|node| Some(*node) != paragraph.parent());
+    inside.all(|node| {
+        let mut parts = node.children().filter(|n| n.is_element() || n.is_text());
+        parts.nth(1).is_none()
+    })
+}
+
 fn parse_ods_cell_value<'a>(
     cell_node: Node<'a, 'a>,
     date_1904: bool,
@@ -1945,16 +1958,15 @@ fn parse_ods_cell_value<'a>(
             }
         }
         if let (Some(anchor), Some(link)) = (linked, link.as_mut()) {
-            let parts = p.children().filter(|n| n.is_element() || n.is_text());
-            let display = if parts.count() == 1 {
-                line.as_str()
+            let display = if is_all_of(anchor, p) {
+                Cow::Borrowed(line.as_str())
             } else {
                 // What is beside the link is not in its text.
                 has_more = true;
-                anchor.text().unwrap_or_default()
+                Cow::Owned(line_text(anchor))
             };
             account_bytes(total_bytes, display.len(), limits)?;
-            Arc::make_mut(link).display = Some(display.into());
+            Arc::make_mut(link).display = Some(Arc::from(&*display));
         }
         text_parts.push(line);
     }

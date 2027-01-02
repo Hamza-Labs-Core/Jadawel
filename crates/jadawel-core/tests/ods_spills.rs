@@ -458,6 +458,55 @@ fn a_link_with_another_address_belongs_to_the_one_who_wrote_it() {
     }
 }
 
+/// What a formula does with a cell in which somebody wrote `new` in the place of `old`, when it gives
+/// one value and when it gives all, also after each of several saves.
+fn check_owner(value: &str, target: Option<&str>, old: &str, new: &str, is_ours: bool) {
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    put(&mut s, "B3", value);
+    if target.is_some() {
+        s.set_hyperlink(0, 1, 5, target, "").unwrap();
+    }
+    for format in FORMATS {
+        let what = format!("{new} in {format}");
+        let bytes = rewritten(&written(s.workbook(), format), format, |xml| {
+            let changed = after_formula(xml, old, new);
+            assert_eq!(changed == xml, old == new, "{what}");
+            changed
+        });
+        // What checks a large file counts the same text.
+        least_text(&bytes, format);
+        let mut s = opened(&bytes, format, &SecurityLimits::default());
+        let all = is_ours.then(|| at("F1:F3"));
+        assert_eq!(state(&s, "F1"), (true, all), "{what}");
+        assert_eq!(filled(&s), format!("3|{value}|5"), "{what}");
+        let link_of = |s: &EditSession| {
+            let link = cell_of(s, "F2").hyperlink.as_ref();
+            // An empty one is saved as `#`.
+            link.map(|link| link.target.trim_start_matches('#').to_owned())
+        };
+        let there = link_of(&s);
+        for input in ["2", "0", "2", "0"] {
+            put(&mut s, "A1", input);
+            let (wanted, range) = match (input, is_ours) {
+                ("2", true) => (value.to_owned(), None),
+                ("2", false) => (format!("{value}|{value}|5"), None),
+                (_, true) => (format!("3|{value}|5"), all),
+                (_, false) => (format!("#SPILL!|{value}|5"), None),
+            };
+            let what = format!("{what} for {input}");
+            for _ in 0..2 {
+                s = again(s.workbook(), format);
+                assert_eq!(filled(&s), wanted, "{what}");
+                assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                if !is_ours {
+                    // Only the first link was read, and that one stays.
+                    assert_eq!(link_of(&s), there, "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// A cell has one link here, and a number has no other text. So what somebody adds in the file cannot
 /// be seen in the cell, but it is theirs, and the cell with it.
 #[test]
@@ -563,47 +612,135 @@ fn a_cell_with_more_than_its_value_and_link_belongs_to_the_one_who_wrote_it() {
         ("nine", None, text, told(&line("nine, checked")), false),
         ("nine", None, text, format!("{text}{list}"), false),
     ] {
-        let mut s = book("0", "=INDEX(B2:B4,A1)");
-        put(&mut s, "B3", value);
-        if target.is_some() {
-            s.set_hyperlink(0, 1, 5, target, "").unwrap();
-        }
+        check_owner(value, target, old, &new, is_ours);
+    }
+}
+
+/// A link that is not for the whole value is one that somebody changed, however deep it is in the
+/// paragraph and wherever the rest is. What is only around the link changes nothing.
+#[test]
+fn a_link_for_a_part_of_a_value_belongs_to_the_one_who_wrote_it() {
+    let link =
+        |text: &str| format!(r##"<text:a xlink:type="simple" xlink:href="#B2">{text}</text:a>"##);
+    let span = |text: &str| format!("<text:span>{text}</text:span>");
+    let line = |text: &str| format!("<text:p>{text}</text:p>");
+    let deep = |text: &str| (0..20).fold(text.to_owned(), |text, _| span(&text));
+    let (all, nine, zero) = (link("90"), link("9"), link("0"));
+    let kept = line(&all);
+    for (new, is_ours) in [
+        // The link is there for the whole value.
+        (all.clone(), true),
+        (span(&all), true),
+        (deep(&all), true),
+        (link(&span("90")), true),
+        (link(&format!("{}{}", span("9"), span("0"))), true),
+        (span(&link(&format!("{}0", deep("9")))), true),
+        (span(&format!("<!-- 1 -->{all}<!-- 2 -->")), true),
+        // Some of the value is before or after it.
+        (format!("{nine}0"), false),
+        (format!("9{zero}"), false),
+        (span(&format!("{nine}0")), false),
+        (span(&format!("9{zero}")), false),
+        (format!("{}0", span(&nine)), false),
+        (format!("9{}", span(&zero)), false),
+        (span(&format!("{}0", span(&nine))), false),
+        (span(&format!("9{}", span(&zero))), false),
+        (span(&format!("{}{}", span(&nine), span("0"))), false),
+        (span(&format!("{}{}", span("9"), span(&zero))), false),
+        (span(&format!("{}0", deep(&nine))), false),
+        (deep(&format!("{}0", deep(&nine))), false),
+        (deep(&format!("9{}", deep(&zero))), false),
+        (span(&format!("{}0", link(&span("9")))), false),
+        // And here it is something that is no letter.
+        (span(&format!("{all}<text:s/>")), false),
+        (span(&format!("<text:s text:c=\"3\"/>{all}")), false),
+        (span(&format!("{all}<text:tab/>")), false),
+        (span(&format!("<text:tab/>{all}")), false),
+        (span(&format!("{all}<text:line-break/>")), false),
+        (span(&format!("<text:line-break/>{all}")), false),
+        (span(&format!("{} ", span(&all))), false),
+        (span(&format!("{}{}", span(&all), span("<text:s/>"))), false),
+        (deep(&format!("{}<text:tab/>", deep(&all))), false),
+    ] {
+        check_owner("90", Some("B2"), &kept, &line(&new), is_ours);
+    }
+}
+
+/// The text of a link is what is in the link, and not what is beside it in a span.
+#[test]
+fn a_link_in_a_span_has_its_own_text() {
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    put(&mut s, "B3", "90");
+    s.set_hyperlink(0, 1, 5, Some("B2"), "").unwrap();
+    for (inside, outside, wanted) in [
+        ("9", "0", "9"),
+        ("<text:span>9</text:span>", "0", "9"),
+        ("9<text:s/><text:span>x</text:span>", "0", "9 x"),
+        ("90", "", "90"),
+    ] {
         for format in FORMATS {
-            let what = format!("{new} in {format}");
-            let bytes = rewritten(&written(s.workbook(), format), format, |xml| {
-                let changed = after_formula(xml, old, &new);
-                assert_eq!(changed == xml, old == new, "{what}");
+            let s = changed(s.workbook(), format, |xml| {
+                let changed = after_formula(xml, "<text:p><text:a", "<text:p><text:span><text:a");
+                let end = format!("{inside}</text:a>{outside}</text:span></text:p>");
+                let changed = after_formula(&changed, "90</text:a></text:p>", &end);
+                assert!(changed.contains(&end), "{inside} in {format}");
                 changed
             });
-            // What checks a large file counts the same text.
-            least_text(&bytes, format);
-            let mut s = opened(&bytes, format, &SecurityLimits::default());
+            let link = cell_of(&s, "F2").hyperlink.as_ref().unwrap();
+            let what = format!("{inside} and {outside} in {format}");
+            assert_eq!(link.display.as_deref(), Some(wanted), "{what}");
+            assert_eq!(value(&s, "F2"), CellValue::Number(90.), "{what}");
+        }
+    }
+}
+
+/// A day after the year 9999 beside it does not make such a link one of the formula.
+#[test]
+fn a_link_for_a_part_of_a_value_stays_beside_a_late_day() {
+    let mut wb = book("0", "").workbook().clone();
+    wb.date_1904 = true;
+    let mut first = EditSession::from_workbook(wb);
+    put(&mut first, "B3", "90");
+    put(&mut first, "B4", "2957004.5");
+    put(&mut first, "F1", "=INDEX(B2:B4,A1)");
+    for range in ["B4", "F3"] {
+        let style = StylePatch {
+            num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+            ..StylePatch::default()
+        };
+        restyle(&mut first, range, style);
+    }
+    first.set_hyperlink(0, 1, 5, Some("B2"), "").unwrap();
+    let old = "90</text:a></text:p>";
+    for (new, is_ours) in [(old, true), ("9</text:a>0</text:span></text:p>", false)] {
+        for format in FORMATS {
+            let what = format!("{new} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| {
+                assert!(xml.contains("+10000-01-01T12:00:00"), "{what}");
+                if is_ours {
+                    return xml.to_owned();
+                }
+                let changed = after_formula(xml, "<text:p><text:a", "<text:p><text:span><text:a");
+                let changed = after_formula(&changed, old, new);
+                assert!(changed.contains(new), "{what}");
+                changed
+            });
+            let day = value(&s, "F3");
+            assert!(matches!(day, CellValue::Number(_)), "{what}: {day:?}");
             let all = is_ours.then(|| at("F1:F3"));
             assert_eq!(state(&s, "F1"), (true, all), "{what}");
-            assert_eq!(filled(&s), format!("3|{value}|5"), "{what}");
-            let link_of = |s: &EditSession| {
-                let link = cell_of(s, "F2").hyperlink.as_ref();
-                // An empty one is saved as `#`.
-                link.map(|link| link.target.trim_start_matches('#').to_owned())
-            };
-            let there = link_of(&s);
             for input in ["2", "0", "2", "0"] {
                 put(&mut s, "A1", input);
                 let (wanted, range) = match (input, is_ours) {
-                    ("2", true) => (value.to_owned(), None),
-                    ("2", false) => (format!("{value}|{value}|5"), None),
-                    (_, true) => (format!("3|{value}|5"), all),
-                    (_, false) => (format!("#SPILL!|{value}|5"), None),
+                    ("2", true) => ([CellValue::Empty, CellValue::Empty], None),
+                    (_, true) => ([CellValue::Number(90.), day.clone()], all),
+                    (_, false) => ([CellValue::Number(90.), day.clone()], None),
                 };
-                let what = format!("{what} for {input}");
                 for _ in 0..2 {
                     s = again(s.workbook(), format);
-                    assert_eq!(filled(&s), wanted, "{what}");
-                    assert_eq!(state(&s, "F1"), (true, range), "{what}");
-                    if !is_ours {
-                        // Only the first link was read, and that one stays.
-                        assert_eq!(link_of(&s), there, "{what}");
-                    }
+                    let found = ["F2", "F3"].map(|cell| value(&s, cell));
+                    assert_eq!(found, wanted, "{what} for {input}");
+                    assert_eq!(state(&s, "F1"), (true, range), "{what} for {input}");
                 }
             }
         }
