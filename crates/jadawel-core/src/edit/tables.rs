@@ -11,7 +11,6 @@ use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
     is_ident_start, scan_balanced_brackets,
 };
-use std::borrow::Cow;
 
 /// Shown for a table that has only a header.
 pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
@@ -201,20 +200,21 @@ pub(super) fn header_cells<'a>(
         let old = wb.sheets[sheet].get_cell(row, col);
         let text = header_text(wb, old)?;
         let is_blank = text.trim().is_empty();
-        let wanted = if is_blank {
-            names(index).map(Cow::Borrowed)
-        } else {
-            Some(to_column(&text))
+        let too_long = || {
+            tracing::debug!("refused a header that is too long");
+            JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
         };
-        let name = unique_column_name_against(wanted.as_deref(), &used);
+        let name = if is_blank {
+            unique_column_name_against(names(index), &used)
+        } else {
+            whole_column_name(&to_column(&text), &used).ok_or_else(too_long)?
+        };
         used.insert(name.to_lowercase());
         let shown = column_text(&name);
         let mut value = CellValue::text(&*shown);
         if !is_blank {
-            let Some(added) = shown.strip_prefix(with_breaks(&text).as_str()) else {
-                tracing::debug!("refused a header that is too long");
-                return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
-            };
+            let added = shown.strip_prefix(with_breaks(&text).as_str());
+            let added = added.ok_or_else(too_long)?;
             if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
                 let mut runs = with_plain_breaks(runs);
                 if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {

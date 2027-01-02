@@ -1304,39 +1304,68 @@ pub(super) fn unused_names<'a>(
             see(&column_text(&column.name));
         }
     }
-    each_formula(wb, &see);
+    each_formula(wb, &|_, formula| see(formula));
     let used = used.into_inner();
     let free = (0..).filter(|number| !used.contains(number));
     free.take(count).map(|n| format!("{MARK}{n}")).collect()
 }
 
+/// Where a formula is, for what its names mean and for the form that it has in a file.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    /// In a cell or in a name of this sheet.
+    Sheet(usize),
+    /// In a name of the workbook.
+    Workbook,
+    /// In a table, a chart or a shape.
+    Object,
+}
+
 /// Everything in a workbook that can name the columns of tables.
-fn each_formula(wb: &Workbook, see: &dyn Fn(&str)) {
-    for sheet in &wb.sheets {
+fn each_formula(wb: &Workbook, see: &dyn Fn(Place, &str)) {
+    let in_object = |formula: &str| see(Place::Object, formula);
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        let on_sheet = |formula: &str| see(Place::Sheet(index), formula);
         for column in sheet.tables.iter().flat_map(|table| &table.columns) {
             let formulas = [
                 &column.calculated_column_formula,
                 &column.totals_row_formula,
             ];
-            formulas.into_iter().flatten().for_each(|f| see(f));
+            formulas.into_iter().flatten().for_each(|f| in_object(f));
         }
         let cells = sheet.cells.busy();
         let cells = cells.filter_map(|(_, cell)| cell.formula.as_deref());
-        cells.for_each(see);
-        sheet.local_names.values().for_each(|f| see(f));
-        crate::chart_parts::each_reference(sheet, see);
+        cells.for_each(on_sheet);
+        sheet.local_names.values().for_each(|f| on_sheet(f));
+        crate::chart_parts::each_reference(sheet, in_object);
     }
-    wb.defined_names.values().for_each(|f| see(f));
+    let names = wb.defined_names.values();
+    names.for_each(|f| see(Place::Workbook, f));
 }
 
 /// After columns got new names, an error if a formula that uses them is longer than Excel
-/// allows. One that was too long `before` is not the fault of the names.
+/// allows in a file. One that was too long `before` is not the fault of the names.
 pub(super) fn check_renamed(before: &Workbook, after: &Workbook) -> Result<()> {
     let too_long = |wb: &Workbook| {
-        let found = std::cell::RefCell::new(HashSet::<String>::new());
-        each_formula(wb, &|formula| {
-            if formula.contains('[') && check_formula_length(formula).is_err() {
-                found.borrow_mut().insert(formula.to_owned());
+        let tables = wb.sheets.iter().flat_map(|sheet| &sheet.tables);
+        let tables = tables.flat_map(|t| [t.name.as_str(), t.display_name.as_str()]);
+        let tables = crate::write::bare_table_names(wb, tables);
+        let found = std::cell::RefCell::new(HashSet::<(Place, String)>::new());
+        each_formula(wb, &|place, formula| {
+            let own = &wb.own_functions;
+            if !formula.contains('[') {
+                return;
+            }
+            let checked = check_written_length(formula, |formula| match place {
+                Place::Sheet(index) => {
+                    let sheet = Some(&wb.sheets[index]);
+                    crate::write::encode_formula(formula, &tables, sheet, own)
+                }
+                Place::Workbook => crate::write::encode_formula(formula, &tables, None, own),
+                Place::Object => crate::formula::excel_names::to_file(formula, own),
+            });
+            if checked.is_err() {
+                found.borrow_mut().insert((place, formula.to_owned()));
             }
         });
         found.into_inner()

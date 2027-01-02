@@ -130,9 +130,10 @@ fn arrays(sheet: &Sheet) -> impl Iterator<Item = MergedRange> + '_ {
 }
 
 /// A total row cannot have results of a formula in it, and no older array formula either: the
-/// table would make each of them a total of its own.
+/// table would make each of them a total of its own. That is so also for one in a single cell,
+/// which can be in the other rows of a table.
 pub(super) fn check_no_results(sheet: &Sheet, line: MergedRange) -> Result<()> {
-    let mut areas = filled_areas(sheet).into_iter();
+    let mut areas = filled_areas(sheet).into_iter().chain(arrays(sheet));
     if areas.any(|area| ranges_intersect(area, line)) {
         tracing::debug!("refused a row of a table over results");
         return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));

@@ -50,6 +50,44 @@ const SST_REL_TYPE: &str =
 const TABLE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 
+/// The names of these tables, in lower case, that formulas of a workbook can have without
+/// brackets. A defined name goes before a table.
+pub(crate) fn bare_table_names<'a>(
+    wb: &Workbook,
+    tables: impl Iterator<Item = &'a str>,
+) -> HashSet<String> {
+    let mut names: HashSet<String> = tables.map(str::to_lowercase).collect();
+    for key in wb.defined_names.keys() {
+        names.remove(&key.to_lowercase());
+    }
+    names
+}
+
+/// A formula of a cell or of a defined name as the file has it. `table_names` are those of
+/// [`bare_table_names`], and `sheet` is where the formula is.
+pub(crate) fn encode_formula<'a>(
+    formula: &'a str,
+    table_names: &HashSet<String>,
+    sheet: Option<&crate::model::Sheet>,
+    own: &OwnFunctions,
+) -> Cow<'a, str> {
+    let repaired = match excel_format::formula(formula) {
+        Cow::Borrowed(same) => to_file(same, own),
+        Cow::Owned(new) => to_file(&new, own).into_owned().into(),
+    };
+    if table_names.is_empty() {
+        return repaired;
+    }
+    Cow::Owned(crate::table_xml::encode_table_references(
+        &repaired,
+        |ident| {
+            let name = ident.to_lowercase();
+            table_names.contains(&name)
+                && !sheet.is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
+        },
+    ))
+}
+
 /// Convert a 0-based column index (`0..16384`) into Excel A1 letters (`0 -> "A"`, `26 -> "AA"`).
 pub fn col_index_to_letters(mut col: u32) -> String {
     let mut chars = Vec::new();
@@ -1660,37 +1698,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         !claimed_table_paths.contains(&lower) && !all_table_rels_paths.contains(&lower)
     };
 
-    let mut table_names: HashSet<_> = prepared_tables_by_sheet
-        .iter()
-        .flatten()
-        .flat_map(|t| [t.name.to_lowercase(), t.display_name.to_lowercase()])
-        .collect();
-    for key in wb.defined_names.keys() {
-        table_names.remove(&key.to_lowercase());
-    }
-    fn encode_formula<'a>(
-        formula: &'a str,
-        table_names: &HashSet<String>,
-        sheet: Option<&crate::model::Sheet>,
-        own: &OwnFunctions,
-    ) -> std::borrow::Cow<'a, str> {
-        let repaired = match excel_format::formula(formula) {
-            std::borrow::Cow::Borrowed(same) => to_file(same, own),
-            std::borrow::Cow::Owned(new) => to_file(&new, own).into_owned().into(),
-        };
-        if table_names.is_empty() {
-            return repaired;
-        }
-        std::borrow::Cow::Owned(crate::table_xml::encode_table_references(
-            &repaired,
-            |ident| {
-                let name = ident.to_lowercase();
-                table_names.contains(&name)
-                    && !sheet
-                        .is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
-            },
-        ))
-    }
+    let tables = prepared_tables_by_sheet.iter().flatten();
+    let tables = tables.flat_map(|t| [t.name.as_str(), t.display_name.as_str()]);
+    let table_names = bare_table_names(wb, tables);
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     // Imported packages retain their own pivot IDs, relationships and opaque extensions.

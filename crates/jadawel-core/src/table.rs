@@ -492,6 +492,22 @@ pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<
     }
 }
 
+/// The name that [`unique_column_name_against`] gives a column for `text`, if that leaves all of
+/// the text in it. `None` if it is too long, also with the number that it needs.
+pub(crate) fn whole_column_name(text: &str, used_lower: &HashSet<String>) -> Option<String> {
+    let whole = column_name(text, usize::MAX);
+    let free = |name: &String| !used_lower.contains(&name.to_lowercase());
+    let room = MAX_COLUMN_NAME.checked_sub(column_text(&whole).encode_utf16().count())?;
+    if free(&whole) {
+        return Some(whole);
+    }
+    (2u32..)
+        .map(|number| number.to_string())
+        .take_while(|end| end.len() <= room)
+        .map(|end| format!("{whole}{end}"))
+        .find(free)
+}
+
 /// Options used when creating a new worksheet table via [`crate::EditSession::create_table`].
 #[derive(Debug, Clone)]
 pub struct TableCreateOptions {
