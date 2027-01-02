@@ -320,6 +320,12 @@ impl Range {
         self.least <= self.most && self.least > -1. && self.most < 1.
     }
 
+    /// The line of it if there is only one number.
+    fn constant(self) -> Option<Line> {
+        let is_one = self.least == self.most && self.least.is_finite();
+        is_one.then(|| Line::fixed(self.least))
+    }
+
     /// All numbers of both.
     fn or(self, other: Self) -> Self {
         Self {
@@ -667,6 +673,10 @@ impl Line {
                     ..found
                 })
             }
+            // The first power of a number is that number.
+            BinaryOp::Pow if b.is_exact && b.is_constant() && b.plus == 1. => {
+                Some(a.scaled(1., true))
+            }
             _ => None,
         }
     }
@@ -717,6 +727,52 @@ struct Number {
     floor: f64,
     /// How it was worked out.
     work: Work,
+    /// What its [`Self::line`] does not say about the values in it.
+    traces: Traces,
+}
+
+/// How a number can be related to the values that it is made of, where no [`Line`] says it. What
+/// `SUM(i,1)` or `i*i/i` gives can be `i` again, so taking `i` away from it can leave nothing, for
+/// every `i` or for those where something is rounded. `i*i` is another matter: that is `i` for a
+/// single place, as `i-1` is nothing for one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Traces(u8);
+
+impl Traces {
+    const NONE: Self = Self(0);
+    /// It can be one of its values as it was, or nearly so.
+    const COPY: Self = Self(1);
+    /// It is the largest number of a range, or the smallest. One of each is no copy of the other.
+    const MOST: Self = Self(2);
+    const LEAST: Self = Self(4);
+    /// It can have the other sign than one of its values.
+    const TURNED: Self = Self(8);
+    /// Something was divided by a value.
+    const DIVIDED: Self = Self(16);
+    /// It was multiplied or divided by what is already in it, so it can be the same number for
+    /// every value.
+    const QUOTIENT: Self = Self(32);
+
+    fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn has(self, any: Self) -> bool {
+        self.0 & any.0 != 0
+    }
+
+    fn and_if(self, is_so: bool, other: Self) -> Self {
+        if is_so {
+            self.and(other)
+        } else {
+            self
+        }
+    }
+
+    fn of(all: &[Number]) -> Self {
+        all.iter()
+            .fold(Self::NONE, |traces, number| traces.and(number.traces))
+    }
 }
 
 /// How a number was worked out, as far as something can be rounded there. What only has its own
@@ -754,6 +810,7 @@ impl Number {
             sources: 0,
             floor: f64::NEG_INFINITY,
             work: Work::Nothing,
+            traces: Traces::NONE,
         }
     }
 
@@ -804,6 +861,7 @@ impl Number {
             sources: 0,
             floor: f64::NEG_INFINITY,
             work: Work::Nothing,
+            traces: Traces::NONE,
         }
     }
 
@@ -876,7 +934,82 @@ impl Number {
         };
         let is_rounded =
             self.work.max(other.work) == Work::Sum || self.work.min(other.work) == Work::Product;
-        can_shrink && is_rounded && self.sources & other.sources != 0
+        can_shrink && is_rounded && self.has_same(other)
+    }
+
+    /// Whether the same values have a part in both.
+    fn has_same(&self, other: &Self) -> bool {
+        self.sources & other.sources != 0
+    }
+
+    /// Whether any two of these have a value in common.
+    fn have_same(all: &[Self]) -> bool {
+        let mut seen = 0;
+        all.iter().any(|number| {
+            let has_same = seen & number.sources != 0;
+            seen |= number.sources;
+            has_same
+        })
+    }
+
+    /// Whether nothing can be left here for many values, because one of these is made of the other
+    /// one in a way that is not followed. See [`Traces`].
+    fn can_undo(&self, op: BinaryOp, other: &Self) -> bool {
+        if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            return false;
+        }
+        let both = self.traces.and(other.traces);
+        let is_turned = op == BinaryOp::Sub || both.has(Traces::TURNED);
+        let ends = |number: &Self| {
+            let all = Traces::COPY.and(Traces::MOST).and(Traces::LEAST);
+            Traces(number.traces.0 & all.0)
+        };
+        let is_spread = matches!(
+            (ends(self), ends(other)),
+            (Traces::MOST, Traces::LEAST)
+                | (Traces::LEAST, Traces::MOST)
+                | (Traces::NONE, Traces::NONE)
+        );
+        is_turned && !is_spread && self.has_same(other)
+    }
+
+    /// The same where one of them can be one number for every value, as `i*i/i/i` is, and any number
+    /// is taken away from it. A line only says that it is a value.
+    fn can_be_fixed(&self, op: BinaryOp, other: &Self) -> bool {
+        let both = self.traces.and(other.traces);
+        let is_turned = op == BinaryOp::Sub
+            || (op == BinaryOp::Add
+                && (both.has(Traces::TURNED) || Self::has_negative(&[*self, *other])));
+        both.has(Traces::QUOTIENT) && is_turned
+    }
+
+    fn has_negative(all: &[Self]) -> bool {
+        all.iter()
+            .any(|number| number.is.is_some_and(|number| number < 0.))
+    }
+
+    /// The traces of what is worked out with both, if no line says what it is.
+    fn traces_of(&self, op: BinaryOp, other: &Self) -> Traces {
+        let both = self.traces.and(other.traces);
+        let is_open = |number: &Self| number.is.is_none();
+        match op {
+            BinaryOp::Add => both,
+            BinaryOp::Sub => both.and_if(is_open(other), Traces::TURNED),
+            BinaryOp::Mul | BinaryOp::Div => {
+                let both = both
+                    .and_if(Self::has_negative(&[*self, *other]), Traces::TURNED)
+                    .and_if(op == BinaryOp::Div && is_open(other), Traces::DIVIDED);
+                let is_quotient = both.has(Traces::DIVIDED) && self.has_same(other);
+                both.and_if(is_quotient, Traces::QUOTIENT.and(Traces::COPY))
+            }
+            // A whole power is a product. Any other one can undo a power.
+            BinaryOp::Pow => match other.is {
+                Some(power) if power >= 0. && power.fract() == 0. => both,
+                _ => both.and(Traces::COPY).and(Traces::DIVIDED),
+            },
+            // A test is a one, with which a product stays what it is, and a text can be the number.
+            _ => both.and(Traces::COPY),
+        }
     }
 
     /// Whether it is certainly an error.
@@ -1058,6 +1191,7 @@ impl Number {
             is_small: all.iter().any(|number| number.is_small),
             floor: all.iter().map(Self::floor).fold(f64::INFINITY, f64::min),
             work: Self::work_of(all),
+            traces: Traces::of(all).and(Traces::COPY),
             line: all.iter().any(Self::is_rough).then_some(Line::LOST),
             ..Self::unknown(is_told)
         }
@@ -1081,6 +1215,7 @@ impl Number {
             has_cell: all.iter().any(|number| number.has_cell),
             is_answer: all.iter().any(|number| number.is_answer),
             work: Self::work_of(all),
+            traces: Traces::of(all).and(Traces::COPY),
             line: all.iter().any(Self::is_rough).then_some(Line::LOST),
             ..Self::unknown(
                 all.iter()
@@ -1144,6 +1279,8 @@ impl Number {
                 self.lines(op, other, |number| number.own),
             ),
         };
+        let power = range.constant().filter(|_| op == BinaryOp::Pow);
+        let (line, own) = (line.or(power), own.or(power));
         // Without the value there is only what was added to it, which is a zero for `i-i` and none
         // for `i/i*1`.
         let fixed = |line: Option<Line>| {
@@ -1156,8 +1293,17 @@ impl Number {
         // What is made of nothing can be nothing as well. A line says that itself.
         let is_told = is_told || (line.is_none() && (self.is_nothing() || other.is_nothing()));
         let is_rough = is_worked_out && (self.is_rough() || other.is_rough());
-        let is_lost = is_rough || self.can_cancel(op, &other);
-        let line = line.or(is_lost.then_some(Line::LOST));
+        let is_lost = is_rough || self.can_cancel(op, &other) || self.can_undo(op, &other);
+        let traces = match line {
+            Some(line) => {
+                let both = self.traces.and(other.traces);
+                both.and_if(line.times < 0., Traces::TURNED)
+            }
+            None => self.traces_of(op, &other),
+        };
+        let is_fixed = self.can_be_fixed(op, &other) && !line.is_some_and(Line::is_constant);
+        let line = line.filter(|_| !is_fixed);
+        let line = line.or((is_lost || is_fixed).then_some(Line::LOST));
         let work = match op {
             BinaryOp::Add | BinaryOp::Sub if self.is != Some(0.) && other.is != Some(0.) => {
                 Work::Sum
@@ -1186,6 +1332,7 @@ impl Number {
                 sources: self.sources | other.sources,
                 floor: self.floor_of(op, &other),
                 work,
+                traces,
                 ..Self::unknown(is_told || is_nothing)
             }
             .sized(never_zero, range),
@@ -1560,6 +1707,9 @@ impl Look<'_> {
                 number.line = number.line.map(scaled);
                 number.own = number.own.map(scaled);
                 number.is_rest = false;
+                if *op == UnaryOp::Neg {
+                    number.traces = number.traces.and(Traces::TURNED);
+                }
                 if *op != UnaryOp::Pos {
                     number.floor = f64::NEG_INFINITY;
                 }
@@ -2092,6 +2242,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
                 is_small: from.number.is_small,
                 floor: from.number.floor,
                 work: from.number.work,
+                traces: from.number.traces.and(Traces::COPY),
                 ..Number::unknown(is_told)
             }
             .sized(from.number.is_never_zero(), from.number.range())
@@ -2457,6 +2608,43 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         _ if counts(name) => (false, Range::over(1.)),
         _ => (false, Range::ANY),
     };
+    let is_whole = seen.iter().all(|value| value.fills());
+    let traces = match (name, numbers) {
+        ("POWER", [number, power]) => number.traces_of(BinaryOp::Pow, power),
+        ("MAX", _) if is_whole => Traces::of(numbers).and(Traces::MOST),
+        ("MIN", _) if is_whole => Traces::of(numbers).and(Traces::LEAST),
+        _ if counts(name) || counts_some(name) => Traces::NONE,
+        _ => {
+            let is_divided = match name {
+                "PRODUCT" => found.traces.has(Traces::DIVIDED),
+                "QUOTIENT" | "LOG" => true,
+                _ => false,
+            };
+            found
+                .traces
+                .and_if(Number::has_negative(numbers), Traces::TURNED)
+                .and_if(
+                    is_divided && Number::have_same(numbers),
+                    Traces::QUOTIENT.and(Traces::DIVIDED),
+                )
+        }
+    };
+    // Whether these take one thing away from another that it can be made of.
+    let can_undo = match name {
+        "SUM" | "AVERAGE" | "MEDIAN" => {
+            (traces.has(Traces::TURNED) && Number::have_same(numbers))
+                || (traces.has(Traces::QUOTIENT) && traces.has(Traces::TURNED))
+        }
+        "MOD" | "SUMXMY2" | "SUMX2MY2" => Number::have_same(numbers),
+        _ => false,
+    };
+    let power = |line: fn(Number) -> Option<Line>| match (name, numbers) {
+        ("POWER", [number, power]) => {
+            let found = number.lines(BinaryOp::Pow, *power, line);
+            found.or_else(|| range.constant())
+        }
+        _ => None,
+    };
     Number {
         is_told: found.is_told || is_unsure,
         is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
@@ -2474,8 +2662,11 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ("SUM", [_, _, ..]) if counted().any(|number| number.abs() >= MOST_WHOLE) => {
                 Some(Line::LOST)
             }
-            _ => found.line,
+            _ if can_undo => Some(Line::LOST),
+            _ => power(|number| number.line).or(found.line),
         },
+        own: power(|number| number.own),
+        traces,
         ..found
     }
     .sized(never_zero, range)
