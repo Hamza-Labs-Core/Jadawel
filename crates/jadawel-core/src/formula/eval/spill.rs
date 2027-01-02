@@ -290,6 +290,20 @@ pub(crate) fn put_back(wb: &mut Workbook) {
     }
 }
 
+/// How many cells went away as [`retract`] took a result out of them. Those with a format are
+/// still there.
+fn taken(sheet: &Sheet, at: CellCoord, saved: &Spill) -> usize {
+    if !saved.out {
+        return 0;
+    }
+    let places = cells(at, saved.range((at.1, at.2)));
+    let values = saved.values.iter().skip(1);
+    let gone = places.zip(values).filter(|(place, value)| {
+        !value.is_empty() && !sheet.cells.contains_key(&(place.1, place.2))
+    });
+    gone.count()
+}
+
 struct Held {
     /// The size that the other formulas are told before this one is worked out.
     expected: (u32, u32),
@@ -321,6 +335,11 @@ struct Held {
     crowded: bool,
     /// How many cells are kept free for it because of that.
     reserved: usize,
+    /// How many cells `saved` needs, see [`taken`].
+    taken: usize,
+    /// Others took the room of a new result that is no larger than it can be. See
+    /// [`Spills::is_displaced`].
+    displaced: bool,
 }
 
 /// The formulas that fill other cells, while a workbook is worked out.
@@ -335,6 +354,10 @@ pub(super) struct Spills {
     most_cells: usize,
     /// How many of those that may still come are only for older results. See [`Held::reserved`].
     waiting: usize,
+    /// How many there still could be if all results from before were in their cells.
+    spare: usize,
+    /// How many the last result needed that had no room.
+    needed: Option<usize>,
     /// What was in the cells that the older ones fill, before the first pass that came to them.
     /// It is only kept if there can be several passes, as each one goes back by itself.
     older: HashMap<CellCoord, Option<Cell>>,
@@ -377,6 +400,8 @@ impl Spills {
                                 most: (1, 1),
                                 crowded: false,
                                 reserved: 0,
+                                taken: taken(sheet, (index, row, col), saved),
+                                displaced: false,
                             },
                         );
                     }
@@ -395,6 +420,8 @@ impl Spills {
         }
         out.cells = cells;
         out.most_cells = wb.max_cells();
+        let taken = out.held.values().map(|held| held.taken).sum();
+        out.spare = out.most_cells.saturating_sub(cells).saturating_sub(taken);
         out
     }
 
@@ -437,12 +464,7 @@ impl Spills {
             let Some(sheet) = wb.sheets.get(at.0).filter(|_| held.crowded) else {
                 continue;
             };
-            let places = cells(at, held.saved.range((at.1, at.2)));
-            let values = held.saved.values.iter().skip(1);
-            let new = places.zip(values).filter(|(place, value)| {
-                !value.is_empty() && !sheet.cells.contains_key(&(place.1, place.2))
-            });
-            held.reserved = new.count();
+            held.reserved = taken(sheet, at, &held.saved);
             self.waiting = self.waiting.saturating_add(held.reserved);
         }
     }
@@ -723,6 +745,8 @@ pub(super) fn settle(
         // An earlier pass may have given the older ones cells that now have to go, as the results
         // from before come back into theirs.
         spills.older_back(wb);
+        // All of the older results fit, so nothing has to be kept free for some of them.
+        spills.waiting = 0;
         restore(wb);
         for held in spills.held.values_mut() {
             held.found = None;
@@ -766,8 +790,11 @@ pub(super) fn settle(
         if !again {
             spills.leave_the_rest(wb);
             // New results that took the room of older ones have to do without it.
-            is_crowded = !report.timed_out && spills.note_crowded();
-            is_last = !is_crowded || number >= MAX_PASSES;
+            // If one of those was worked out here, it may need what the new ones were made of, and
+            // then there is nothing that fits.
+            let is_displaced = !report.timed_out && spills.has_displaced();
+            is_crowded = is_displaced || (!report.timed_out && spills.note_crowded());
+            is_last = !is_crowded || is_displaced || number >= MAX_PASSES;
         }
         if is_last {
             if is_crowded || report.timed_out && !is_undone && spills.is_crowded() {
@@ -836,6 +863,20 @@ impl Spills {
     fn is_crowded(&self) -> bool {
         let mut held = self.held.values();
         held.any(|held| held.unseen && !held.blocked)
+    }
+
+    /// Whether the result that just had no room would have it if no other one had got larger. One
+    /// that needs more than that is too large by itself.
+    fn is_displaced(&self, at: CellCoord) -> bool {
+        let held = self.held.get(&at);
+        let held = held.filter(|held| held.saved.out && held.saved.values.len() > 1);
+        held.zip(self.needed)
+            .is_some_and(|(held, needed)| needed <= held.taken.saturating_add(self.spare))
+    }
+
+    fn has_displaced(&self) -> bool {
+        let mut held = self.held.values();
+        held.any(|held| held.unseen && held.displaced)
     }
 
     /// Put the result that a formula had back in its cells, or say why that cannot be.
@@ -919,6 +960,7 @@ impl Spills {
         spend: &mut dyn FnMut(u64) -> bool,
     ) -> Option<CellError> {
         let (index, row, col) = at;
+        self.needed = None;
         if (rows, cols) == (1, 1) {
             return None;
         }
@@ -984,6 +1026,7 @@ impl Spills {
             added -= usize::from(values.get(place).is_some_and(|value| !value.is_empty()));
         }
         if added > self.room_for(at, is_saved) {
+            self.needed = Some(added);
             return Some(CellError::Limit);
         }
         None
@@ -1229,6 +1272,7 @@ impl EvalCtx<'_, '_> {
         held.blocked = held.forced == Some(CellError::Spill);
         // That was for the values that the other cells had before.
         held.unseen = false;
+        held.displaced = false;
         if let Some(error) = held.forced {
             held.found = Some((1, 1));
             self.unsupported |= error == CellError::Unknown;
@@ -1287,6 +1331,11 @@ impl EvalCtx<'_, '_> {
                 grid = Grid::new(size.0 as usize, size.1 as usize, saved.values.clone());
                 let mut spend = |work| self.charge_work(work).is_some();
                 blocked = spills.blocked(wb, at, size, &grid.cells, true, &mut spend);
+            } else if !is_saved && spills.is_displaced(at) {
+                spills.keep(at);
+                if let Some(held) = spills.held.get_mut(&at) {
+                    held.displaced = true;
+                }
             }
         }
         let kept = is_saved.then_some(WorkedOut(worked_out));

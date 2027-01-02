@@ -883,6 +883,113 @@ fn a_larger_result_does_not_take_the_cells_of_an_older_one() {
     }
 }
 
+/// D1 gets three values for a 3 in A1, and comes before F1, which reads it. F1 stays as it is, so it
+/// still needs its three cells. If there is no room for both, each stays as it was, with steps enough
+/// for new ones.
+#[test]
+fn a_larger_result_does_not_take_the_cells_of_one_that_is_worked_out_as_well() {
+    let s = session(&[
+        ("A1", "1"),
+        ("B2", "3"),
+        ("D1", "=SEQUENCE(A1,1,B2)"),
+        ("F1", "=SEQUENCE(3,1,D1)"),
+    ]);
+    let file = saved(&s);
+    let with_most = |file: &[u8], most: usize| {
+        let limits = SecurityLimits {
+            max_materialized_cells: most,
+            ..Default::default()
+        };
+        parse_bytes(file, Some("a.xlsx"), &limits).unwrap()
+    };
+    let (one, all) = (["3", "", ""], ["3", "4", "5"]);
+    let look = |s: &EditSession, wanted: [&str; 3], what: &str| {
+        assert_eq!(column(s, "D", 1..=3), wanted, "{what}");
+        assert_eq!(column(s, "F", 1..=4), ["3", "4", "5", ""], "{what}");
+        let count = if wanted == all { 8 } else { 6 };
+        assert_eq!(s.workbook().sheets[0].cells.len(), count, "{what}");
+        let sheet = Package::read_all(&saved(s)).text(SALES).to_owned();
+        assert!(first(&sheet).contains("ref=\"F1:F3\""), "{what}: {sheet}");
+    };
+    // Whether the results are those of the file or were worked out here.
+    for is_own in [false, true] {
+        for most in [6, 7, 8] {
+            let what = format!("{is_own}, {most}");
+            let mut s = EditSession::from_workbook(with_most(&file, most));
+            if is_own {
+                put(&mut s, "B2", "9");
+                assert_eq!(column(&s, "F", 1..=4), ["9", "10", "11", ""], "{what}");
+                put(&mut s, "B2", "3");
+            }
+            look(&s, one, &what);
+            put(&mut s, "A1", "3");
+            let has_room = most == 8;
+            let wanted = if has_room { all } else { one };
+            look(&s, wanted, &what);
+            assert_eq!(s.recalc_report().incomplete(), !has_room, "{what}");
+            assert!(s.recalc_report().blocked_coords.is_empty(), "{what}");
+
+            let file = saved(&s);
+            let mut wb = with_most(&file, most);
+            for _ in 0..2 {
+                let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+                assert_eq!(report.incomplete(), !has_room, "{what}");
+                look(&EditSession::from_workbook(wb.clone()), wanted, &what);
+            }
+            // With more room the results are there.
+            let mut wb = with_most(&file, 8);
+            let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
+            assert!(!report.incomplete(), "{what}");
+            look(&EditSession::from_workbook(wb), all, &what);
+
+            put(&mut s, "A1", "1");
+            look(&s, one, &what);
+            assert!(!s.recalc_report().incomplete(), "{what}");
+        }
+    }
+}
+
+/// A result that is too large by itself says so, and so does one with something in its way. The
+/// others are worked out all the same.
+#[test]
+fn a_result_without_room_or_with_a_cell_in_its_way_still_says_so() {
+    let with_most = |s: &EditSession, most: usize| {
+        let limits = SecurityLimits {
+            max_materialized_cells: most,
+            ..Default::default()
+        };
+        let wb = parse_bytes(&saved(s), Some("a.xlsx"), &limits).unwrap();
+        EditSession::from_workbook(wb)
+    };
+    // It never had more than its own cell.
+    let mut s = with_most(&session(&[("A1", "3")]), 3);
+    put(&mut s, "F1", "=SEQUENCE(A1)");
+    assert_eq!(column(&s, "F", 1..=3), ["#LIMIT!", "", ""]);
+    assert!(!s.recalc_report().timed_out);
+
+    // It had two, and wants a third one.
+    let mut s = with_most(&session(&[("A1", "2"), ("F1", "=SEQUENCE(A1)")]), 3);
+    put(&mut s, "A1", "1");
+    put(&mut s, "A1", "2");
+    assert_eq!(column(&s, "F", 1..=3), ["1", "2", ""]);
+    put(&mut s, "A1", "3");
+    assert_eq!(column(&s, "F", 1..=3), ["#LIMIT!", "", ""]);
+    assert!(!s.recalc_report().timed_out);
+
+    let s = session(&[
+        ("A1", "1"),
+        ("D1", "=SEQUENCE(A1,1,3)"),
+        ("F1", "=SEQUENCE(3,1,D1)"),
+    ]);
+    let mut s = with_most(&s, 6);
+    put(&mut s, "F3", "7");
+    put(&mut s, "A1", "3");
+    assert_eq!(column(&s, "D", 1..=3), ["3", "4", "5"]);
+    assert_eq!(column(&s, "F", 1..=3), ["#SPILL!", "", "7"]);
+    assert!(!s.recalc_report().timed_out);
+    assert!(s.recalc_report().blocked_coords.contains(&(0, 0, 5)));
+}
+
 /// D2 has no cell in the file, and J1 reads it. If the newer results take the last room, there is
 /// still none for it, and nobody may take it for an empty one.
 #[test]
