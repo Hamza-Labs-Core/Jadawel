@@ -307,25 +307,39 @@ fn recalculate_workbook_inner(
         what_if::calculate(target, limits, now, seed, &mut deadline)?
     } else if let Some((told, missing)) = what_if::without_result(target, limits.max_steps) {
         let before = target.old_results.clone();
+        // What a file leaves out takes its share of the work as well. It is counted once, and then
+        // all passes together have what is left.
+        let whole = (missing > 0).then(|| target.clone());
+        let mut left = limits.max_steps.saturating_sub(missing);
         let mut report = spill::settle(
             target,
             limits,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                // What a file leaves out takes its share of the work as well.
                 let limits = EvalLimits {
-                    max_steps: limits.max_steps.saturating_sub(missing),
+                    max_steps: left,
                     ..limits.clone()
                 };
                 let mut told = told.clone();
-                let mut report =
-                    recalculate_once(wb, &limits, now, seed, deadline, spills, &mut told)?;
-                report.steps_used = report.steps_used.saturating_add(missing);
+                let report = recalculate_once(wb, &limits, now, seed, deadline, spills, &mut told)?;
+                if missing > 0 {
+                    left = left.saturating_sub(report.steps_used);
+                }
                 Ok(report)
             },
         )?;
-        what_if::mark_kept(target, &told, &before, &mut report);
-        report
+        report.steps_used = report.steps_used.saturating_add(missing);
+        match whole.filter(|_| report.timed_out) {
+            // Nobody gets a mixture of old and new results, as with tables that are worked out.
+            Some(whole) => {
+                *target = whole;
+                what_if::not_begun(target, limits)
+            }
+            None => {
+                what_if::mark_kept(target, &told, &before, &mut report);
+                report
+            }
+        }
     } else {
         what_if::not_begun(target, limits)
     };
