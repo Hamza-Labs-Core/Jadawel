@@ -1725,7 +1725,6 @@ impl EditSession {
                             array_range: None,
                             spill: src.spill.as_ref().map(|_| Arc::default()),
                             worked_out: Default::default(),
-                            unresolved: false,
                             inputs: Default::default(),
                             picture: src.picture().cloned(),
                         })

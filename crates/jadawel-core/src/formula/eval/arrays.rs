@@ -456,7 +456,23 @@ pub(super) fn is_all(arg: &Expr) -> bool {
     matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
 }
 
-/// How many rows and columns an `INDEX` gives that is told a list of them in the formula.
+/// How many values an `INDEX` has that is told these rows and columns, if one of them is a list in
+/// the formula with several of them. There are as many whatever it takes them from.
+fn list_size(wb: &Workbook, at: CellCoord, told: &[Expr]) -> Option<(usize, usize)> {
+    let mut size = (1, 1);
+    for arg in told {
+        match arg {
+            Expr::Array(grid) => size = (size.0.max(grid.rows), size.1.max(grid.cols)),
+            _ if is_always_one(wb, at, arg) => {}
+            _ => return None,
+        }
+    }
+    (size != (1, 1)).then_some(size)
+}
+
+/// At least how many rows and columns an `INDEX` has that gives several values of a list, and not
+/// only one. It can still be an error if there is no such row or column, or for an error that is
+/// all of the source.
 fn told_size(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(usize, usize)> {
     let Expr::Call { name, args } = expr else {
         return None;
@@ -470,15 +486,24 @@ fn told_size(wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<(usize, usize)
     if told.iter().all(is_all) {
         return told_size(wb, at, from);
     }
-    let mut size = (1, 1);
-    for arg in told {
-        match arg {
-            Expr::Array(grid) => size = (size.0.max(grid.rows), size.1.max(grid.cols)),
-            _ if is_always_one(wb, at, arg) => {}
-            _ => return None,
-        }
+    list_size(wb, at, told).or_else(|| line_size(wb, at, told_size(wb, at, from)?, told))
+}
+
+/// The same for one whole row or column of a list with this size.
+fn line_size(
+    wb: &Workbook,
+    at: CellCoord,
+    (rows, cols): (usize, usize),
+    told: &[Expr],
+) -> Option<(usize, usize)> {
+    let one = |arg: &Expr| is_always_one(wb, at, arg);
+    match told {
+        // One number for a single row counts its columns.
+        [row] if rows > 1 && cols > 1 && one(row) => Some((1, cols)),
+        [row, col] if is_all(row) && rows > 1 && one(col) => Some((rows, 1)),
+        [row, col] if is_all(col) && cols > 1 && one(row) => Some((1, cols)),
+        _ => None,
     }
-    (size != (1, 1)).then_some(size)
 }
 
 /// Whether an `INDEX` of `from` that is `told` these rows and columns gives all of it, or certainly
@@ -487,17 +512,10 @@ pub(crate) fn keeps_list(wb: &Workbook, at: CellCoord, from: &Expr, told: &[Expr
     if told.iter().all(is_all) {
         return true;
     }
-    let Some((rows, cols)) = told_size(wb, at, from) else {
+    let Some(size) = told_size(wb, at, from) else {
         return false;
     };
-    let one = |arg: &Expr| is_always_one(wb, at, arg);
-    match told {
-        // One number for a single row counts its columns.
-        [row] => rows > 1 && cols > 1 && one(row),
-        [row, col] if is_all(row) => rows > 1 && one(col),
-        [row, col] if is_all(col) => cols > 1 && one(row),
-        _ => false,
-    }
+    list_size(wb, at, told).is_some() || line_size(wb, at, size, told).is_some()
 }
 
 /// Whether an argument has to be worked out as a block even where one value is expected.
@@ -1088,12 +1106,7 @@ impl EvalCtx<'_, '_> {
             },
             Expr::Unary { op, expr } => {
                 let grid = self.grid(wb, at, expr);
-                self.each(&[&grid], |ctx, values| {
-                    if unknown(&values[0]) {
-                        return open::of_one(*op, &values[0]);
-                    }
-                    ctx.eval_unary(wb, *op, &values[0])
-                })
+                self.each(&[&grid], |ctx, values| ctx.changed(wb, *op, &values[0]))
             }
             Expr::Binary { left, rest } => {
                 let mut left = self.grid(wb, at, left);
@@ -1110,8 +1123,22 @@ impl EvalCtx<'_, '_> {
         }
     }
 
-    /// Two values of blocks with an operator between them.
-    fn combined(&mut self, wb: &Workbook, op: BinaryOp, a: &CellValue, b: &CellValue) -> CellValue {
+    /// A value with an operator for it alone. What comes of one that is not known is not known.
+    pub(super) fn changed(&mut self, wb: &Workbook, op: UnaryOp, value: &CellValue) -> CellValue {
+        if unknown(value) {
+            return open::of_one(op, value);
+        }
+        self.eval_unary(wb, op, value)
+    }
+
+    /// Two values with an operator between them, each of which can be one that is not known.
+    pub(super) fn combined(
+        &mut self,
+        wb: &Workbook,
+        op: BinaryOp,
+        a: &CellValue,
+        b: &CellValue,
+    ) -> CellValue {
         if let Some(error) = open::first_error([a, b]) {
             return error;
         }

@@ -604,12 +604,16 @@ impl Hyperlink {
 /// Whether the value of a formula was worked out here, and is not the one of the file. It
 /// goes out of date when the formula cannot be worked out any more. Two cells that only
 /// differ in this are the same.
+///
+/// The second part says that this cell of a data table has no result: what it shows is an older
+/// one, or an error that says so. The same error can also be the result, and then this is not
+/// set. A cell of a table that shows nothing has no result either, and need not be there at all.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct WorkedOut(pub(crate) bool);
+pub struct WorkedOut(pub(crate) bool, pub(crate) bool);
 
 impl PartialEq for WorkedOut {
-    fn eq(&self, _: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
     }
 }
 
@@ -639,9 +643,6 @@ pub struct Cell {
     /// array). Without this, `array_range` was chosen by somebody and stays as it is.
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
-    /// This cell of a data table has no result: what it shows is an older one, or an error that
-    /// says so. The same error can also be the result, and then this is not set.
-    pub unresolved: bool,
     pub inputs: InputsBefore,
     /// What it shows in place of its value, as long as nobody changes that.
     pub picture: Option<Arc<crate::picture::CellPicture>>,
@@ -653,7 +654,7 @@ impl Cell {
     pub(crate) fn set_result(&mut self, value: CellValue) {
         if self.value != value {
             self.value = value;
-            self.worked_out = WorkedOut(true);
+            self.worked_out.0 = true;
         }
     }
 

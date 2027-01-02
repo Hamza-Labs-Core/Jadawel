@@ -1021,7 +1021,7 @@ impl EvalCtx<'_, '_> {
             if grid.cells != saved.values {
                 let sheet = wb.sheets.get_mut(at.0);
                 if let Some(cell) = sheet.and_then(|sheet| sheet.get_cell_mut(at.1, at.2)) {
-                    cell.worked_out = WorkedOut(true);
+                    cell.worked_out.0 = true;
                 }
             }
         }

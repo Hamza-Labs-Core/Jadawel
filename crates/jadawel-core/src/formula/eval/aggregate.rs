@@ -179,7 +179,31 @@ fn nested(expr: &Expr) -> bool {
     }
 }
 
+/// Whether a number that is not known is in this part of a formula.
+fn is_open(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(number) => number.is_nan(),
+        Expr::Array(grid) => grid.cells.iter().any(unknown),
+        Expr::Call { args, .. } => args.iter().any(is_open),
+        Expr::Unary { expr, .. } => is_open(expr),
+        Expr::Binary { left, rest } => is_open(left) || rest.iter().any(|(_, term)| is_open(term)),
+        _ => false,
+    }
+}
+
 impl EvalCtx<'_, '_> {
+    /// One of the numbers that say what to do. A function of one that is not known is not known
+    /// either, and no error of that function.
+    fn told_number(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
+        if !is_open(arg) {
+            return self.value(wb, at, arg);
+        }
+        match self.grid(wb, at, arg).first() {
+            CellValue::Error(error) => Err(error),
+            value => Ok(value),
+        }
+    }
+
     pub(super) fn subtotal(
         &mut self,
         wb: &Workbook,
@@ -190,7 +214,9 @@ impl EvalCtx<'_, '_> {
         let Some((code, refs)) = args.split_first() else {
             return Err(CellError::Value);
         };
-        let code = self.single_number(wb, at, code)?;
+        let code = self.told_number(wb, at, code)?;
+        self.unsupported |= unknown(&code);
+        let code = self.coerce_number(wb, &code)?;
         let (op, options, refs) = if aggregate {
             let options = self.setting(wb, at, args, 1, 0.)?;
             if !(1. ..=19.).contains(&code)
@@ -213,7 +239,7 @@ impl EvalCtx<'_, '_> {
         };
         let (refs, k) = match (op, refs) {
             (14..=19, [array, k]) => {
-                let k = self.value(wb, at, k)?;
+                let k = self.told_number(wb, at, k)?;
                 if is_error(&k) {
                     // It is an error for any value, and nobody knows which one.
                     return Ok(k);

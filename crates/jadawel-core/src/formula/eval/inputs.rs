@@ -8,7 +8,7 @@ use crate::formula::ast::{asks_where, CellCoord, Expr};
 use crate::formula::cells::RangeKey;
 use crate::formula::excel_names::plain_function;
 use crate::formula::tables;
-use crate::model::{Cell, CellValue, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+use crate::model::{Cell, CellValue, MergedRange, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::what_if::DataTable;
 
 /// Nobody knows what the formula reads, so any edit can make its result old.
@@ -530,7 +530,8 @@ pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
                 WAS_OLD => {
                     // Only the first cell of a table has a formula, for all of them.
                     let mut cells = DataTable::of(cell).into_iter().flat_map(|t| t.positions());
-                    !old(at) && !cells.any(|(row, col)| old((index, row, col)))
+                    let keeps = |at| sheet.cells.get(&at).is_some_and(super::shows_unresolved);
+                    !old(at) && !cells.any(|at| old((index, at.0, at.1)) || keeps(at))
                 }
                 _ => false,
             };
@@ -555,6 +556,147 @@ pub(super) fn has_changed(inputs: &mut Inputs<'_>, at: CellCoord) -> bool {
     match (&cell.formula, cell.inputs.0) {
         (Some(formula), before) if before > WAS_OLD => inputs.number(at, formula) != before,
         _ => true,
+    }
+}
+
+/// Whether the results that a file has for a data table still belong to what there is now. While
+/// the table tries a value, a formula can read cells that it does not read otherwise. So all that
+/// it could read counts, through other formulas as well.
+pub(super) struct Past<'a> {
+    inputs: Inputs<'a>,
+    /// The cells that the table gives other values.
+    replaced: Vec<CellCoord>,
+    /// The rows of each column with a formula that is still to be looked at.
+    formulas: Option<BTreeMap<(usize, u32), BTreeSet<u32>>>,
+    /// The formulas that fill several cells.
+    areas: Vec<(CellCoord, MergedRange)>,
+}
+
+impl<'a> Past<'a> {
+    /// `without` has all cells that have no result.
+    pub(super) fn new(
+        wb: &'a Workbook,
+        mut without: BTreeSet<CellCoord>,
+        replaced: Vec<CellCoord>,
+    ) -> Self {
+        for at in &replaced {
+            without.remove(at);
+        }
+        Self {
+            inputs: Inputs::new(wb).without(&without),
+            replaced,
+            formulas: None,
+            areas: Vec::new(),
+        }
+    }
+
+    /// Whether the numbers and formulas around a table are those of the file. Whether one of them
+    /// has no result only matters to the cells that use it.
+    pub(super) fn has_same_headers(&mut self, table: CellCoord) -> bool {
+        let unresolved = std::mem::take(&mut self.inputs.unresolved);
+        let is_same = !has_changed(&mut self.inputs, table);
+        self.inputs.unresolved = unresolved;
+        is_same
+    }
+
+    /// Whether nothing changed for a formula, nor for any formula that it could read. Each of
+    /// those is looked at once, unless something is found.
+    pub(super) fn is_same(&mut self, at: CellCoord) -> bool {
+        if has_changed(&mut self.inputs, at) || !self.find_formulas() {
+            return false;
+        }
+        // It is not there any more if another formula read it, and nothing was found.
+        let mut seen = Vec::new();
+        self.take((at.0, at.1, at.2, at.1, at.2), &mut seen);
+        let mut next = 0;
+        while let Some(&at) = seen.get(next) {
+            next += 1;
+            if !self.follow(at, &mut seen) {
+                // Another formula can read some of them and not what was found.
+                for (sheet, row, col) in seen {
+                    let formulas = self.formulas.get_or_insert_default();
+                    formulas.entry((sheet, col)).or_default().insert(row);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Take the formulas that this one reads. Returns whether it is as it was.
+    fn follow(&mut self, at: CellCoord, found: &mut Vec<CellCoord>) -> bool {
+        if has_changed(&mut self.inputs, at) {
+            return false;
+        }
+        let wb = self.inputs.wb;
+        let cell = wb.sheets.get(at.0).and_then(|s| s.get_cell(at.1, at.2));
+        let Some(formula) = cell.and_then(|cell| cell.formula.as_deref()) else {
+            return false;
+        };
+        if !self.inputs.spend(4 + formula.len() / 4) {
+            return false;
+        }
+        let ranges = Reads::of(wb, at, formula).ranges;
+        ranges.into_iter().all(|range| {
+            let before = found.len();
+            let columns = self.take(range, found);
+            let work = columns + self.areas.len() + found.len() - before;
+            self.inputs.spend(1 + work)
+        })
+    }
+
+    /// Returns how many columns with formulas there were.
+    fn take(&mut self, range: RangeKey, found: &mut Vec<CellCoord>) -> usize {
+        let Some(formulas) = &mut self.formulas else {
+            return 0;
+        };
+        let (sheet, r1, c1, r2, c2) = range;
+        let mut columns = 0;
+        for (&(_, col), rows) in formulas.range_mut((sheet, c1)..=(sheet, c2)) {
+            columns += 1;
+            let taken: Vec<u32> = rows.range(r1..=r2).copied().collect();
+            for row in taken {
+                rows.remove(&row);
+                found.push((sheet, row, col));
+            }
+        }
+        // A cell in such an area has its value from the formula in the first one.
+        for &(at, area) in &self.areas {
+            let is_apart = at.0 != sheet
+                || area.end_row < r1
+                || area.start_row > r2
+                || area.end_col < c1
+                || area.start_col > c2;
+            let rows = formulas.get_mut(&(at.0, at.2));
+            if !is_apart && rows.is_some_and(|rows| rows.remove(&at.1)) {
+                found.push(at);
+            }
+        }
+        columns
+    }
+
+    fn find_formulas(&mut self) -> bool {
+        if self.formulas.is_some() {
+            return true;
+        }
+        let wb = self.inputs.wb;
+        let mut count = 0;
+        let mut formulas = BTreeMap::<_, BTreeSet<u32>>::new();
+        for (index, sheet) in wb.sheets.iter().enumerate() {
+            for (&(row, col), cell) in sheet.cells.busy() {
+                let at = (index, row, col);
+                // What other tables show is a value for this one, and not worked out again.
+                let counts = cell.formula.is_some() && DataTable::of(cell).is_none();
+                if !counts || self.replaced.contains(&at) {
+                    continue;
+                }
+                count += 1;
+                formulas.entry((index, col)).or_default().insert(row);
+                self.areas.extend(cell.array_range.map(|area| (at, area)));
+            }
+        }
+        self.formulas = Some(formulas);
+        self.inputs.spend(count / 4)
     }
 }
 
