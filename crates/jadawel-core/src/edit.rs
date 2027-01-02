@@ -73,7 +73,7 @@ use crate::rules::SheetRules;
 use crate::security::SecurityLimits;
 use crate::table::{
     column_text, unique_column_name_against, validate_table_name, OpaqueTablePart, Table,
-    TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
+    TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch, MAX_TABLE_NAME_CHARS,
 };
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
@@ -3321,10 +3321,13 @@ impl EditSession {
                 for k in s.local_names.keys() {
                     used_names.insert(k.to_lowercase());
                 }
-                for t in &s.tables {
-                    used_names.insert(t.name.to_lowercase());
-                    used_names.insert(t.display_name.to_lowercase());
-                }
+            }
+            // Also those on a sheet of another workbook: its tables get their names one by one,
+            // and formulas would follow two of them.
+            let tables = wb.sheets.iter().flat_map(|s| &s.tables);
+            for t in tables.chain(&dup.tables) {
+                used_names.insert(t.name.to_lowercase());
+                used_names.insert(t.display_name.to_lowercase());
             }
             let mut renames: Vec<(String, String, String)> = Vec::new();
             for tbl in &mut dup.tables {
@@ -4181,12 +4184,31 @@ impl EditSession {
     }
 }
 
+/// A name for the copy of a table, as Excel gives it: `Sales2` for `Sales`. A long name gives up
+/// its end for the number, so that the new one has at most [`MAX_TABLE_NAME_CHARS`] units of
+/// UTF-16. Those are never fewer than its characters, which [`validate_table_name`] counts.
 fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> String {
+    // A file can have a table with a name that no table may have.
+    let base = validate_table_name(base).unwrap_or_else(|_| "Table".into());
+    let with_end = |end: String| {
+        let mut room = MAX_TABLE_NAME_CHARS - end.len();
+        let fits = base.chars().take_while(|ch| {
+            let left = room.checked_sub(ch.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
+        fits.collect::<String>() + &end
+    };
     let mut n = 2u32;
     loop {
-        let cand = format!("{base}{n}");
-        if !used_lower.contains(&cand.to_lowercase()) && validate_table_name(&cand).is_ok() {
-            return cand;
+        // With a number at its end, a name such as `AB` would be a cell. This one never is.
+        let plain = with_end(n.to_string());
+        let name = match validate_table_name(&plain) {
+            Ok(name) => name,
+            Err(_) => with_end(format!("_{n}")),
+        };
+        if !used_lower.contains(&name.to_lowercase()) {
+            return name;
         }
         n = n.saturating_add(1);
     }
