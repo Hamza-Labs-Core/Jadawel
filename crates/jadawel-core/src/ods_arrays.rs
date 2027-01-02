@@ -8,6 +8,7 @@
 //! the formula and of the results in the other cells. Those cells are emptied when the result gets
 //! smaller, so they only belong to the formula again if all of this is still true. What another
 //! program changed in them stays, as if somebody typed it, and so does everything without a mark.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
@@ -153,6 +154,22 @@ fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<f64> {
     }
 }
 
+/// How long the text of a value is. Only those that are copied as a whole count.
+fn text_bytes(value: &CellValue) -> usize {
+    match value {
+        CellValue::Text(text) => text.len(),
+        CellValue::RichText(runs) => runs.iter().map(|run| run.text.len()).sum(),
+        _ => 0,
+    }
+}
+
+fn text_of(value: &CellValue) -> Cow<'_, str> {
+    match value {
+        CellValue::Text(text) => Cow::Borrowed(text),
+        _ => Cow::Owned(value.to_plain_string()),
+    }
+}
+
 fn size_of(range: MergedRange) -> (u32, u32) {
     (
         range.end_row - range.start_row + 1,
@@ -208,6 +225,18 @@ impl Arrays {
         let left = self.room.checked_sub(work);
         self.room = left.unwrap_or(self.room);
         left.is_some()
+    }
+
+    /// Pay for a text before it is copied or looked through.
+    fn spend_text(&mut self, bytes: usize) -> bool {
+        self.spend(bytes / BYTES_PER_CELL)
+    }
+
+    /// A text that was paid for has this length in the file, where the same has to be paid.
+    fn settle_text(&mut self, paid: usize, bytes: usize) -> bool {
+        let (paid, due) = (paid / BYTES_PER_CELL, bytes / BYTES_PER_CELL);
+        self.room += paid.saturating_sub(due);
+        self.spend(due.saturating_sub(paid))
     }
 
     fn take(&mut self, range: MergedRange) {
@@ -298,31 +327,43 @@ impl Arrays {
                         add(2, &crate::write::number(number));
                     }
                     value => {
-                        let text = value.to_plain_string();
-                        if !self.spend(text.len() / BYTES_PER_CELL) {
+                        let bytes = text_bytes(value);
+                        if !self.spend_text(bytes) {
                             return None;
                         }
+                        let text = text_of(value);
                         // An error is a text in the file, and a text like one is an error then.
                         match CellError::from_code(&text) {
                             Some(error) => add(3, error.as_str()),
-                            None => add(3, &without_lost(&text)),
+                            None => {
+                                let text = without_lost(&text);
+                                if !self.settle_text(bytes, text.len()) {
+                                    return None;
+                                }
+                                add(3, &text);
+                            }
                         }
                     }
                 }
                 if let Some(link) = &cell.hyperlink {
-                    // A file has the value as the text of the link, and no other one.
-                    let (target, text) = if saved.is_some() {
-                        let address = link_address(link);
-                        let text = cell.value.to_plain_string();
-                        (
-                            link_target(&without_lost(&address)),
-                            without_lost(&text).into_owned(),
-                        )
-                    } else {
+                    if saved.is_none() {
                         let text = link.display.as_deref().unwrap_or_default();
-                        (link.target.to_string(), text.to_owned())
-                    };
-                    if !self.spend((target.len() + text.len()) / BYTES_PER_CELL) {
+                        if !self.spend_text(link.target.len() + text.len()) {
+                            return None;
+                        }
+                        add(4, &link.target);
+                        add(4, text);
+                        continue;
+                    }
+                    let bytes = link.target.len() + text_bytes(&cell.value);
+                    if !self.spend_text(bytes) {
+                        return None;
+                    }
+                    // A file has the value as the text of the link, and no other one.
+                    let target = link_target(&without_lost(&link_address(link)));
+                    let text = text_of(&cell.value);
+                    let text = without_lost(&text);
+                    if !self.settle_text(bytes, target.len() + text.len()) {
                         return None;
                     }
                     add(4, &target);

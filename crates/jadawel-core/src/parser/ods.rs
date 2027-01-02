@@ -1958,7 +1958,8 @@ fn parse_ods_cell_value(
 }
 
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)
-/// into standard A1 formula syntax (`SUM(A1:A5)` or `SUM(Sheet2!A1:B2)`).
+/// into standard A1 formula syntax (`SUM(A1:A5)` or `SUM(Sheet2!A1:B2)`). `{1;2|3;4}` is
+/// `{1,2;3,4}` there.
 pub fn convert_ods_formula(raw: &str) -> String {
     convert_expression(raw, None)
 }
@@ -1975,6 +1976,7 @@ pub(crate) fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
     let chars: Vec<char> = stripped.chars().collect();
     let mut i = 0usize;
     let mut in_quotes = false;
+    let mut in_list = false;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -1992,11 +1994,14 @@ pub(crate) fn convert_expression(raw: &str, prefix: Option<&str>) -> String {
                 continue;
             }
         }
-        if !in_quotes && ch == ';' {
-            out.push(',');
-        } else {
-            out.push(ch);
+        if !in_quotes && matches!(ch, '{' | '}') {
+            in_list = ch == '{';
         }
+        out.push(match ch {
+            ';' if !in_quotes => ',',
+            '|' if in_list && !in_quotes => ';',
+            _ => ch,
+        });
         i += 1;
     }
     out

@@ -106,19 +106,14 @@ fn after_formula(xml: &str, old: &str, new: &str) -> String {
     format!("{}{}", &xml[..start], xml[start..].replacen(old, new, 1))
 }
 
-#[test]
-fn a_result_grows_and_shrinks_after_each_format() {
-    for (formula, one, all) in [
-        ("=INDEX(B2:B4,A1)", "9", "3|9|5"),
-        ("=INDEX(B2:C4,2,A1)", "90", "9,90"),
-        ("=INDEX(B2:C4,A1,A1)", "90", "3,30|9,90|5,50"),
-        ("=LET(r,B2:B4,i,A1+0,INDEX(r,i)*2)", "18", "6|18|10"),
-        ("=IFERROR(INDEX(B2:B4,A1),\"none; [x]\")", "9", "3|9|5"),
-    ] {
+/// What a formula shows for 2 and for 0 in A1, also after each of several saves.
+fn grows_and_shrinks(cases: &[(&str, &str, &str)]) {
+    for &(text, one, all) in cases {
         for format in FORMATS {
             for (first, begin) in [("2", one), ("0", all)] {
-                let mut s = again(book(first, formula).workbook(), format);
-                let what = format!("{formula} in {format} from {first}");
+                let mut s = again(book(first, text).workbook(), format);
+                let what = format!("{text} in {format} from {first}");
+                assert_eq!(format!("={}", formula(&s, "F1")), text, "{what}");
                 assert_eq!(filled(&s), begin, "{what}");
                 assert!(state(&s, "F1").0, "{what}");
                 for (value, wanted) in [("0", all), ("2", one), ("0", all), ("2", one)] {
@@ -132,6 +127,40 @@ fn a_result_grows_and_shrinks_after_each_format() {
             }
         }
     }
+}
+
+#[test]
+fn a_result_grows_and_shrinks_after_each_format() {
+    grows_and_shrinks(&[
+        ("=INDEX(B2:B4,A1)", "9", "3|9|5"),
+        ("=INDEX(B2:C4,2,A1)", "90", "9,90"),
+        ("=INDEX(B2:C4,A1,A1)", "90", "3,30|9,90|5,50"),
+        ("=LET(r,B2:B4,i,A1+0,INDEX(r,i)*2)", "18", "6|18|10"),
+        ("=IFERROR(INDEX(B2:B4,A1),\"none; [x]\")", "9", "3|9|5"),
+    ]);
+}
+
+/// The rows of a list that is written in a formula stay rows, and its columns stay columns.
+#[test]
+fn a_list_keeps_its_rows_and_columns_in_each_format() {
+    grows_and_shrinks(&[
+        ("=INDEX({3;9;5},A1)", "9", "3|9|5"),
+        ("=INDEX({3,9,5},A1)", "9", "3,9,5"),
+        ("=INDEX({3,30;9,90;5,50},A1,2)", "90", "30|90|50"),
+        ("=INDEX({3,30;9,90;5,50},A1,A1)", "90", "3,30|9,90|5,50"),
+        (
+            "=INDEX({\"a;b\",\"c|d\";\"{e;f}\",\"g\"\"h;|i\"},A1,A1)",
+            "g\"h;|i",
+            "a;b,c|d|{e;f},g\"h;|i",
+        ),
+        (
+            "=LET(i,A1+0,INDEX({3;9;5},i)*SUM({1,2;3,4},MAX({0;-1},0))/10)",
+            "9",
+            "3|9|5",
+        ),
+    ]);
+    let xml = flat(&book("0", "=INDEX({3,30;9,90;5,50},A1,2)"));
+    assert!(xml.contains("of:=INDEX({3;30|9;90|5;50};[.A1];2)"));
 }
 
 #[test]
@@ -338,6 +367,8 @@ fn a_fixed_array_keeps_its_size() {
         ("INDEX(B2:B4,A1)", "F1:F3"),
         ("B2:C3*A1", "F1:G2"),
         ("SUM(B2:B4*C2:C4)", "F1"),
+        ("{1,2;3,4}*A1", "F1:G2"),
+        ("INDEX({3;9;5},A1)", "F1:F3"),
     ] {
         let mut wb = book("0", "").workbook().clone();
         let cell = Cell {
@@ -635,5 +666,55 @@ fn results_without_room_to_look_at_them_are_saved_as_values() {
         put(&mut s, "A1", "2");
         assert_eq!(column(&s, "G", 2..=3), ["2", ""], "{format}");
         assert_eq!(column(&s, "H", 2..=3), ["2", "3"], "{format}");
+    }
+}
+
+/// A long text or link that there is no room for is not paid for and takes nothing from the
+/// results after it, however many formulas give the same one.
+#[test]
+fn repeated_long_results_without_room_leave_it_to_the_others() {
+    let address = format!("https://example.org/{}", "a".repeat(3_200));
+    for (text, link, room) in [
+        ("=REPT(\"long \",6400)", None, 1_100),
+        ("x", Some(address.as_str()), 130),
+        ("=REPT(\"long \",3200)", Some("https://example.org/"), 1_100),
+    ] {
+        let mut s = session(&[("A1", "0"), ("B2", "3"), ("B3", text)]);
+        let all = ["D1", "E1", "F1", "G1"];
+        for cell in all {
+            put(&mut s, cell, "=INDEX($B$2:$B$3,$A$1)");
+            if link.is_some() {
+                s.set_hyperlink(0, 1, at(cell).start_col, link, "").unwrap();
+            }
+        }
+        put(&mut s, "H1", "=SEQUENCE(A1+2)");
+        let few = SecurityLimits {
+            max_materialized_cells: room,
+            ..SecurityLimits::default()
+        };
+        let long = shown(&s, "B3");
+        let check = |s: &mut EditSession, what: &str| {
+            assert_eq!(state(s, "D1"), (true, Some(at("D1:D2"))), "{what}");
+            for cell in &all[1..] {
+                assert_eq!(state(s, cell), (true, None), "{what}: {cell}");
+            }
+            assert_eq!(state(s, "H1"), (true, Some(at("H1:H2"))), "{what}");
+            // Those that are not known to be results stay.
+            put(s, "A1", "1");
+            assert_eq!(shown(s, "D2"), "", "{what}");
+            for cell in ["E2", "F2", "G2"] {
+                assert_eq!(shown(s, cell), long, "{what}: {cell}");
+            }
+            assert_eq!(column(s, "H", 1..=3), ["1", "2", "3"], "{what}");
+        };
+        let what = format!("{} letters, link {}", long.len(), link.is_some());
+        // The one who reads has no room, or the one who saves.
+        let mut read = opened(flat(&s).as_bytes(), "fods", &few);
+        check(&mut read, &format!("{what}, read"));
+        let small = opened(&saved(&s), "xlsx", &few);
+        for format in FORMATS {
+            let mut s = again(small.workbook(), format);
+            check(&mut s, &format!("{what}, saved as {format}"));
+        }
     }
 }
