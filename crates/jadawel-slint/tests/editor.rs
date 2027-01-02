@@ -3888,3 +3888,24 @@ fn transformed_json_refresh_is_explicit_and_rejects_network_locations() {
         assert!(!w.invoke_run_query(true, path.into()));
     }
 }
+
+#[test]
+fn a_header_that_is_too_long_is_refused_in_both_languages() {
+    let mut s = EditSession::new_blank(false);
+    for (row, text) in [(0, "Price"), (1, "3")] {
+        s.set_cell_input(0, row, 0, text).unwrap();
+    }
+    s.create_table(0, 0, 0, 1, 0, Default::default()).unwrap();
+    let w = editor(s);
+    let long = "n".repeat(256);
+    for (rtl, why) in [(false, "up to 255 characters"), (true, "255 حرفًا")] {
+        w.set_ui_rtl(rtl);
+        w.set_draft(long.as_str().into());
+        assert!(!w.invoke_action(A::Commit, 0));
+        assert!(w.get_message().contains(why), "{}", w.get_message());
+        // What was typed is still there to be shortened.
+        assert_eq!(w.get_draft(), long.as_str());
+    }
+    w.set_draft("Cost".into());
+    act(&w, A::Commit, 0);
+}

@@ -159,14 +159,7 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
         CellValue::Empty => Ok(String::new()),
         text @ (CellValue::Text(_) | CellValue::RichText(_)) => {
             let text = text.to_plain_string();
-            // A return becomes a line break.
-            let is_lost = |c: char| c != '\r' && crate::xml_text::is_written(c);
-            if !text.trim().is_empty() && text.contains(is_lost) {
-                tracing::debug!("refused a header that formulas cannot name in a file");
-                return Err(JadawelError::MalformedContent(
-                    TABLE_CHARACTER_MESSAGE.into(),
-                ));
-            }
+            check_letters(&text)?;
             Ok(text)
         }
         value => {
@@ -178,6 +171,47 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
             }
         }
     }
+}
+
+/// An error if the text of a header has a letter that formulas in a file cannot name.
+pub(super) fn check_letters(text: &str) -> Result<()> {
+    // A return becomes a line break.
+    let is_lost = |c: char| c != '\r' && crate::xml_text::is_written(c);
+    if !text.trim().is_empty() && text.contains(is_lost) {
+        tracing::debug!("refused a header that formulas cannot name in a file");
+        return Err(JadawelError::MalformedContent(
+            TABLE_CHARACTER_MESSAGE.into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`whole_column_names`] for these columns, or the error that says why there are none.
+pub(super) fn whole_names(wanted: &[Wanted<'_>]) -> Result<Vec<String>> {
+    whole_column_names(wanted).ok_or_else(|| {
+        tracing::debug!("refused a header that is too long");
+        JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
+    })
+}
+
+/// The value of a header that says `text`, when its column gets `name`: the same text, perhaps
+/// with a number after it. The parts of the text keep their fonts. An error if the name is cut.
+pub(super) fn named(old: Option<&CellValue>, text: &str, name: &str) -> Result<CellValue> {
+    let shown = column_text(name);
+    // As the names of columns have them.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(added) = shown.strip_prefix(text.as_str()) else {
+        tracing::debug!("refused a header that is too long");
+        return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+    };
+    let Some(CellValue::RichText(runs)) = old else {
+        return Ok(CellValue::text(&*shown));
+    };
+    let mut runs = with_plain_breaks(runs);
+    if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
+        last.text = format!("{}{added}", last.text).into();
+    }
+    Ok(CellValue::RichText(runs.into()))
 }
 
 /// The cells of `row` as the header of a table, each with the name that its column gets. A blank
@@ -192,12 +226,6 @@ pub(super) fn header_cells<'a>(
     cols: std::ops::RangeInclusive<u32>,
     names: impl Fn(usize) -> Option<&'a str>,
 ) -> Result<Vec<(String, Cell)>> {
-    // As the names of columns have them.
-    let with_breaks = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
-    let too_long = || {
-        tracing::debug!("refused a header that is too long");
-        JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
-    };
     let texts = cols.clone().map(|col| {
         let text = header_text(wb, wb.sheets[sheet].get_cell(row, col))?;
         let column = to_column(&text).into_owned();
@@ -212,24 +240,16 @@ pub(super) fn header_cells<'a>(
         }
     });
     let wanted: Vec<Wanted<'_>> = wanted.collect();
-    let all = whole_column_names(&wanted).ok_or_else(too_long)?;
+    let all = whole_names(&wanted)?;
     let mut out = Vec::new();
     for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
         let old = wb.sheets[sheet].get_cell(row, col);
         let is_blank = text.trim().is_empty();
-        let shown = column_text(&name);
-        let mut value = CellValue::text(&*shown);
-        if !is_blank {
-            let added = shown.strip_prefix(with_breaks(text).as_str());
-            let added = added.ok_or_else(too_long)?;
-            if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
-                let mut runs = with_plain_breaks(runs);
-                if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
-                    last.text = format!("{}{added}", last.text).into();
-                }
-                value = CellValue::RichText(runs.into());
-            }
-        }
+        let value = if is_blank {
+            CellValue::text(column_text(&name))
+        } else {
+            named(old.map(|cell| &cell.value), text, &name)?
+        };
         let cell = Cell {
             value,
             style_id: old.map_or(0, |cell| cell.style_id),

@@ -555,6 +555,11 @@ fn a_linked_shape_keeps_to_its_column() {
         assert_eq!(link(&session), "Sales[Column1]");
         assert!(session.redo());
         assert_eq!(link(&session), format!("Sales[[{first}]]"));
+
+        // The same when somebody types over the header.
+        let typed = first.replace("Price", "Cost");
+        session.set_cell_input(0, 0, 0, &typed).unwrap();
+        assert_eq!(link(&session), format!("Sales[[{typed}]]"));
     }
 }
 

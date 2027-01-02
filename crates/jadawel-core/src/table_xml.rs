@@ -2,6 +2,8 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
+use std::ops::Range;
+
 use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
 use crate::formula::tables::column_named;
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
@@ -295,6 +297,45 @@ pub(crate) fn rewrite_references(
     action: Option<&StructuredRefRewrite<'_>>,
     is_table: impl Fn(&str) -> bool,
 ) -> String {
+    walk_references(formula, action, is_table, |_, _| {})
+}
+
+/// The places of the references in a formula that `is_meant` picks, each from the name of its
+/// table on. It gets that name, if there is one, and the brackets with what is in them. Two of them
+/// with a colon between are one range, and have one place.
+pub(crate) fn find_references(
+    formula: &str,
+    is_meant: impl Fn(Option<&str>, &str) -> bool,
+) -> Vec<Range<usize>> {
+    let mut found: Vec<(Range<usize>, bool)> = Vec::new();
+    walk_references(
+        formula,
+        None,
+        |_| false,
+        |table, place| {
+            let start = table.as_ref().map_or(place.start, |table| table.start);
+            let is_found = is_meant(table.map(|table| &formula[table]), &formula[place.clone()]);
+            match found.last_mut() {
+                Some((before, is_any)) if formula[before.end..start].trim() == ":" => {
+                    before.end = place.end;
+                    *is_any |= is_found;
+                }
+                _ => found.push((start..place.end, is_found)),
+            }
+        },
+    );
+    let found = found.into_iter().filter(|(_, is_found)| *is_found);
+    found.map(|(place, _)| place).collect()
+}
+
+/// Does what [`rewrite_references`] says, and tells `seen` about all brackets of tables:
+/// where the name of the table is, if there is one, and where they are.
+fn walk_references(
+    formula: &str,
+    action: Option<&StructuredRefRewrite<'_>>,
+    is_table: impl Fn(&str) -> bool,
+    mut seen: impl FnMut(Option<Range<usize>>, Range<usize>),
+) -> String {
     let bytes = formula.as_bytes();
     let given = std::cell::OnceCell::new();
     let is_parameter = |at: usize| {
@@ -376,6 +417,7 @@ pub(crate) fn rewrite_references(
                 .filter(|&end| next == j || !is_external_workbook_ref(formula, end));
             if let Some(end) = end {
                 let bracket_part = &formula[next..end];
+                seen(Some(ident_start..j), next..end);
                 let old = format!("{ident}{bracket_part}");
                 let new = action.map(|a| rewrite_one_sref(Some(ident), bracket_part, a));
                 match new.filter(|new| *new != old) {
@@ -440,6 +482,9 @@ pub(crate) fn rewrite_references(
                 let before = formula[..i].trim_end().chars().next_back();
                 let is_kept =
                     external.is_some() || before.is_some_and(is_ident_char) || is_parameter(i);
+                if !is_kept {
+                    seen(None, i..end);
+                }
                 match action.filter(|_| !is_kept) {
                     Some(action) => out.push_str(&rewrite_one_sref(None, &formula[i..end], action)),
                     None => out.push_str(&formula[i..end]),
@@ -798,11 +843,11 @@ pub fn escape_xml_attr(s: &str) -> String {
     out
 }
 
-/// The same for a formula in an attribute, where a tab or a line break can be in the name of a
-/// column. As they are, they would be read as spaces.
-pub(crate) fn escape_xml_attr_formula(formula: &str) -> String {
-    let mut out = String::with_capacity(formula.len());
-    for piece in formula.split_inclusive(['\t', '\n', '\r']) {
+/// The same for a text whose tabs and line breaks count, such as the name of a column in a
+/// formula. As they are, they would be read as spaces.
+pub(crate) fn escape_xml_attr_exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(['\t', '\n', '\r']) {
         let text = piece.trim_end_matches(['\t', '\n', '\r']);
         out.push_str(&escape_xml_attr(text));
         for ch in piece[text.len()..].chars() {

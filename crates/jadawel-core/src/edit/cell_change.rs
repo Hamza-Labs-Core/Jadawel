@@ -299,10 +299,10 @@ impl EditSession {
         }
         mutate(&mut self.wb);
         totals.follow(&mut self.wb);
-        let result = if self.drawings_fit() {
-            self.recalculate()
-        } else {
-            Err(drawings_too_large())
+        let result = match paste::check_new_names(&old, &self.wb) {
+            Ok(()) if self.drawings_fit() => self.recalculate(),
+            Ok(()) => Err(drawings_too_large()),
+            Err(error) => Err(error),
         };
         let report = match result {
             Ok(report) if self.total_cells() <= self.wb.max_cells() => report,
