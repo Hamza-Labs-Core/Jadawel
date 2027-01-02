@@ -1924,6 +1924,40 @@ impl Workbook {
         &self.old_results
     }
 
+    /// Take out all hidden sheets, for a window that only shows the others. The cells whose result
+    /// may be out of date stay with their sheets, which have other numbers then.
+    pub fn remove_hidden_sheets(&mut self) {
+        use crate::formula::OldResult;
+        let mut left = 0..;
+        let places: Vec<Option<usize>> = (self.sheets.iter())
+            .map(|sheet| sheet.is_visible().then(|| left.next()).flatten())
+            .collect();
+        if !places.contains(&None) {
+            return;
+        }
+        self.sheets.retain(Sheet::is_visible);
+        let place = |&(sheet, row, col): &(usize, u32, u32)| {
+            Some((places.get(sheet).copied().flatten()?, row, col))
+        };
+        let old = self.old_results.iter().filter_map(|(at, why)| {
+            let why = match why {
+                // The cell that it reads can be on a sheet that is gone.
+                OldResult::Reads(read) => place(read).map_or(OldResult::Formula, OldResult::Reads),
+                // And so can the name that it does not find, as in `Secret!Rate` or in one of
+                // several sheets. Only a sheet that is left may be named.
+                OldResult::Name(name)
+                    if (name.rsplit_once('!'))
+                        .is_some_and(|(on, _)| self.sheet_index_by_name(on).is_none()) =>
+                {
+                    OldResult::Formula
+                }
+                why => why.clone(),
+            };
+            Some((place(at)?, why))
+        });
+        self.old_results = Arc::new(old.collect());
+    }
+
     /// Read a formula of this workbook.
     pub(crate) fn parse_formula(
         &self,

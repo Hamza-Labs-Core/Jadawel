@@ -405,7 +405,7 @@ impl ViewerState {
     pub fn with_clipboard(mut workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
         // This is a read-only display snapshot. Never expose hidden sheets to
         // viewer navigation, search or clipboard actions.
-        workbook.sheets.retain(Sheet::is_visible);
+        workbook.remove_hidden_sheets();
         workbook.region = region::region();
         if workbook.sheets.is_empty() {
             workbook.sheets.push(Sheet::new("Sheet1"));
@@ -1304,13 +1304,15 @@ fn dark_page_theme(shade: i32) -> RenderTheme {
     }
 }
 
-/// The layout of a sheet, with what its formatting rules make of the cells.
+/// The layout of a sheet, with what its formatting rules make of the cells and the marks of those
+/// whose result was out of date when the file was saved.
 fn sheet_layout(workbook: &Workbook, index: usize) -> GridLayout {
     use jadawel_core::CalcClock;
     let mut layout = GridLayout::for_sheet(&workbook.sheets[index]);
     let now = jadawel_core::SystemClock.local_datetime().ok();
     let rules = jadawel_core::rules::SheetRules::for_sheet(workbook, index, now, None);
     layout.set_rules(rules);
+    layout.set_old_results(index, workbook.old_results());
     layout
 }
 
