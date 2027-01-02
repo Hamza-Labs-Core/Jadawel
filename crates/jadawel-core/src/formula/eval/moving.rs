@@ -200,6 +200,13 @@ impl Moving {
         }
     }
 
+    /// Work out something else for a formula.
+    pub(super) fn replace(&mut self, at: CellCoord, expr: &Expr) {
+        if let Some(reader) = self.held.get_mut(&at) {
+            reader.expr = expr.clone();
+        }
+    }
+
     /// Take note of a formula if it has such a function.
     pub(super) fn hold(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) {
         if !self.possible || self.held.contains_key(&at) || !moves(wb, at, expr, self.in_names) {

@@ -1620,10 +1620,12 @@ fn groups_of_many_rows_add_up_to_the_same_however_they_are_put_together() {
                     let new = book("", "", &formula);
                     let again = EditSession::from_workbook(reopened(new.workbook()));
                     for mut s in [new, again] {
-                        for _ in 0..2 {
-                            s.recalculate_with_date(None).unwrap();
+                        // A file keeps all digits, so it has the same one before anything is
+                        // worked out again.
+                        for _ in 0..3 {
                             assert_eq!(value(&s, "F1"), CellValue::Number(wanted), "{formula}");
                             assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                            s.recalculate_with_date(None).unwrap();
                         }
                     }
                 }
@@ -1665,10 +1667,65 @@ fn a_small_group_decides_about_the_largest_number() {
                 let new = book("", "", &formula);
                 let again = EditSession::from_workbook(reopened(new.workbook()));
                 for mut s in [new, again] {
-                    for _ in 0..2 {
-                        s.recalculate_with_date(None).unwrap();
+                    for _ in 0..3 {
                         assert_eq!(value(&s, "F1"), wanted, "{formula}");
                         assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same if the small ones have both signs, and there is no room for some of them beside the large
+/// ones. What is left of all of them together decides it, and not each one by itself.
+#[test]
+fn what_is_left_of_small_numbers_decides_about_the_largest_one() {
+    let many = "0*ROW(A524289:A1048576)";
+    let two = "0*ROW(A1048575:A1048576)";
+    let tiny = "1/2^1000/2^40";
+    for (small, fits) in [
+        (
+            vec![format!("{many}-1/2^1000"), "(1+1/2^20)/2^1020".into()],
+            true,
+        ),
+        (
+            vec![format!("{many}+1/2^1000"), "-(1+1/2^20)/2^1020".into()],
+            false,
+        ),
+        // The others leave nothing, so the tiny one decides.
+        (
+            vec!["1".into(), format!("{two}-0.5"), format!("-{tiny}")],
+            true,
+        ),
+        (vec!["1".into(), format!("{two}-0.5"), tiny.into()], false),
+        // The others leave the smallest number that there is room for, which is more.
+        (vec![format!("{two}-1/2^975"), tiny.into()], true),
+        (vec![format!("{two}+1/2^975"), format!("-{tiny}")], false),
+    ] {
+        let mut values = small.clone();
+        values.extend(["(2^1023-2^970)*2", "2^969", "2^969"].map(String::from));
+        let mut backwards = values.clone();
+        backwards.reverse();
+        let mut between = values.clone();
+        between.rotate_left(1);
+        for order in [values, backwards, between] {
+            let turned: Vec<String> = order.iter().map(|value| format!("-({value})")).collect();
+            for (order, sign) in [(order, 1.), (turned, -1.)] {
+                let formula = format!("=AGGREGATE(9,6,{})", order.join(","));
+                let wanted = if fits {
+                    CellValue::Number(f64::MAX * sign)
+                } else {
+                    CellValue::Error(jadawel_core::CellError::Num)
+                };
+                let new = book("", "", &formula);
+                let again = EditSession::from_workbook(reopened(new.workbook()));
+                for mut s in [new, again] {
+                    for _ in 0..3 {
+                        assert_eq!(value(&s, "F1"), wanted, "{formula}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
                     }
                 }
             }

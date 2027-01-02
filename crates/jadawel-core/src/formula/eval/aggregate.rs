@@ -185,14 +185,26 @@ impl Total {
         }
         if self.large.value().abs() >= two_to(900 - Self::POWER) {
             // Beside one of this size the small ones only count if it is just between two numbers.
-            for part in self.small.parts {
+            for part in self.small.parts.into_iter().rev() {
                 let number = part * two_to(-Self::POWER);
-                // Where there is no room for it, it is enough on which side of zero it is.
-                self.large.add(if number == 0. {
-                    f64::from_bits(1).copysign(part)
-                } else {
-                    number
-                });
+                if number * two_to(Self::POWER) == part {
+                    self.large.add(number);
+                    continue;
+                }
+                // There is no room for this one, and for none of the others: their digits come after
+                // its last one. All of them together are on the same side of zero as this one, and
+                // that is enough. They are less than the smallest number in small, so if that is
+                // left of the others already, it says more.
+                let smallest = f64::from_bits(1);
+                if self
+                    .large
+                    .parts
+                    .first()
+                    .is_none_or(|first| first.abs() != smallest)
+                {
+                    self.large.add(smallest.copysign(part));
+                }
+                break;
             }
             return self.large.value() / count * two_to(Self::POWER);
         }
