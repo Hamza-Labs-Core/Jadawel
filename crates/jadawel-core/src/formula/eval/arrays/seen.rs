@@ -1605,8 +1605,10 @@ impl Look<'_> {
         if !self.has_only_texts(cells) {
             return false;
         }
-        // A name has the value itself. Anything else can still be a part of a block.
+        // A name has the value itself. Anything else can still be a part of a block, and so can one
+        // that is there several times for a zero in a cell.
         let is_value = value.number.held == Held::Value
+            && !value.can_repeat
             && (matches!(arg, Expr::Name(_)) || self.is_literal(arg));
         !is_value
     }
@@ -2052,7 +2054,9 @@ impl Look<'_> {
                 let mut seen: Vec<Seen> = seen.collect();
                 if adds_up(name) {
                     for (arg, value) in args.iter().zip(&mut seen) {
-                        let is_read = matches!(value.number.kind, Kind::Bool | Kind::Text);
+                        // With a zero in a cell it is a block, and then TRUE does not count.
+                        let is_read = matches!(value.number.kind, Kind::Bool | Kind::Text)
+                            && !value.can_repeat;
                         if is_read && value.known().is_some() && self.is_literal(arg) {
                             value.number.kind = Kind::Number;
                         }
@@ -2407,7 +2411,9 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
     };
     // Any other place can be a zero later, as a cell can.
     let is_open = |place: &Seen| !place.number.is_never_zero();
-    let can_repeat = from.can_repeat
+    // A row and a column that are never a zero give one cell of it, however many it has.
+    let is_picked = matches!(places, [row, col] if !is_open(row) && !is_open(col));
+    let can_repeat = (from.can_repeat && !is_picked)
         || match places {
             [row, col] => (from.rows && is_open(row)) || (from.cols && is_open(col)),
             [place] => from.fills() && is_open(place),
@@ -2749,17 +2755,25 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         let numbers: Option<Vec<f64>> = seen.iter().map(|value| one(*value)).collect();
         numbers.and_then(|numbers| worked_out(name, &numbers))
     };
-    // One that can be there several times is not known as a part of a total.
-    let repeats = seen.iter().any(|value| value.repeats(name));
+    // One that can be there several times is not known as a part of a total. Zeros are nothing
+    // together, and the average of any number of them is one too.
+    let is_zero = |value: &Seen| value.fixed() == Some(0.);
+    let repeats = !seen.iter().all(is_zero) && seen.iter().any(|value| value.repeats(name));
     let known = made_of(Seen::known);
     let is = known.filter(|_| !repeats);
     // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, but
-    // whether it counts for an average is not described, see [`known_gaps`].
+    // whether it counts for an average is not described, see [`known_gaps`]. FALSE adds nothing
+    // either, and without any number the others have a zero as well.
+    let is_nothing_left = name != "AVERAGE" && seen.iter().all(|value| value.known() == Some(0.));
     let can_be_left_out = |value: &Seen| {
-        let kind = value.number.kind;
-        value.known().is_some_and(f64::is_finite)
-            && kind != Kind::Number
-            && !(kind == Kind::Blank && name == "SUM")
+        let counts_as_zero = match value.number.kind {
+            Kind::Number => true,
+            Kind::Blank => name == "SUM",
+            Kind::Bool | Kind::Text => {
+                is_nothing_left || (name == "SUM" && value.known() == Some(0.))
+            }
+        };
+        value.known().is_some_and(f64::is_finite) && !counts_as_zero
     };
     let is_unsure = adds_up(name) && seen.iter().any(can_be_left_out);
     if let Some(is) = is.filter(|is| !is_unsure || is.is_nan()) {
