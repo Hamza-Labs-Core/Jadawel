@@ -86,7 +86,7 @@ impl Seen {
     }
 
     fn error() -> Self {
-        Self::one(Number::error())
+        Self::one(Number::error(Fault::Other))
     }
 
     fn block(rows: bool, cols: bool) -> Self {
@@ -162,12 +162,52 @@ enum Kind {
     Blank,
 }
 
+/// What a known error is. `IFNA` only puts something in the place of one of them.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// `#N/A`.
+    Missing,
+    /// Certainly another one.
+    Other,
+    /// It can be either.
+    Unclear,
+}
+
+impl Fault {
+    fn of(error: CellError) -> Self {
+        match error {
+            CellError::Na => Self::Missing,
+            CellError::Unknown => Self::Unclear,
+            _ => Self::Other,
+        }
+    }
+
+    /// The error that is found first when these are worked out in order, if one of them is
+    /// certainly an error. One before it that is not known can be another error.
+    fn first<'a>(numbers: impl IntoIterator<Item = &'a Number>) -> Option<Self> {
+        let mut is_known = true;
+        for number in numbers {
+            if number.is_error() {
+                return Some(if is_known {
+                    number.fault
+                } else {
+                    Self::Unclear
+                });
+            }
+            is_known &= number.is.is_some();
+        }
+        None
+    }
+}
+
 /// A number for a row or column, as far as it can be seen.
 #[derive(Clone, Copy)]
 struct Number {
     /// An error is not a number, or not a finite one.
     is: Option<f64>,
     kind: Kind,
+    /// Which error it is, if [`Self::is_error`].
+    fault: Fault,
     never_zero: bool,
     /// It comes from something that a function was told, known or not. Somebody who writes
     /// `INDEX(A1:A9,B1)` wants one of the cells, but a function can be called with anything.
@@ -179,6 +219,7 @@ impl Number {
         Self {
             is: Some(number),
             kind: Kind::Number,
+            fault: Fault::Other,
             never_zero: false,
             is_told: false,
         }
@@ -206,17 +247,26 @@ impl Number {
         }
     }
 
-    fn error() -> Self {
-        Self::of(f64::NAN)
+    fn error(fault: Fault) -> Self {
+        Self {
+            fault,
+            ..Self::of(f64::NAN)
+        }
     }
 
     fn unknown(is_told: bool) -> Self {
         Self {
             is: None,
             kind: Kind::Number,
+            fault: Fault::Other,
             never_zero: false,
             is_told,
         }
+    }
+
+    /// Whether it is certainly an error.
+    fn is_error(&self) -> bool {
+        self.is.is_some_and(|number| !number.is_finite())
     }
 
     /// Whether `INDEX` can give all rows or columns for it.
@@ -248,9 +298,16 @@ impl Number {
     /// function was told says it.
     fn either(all: &[Self], is_told: bool) -> Self {
         let can_be_zero = |number: &Self| number.is_told || number.can_mean_all();
+        let is_told = is_told || all.iter().any(can_be_zero);
+        if !all.is_empty() && all.iter().all(Self::is_error) {
+            return Self {
+                is_told,
+                ..Self::error(Fault::Unclear)
+            };
+        }
         Self {
             never_zero: all.iter().all(|number| number.is_never_zero()),
-            ..Self::unknown(is_told || all.iter().any(can_be_zero))
+            ..Self::unknown(is_told)
         }
     }
 
@@ -261,9 +318,16 @@ impl Number {
 
     fn binary(self, op: BinaryOp, other: Self) -> Self {
         let is_told = self.is_told || other.is_told;
-        let is_error = |number: Self| number.is.is_some_and(|n| !n.is_finite());
-        let known = if is_error(self) || is_error(other) {
-            Some(Self::error())
+        let known = if let Some(fault) = Fault::first(&[self, other]) {
+            Some(Self::error(fault))
+        } else if op == BinaryOp::Div && other.is == Some(0.) {
+            // What is divided can be another error, if it is not known.
+            let is_known = self.is.is_some();
+            Some(Self::error(if is_known {
+                Fault::Other
+            } else {
+                Fault::Unclear
+            }))
         } else {
             let all = self.is.zip(other.is);
             match op {
@@ -418,7 +482,7 @@ impl Look<'_> {
             Expr::Number(number) => Seen::one(Number::of(*number)),
             Expr::Bool(is_true) => Seen::one(Number::truth(*is_true)),
             Expr::Missing => Seen::one(Number::blank()),
-            Expr::Error(_) => Seen::error(),
+            Expr::Error(error) => Seen::one(Number::error(Fault::of(*error))),
             Expr::Text(text) => {
                 let number = match regional_number(self.wb, text) {
                     Some(Ok(number)) => Number::text(number),
@@ -439,13 +503,18 @@ impl Look<'_> {
                             CellValue::Error(_) => true,
                             _ => false,
                         });
+                    // One of these can be what `IFERROR` or `IFNA` puts something else for.
+                    let has_error = values
+                        .iter()
+                        .take(MOST_VALUES)
+                        .any(|value| matches!(value, CellValue::Error(_)));
                     self.seen = self
                         .seen
                         .saturating_add(values.len().min(MOST_VALUES) as u64);
                     Seen {
                         number: Number {
                             never_zero,
-                            ..Number::unknown(self.is_inside)
+                            ..Number::unknown(self.is_inside || has_error)
                         },
                         ..Seen::sure(rows > 1, cols > 1)
                     }
@@ -464,7 +533,7 @@ impl Look<'_> {
             Expr::Name(name) => match self.find(name) {
                 Some(Given::Value(value)) => *value,
                 // Without a call it is an error.
-                Some(Given::Function(_)) => Seen::one(Number::unknown(false)),
+                Some(Given::Function(_)) => Seen::error(),
                 None => match lines::definition(self.wb, at, name) {
                     Some(_) if depth >= MAX_DEPTH => Seen::anything(),
                     Some((sheet, definition)) => {
@@ -520,7 +589,7 @@ impl Look<'_> {
             (BLOCK, [expr]) => return self.part(at, expr, depth),
             ("LET", _) => return self.named(at, args, depth),
             // Without a call it is an error.
-            ("LAMBDA", _) => return Seen::one(Number::unknown(false)),
+            ("LAMBDA", _) => return Seen::error(),
             ("ISOMITTED", _) => return Seen::one(Number::unknown(true)),
             ("@APPLY", [function, args @ ..]) => {
                 let Given::Function(function) = self.given(at, function, depth) else {
@@ -567,9 +636,11 @@ impl Look<'_> {
                 if let Some(number) = test.known() {
                     // A text with a number is not true or false.
                     if !number.is_finite() || test.number.kind == Kind::Text {
-                        let mut found = Seen::error();
-                        found.number.is_told = test.number.is_told;
-                        return found;
+                        let fault = Fault::first([&test.number]).unwrap_or(Fault::Other);
+                        return Seen::one(Number {
+                            is_told: test.number.is_told,
+                            ..Number::error(fault)
+                        });
                     }
                     let chosen = if number == 0. { no } else { yes };
                     let mut found = self.part(at, chosen, depth);
@@ -582,6 +653,9 @@ impl Look<'_> {
             ("CHOOSE", [which, rest @ ..]) if !rest.is_empty() => {
                 let which = self.part(at, which, depth);
                 if let Some(number) = which.known() {
+                    if which.number.is_error() {
+                        return which;
+                    }
                     let is_one = number >= 1. && number < args.len() as f64;
                     let Some(arg) = args.get(number as usize).filter(|_| is_one) else {
                         return Seen::error();
@@ -605,8 +679,12 @@ impl Look<'_> {
                     }
                 }
                 let mut found = result(name, args, &seen);
+                // What is made of an error, such as 1 or 0 by `ISERROR`, is not looked at.
+                let is_choice = matches!(name, "IFERROR" | "IFNA" | "IFS" | "SWITCH");
+                let has_error = seen.iter().any(|value| value.number.is_error());
                 // `INDEX` says more itself. The others here get a function that says anything.
                 let is_open = self.is_inside && name != "INDEX"
+                    || has_error && !is_choice
                     || matches!(name, "MAP" | "SCAN" | "BYROW" | "BYCOL");
                 found.number.is_told |= is_open && found.number.is.is_none();
                 found
@@ -690,16 +768,37 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
         size.is_some_and(|size| size != Some(1.))
     };
     match (name, seen) {
-        ("INDEX", [from, places @ ..]) if matches!(places.len(), 1 | 2) => index(*from, places),
+        ("INDEX", [from, places @ ..]) if matches!(places.len(), 1 | 2) => {
+            index(*from, places, args.first().and_then(size))
+        }
         ("INDEX", _) => Seen::anything(),
         ("IFERROR" | "IFNA", [value, fallback]) => {
-            let number = match value.known() {
-                Some(number) if number.is_finite() => value.number,
-                _ => Number::either(&[value.number, fallback.number], false),
+            let is_error = value.number.is_error();
+            // Whether the fallback is used, if that is certain.
+            let is_used = match value.number.fault {
+                _ if value.known().is_none() => None,
+                _ if !is_error => Some(false),
+                _ if name == "IFERROR" => Some(true),
+                Fault::Missing => Some(true),
+                Fault::Other => Some(false),
+                Fault::Unclear => None,
+            };
+            let number = match is_used {
+                Some(false) => value.number,
+                Some(true) => Number {
+                    is_told: value.number.is_told || fallback.number.is_told,
+                    ..fallback.number
+                },
+                // Which error it is decides between the two.
+                None => Number::either(&[value.number, fallback.number], is_error),
             };
             Seen {
                 number,
-                is_many: value.is_many,
+                is_many: if is_used == Some(true) {
+                    fallback.is_many
+                } else {
+                    value.is_many
+                },
                 ..value.with(*fallback)
             }
         }
@@ -715,7 +814,7 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 number: if is_complete {
                     chosen(is_switch, seen)
                 } else {
-                    Number::error()
+                    Number::error(Fault::Other)
                 },
                 ..like(all())
             }
@@ -784,8 +883,61 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
     }
 }
 
-/// What `INDEX` gives for a row, a column or both.
-fn index(from: Seen, places: &[Seen]) -> Seen {
+/// How many rows and columns a range or a list that is written in the formula has.
+fn size(from: &Expr) -> Option<(f64, f64)> {
+    match from {
+        Expr::RangeRef {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            ..
+        } => Some((
+            f64::from(start_row.abs_diff(*end_row)) + 1.,
+            f64::from(start_col.abs_diff(*end_col)) + 1.,
+        )),
+        Expr::Array(grid) => {
+            let (rows, cols) = grid.size();
+            Some((rows as f64, cols as f64))
+        }
+        _ => None,
+    }
+}
+
+/// The error that `INDEX` certainly gives: what it looks in is one, or a place is one or outside.
+fn index_fault(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Option<Fault> {
+    if places.iter().any(|place| place.fills()) {
+        return None;
+    }
+    let source = if from.number.is_error() && !from.fills() {
+        from.number
+    } else if size.is_some() {
+        Number::of(1.)
+    } else {
+        Number::unknown(false)
+    };
+    let most = match (size, places) {
+        (Some((1., cols)), [_]) => [Some(cols), None],
+        (Some((rows, cols)), _) => [Some(rows), Some(cols)],
+        (None, _) => [None, None],
+    };
+    let mut numbers = vec![source];
+    for (place, most) in places.iter().zip(most) {
+        let is_outside = place.number.is.is_some_and(|number| {
+            number.trunc() < 0. || most.is_some_and(|most| number.trunc() > most)
+        });
+        numbers.push(if is_outside && !place.number.is_error() {
+            Number::error(Fault::Other)
+        } else {
+            place.number
+        });
+    }
+    Fault::first(&numbers)
+}
+
+/// What `INDEX` gives for a row, a column or both. The size of what it looks in is there if it is
+/// certain.
+fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
     let all = |place: &Seen| place.number.can_mean_all();
     let (rows, cols) = match places {
         [row, col] => (from.rows && all(row), from.cols && all(col)),
@@ -798,10 +950,24 @@ fn index(from: Seen, places: &[Seen]) -> Seen {
     let is_told = from.number.is_told
         || from.number.can_mean_all()
         || places.iter().any(|place| place.number.is_told);
+    if let Some(fault) = index_fault(from, places, size) {
+        return Seen::one(Number {
+            is_told,
+            ..Number::error(fault)
+        });
+    }
     let found = Seen {
-        number: Number {
-            never_zero: from.number.is_never_zero(),
-            ..Number::unknown(is_told)
+        number: if from.number.is_error() {
+            // All values of this block are errors.
+            Number {
+                is_told,
+                ..Number::error(Fault::Unclear)
+            }
+        } else {
+            Number {
+                never_zero: from.number.is_never_zero(),
+                ..Number::unknown(is_told)
+            }
         },
         ..Seen::block(rows, cols)
     };
@@ -821,15 +987,17 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
         _ => (None, seen),
     };
     let (pairs, last) = rest.as_chunks::<2>();
-    let mut is_told = which.is_some_and(|which| which.number.is_told);
+    // `SWITCH` compares an error as well, and what comes of that is not looked at.
+    let is_open = |value: &Seen| value.number.is_told || is_switch && value.number.is_error();
+    let mut is_told = which.is_some_and(is_open);
     let mut values = Vec::new();
-    // Without one for all other cases it is an error.
-    let mut end = Number::error();
+    // Without one for all other cases it is #N/A.
+    let mut end = Number::error(Fault::Missing);
     if let (true, [other]) = (is_switch, last) {
         end = other.number;
     }
     for [case, value] in pairs {
-        is_told |= case.number.is_told;
+        is_told |= is_open(case);
         let test = match which {
             Some(which) => which
                 .is_same(*case)
@@ -840,7 +1008,7 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
         };
         match test {
             Some(test) if !test.is_finite() => {
-                end = Number::error();
+                end = Number::error(case.number.fault);
                 break;
             }
             Some(test) if test != 0. => {
@@ -861,6 +1029,30 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
 
 /// The number that a function gives, if its arguments say that.
 fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
+    if (name, seen.len()) == ("NA", 0) {
+        return Number::error(Fault::Missing);
+    }
+    let found = Number::from(numbers);
+    // None of these passes over an error.
+    let keeps_errors = match seen.len() {
+        1 => matches!(
+            name,
+            "ABS" | "COS" | "EXP" | "LN" | "SIN" | "SQRT" | "INT" | "SIGN" | "TRUNC"
+        ),
+        2 => matches!(name, "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" | "MOD"),
+        _ => false,
+    };
+    if keeps_errors || adds_up(name) {
+        if let Some(fault) = Fault::first(numbers) {
+            // Those that want one number can have #VALUE! for #N/A.
+            let is_other = |number: &Number| !number.is_error() || number.fault == Fault::Other;
+            let is_same = adds_up(name) || numbers.iter().all(is_other);
+            return Number {
+                is_told: found.is_told,
+                ..Number::error(if is_same { fault } else { Fault::Unclear })
+            };
+        }
+    }
     let known: Option<Vec<f64>> = seen.iter().map(|value| value.known()).collect();
     let is = known.and_then(|known| {
         let number = match (name, known.as_slice()) {
@@ -882,16 +1074,15 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
                 };
                 decimal::round(*n, digits.trunc() as i32, rounding)
             }
-            ("MOD", [n, by]) if *by != 0. => n - by * (n / by).floor(),
+            ("MOD", [_, 0.]) => f64::NAN,
+            ("MOD", [n, by]) => n - by * (n / by).floor(),
             ("SUM", all @ [_, ..]) => all.iter().sum(),
             ("PRODUCT", all @ [_, ..]) => all.iter().product(),
             ("MIN", all @ [_, ..]) => all.iter().copied().fold(f64::INFINITY, f64::min),
             ("MAX", all @ [_, ..]) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             _ => return None,
         };
-        // None of these passes over an error.
-        let has_error = known.iter().any(|n| !n.is_finite());
-        Some(if has_error { f64::NAN } else { number })
+        Some(number)
     });
     // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing.
     let can_be_left_out = |value: &Seen| {
@@ -901,7 +1092,6 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             && !(kind == Kind::Blank && name == "SUM")
     };
     let is_unsure = adds_up(name) && seen.iter().any(can_be_left_out);
-    let found = Number::from(numbers);
     if let Some(is) = is.filter(|is| !is_unsure || is.is_nan()) {
         return Number {
             is_told: found.is_told,

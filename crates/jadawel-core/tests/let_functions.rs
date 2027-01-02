@@ -1041,6 +1041,113 @@ fn a_wrong_call_on_the_way_to_a_fallback_is_an_error() {
     check_fallbacks(&cases);
 }
 
+/// `IFERROR` puts something in the place of every error and `IFNA` only for #N/A. What they give
+/// is then used as any other number, also as a zero, and an error that stays is one value.
+#[test]
+fn an_error_that_is_caught_on_the_way_to_a_fallback_is_a_number() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let value = ["#VALUE!", "", ""];
+    let divided = ["#DIV/0!", "", ""];
+    let less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),1)-1))";
+    let one_less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f(#),2)-1))";
+    let missing = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(f(#),0)))";
+    let missing_less = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(f(#),1)-1))";
+    let given = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,IFNA(f(#),0)))";
+    let given_less = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,IFNA(f(#),1)-1))";
+    let handed = "LET(f,LAMBDA(x,1),g,LAMBDA(h,IFERROR(h(#),1)-1),@INDEX(B2:B4,g(f)))";
+    let handed_missing = "LET(f,LAMBDA(x,1),g,LAMBDA(h,IFNA(h(#),0)),@INDEX(B2:B4,g(f)))";
+    let direct = "@INDEX(B2:B4,IFNA(LAMBDA(x,1)(#),0))";
+    let listed = "@INDEX(B2:B4,IFNA(Twice(#),0))";
+    let tests = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(IFS(f(#)=2,1),0)))";
+    let test = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(IF(f(#),1,2),0)))";
+    let which = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(CHOOSE(f(#),1,2),0)))";
+    let switch = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(SWITCH(f(#),1,2,1),1)-1))";
+    let cases = [
+        (less, "1,2", all, false),
+        (less, "1", all, false),
+        (one_less, "1,2", first, true),
+        (one_less, "1", all, false),
+        // The wrong call is #VALUE!, which stays.
+        (missing, "1,2", value, true),
+        (missing, "1", first, true),
+        (missing_less, "1,2", value, true),
+        (missing_less, "1", all, false),
+        (given, "NA()", all, false),
+        (given, "1/0", divided, true),
+        (given, "SQRT(-1)", ["#NUM!", "", ""], true),
+        (given, "2", second, true),
+        (given, "SUM(NA())", all, false),
+        (given_less, "NA()", all, false),
+        (given_less, "1/0", divided, true),
+        // The first error counts.
+        (given, "NA()+1/0", all, false),
+        (given, "1/0+NA()", divided, true),
+        (given, "1/0+B2", divided, true),
+        // The cell could have #N/A, and then that is the error.
+        (given, "B2+1/0", divided, false),
+        (given, "B2/0", divided, false),
+        (given_less, "B2/0", divided, false),
+        (handed, "1,2", all, false),
+        (handed_missing, "1,2", value, true),
+        (handed_missing, "1", first, true),
+        (direct, "1,2", value, true),
+        (direct, "1", first, true),
+        (listed, "1,2", value, true),
+        (listed, "NA()", all, false),
+        (listed, "1", second, true),
+        // Without a case that is true, it is #N/A.
+        (tests, "1", all, false),
+        (tests, "1,2", value, true),
+        (test, "1", first, true),
+        (test, "1,2", value, true),
+        (which, "1", first, true),
+        (which, "1,2", value, true),
+        (switch, "1", first, true),
+        (switch, "1,2", all, false),
+        // An error goes through other functions.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(INDEX(B2:B4,f(#)),1)-1))",
+            "1,2",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFNA(INDEX(B2:B4,f(#)),0)))",
+            "1,2",
+            value,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(MATCH(f(#),B2:B4,0),1)-1))",
+            "1,2",
+            all,
+            false,
+        ),
+        // These are errors that nothing was told about.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(INDEX(B2:B4,f(#)+3),1)-1))",
+            "1",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(MOD(3,f(#)-1),1)-1))",
+            "1",
+            all,
+            false,
+        ),
+        // A function that nobody calls is an error, too.
+        (
+            "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IFERROR(f,1)-#))",
+            "1",
+            all,
+            false,
+        ),
+    ];
+    check_fallbacks(&cases);
+}
+
 /// Each function calls the one before it twice.
 #[test]
 fn a_look_at_a_fallback_has_an_end() {
