@@ -290,6 +290,19 @@ impl Range {
         least: f64::INFINITY,
         most: f64::NEG_INFINITY,
     };
+    /// FALSE or TRUE, which are numbers where something is worked out with them.
+    const TRUTH: Self = Self {
+        least: 0.,
+        most: 1.,
+    };
+
+    /// Only this number.
+    fn only(number: f64) -> Self {
+        Self {
+            least: number,
+            most: number,
+        }
+    }
 
     /// This number or more.
     fn over(least: f64) -> Self {
@@ -299,6 +312,11 @@ impl Range {
     /// As far from zero as this, on both sides.
     fn around(most: f64) -> Self {
         Self { least: -most, most }
+    }
+
+    /// Whether nothing is left of it without what comes after the point.
+    fn is_all_zero(self) -> bool {
+        self.least <= self.most && self.least > -1. && self.most < 1.
     }
 
     /// All numbers of both.
@@ -359,6 +377,64 @@ impl Range {
     }
 }
 
+/// A number as a multiple of the value of one name, and something added to that. A value that is
+/// not known is the same one wherever its name is used, so `i-i` is nothing whatever `i` is.
+#[derive(Clone, Copy, PartialEq)]
+struct Line {
+    /// The value of a name, each with a number of its own.
+    of: u64,
+    times: f64,
+    plus: f64,
+}
+
+impl Line {
+    /// Numbers that are put together have small errors after the point.
+    const NEAR: f64 = 1e-9;
+
+    /// The value as it is.
+    fn is_plain(self) -> bool {
+        self.times == 1. && self.plus == 0.
+    }
+
+    /// What is worked out with both, if it is such a number as well.
+    fn with(self, op: BinaryOp, other: Self) -> Option<Self> {
+        let of = match (self.times == 0., other.times == 0.) {
+            (_, true) => self.of,
+            (true, false) => other.of,
+            (false, false) if self.of == other.of => self.of,
+            _ => return None,
+        };
+        let sum = |sign: f64| {
+            let times = self.times + sign * other.times;
+            let most = self.times.abs().max(other.times.abs());
+            Self {
+                of,
+                times: if times.abs() <= most * Self::NEAR {
+                    0.
+                } else {
+                    times
+                },
+                plus: self.plus + sign * other.plus,
+            }
+        };
+        let scaled = |line: Self, by: f64| Self {
+            of,
+            times: line.times * by,
+            plus: line.plus * by,
+        };
+        match op {
+            BinaryOp::Add => Some(sum(1.)),
+            BinaryOp::Sub => Some(sum(-1.)),
+            BinaryOp::Mul if other.times == 0. => Some(scaled(self, other.plus)),
+            BinaryOp::Mul if self.times == 0. => Some(scaled(other, self.plus)),
+            BinaryOp::Div if other.times == 0. && other.plus != 0. => {
+                Some(scaled(self, 1. / other.plus))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A number for a row or column, as far as it can be seen.
 #[derive(Clone, Copy)]
 struct Number {
@@ -387,6 +463,8 @@ struct Number {
     /// one is. `INDEX` leaves out what comes after the point, and then it is a zero. What is made
     /// of it stays that.
     is_small: bool,
+    /// What it is of the value of a name, if it is not known. See [`Line`].
+    line: Option<Line>,
 }
 
 impl Number {
@@ -402,6 +480,7 @@ impl Number {
             is_cell: false,
             has_cell: false,
             is_small: false,
+            line: None,
         }
     }
 
@@ -446,6 +525,7 @@ impl Number {
             is_cell: false,
             has_cell: false,
             is_small: false,
+            line: None,
         }
     }
 
@@ -492,7 +572,7 @@ impl Number {
     fn can_mean_all(self) -> bool {
         match self.is {
             Some(number) => number.trunc() == 0.,
-            None => self.is_told && !self.is_never_zero(),
+            None => self.range.is_all_zero() || (self.is_told && !self.is_never_zero()),
         }
     }
 
@@ -537,6 +617,30 @@ impl Number {
         }
     }
 
+    fn as_line(self) -> Option<Line> {
+        match self.is {
+            Some(number) => number.is_finite().then_some(Line {
+                of: 0,
+                times: 0.,
+                plus: number,
+            }),
+            None => self.line,
+        }
+    }
+
+    /// What the value of a name and the same one give, if that is always the same and no error.
+    fn with_itself(self, op: BinaryOp, other: Self) -> Option<f64> {
+        let is_same = self.line.is_some() && self.line == other.line;
+        if !is_same || !self.line.is_some_and(Line::is_plain) {
+            return None;
+        }
+        match op {
+            BinaryOp::Sub | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Gt => Some(0.),
+            BinaryOp::Div | BinaryOp::Eq | BinaryOp::Lte | BinaryOp::Gte => Some(1.),
+            _ => None,
+        }
+    }
+
     /// Whether what is worked out with these two is never a zero, and what it can be.
     fn size_of(self, op: BinaryOp, other: Self) -> (bool, Range) {
         let is_none = |number: Self| number.is == Some(0.);
@@ -575,7 +679,13 @@ impl Number {
                 };
                 (power.least >= 1., range)
             }
-            _ => (false, Range::ANY),
+            BinaryOp::Concat => (false, Range::ANY),
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Lte
+            | BinaryOp::Gt
+            | BinaryOp::Gte => (false, Range::TRUTH),
         }
     }
 
@@ -663,7 +773,24 @@ impl Number {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
         );
-        let (never_zero, range) = self.size_of(op, other);
+        let (never_zero, mut range) = self.size_of(op, other);
+        let line = self
+            .as_line()
+            .zip(other.as_line())
+            .and_then(|(a, b)| a.with(op, b));
+        if let Some(number) = self.with_itself(op, other) {
+            range = Range::only(number);
+        } else if let Some(Line { plus, .. }) = line.filter(|line| line.times == 0.) {
+            // Nothing is left of the value. What is added is only certain to be a zero for
+            // `INDEX`, and not to be none, as the numbers in between are not exact.
+            let near = Range {
+                least: plus - Line::NEAR,
+                most: plus + Line::NEAR,
+            };
+            if near.is_all_zero() && !range.is_all_zero() {
+                range = near;
+            }
+        }
         // A sum with a place is as ordinary as the place, but a part of one can be too small.
         let is_scaled = matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
         // With a place above it, it is no place any more, also where it can be no zero.
@@ -680,6 +807,7 @@ impl Number {
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
                 has_cell: self.has_cell || other.has_cell,
                 is_small: self.is_small || other.is_small || (is_scaled && !stays),
+                line,
                 ..Self::unknown(is_told || is_nothing)
             }
             .sized(never_zero, range),
@@ -724,6 +852,8 @@ struct Look<'a> {
     is_barred: bool,
     /// The parts that were looked at.
     seen: u64,
+    /// The values of names that are not known. See [`Line`].
+    lines: u64,
 }
 
 impl<'a> Look<'a> {
@@ -736,6 +866,7 @@ impl<'a> Look<'a> {
             is_grid: false,
             is_barred: false,
             seen: 0,
+            lines: 0,
         }
     }
 }
@@ -752,7 +883,17 @@ impl Look<'_> {
         None
     }
 
-    fn give(&mut self, name: &str, value: Given) {
+    fn give(&mut self, name: &str, mut value: Given) {
+        if let Given::Value(Seen { number, .. }) = &mut value {
+            if number.is.is_none() && number.line.is_none() {
+                self.lines += 1;
+                number.line = Some(Line {
+                    of: self.lines,
+                    times: 1.,
+                    plus: 0.,
+                });
+            }
+        }
         self.names = Some(Rc::new(Name {
             name: plain(name).to_owned(),
             value,
@@ -926,6 +1067,16 @@ impl Look<'_> {
                 });
                 number.kind = Kind::Number;
                 number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
+                let by = match op {
+                    UnaryOp::Neg => -1.,
+                    UnaryOp::Pos => 1.,
+                    UnaryOp::Percent => 0.01,
+                };
+                number.line = number.line.map(|line| Line {
+                    times: line.times * by,
+                    plus: line.plus * by,
+                    ..line
+                });
                 let range = number.range;
                 let never_zero = number.never_zero && *op != UnaryOp::Percent;
                 *number = number.sized(
@@ -976,7 +1127,7 @@ impl Look<'_> {
             ("LET", _) => return self.named(at, args, depth),
             // Without a call it is an error.
             ("LAMBDA", _) => return Seen::error(),
-            ("ISOMITTED", _) => return Seen::one(Number::unknown(true)),
+            ("ISOMITTED", _) => return Seen::one(Number::unknown(true).sized(false, Range::TRUTH)),
             ("@APPLY", [function, args @ ..]) => {
                 let Given::Function(function) = self.given(at, function, depth) else {
                     return Seen::anything();
@@ -1532,6 +1683,41 @@ fn converted(name: &str, value: &Seen) -> Option<Number> {
     }
 }
 
+/// How a function leaves out some of the digits. None of them makes a smaller number out of a
+/// larger one.
+fn rounding(name: &str) -> Option<Rounding> {
+    Some(match name {
+        "ROUND" => Rounding::Nearest,
+        "ROUNDUP" => Rounding::AwayFromZero,
+        "ROUNDDOWN" | "TRUNC" => Rounding::TowardsZero,
+        _ => return None,
+    })
+}
+
+/// Functions that say TRUE or FALSE, or give an error.
+fn is_truth(name: &str) -> bool {
+    matches!(
+        name,
+        "AND"
+            | "OR"
+            | "XOR"
+            | "NOT"
+            | "EXACT"
+            | "ISBLANK"
+            | "ISERR"
+            | "ISERROR"
+            | "ISEVEN"
+            | "ISFORMULA"
+            | "ISLOGICAL"
+            | "ISNA"
+            | "ISNONTEXT"
+            | "ISNUMBER"
+            | "ISODD"
+            | "ISREF"
+            | "ISTEXT"
+    )
+}
+
 /// The number that a function gives, if its arguments say that.
 fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     if (name, seen.len()) == ("NA", 0) {
@@ -1610,12 +1796,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             ("SIGN", [n]) => n.signum(),
             ("TRUNC", [n]) => decimal::round(*n, 0, Rounding::TowardsZero),
             ("ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC", [n, digits]) => {
-                let rounding = match name {
-                    "ROUND" => Rounding::Nearest,
-                    "ROUNDUP" => Rounding::AwayFromZero,
-                    _ => Rounding::TowardsZero,
-                };
-                decimal::round(*n, digits.trunc() as i32, rounding)
+                decimal::round(*n, digits.trunc() as i32, rounding(name)?)
             }
             ("MOD", [_, 0.]) => f64::NAN,
             ("MOD", [n, by]) => n - by * (n / by).floor(),
@@ -1674,15 +1855,29 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
                     least: sign(least),
                     most: sign(most),
                 },
-                _ if is_rounded => Range {
+                "INT" => Range {
                     least: least.floor(),
-                    most: most.ceil(),
+                    most: most.floor(),
                 },
-                // It stays on its side of zero.
-                _ => Range {
-                    least: if least >= 0. { 0. } else { f64::NEG_INFINITY },
-                    most: if most <= 0. { 0. } else { f64::INFINITY },
-                },
+                _ => {
+                    // What is rounded is between what its ends give.
+                    let digits = match numbers {
+                        [_, digits] => digits.is.filter(|digits| digits.is_finite()),
+                        _ => Some(0.),
+                    };
+                    let ends = digits.zip(rounding(name)).map(|(digits, rounding)| {
+                        let round = |n| decimal::round(n, digits.trunc() as i32, rounding);
+                        Range {
+                            least: round(least),
+                            most: round(most),
+                        }
+                    });
+                    // It stays on its side of zero, however many digits there are.
+                    ends.unwrap_or(Range {
+                        least: if least >= 0. { 0. } else { f64::NEG_INFINITY },
+                        most: if most <= 0. { 0. } else { f64::INFINITY },
+                    })
+                }
             };
             (is_rounded && number.is_never_zero(), range)
         }
@@ -1698,6 +1893,18 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
                 ..Range::ANY
             },
         ),
+        // It is on the same side of zero as what it is divided by, and not further away.
+        ("MOD", [_, by]) => {
+            let Range { least, most } = by.range();
+            (
+                false,
+                Range {
+                    least: least.min(0.),
+                    most: most.max(0.),
+                },
+            )
+        }
+        _ if is_truth(name) => (false, Range::TRUTH),
         _ if counts => (false, Range::over(1.)),
         _ => (false, Range::ANY),
     };
