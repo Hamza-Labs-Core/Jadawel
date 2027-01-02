@@ -1411,6 +1411,132 @@ fn what_an_answer_chooses_or_a_function_converts_can_become_a_zero() {
     check_fallbacks(&cases);
 }
 
+/// Checks the formulas with `LET(f,LAMBDA(x,1),` before them. `f(1,2)` is an error.
+fn check_fallbacks_with_one(cases: &[Fallback]) {
+    let formulas: Vec<String> = cases
+        .iter()
+        .map(|(formula, ..)| format!("LET(f,LAMBDA(x,1),{formula})"))
+        .collect();
+    let cases: Vec<Fallback> = cases
+        .iter()
+        .zip(formulas)
+        .map(|(&(_, told, wanted, is_one), formula)| {
+            let formula: &'static str = Box::leak(formula.into_boxed_str());
+            (formula, told, wanted, is_one)
+        })
+        .collect();
+    check_fallbacks(&cases);
+}
+
+/// A sum of such a number and something that is not looked at can be a zero. One with a cell is as
+/// ordinary as the cell.
+#[test]
+fn a_sum_with_a_converted_number_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let with = [
+        ("f(1)-LEN(\"x\")", all, false),
+        ("LEN(\"x\")-f(1)", all, false),
+        ("f(1)+LEN(\"x\")", second, false),
+        ("f(1)-LEN(\"x\")+B2-3", all, false),
+        ("f(1)+B2-1", third, true),
+        ("f(1)+B2*2-5", second, true),
+        ("f(1)+0", first, true),
+        ("f(2)+1", second, true),
+    ];
+    let formulas = with.map(|(place, wanted, is_one)| {
+        let formula = format!("LET(f,LAMBDA(x,N(1)),@INDEX(B2:B4,{place}))");
+        (formula, wanted, is_one)
+    });
+    for (formula, wanted, is_one) in formulas {
+        let formula: &'static str = Box::leak(formula.into_boxed_str());
+        check_fallbacks(&[(formula, "", wanted, is_one)]);
+    }
+}
+
+/// What an answer about an error chooses is not looked at, and can be a zero.
+#[test]
+fn a_known_choice_of_something_unknown_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let (wrong, right) = ("1,2", "1");
+    let chosen = "@INDEX(B2:B4,IF(ISERROR(f(#)),LEN(\"\"),1))";
+    let other = "@INDEX(B2:B4,IF(NOT(ISERROR(f(#))),1,LEN(\"\")))";
+    let which = "@INDEX(B2:B4,CHOOSE(ISERROR(f(#))+1,1,LEN(\"\")))";
+    let tests = "@INDEX(B2:B4,IFS(ISERROR(f(#)),LEN(\"\"),TRUE,1))";
+    let switch = "@INDEX(B2:B4,SWITCH(ISERROR(f(#)),TRUE,LEN(\"\"),1))";
+    let caught = "@INDEX(B2:B4,IFERROR(f(#),LEN(\"\")))";
+    check_fallbacks_with_one(&[
+        (chosen, wrong, all, false),
+        (chosen, right, first, true),
+        (other, wrong, all, false),
+        (which, wrong, all, false),
+        (which, right, first, true),
+        (tests, wrong, all, false),
+        (tests, right, first, true),
+        (switch, wrong, all, false),
+        (switch, right, first, true),
+        (caught, wrong, all, false),
+        (caught, right, first, true),
+        // A cell is what somebody wants, and a position is never a zero.
+        ("@INDEX(B2:B4,IF(ISERROR(f(#)),B2,0))", wrong, third, true),
+        (
+            "@INDEX(B2:B4,CHOOSE(ISERROR(f(#))+1,0,B2))",
+            wrong,
+            third,
+            true,
+        ),
+        (
+            "@INDEX(B2:B4,IF(ISERROR(f(#)),MATCH(9,B2:B4,0),0))",
+            wrong,
+            second,
+            true,
+        ),
+    ]);
+}
+
+/// `INDEX` in a list that an answer chooses gives one of its numbers.
+#[test]
+fn a_number_of_a_chosen_list_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let (wrong, right) = ("1,2", "1");
+    let chosen = "@INDEX(B2:B4,INDEX(IF(ISERROR(f(#)),{0;1},{1;2}),1))";
+    let which = "@INDEX(B2:B4,INDEX(CHOOSE(ISERROR(f(#))+1,{1;2},{0;1}),1))";
+    let tests = "@INDEX(B2:B4,INDEX(IFS(ISERROR(f(#)),{0;1}),1))";
+    let switch = "@INDEX(B2:B4,INDEX(SWITCH(ISERROR(f(#)),TRUE,{0;1}),1))";
+    let caught = "@INDEX(B2:B4,INDEX(IFERROR(f(#),{0;1}),1))";
+    let named = "@LET(t,IF(ISERROR(f(#)),{0;1},{1;2}),INDEX(B2:B4,INDEX(t,1)))";
+    let twice = "@INDEX(B2:B4,INDEX(INDEX(IF(ISERROR(f(#)),{0,1;2,3},{1,2;3,4}),1,0),1))";
+    check_fallbacks_with_one(&[
+        (chosen, wrong, all, false),
+        (chosen, right, first, true),
+        (which, wrong, all, false),
+        (which, right, first, true),
+        (tests, wrong, all, false),
+        (switch, wrong, all, false),
+        (caught, wrong, all, false),
+        (named, wrong, all, false),
+        (named, right, first, true),
+        (twice, wrong, all, false),
+        (twice, right, first, true),
+        // None of these is a zero.
+        (
+            "@INDEX(B2:B4,INDEX(IF(ISERROR(f(#)),{2;1},{0;1}),1))",
+            wrong,
+            second,
+            true,
+        ),
+        // The list is in cells.
+        (
+            "@INDEX(B2:B4,INDEX(IF(ISERROR(f(#)),B2:B4,{0;1}),1))",
+            wrong,
+            third,
+            true,
+        ),
+    ]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]

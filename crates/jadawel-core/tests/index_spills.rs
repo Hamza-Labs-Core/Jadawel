@@ -206,6 +206,37 @@ fn a_fallback_with_more_cells_than_the_value_counts_for_the_size() {
     }
 }
 
+/// Several values stay beside a fallback that nobody needs, and its zero still gives all rows.
+#[test]
+fn several_values_get_the_rows_of_a_fallback_with_a_hidden_zero() {
+    let converted = "LAMBDA(x,N(1))";
+    let one = "LAMBDA(x,1)";
+    for name in ["IFERROR", "IFNA"] {
+        for (function, place, is_zero) in [
+            (converted, "f(1)-LEN(\"x\")", true),
+            (one, "IF(ISERROR(f(1,2)),LEN(\"\"),1)", true),
+            (one, "CHOOSE(ISERROR(f(1,2))+1,1,LEN(\"\"))", true),
+            (one, "INDEX(IF(ISERROR(f(1,2)),{0;1},{1;2}),1)", true),
+            (one, "IF(ISERROR(f(1,2)),2,0)", false),
+            (converted, "f(1)+1", false),
+        ] {
+            let across = if is_zero { "7,8|7,8|7,8" } else { "7,8" };
+            let down = if is_zero { "7|8|5" } else { "7|8" };
+            for (values, wanted) in [("{7,8}", across), ("{7;8}", down)] {
+                let formula = format!("=LET(f,{function},{name}({values},INDEX(B2:B4,{place})))");
+                let s = book("", "", &formula);
+                let again = EditSession::from_workbook(reopened(s.workbook()));
+                for mut s in [s, again] {
+                    assert_eq!(filled(&s), wanted, "{formula}");
+                    s.recalculate_with_date(None).unwrap();
+                    assert_eq!(filled(&s), wanted, "{formula} again");
+                    assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                }
+            }
+        }
+    }
+}
+
 /// An array of an older Excel has #N/A where no part has a value.
 #[test]
 fn a_fixed_array_gets_the_rows_of_a_longer_fallback() {
