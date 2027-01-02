@@ -22,10 +22,9 @@ use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
 use crate::table::{
-    column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter,
-    TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
-    TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
-    MAX_TABLE_STYLE_ELEMENTS,
+    column_names, column_text, DxfStyle, OpaqueTablePart, Table, TableAutoFilter, TableBorders,
+    TableColumn, TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType, Wanted,
+    MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS, MAX_TABLE_STYLE_ELEMENTS,
 };
 use crate::xml_text::from_file;
 
@@ -4027,7 +4026,6 @@ fn parse_table_xml(
     let mut dirty = columns.len() != width;
     columns.truncate(width);
     let mut used_col_ids: HashSet<u32> = HashSet::new();
-    let mut used_col_names: HashSet<String> = HashSet::new();
     let mut next_col_id = 1u32;
     for col in &mut columns {
         if col.id == 0 || !used_col_ids.insert(col.id) {
@@ -4039,27 +4037,23 @@ fn parse_table_xml(
             next_col_id = next_col_id.saturating_add(1);
             dirty = true;
         }
-        let unique = unique_column_name_against(
-            (!col.name.trim().is_empty()).then_some(col.name.as_str()),
-            &used_col_names,
-        );
-        used_col_names.insert(unique.to_lowercase());
-        if col.name != unique {
-            // Another way to write the same name is no repair.
-            dirty |= column_text(&col.name) != column_text(&unique);
-            col.name = unique;
-        }
     }
     while columns.len() < width {
         while used_col_ids.contains(&next_col_id) {
             next_col_id = next_col_id.saturating_add(1);
         }
-        let unique = unique_column_name_against(None, &used_col_names);
         used_col_ids.insert(next_col_id);
-        used_col_names.insert(unique.to_lowercase());
-        columns.push(TableColumn::new(next_col_id, unique));
+        columns.push(TableColumn::new(next_col_id, String::new()));
         next_col_id = next_col_id.saturating_add(1);
-        dirty = true;
+    }
+    let wanted: Vec<_> = columns.iter().map(|col| Wanted::Own(&col.name)).collect();
+    let names = column_names(&wanted);
+    for (col, unique) in columns.iter_mut().zip(names) {
+        if col.name != unique {
+            // Another way to write the same name is no repair.
+            dirty |= column_text(&col.name) != column_text(&unique);
+            col.name = unique;
+        }
     }
 
     Ok(Some(Table {

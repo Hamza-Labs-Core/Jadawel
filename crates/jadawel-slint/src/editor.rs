@@ -1864,6 +1864,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
             }
             jadawel_core::edit::PIVOT_MESSAGE => "هذه الخلايا جزء من جدول محوري. عدّل البيانات المصدر ثم حدّث الجدول في Excel.",
+            jadawel_core::edit::INPUT_HEADER_MESSAGE => "يحتاج كل عمود في الجدول إلى اسم خاص به. لم يتغيّر شيء.",
             jadawel_core::edit::INPUT_SPILL_MESSAGE => "تعرض هذه الخلايا نتائج صيغة واحدة. غيّر تلك الصيغة أولًا.",
             jadawel_core::edit::RESULTS_UNCLEAR_MESSAGE => "ليس واضحًا أي الخلايا تعرض نتائج هذه الصيغة. لم يتغيّر شيء.",
             "Check the sparkline range and line weight." => "تحقق من نطاق خط المؤشر وسُمكه.",
@@ -1997,6 +1998,18 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
             jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
+            jadawel_core::edit::TABLE_HEADER_MESSAGE => {
+                "ستفقد خلية في صف العناوين صيغتها أو صورتها أو قيمتها الدقيقة. حوّلها إلى نص أولًا، أو ألغِ صف العناوين."
+            }
+            jadawel_core::edit::TABLE_CHARACTER_MESSAGE => {
+                "في أحد العناوين رمز مخفي لا يمكن حفظه في الصيغ. اكتب ذلك العنوان من جديد أولًا."
+            }
+            jadawel_core::edit::TABLE_PICTURE_MESSAGE => {
+                "توجد صورة في صف الإجمالي. انقلها أولًا، أو ألغِ صف الإجمالي."
+            }
+            jadawel_core::edit::TABLE_NAME_MESSAGE => {
+                "يتسع اسم العمود لما يصل إلى 255 حرفًا. اختصر العنوان أولًا."
+            }
             jadawel_core::edit::TABLE_ROOM_MESSAGE => {
                 "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
             }
