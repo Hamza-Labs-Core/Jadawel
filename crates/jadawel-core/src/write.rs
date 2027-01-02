@@ -756,7 +756,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 }
             });
             let wanted: Vec<_> = wanted.collect();
-            let names = column_names(HashSet::new(), &wanted);
+            let names = column_names(&wanted);
             for (col, name) in cols.iter_mut().zip(names) {
                 col.name = name;
             }

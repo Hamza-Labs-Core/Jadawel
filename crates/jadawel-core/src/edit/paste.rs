@@ -1362,23 +1362,25 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
                 .binary_search(&(range.start_row, range.start_col + i as u32))
                 .is_ok()
         };
-        // Only names that stay are in the way. The others give theirs up.
-        let columns = table.columns.iter().enumerate();
-        let used: HashSet<String> = columns
-            .filter(|(i, _)| !is_new(*i))
-            .map(|(_, column)| column_key(&column.name))
-            .collect();
-        let new: Vec<usize> = (0..table.columns.len()).filter(|&i| is_new(i)).collect();
-        let texts = new.iter().map(|&i| {
+        let texts = (0..table.columns.len()).map(|i| {
+            if !is_new(i) {
+                return None;
+            }
             let old = sheet
                 .cells
                 .get(&(range.start_row, range.start_col + i as u32));
             let text = old.map_or(String::new(), |cell| cell.value.to_plain_string());
-            to_column(&text).into_owned()
+            Some(to_column(&text).into_owned())
         });
-        let texts: Vec<String> = texts.collect();
-        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
-        for (i, name) in new.into_iter().zip(column_names(used, &wanted)) {
+        let texts: Vec<Option<String>> = texts.collect();
+        // Only names that stay are in the way. The others give theirs up.
+        let columns = table.columns.iter().zip(&texts);
+        let wanted = columns.map(|(column, text)| match text {
+            Some(text) => Wanted::Own(text),
+            None => Wanted::Kept(&column.name),
+        });
+        let names = column_names(&wanted.collect::<Vec<_>>());
+        for (i, name) in names.into_iter().enumerate().filter(|(i, _)| is_new(*i)) {
             let at = (range.start_row, range.start_col + i as u32);
             let style_id = sheet.cells.get(&at).map_or(0, |cell| cell.style_id);
             let column = &mut table.columns[i];

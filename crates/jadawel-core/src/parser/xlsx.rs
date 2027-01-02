@@ -4047,7 +4047,7 @@ fn parse_table_xml(
         next_col_id = next_col_id.saturating_add(1);
     }
     let wanted: Vec<_> = columns.iter().map(|col| Wanted::Own(&col.name)).collect();
-    let names = column_names(HashSet::new(), &wanted);
+    let names = column_names(&wanted);
     for (col, unique) in columns.iter_mut().zip(names) {
         if col.name != unique {
             // Another way to write the same name is no repair.

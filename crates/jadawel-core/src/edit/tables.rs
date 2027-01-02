@@ -212,7 +212,7 @@ pub(super) fn header_cells<'a>(
         }
     });
     let wanted: Vec<Wanted<'_>> = wanted.collect();
-    let all = whole_column_names(HashSet::new(), &wanted).ok_or_else(too_long)?;
+    let all = whole_column_names(&wanted).ok_or_else(too_long)?;
     let mut out = Vec::new();
     for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
         let old = wb.sheets[sheet].get_cell(row, col);

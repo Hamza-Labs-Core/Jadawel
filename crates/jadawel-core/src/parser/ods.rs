@@ -1187,7 +1187,7 @@ fn parse_ods_database_ranges(
         });
         let header_texts: Vec<String> = header_texts.collect();
         let wanted: Vec<_> = header_texts.iter().map(|t| Wanted::Own(t)).collect();
-        for (id, col_name) in (1..).zip(column_names(HashSet::new(), &wanted)) {
+        for (id, col_name) in (1..).zip(column_names(&wanted)) {
             account_bytes(total_bytes, col_name.len(), limits)?;
             columns.push(TableColumn::new(id, col_name));
         }
