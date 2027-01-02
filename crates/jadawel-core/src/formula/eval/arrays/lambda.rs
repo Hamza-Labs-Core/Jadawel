@@ -292,14 +292,13 @@ impl EvalCtx<'_, '_> {
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
                 Some(arg) if is_lambda(arg) => self.closed(arg)?,
                 Some(arg) if is_placed && is_reference(arg) => arg.clone(),
-                Some(arg) => {
-                    let grid = self.grid(wb, at, arg);
+                Some(arg) => self.named_value(wb, at, arg, |grid| {
                     if is_placed {
                         in_place(wb, grid)
                     } else {
                         array(grid)
                     }
-                }
+                }),
             };
             substitute(&mut body, n, &value, &mut work);
             if is_lambda(&value) && work > MOST_COPIED {

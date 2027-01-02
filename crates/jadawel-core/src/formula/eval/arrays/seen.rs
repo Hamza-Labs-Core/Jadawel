@@ -5,6 +5,7 @@
 use super::lambda::{is_lambda, parts, plain, signature};
 use super::*;
 use crate::formula::eval::texts::regional_number;
+use crate::formula::functions::built_in;
 use std::rc::Rc;
 
 /// How many parts of formulas are looked at for one result.
@@ -52,12 +53,13 @@ pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
 }
 
 /// Whether this part of a formula certainly has one value, whatever is in the cells that it reads.
-/// An `INDEX` in it that can get a zero from a cell is not certain, unless something such as `SUM`
-/// makes one value out of what it gives.
+/// Every number that is not known can be a zero for an `INDEX` in it, unless it is certain that it
+/// is none. Something such as `SUM` still makes one value out of all rows. A function or a name
+/// that is not known can give anything.
 pub(super) fn is_always_one(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     let mut look = Look {
         is_inside: true,
-        is_any_cell: true,
+        is_strict: true,
         ..Look::new(wb)
     };
     !look.part(at, expr, 0).fills() && look.seen <= MOST_SEEN
@@ -714,8 +716,8 @@ struct Look<'a> {
     names: Names,
     /// This is in a function. There a number that is not looked at can always be a zero.
     is_inside: bool,
-    /// The number in a cell can be a zero as well, as if a function was told it.
-    is_any_cell: bool,
+    /// Nothing is taken for granted. See [`is_always_one`].
+    is_strict: bool,
     /// The whole formula is worked out with blocks, also where it gives one value.
     is_grid: bool,
     /// See [`may_fill`].
@@ -730,7 +732,7 @@ impl<'a> Look<'a> {
             wb,
             names: None,
             is_inside: false,
-            is_any_cell: false,
+            is_strict: false,
             is_grid: false,
             is_barred: false,
             seen: 0,
@@ -739,13 +741,6 @@ impl<'a> Look<'a> {
 }
 
 impl Look<'_> {
-    fn cell(&self) -> Number {
-        Number {
-            is_told: self.is_any_cell,
-            ..Number::cell()
-        }
-    }
-
     fn find(&self, name: &str) -> Option<&Given> {
         let mut next = self.names.as_deref();
         while let Some(given) = next {
@@ -830,10 +825,9 @@ impl Look<'_> {
 
     fn part(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
         let found = self.unsettled(at, expr, depth);
-        Seen {
-            number: found.number.settled(),
-            ..found
-        }
+        let mut number = found.number.settled();
+        number.is_told |= self.is_strict && number.is.is_none();
+        Seen { number, ..found }
     }
 
     fn unsettled(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
@@ -899,10 +893,10 @@ impl Look<'_> {
                 ..
             } => Seen {
                 is_line: is_whole_line(expr),
-                number: self.cell(),
+                number: Number::cell(),
                 ..Seen::sure(start_row != end_row, start_col != end_col)
             },
-            Expr::CellRef { .. } => Seen::one(self.cell()),
+            Expr::CellRef { .. } => Seen::one(Number::cell()),
             // How many cells they mean is not known before.
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
@@ -918,6 +912,7 @@ impl Look<'_> {
                         self.names = outside;
                         found
                     }
+                    None if self.is_strict => Seen::anything(),
                     None => Seen::one(Number::unknown(false)),
                 },
             },
@@ -969,6 +964,8 @@ impl Look<'_> {
                 left
             }
             Expr::Call { name, args } => self.call(at, name, args, depth),
+            // A table or another file.
+            _ if self.is_strict => Seen::anything(),
             _ => Seen::one(Number::unknown(false)),
         }
     }
@@ -1018,6 +1015,9 @@ impl Look<'_> {
                 names: None,
             };
             return self.called(at, &function, args, depth);
+        }
+        if self.is_strict && built_in(name).is_none() {
+            return Seen::anything();
         }
         match (name, args) {
             ("IF", [test, rest @ ..]) if matches!(rest.len(), 1 | 2) => {

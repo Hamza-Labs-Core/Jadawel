@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
+mod extent;
 mod lambda;
 mod seen;
 mod shape;
@@ -10,6 +11,7 @@ use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
+pub(super) use extent::Goal;
 use lambda::MOST_COPIED;
 pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
 
@@ -1301,7 +1303,16 @@ impl EvalCtx<'_, '_> {
                     // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
                     // zero from a cell. Only the size is needed of a part that is not used, also if
                     // nothing else is known about it.
+                    let before = std::mem::take(&mut self.unsupported);
                     let fallback = self.grid(wb, at, &args[1]);
+                    if std::mem::replace(&mut self.unsupported, before) {
+                        if let Some(result) =
+                            self.beside_unused(wb, at, &value, &args[1], is_caught)
+                        {
+                            return result;
+                        }
+                        self.unsupported = true;
+                    }
                     return self.each(&[&value, &fallback], |_, values| {
                         values[usize::from(is_caught(&values[0]))].clone()
                     });
@@ -2066,7 +2077,7 @@ impl EvalCtx<'_, '_> {
                 self.closed(&args[i + 1])?
             } else {
                 let value = args[i + 1].clone();
-                in_place(wb, self.grid(wb, at, &value))
+                self.named_value(wb, at, &value, |grid| in_place(wb, grid))
             };
             let before = work;
             let last = args.len() - 1;

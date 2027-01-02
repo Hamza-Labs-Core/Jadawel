@@ -486,6 +486,145 @@ fn one_value_that_is_needed_and_not_known_makes_no_result() {
     }
 }
 
+/// A place that is not looked at can be a zero, also if no cell and no function has a part in it.
+/// Then the fallback has all rows, and the ones after the value are needed.
+#[test]
+fn a_fallback_with_a_zero_that_is_worked_out_counts_for_the_size() {
+    for name in ["IFERROR", "IFNA"] {
+        for place in [
+            "INDEX({1},1)-1",
+            "INDEX({1;2},1)-1",
+            "1-LEN(\"x\")",
+            "LET(f,LAMBDA(x,N(1)),f(1)-IF(LEN(\"x\"),1,2))",
+            "LET(i,A1,i-i)",
+            "LET(i,A1,i-3)",
+            "LET(i,LEN(\"x\"),i-i)",
+            "LEN(\"x\")/2",
+        ] {
+            let formula = format!("={name}(B2:B3,INDEX(C2:C4,{place}))");
+            let s = book("3", "", &formula);
+            let again = EditSession::from_workbook(reopened(s.workbook()));
+            for mut s in [s, again] {
+                assert_eq!(filled(&s), "3|9|50", "{formula}");
+                for (value, wanted) in [("8", "8|9|50"), ("3", "3|9|50")] {
+                    put(&mut s, "B2", value);
+                    for again in ["", " again"] {
+                        assert_eq!(filled(&s), wanted, "{formula} for {value}{again}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
+                    }
+                }
+            }
+        }
+        for place in [
+            "MATCH(9,B2:B4,0)",
+            "1+ABS(A1)",
+            "INDEX({1},1)",
+            "1+LEN(\"x\")",
+        ] {
+            let formula = format!("={name}(B2:B3,INDEX(C2:C4,{place}))");
+            assert_eq!(filled(&book("1", "", &formula)), "3|9", "{formula}");
+        }
+    }
+}
+
+/// A fallback that can have more cells for other values, or has as many as the value. What is in it
+/// cannot be worked out, but how many cells it has can, and nothing else of it is needed.
+#[test]
+fn values_stay_beside_a_fallback_of_which_only_the_size_is_known() {
+    let sum = "SUM(INDEX(v,B2))";
+    for name in ["IFERROR", "IFNA"] {
+        for fallback in [
+            "INDEX(v,B2)+#",
+            "{1;2}+#",
+            "-(-{1;2}-#)",
+            "ROUND({1;2}+#,0)",
+            "IF(B2>0,{1;2}+#,0)",
+            "CHOOSE(1,{1;2}+#,0)",
+            "INDEX({1;2}+#,0)",
+            "INDEX({1;2}+#,2)",
+            "TRANSPOSE({1,2}+#)",
+            "x,#,{1;2}+x",
+            "x,{1;2}+#,x",
+            "x,{1;2}+#,INDEX(x,0)",
+            "g,LAMBDA(x,{1;2}+x),g(#)",
+            "IFERROR({1;2}+#,{7;8})",
+        ] {
+            let fallback = fallback.replace('#', sum);
+            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let mut s = book("", "", &formula);
+            put(&mut s, "B2", "1");
+            assert_eq!(filled(&s), "1|9", "{formula}");
+            let again = EditSession::from_workbook(reopened(s.workbook()));
+            for mut s in [s, again] {
+                for (cell, value, wanted) in [
+                    // The first change after a file is opened.
+                    ("B2", "5000", "5000|9"),
+                    ("B3", "8", "5000|8"),
+                    ("B2", "2", "2|8"),
+                    // Here it is used.
+                    ("B3", "=NA()", "2|4"),
+                    ("B3", "9", "2|9"),
+                    ("B2", "5000", "5000|9"),
+                ] {
+                    put(&mut s, cell, value);
+                    for again in ["", " again"] {
+                        assert_eq!(filled(&s), wanted, "{formula}: {cell} is {value}{again}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                        s.recalculate_with_date(None).unwrap();
+                    }
+                }
+                let s = EditSession::from_workbook(reopened(s.workbook()));
+                assert_eq!(filled(&s), "5000|9", "{formula}");
+            }
+        }
+        // The value is repeated for the rows of the fallback, and that needs none of its values.
+        let formula = format!("={name}(B2:C2,LET(v,ROW(A:A),{{1;2}}+SUM(INDEX(v,B3))))");
+        let mut s = book("", "", &formula);
+        put(&mut s, "B3", "5000");
+        put(&mut s, "C2", "40");
+        assert_eq!(filled(&s), "3,40|3,40", "{formula}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+    }
+}
+
+/// There is still no result if a value of the fallback is needed, or if what is not known decides
+/// how many cells it has.
+#[test]
+fn a_fallback_that_is_needed_or_has_no_certain_size_makes_no_result() {
+    for name in ["IFERROR", "IFNA"] {
+        for (fallback, first, wanted) in [
+            // The third row has no value.
+            ("{1;2;3}+SUM(INDEX(v,B2))", "1", "1|9|4"),
+            ("x,SUM(INDEX(v,B2)),{1;2;3}+x", "1", "1|9|4"),
+            ("INDEX(C2:C4,SUM(INDEX(v,B2))-3)", "3", "3|9|50"),
+            ("x,SUM(INDEX(v,B2)),INDEX(C2:C4,x-3)", "3", "3|9|50"),
+            ("IF(SUM(INDEX(v,B2))>9,C2:C4,{1;2})", "3", "3|9"),
+        ] {
+            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let mut s = book("", "", &formula);
+            put(&mut s, "B2", first);
+            assert_eq!(filled(&s), wanted, "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            put(&mut s, "B2", "5000");
+            assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
+            put(&mut s, "B2", first);
+            assert_eq!(filled(&s), wanted, "{formula} again");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+        // Nobody knows what this gives.
+        let formula = format!("={name}(B2:B3,NOSUCHTHING(1))");
+        let s = book("", "", &formula);
+        assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
+        let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{{1;2}}+SUM(INDEX(v,B2))))");
+        let mut s = book("", "", &formula);
+        put(&mut s, "B2", "5000");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        put(&mut s, "B3", "=NA()");
+        assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
+    }
+}
+
 /// An array of an older Excel has #N/A where no part has a value.
 #[test]
 fn a_fixed_array_gets_the_rows_of_a_longer_fallback() {
