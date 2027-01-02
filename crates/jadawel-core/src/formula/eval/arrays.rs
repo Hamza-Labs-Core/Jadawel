@@ -18,6 +18,7 @@ use lambda::MOST_COPIED;
 pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
 use open::Outcome;
 pub(super) use open::{can_be_blank, can_be_error, is_error, is_open_truth};
+pub(crate) use seen::is_always_one;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -2277,7 +2278,9 @@ impl EvalCtx<'_, '_> {
     }
 
     /// Which cells, or part of a block, `INDEX` means. If they are only counted, no cell of a range
-    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`.
+    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`. That is
+    /// only so for the last one: another `INDEX` can take a single value out of a list, and if that is
+    /// an error it has no rows.
     fn indexed(
         &mut self,
         wb: &Workbook,
@@ -2290,7 +2293,7 @@ impl EvalCtx<'_, '_> {
             self.unsupported = true;
             return Err(CellError::Value);
         };
-        let source = self.source_for(wb, at, from, is_counted);
+        let source = self.source(wb, at, from);
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return Err(*error);
@@ -2336,6 +2339,7 @@ impl EvalCtx<'_, '_> {
                         ctx.unsupported |=
                             (row.is_none() && height > 1) || (col.is_none() && width > 1);
                         if is_counted {
+                            // There are several, so none of them makes an error of all of it.
                             return CellValue::Empty;
                         }
                         let (row, col) = (row.unwrap_or(0), col.unwrap_or(0));

@@ -46,7 +46,7 @@ use arrays::{
     can_be_blank, can_be_error, has_blocks, is_error, is_open_truth, known_gaps, literal, unknown,
     Goal,
 };
-pub(crate) use arrays::{can_give_block, gives_block, is_newer};
+pub(crate) use arrays::{can_give_block, gives_block, is_always_one, is_newer};
 pub(crate) use dates::{month_named, names_month, MonthName};
 pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
@@ -302,12 +302,13 @@ fn recalculate_workbook_inner(
     let report = if tables {
         what_if::calculate(target, limits, now, seed, &mut deadline)?
     } else {
+        let told = what_if::without_result(target);
         spill::settle(
             target,
             limits,
             &mut deadline,
             |wb, limits, deadline, spills| {
-                recalculate_once(wb, limits, now, seed, deadline, spills)
+                recalculate_once(wb, limits, now, seed, deadline, spills, &mut told.clone())
             },
         )?
     };
@@ -328,6 +329,8 @@ fn random_seed() -> u64 {
     hasher.finish() ^ clock.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Before this, `unknown` has the cells without a formula of their own for which there is no
+/// result. After it, it has all cells without one, also if they show an error that says so.
 fn recalculate_once(
     wb: &mut Workbook,
     limits: &EvalLimits,
@@ -335,6 +338,7 @@ fn recalculate_once(
     seed: u64,
     deadline: &mut MonotonicDeadline<'_>,
     spills: &mut Spills,
+    unknown: &mut BTreeSet<CellCoord>,
 ) -> Result<RecalcReport> {
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
@@ -521,6 +525,7 @@ fn recalculate_once(
     }
 
     unknown_coords.extend(spills.stuck());
+    unknown_coords.extend(unknown.iter());
 
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
     let (mut order, pending) = graph.topo_sort(&nodes);
@@ -1089,6 +1094,8 @@ fn recalculate_once(
         areas: &areas,
     };
     let old_results = ctx.old_results(wb, &pass);
+    *unknown = std::mem::take(&mut ctx.unknown_coords);
+    unknown.append(&mut ctx.limit_coords);
     wb.circular_path = path;
     let report = RecalcReport {
         evaluated_cells: evaluated,
