@@ -1170,11 +1170,17 @@ struct Name {
     before: Names,
 }
 
-/// What a name stands for.
-#[derive(Clone)]
+/// What a name stands for. A value is much larger than a function, so it has a place of its own.
+/// That is made once for each name, and whoever reads the value copies only that.
 enum Given {
     Function(Rc<Function>),
-    Value(Seen),
+    Value(Box<Seen>),
+}
+
+impl Given {
+    fn value(value: Seen) -> Self {
+        Self::Value(Box::new(value))
+    }
 }
 
 struct Function {
@@ -1216,7 +1222,8 @@ impl Look<'_> {
     }
 
     fn give(&mut self, name: &str, mut value: Given) {
-        if let Given::Value(Seen { number, .. }) = &mut value {
+        if let Given::Value(value) = &mut value {
+            let number = &mut value.number;
             // Another name for the same value has that one's.
             let is_new = !number.own.is_some_and(|own| own.is_itself);
             if number.is.is_none() && is_new {
@@ -1302,7 +1309,7 @@ impl Look<'_> {
                 return Given::Function(function.clone());
             }
         }
-        Given::Value(self.part(at, expr, depth))
+        Given::value(self.part(at, expr, depth))
     }
 
     fn function(&mut self, at: CellCoord, definition: &Expr) -> Rc<Function> {
@@ -1346,7 +1353,7 @@ impl Look<'_> {
         let was_inside = std::mem::replace(&mut self.is_inside, true);
         let mut args = args.into_iter();
         for name in params {
-            let nothing = || Given::Value(Seen::one(Number::blank()));
+            let nothing = || Given::value(Seen::one(Number::blank()));
             self.give(name, args.next().unwrap_or_else(nothing));
         }
         let found = self.part((function.sheet, at.1, at.2), body, depth + 1);
@@ -1451,7 +1458,7 @@ impl Look<'_> {
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
             Expr::Name(name) => match self.find(name) {
-                Some(Given::Value(value)) => *value,
+                Some(Given::Value(value)) => **value,
                 // Without a call it is an error.
                 Some(Given::Function(_)) => Seen::error(),
                 None => match lines::definition(self.wb, at, name) {
@@ -1574,7 +1581,7 @@ impl Look<'_> {
                 let Given::Function(function) = self.given(at, function, depth) else {
                     return Seen::anything();
                 };
-                let value = || Given::Value(Seen::one(Number::unknown(true)));
+                let value = || Given::value(Seen::one(Number::unknown(true)));
                 let mut step = self.called(at, &function, vec![value(), value()], depth);
                 if *initial == Expr::Missing {
                     // The first value is there without a call, and can be the only one.
