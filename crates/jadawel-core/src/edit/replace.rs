@@ -32,8 +32,8 @@ type Typed = (Cell, Option<String>);
 
 pub(super) enum Change {
     Cell(Typed),
-    /// The text of a table header, which names a column.
-    Header(usize, String),
+    /// The text and the link of a table header, which names a column.
+    Header(Cell),
 }
 
 /// The state before a command, and the steps before it.
@@ -234,17 +234,24 @@ impl EditSession {
                 let header = sheet
                     .tables
                     .iter()
-                    .position(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
-                let change = match header {
-                    Some(table) => {
-                        // A name of a column is a text, whatever it looks like.
-                        let text = cell.value.to_plain_string();
-                        let found = matcher.ranges(&text);
-                        check_size(&text, &found, with)?;
-                        let text = replaced(&text, &found, with);
-                        Change::Header(table, format!("'{text}"))
-                    }
-                    None => Change::Cell((change, format)),
+                    .any(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
+                let change = if header {
+                    // A name of a column is a text, whatever it looks like.
+                    let text = cell.value.to_plain_string();
+                    let found = matcher.ranges(&text);
+                    check_size(&text, &found, with)?;
+                    Change::Header(Cell {
+                        value: match &cell.value {
+                            CellValue::RichText(runs) => {
+                                CellValue::RichText(replaced_runs(runs, &found, with).into())
+                            }
+                            _ => CellValue::text(replaced(&text, &found, with)),
+                        },
+                        hyperlink: cell.hyperlink.clone(),
+                        ..Cell::default()
+                    })
+                } else {
+                    Change::Cell((change, format))
                 };
                 report.cells += 1;
                 plan.push(((index, row, col), change));
@@ -280,29 +287,39 @@ impl EditSession {
         other: impl FnOnce(&mut Workbook),
     ) -> Result<()> {
         let rows: BTreeSet<(usize, u32)> = plan.iter().map(|((s, r, _), _)| (*s, *r)).collect();
+        let mut cells = Vec::new();
+        let mut named: BTreeMap<usize, BTreeMap<(u32, u32), Cell>> = BTreeMap::new();
+        for ((sheet, row, col), change) in plan {
+            match change {
+                Change::Cell(typed) => cells.push(((sheet, row, col), typed)),
+                Change::Header(cell) => {
+                    named.entry(sheet).or_default().insert((row, col), cell);
+                }
+            }
+        }
+        // One name that does not fit keeps all of the sheets as they are.
+        let mut headers = Vec::new();
+        for (sheet, named) in &named {
+            let new = paste::NewHeaders::plan(&self.wb.sheets[*sheet], named)?;
+            headers.push((*sheet, new));
+        }
         let history = self.keep_history();
         let result = self.run_recalc_transaction(projection, |wb| {
             other(wb);
-            let mut headers = Vec::new();
             // Many cells usually get the same few formats.
             let mut styles = BTreeMap::new();
-            for ((sheet, row, col), change) in plan {
-                match change {
-                    Change::Cell((mut cell, format)) => {
-                        if let Some(format) = format {
-                            let old = cell.style_id;
-                            cell.style_id = *styles
-                                .entry((old, format))
-                                .or_insert_with_key(|(old, format)| with_format(wb, *old, format));
-                        }
-                        wb.sheets[sheet].set_cell(row, col, cell);
-                    }
-                    Change::Header(table, text) => headers.push((sheet, table, row, col, text)),
+            for ((sheet, row, col), (mut cell, format)) in cells {
+                if let Some(format) = format {
+                    let old = cell.style_id;
+                    cell.style_id = *styles
+                        .entry((old, format))
+                        .or_insert_with_key(|(old, format)| with_format(wb, *old, format));
                 }
+                wb.sheets[sheet].set_cell(row, col, cell);
             }
             // The new names go to the formulas that were just replaced, too.
-            for (sheet, table, row, col, text) in headers {
-                rename_table_header(wb, sheet, table, row, col, &text);
+            for (sheet, new) in headers {
+                new.put_typed(wb, sheet);
             }
         });
         if let Err(error) = result {

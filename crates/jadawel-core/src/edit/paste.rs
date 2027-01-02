@@ -205,6 +205,14 @@ impl Headers {
     }
 }
 
+/// What a table header says for a value that is `shown` like this. A text keeps its fonts.
+pub(super) fn as_header(value: &CellValue, shown: String) -> CellValue {
+    match value {
+        CellValue::RichText(_) if value.to_plain_string() == shown => value.clone(),
+        _ => CellValue::text(shown),
+    }
+}
+
 /// A copied cell as a table header takes it: the text that it shows.
 fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell {
     let built_in = crate::numfmt::builtin_format_code(style.num_fmt_id);
@@ -218,9 +226,10 @@ fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell 
         ClipContent::Value(value) => show(value),
     };
     ClipCell {
-        content: ClipContent::Value(match shown {
-            shown if shown.is_empty() => CellValue::Empty,
-            shown => CellValue::text(shown),
+        content: ClipContent::Value(match &copied.content {
+            _ if shown.is_empty() => CellValue::Empty,
+            ClipContent::Value(value) => as_header(value, shown),
+            _ => CellValue::text(shown),
         }),
         formula: None,
         array: None,
@@ -611,6 +620,19 @@ impl EditSession {
         if formulas {
             plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
+        let mut named = BTreeMap::new();
+        if mode != PasteMode::Formats {
+            for (at, next) in planned.iter().filter(|(at, _)| headers.contain(at.0, at.1)) {
+                let mut cell = next.as_ref().map_or_else(Cell::default, |(c, _)| c.clone());
+                if !formatted {
+                    // Only whole cells bring their own link, or none.
+                    let old = sheet.get_cell(at.0, at.1);
+                    cell.hyperlink = old.and_then(|old| old.hyperlink.clone());
+                }
+                named.insert(*at, cell);
+            }
+        }
+        let new_headers = NewHeaders::plan(sheet, &named)?;
         // All other plans write what a cell has in it, also if that looks the same now. Cells
         // that are skipped are not in them.
         let old_results = if mode == PasteMode::Formats {
@@ -686,12 +708,8 @@ impl EditSession {
                 }
                 sheet.has_comments = !sheet.comments.is_empty();
             }
-            let mut written = Vec::with_capacity(planned.len());
             let mut last_content = None;
             for (key, next) in planned {
-                if mode != PasteMode::Formats {
-                    written.push(key);
-                }
                 let Some((mut cell, format)) = next else {
                     wb.sheets[sheet_idx].cells.remove(&key);
                     continue;
@@ -715,7 +733,7 @@ impl EditSession {
                 sheet.merged_cells.retain(|&m| !ranges_intersect(m, target));
                 sheet.merged_cells.extend(merges);
             }
-            rename_table_headers(wb, sheet_idx, &written);
+            new_headers.put(wb, sheet_idx);
             if let Some(last) = last_content {
                 let ends = |sheet: &Sheet| -> Vec<u32> {
                     sheet.tables.iter().map(|t| t.range.end_row).collect()
@@ -1329,57 +1347,130 @@ pub(super) struct Renamed {
     pub after: String,
 }
 
-/// Header cells name the columns of their table: give each a text that no other column
-/// has, and carry new names over to the formulas that use them.
-pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
-    let sheet = &mut wb.sheets[sheet_idx];
-    let mut renamed: Vec<Renamed> = Vec::new();
-    for t in 0..sheet.tables.len() {
-        let table = &mut sheet.tables[t];
-        let range = table.range;
-        if !table.header_row {
-            continue;
-        }
-        let is_new = |i: usize| {
-            written
-                .binary_search(&(range.start_row, range.start_col + i as u32))
-                .is_ok()
-        };
-        // Only names that stay are in the way. The others give theirs up.
-        let columns = table.columns.iter().enumerate();
-        let mut used: HashSet<String> = columns
-            .filter(|(i, _)| !is_new(*i))
-            .map(|(_, column)| column.name.to_lowercase())
-            .collect();
-        for i in (0..table.columns.len()).filter(|&i| is_new(i)) {
-            let at = (range.start_row, range.start_col + i as u32);
-            let old = sheet.cells.get(&at);
-            let text = old.map_or(String::new(), |cell| cell.value.to_plain_string());
-            let style_id = old.map_or(0, |cell| cell.style_id);
-            let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
-            let name = unique_column_name_against(wanted.as_deref(), &used);
-            used.insert(name.to_lowercase());
-            let column = &mut table.columns[i];
-            if column.name != name {
-                let before = std::mem::replace(&mut column.name, name.clone());
-                table.dirty = true;
-                renamed.push(Renamed {
-                    display: table.display_name.clone(),
-                    internal: table.name.clone(),
-                    range,
-                    before,
-                    after: name.clone(),
+struct NewHeader {
+    at: (u32, u32),
+    table: usize,
+    column: usize,
+    name: String,
+    value: CellValue,
+    hyperlink: Option<Arc<Hyperlink>>,
+}
+
+/// Header cells name the columns of their table, so each needs a text that no other column
+/// has. An edit works this out before it changes anything, because a name can be refused.
+pub(super) struct NewHeaders(Vec<NewHeader>);
+
+impl NewHeaders {
+    /// What the headers among these cells become, when all of them are written at once. A
+    /// blank one gets a new name, and a name that is taken gets a number. Links and fonts are
+    /// those of `written`. An error if a name would be cut, also to make room for the number.
+    pub fn plan(sheet: &Sheet, written: &BTreeMap<(u32, u32), Cell>) -> Result<Self> {
+        let mut out = Vec::new();
+        for (t, table) in sheet.tables.iter().enumerate() {
+            let MergedRange {
+                start_row: row,
+                start_col: first,
+                end_col: last,
+                ..
+            } = table.range;
+            let own = || written.range((row, first)..=(row, last.max(first)));
+            if !table.header_row || own().next().is_none() {
+                continue;
+            }
+            // Only names that stay are in the way. The others give theirs up.
+            let mut used: HashSet<String> = (first..)
+                .zip(&table.columns)
+                .filter(|(col, _)| !written.contains_key(&(row, *col)))
+                .map(|(_, column)| column.name.to_lowercase())
+                .collect();
+            for (&at, cell) in own() {
+                let text = cell.value.to_plain_string();
+                let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
+                let name = unique_column_name_against(wanted.as_deref(), &used);
+                used.insert(name.to_lowercase());
+                let value = match wanted {
+                    Some(_) => tables::named(Some(&cell.value), &text, &name)?,
+                    None => CellValue::text(column_text(&name)),
+                };
+                let mut hyperlink = cell.hyperlink.clone();
+                if let Some(link) = &mut hyperlink {
+                    // A link that says what its cell says still does.
+                    let old = sheet.get_cell(at.0, at.1);
+                    let old = old.map(|old| old.value.to_plain_string());
+                    let new = value.to_plain_string();
+                    let follows = link.display.as_deref().is_some_and(|label| {
+                        label != new && (label == text || Some(label) == old.as_deref())
+                    });
+                    if follows {
+                        Arc::make_mut(link).display = Some(new.into());
+                    }
+                }
+                out.push(NewHeader {
+                    at,
+                    table: t,
+                    column: (at.1 - first) as usize,
+                    name,
+                    value,
+                    hyperlink,
                 });
             }
+        }
+        Ok(Self(out))
+    }
+
+    /// Write the headers in cells that have their formats already, and carry new names over
+    /// to the formulas that use the old ones.
+    pub fn put(self, wb: &mut Workbook, sheet_idx: usize) {
+        let sheet = &mut wb.sheets[sheet_idx];
+        let mut renamed: Vec<Renamed> = Vec::new();
+        for new in self.0 {
+            let table = &mut sheet.tables[new.table];
+            let column = table.columns.get_mut(new.column);
+            if let Some(column) = column.filter(|column| column.name != new.name) {
+                let before = std::mem::replace(&mut column.name, new.name.clone());
+                table.dirty = true;
+                if !before.is_empty() {
+                    renamed.push(Renamed {
+                        display: table.display_name.clone(),
+                        internal: table.name.clone(),
+                        range: table.range,
+                        before,
+                        after: new.name,
+                    });
+                }
+            }
+            let (row, col) = new.at;
             let cell = Cell {
-                value: CellValue::text(column_text(&name)),
+                value: new.value,
+                style_id: sheet.get_cell(row, col).map_or(0, |cell| cell.style_id),
+                hyperlink: new.hyperlink,
+                ..Cell::default()
+            };
+            sheet.set_cell(row, col, cell);
+        }
+        if !renamed.is_empty() {
+            carry_names(wb, sheet_idx, &renamed);
+        }
+    }
+
+    /// The same for headers that somebody typed or replaced. They keep their own formats, but
+    /// need no apostrophe to be a text.
+    pub fn put_typed(self, wb: &mut Workbook, sheet_idx: usize) {
+        for &NewHeader { at: (row, col), .. } in &self.0 {
+            let mut style_id = format::base_style(wb, &wb.sheets[sheet_idx], row, col);
+            if wb.style(style_id).quote_prefix {
+                let mut next = wb.style(style_id).clone();
+                next.quote_prefix = false;
+                style_id = intern_style_in(wb, next);
+            }
+            let cell = Cell {
                 style_id,
                 ..Cell::default()
             };
-            sheet.cells.insert(at, cell);
+            wb.sheets[sheet_idx].set_cell(row, col, cell);
         }
+        self.put(wb, sheet_idx);
     }
-    carry_names(wb, sheet_idx, &renamed);
 }
 
 /// Put the new names of columns in the formulas that use the old ones. The tables, which are on

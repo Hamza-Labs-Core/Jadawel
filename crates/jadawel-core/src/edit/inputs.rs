@@ -328,8 +328,9 @@ impl EditSession {
     ///   not taken back for this edit: the workbook is only calculated on request, or they are
     ///   too many to work out again,
     /// - table headers that would get another name than the typed one, because it is empty or
-    ///   another column has it. Columns can swap their names. New formulas in the same call
-    ///   see the new names,
+    ///   another column has it, and those that are too long, as [`TABLE_NAME_MESSAGE`].
+    ///   Columns can swap their names. New formulas in the same call see the new names. The
+    ///   links of the headers stay,
     /// - what undo or redo could not keep, as [`INPUT_HISTORY_MESSAGE`]. The oldest steps make
     ///   room first, as for any edit. Inside [`Self::as_one_step`] only that step counts.
     ///
@@ -570,18 +571,33 @@ impl EditSession {
         if typed.values().any(|text| text.trim().is_empty()) {
             return Err(refused());
         }
-        let mut styles = InputStyles::default();
-        for (&(row, col), &text) in &typed {
-            let style = format::base_style(old, &old.sheets[sheet_idx], row, col);
+        let is_long = |text: &&str| text.encode_utf16().count() > crate::table::MAX_COLUMN_NAME;
+        if typed.values().any(is_long) {
+            return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+        }
+        let before = &old.sheets[sheet_idx];
+        let named = typed.iter().map(|(&(row, col), &text)| {
+            let old = before.get_cell(row, col);
             let cell = Cell {
                 value: CellValue::text(text),
+                hyperlink: old.and_then(|old| old.hyperlink.clone()),
+                ..Cell::default()
+            };
+            ((row, col), cell)
+        });
+        let sheet = &self.wb.sheets[sheet_idx];
+        // Here only a number after a name that is taken can make it too long.
+        let headers = paste::NewHeaders::plan(sheet, &named.collect()).map_err(|_| refused())?;
+        let mut styles = InputStyles::default();
+        for &(row, col) in typed.keys() {
+            let style = format::base_style(old, before, row, col);
+            let cell = Cell {
                 style_id: styles.quoted(&mut self.wb, style, false),
                 ..Cell::default()
             };
             self.wb.sheets[sheet_idx].set_cell(row, col, cell);
         }
-        let places: Vec<_> = typed.keys().copied().collect();
-        paste::rename_table_headers(&mut self.wb, sheet_idx, &places);
+        headers.put(&mut self.wb, sheet_idx);
         let sheet = &self.wb.sheets[sheet_idx];
         let is_kept = |(&(row, col), &text): (&(u32, u32), &&str)| {
             let cell = sheet.get_cell(row, col);
@@ -590,7 +606,7 @@ impl EditSession {
         if !typed.iter().all(is_kept) {
             return Err(refused());
         }
-        Ok(places.into_iter().collect())
+        Ok(typed.into_keys().collect())
     }
 
     fn check_cell_count(&self) -> Result<()> {

@@ -1451,6 +1451,22 @@ impl EditSession {
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
+        // A table header names its column, and is a text whatever it looks like.
+        let header = match header_table_idx {
+            Some(_) => {
+                let sheet = &self.wb.sheets[sheet_idx];
+                let old = sheet.get_cell(row, col);
+                let cell = Cell {
+                    value: CellValue::text(raw.strip_prefix('\'').unwrap_or(raw)),
+                    hyperlink: old.and_then(|old| old.hyperlink.clone()),
+                    ..Cell::default()
+                };
+                let typed = BTreeMap::from([((row, col), cell)]);
+                Some(paste::NewHeaders::plan(sheet, &typed)?)
+            }
+            None => None,
+        };
+
         // Old results can be much more than what is typed. Without room to undo that, nothing
         // may change, and the steps before it stay.
         let history = if old_results.is_empty() || self.trial {
@@ -1458,7 +1474,7 @@ impl EditSession {
         } else {
             self.keep_history()
         };
-        if let Some(t_idx) = header_table_idx {
+        if let Some(header) = header {
             // Editing a table header cell renames the table column, keeps the header cell
             // as a matching unique non-empty text value (preserving spaces verbatim), and
             // rewrites all structured references across the entire workbook in one undo step.
@@ -1472,7 +1488,7 @@ impl EditSession {
                 },
                 |wb| {
                     old_results.take_away(wb);
-                    rename_table_header(wb, sheet_idx, t_idx, row, col, raw)
+                    header.put_typed(wb, sheet_idx)
                 },
             );
             if result.is_err() {
@@ -1678,7 +1694,7 @@ impl EditSession {
                         as_values += usize::from(src.formula.is_some());
                         let shown = self.wb.format_cell_value(&src.value, src.style_id);
                         Some(Cell {
-                            value: CellValue::text(shown),
+                            value: paste::as_header(&src.value, shown),
                             style_id: src.style_id,
                             hyperlink: src.hyperlink.clone(),
                             ..Cell::default()
@@ -1744,6 +1760,10 @@ impl EditSession {
             ));
         }
 
+        let named = planned.iter().filter(|(at, _)| headers.contain(at.0, at.1));
+        let named = named.map(|(at, next)| (*at, next.clone().unwrap_or_default()));
+        let new_headers = paste::NewHeaders::plan(sheet, &named.collect())?;
+
         let places = || planned.iter().map(|(at, _)| *at).collect();
         let old_results = self.check_results(sheet_idx, places)?;
         let (rules, entries, landing) = merges.rules(&self.wb, sheet_idx);
@@ -1771,9 +1791,7 @@ impl EditSession {
                 old_results.take_away(wb);
                 let sheet = &mut wb.sheets[sheet_idx];
                 merges.apply(&mut sheet.merged_cells);
-                let mut written = Vec::with_capacity(planned.len());
                 for ((r, c), next_cell) in planned {
-                    written.push((r, c));
                     match next_cell {
                         Some(cell) => sheet.set_cell(r, c, cell),
                         None => {
@@ -1781,7 +1799,7 @@ impl EditSession {
                         }
                     }
                 }
-                paste::rename_table_headers(wb, sheet_idx, &written);
+                new_headers.put(wb, sheet_idx);
                 recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                 rules.put(wb, sheet_idx);
                 entries.put(wb, sheet_idx);
@@ -4906,80 +4924,6 @@ pub(crate) fn validate_sheet_name(
         ));
     }
     Ok(trimmed.to_string())
-}
-
-/// Type in the header cell of a table column, which renames the column in every formula.
-fn rename_table_header(
-    wb: &mut Workbook,
-    sheet_idx: usize,
-    t_idx: usize,
-    row: u32,
-    col: u32,
-    raw: &str,
-) {
-    let existing_style = format::base_style(wb, &wb.sheets[sheet_idx], row, col);
-    let target_style = if wb.style(existing_style).quote_prefix {
-        let mut next = wb.style(existing_style).clone();
-        next.quote_prefix = false;
-        intern_style_in(wb, next)
-    } else {
-        existing_style
-    };
-    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
-    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
-    let col_idx = tbl
-        .column_index_for_col(col)
-        .expect("header_table_idx checked column bounds");
-    let old_col_name = tbl
-        .columns
-        .get(col_idx)
-        .map(|c| c.name.clone())
-        .unwrap_or_default();
-    let tbl_display_name = tbl.display_name.clone();
-    let tbl_internal_name = tbl.name.clone();
-    let tbl_range = tbl.range;
-    let preferred = (!raw_text.trim().is_empty()).then(|| to_column(raw_text));
-    let unique_name = tbl.unique_column_name(preferred.as_deref(), Some(col_idx));
-    if let Some(tc) = tbl.columns.get_mut(col_idx) {
-        if tc.name != unique_name {
-            tc.name = unique_name.clone();
-            tbl.dirty = true;
-        }
-    }
-    wb.sheets[sheet_idx].set_cell(
-        row,
-        col,
-        Cell {
-            value: CellValue::text(column_text(&unique_name)),
-            formula: None,
-            style_id: target_style,
-            ..Cell::default()
-        },
-    );
-    if !old_col_name.is_empty() && old_col_name != unique_name {
-        rewrite_workbook_structured_refs(
-            wb,
-            Some((sheet_idx, tbl_range)),
-            &StructuredRefRewrite::RenameColumn {
-                table_name: &tbl_display_name,
-                old_col: &old_col_name,
-                new_col: &unique_name,
-                rewrite_unqualified: true,
-            },
-        );
-        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
-            rewrite_workbook_structured_refs(
-                wb,
-                None,
-                &StructuredRefRewrite::RenameColumn {
-                    table_name: &tbl_internal_name,
-                    old_col: &old_col_name,
-                    new_col: &unique_name,
-                    rewrite_unqualified: false,
-                },
-            );
-        }
-    }
 }
 
 /// Of whole columns and rows, the part up to the last cell of the sheet that has something

@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Editing the headers of a table: links and fonts stay, and no name is ever cut.
+use std::collections::BTreeMap;
+
+use jadawel_core::edit::{ReplaceIn, TextPlace, INPUT_HEADER_MESSAGE, TABLE_NAME_MESSAGE};
+use jadawel_core::model::{FindOptions, FontStyle, Hyperlink, MergedRange, RichTextRun};
+use jadawel_core::table::TableCreateOptions;
+use jadawel_core::{
+    Cell, CellInput, CellValue, CivilDate, Clip, EditSession, FillDirection, PasteMode, Result,
+};
+
+mod cells;
+use cells::{at, copy, formula, paste, put, reopened, saved, session, shown, value};
+
+const LINK: &str = "https://example.org/prices";
+const OTHER: &str = "https://example.org/other";
+
+fn day() -> CivilDate {
+    CivilDate::new(2026, 6, 15).unwrap()
+}
+
+/// `Sales` in A1:B2 with a link on Price, and a formula in H1 that uses the column.
+fn sales() -> EditSession {
+    let mut s = session(&[
+        ("A1", "Item"),
+        ("B1", "Price"),
+        ("A2", "x"),
+        ("B2", "3"),
+        ("H1", "=SUM(B2)"),
+    ]);
+    s.set_hyperlink(0, 0, 1, Some(LINK), "Price").unwrap();
+    let options = TableCreateOptions {
+        name: Some("Sales".into()),
+        ..TableCreateOptions::default()
+    };
+    s.create_table(0, 0, 0, 1, 1, options).unwrap();
+    put(&mut s, "H1", "=SUM(Sales[Price])");
+    s
+}
+
+fn link_of(s: &EditSession, cell: &str) -> Option<Hyperlink> {
+    let c = at(cell);
+    let cell = s.workbook().sheets[0].get_cell(c.start_row, c.start_col)?;
+    cell.hyperlink.as_deref().cloned()
+}
+
+fn target(s: &EditSession, cell: &str) -> Option<String> {
+    link_of(s, cell).map(|link| link.target.to_string())
+}
+
+fn names(s: &EditSession, sheet: usize) -> Vec<&str> {
+    let columns = s.workbook().sheets[sheet].tables[0].columns.iter();
+    columns.map(|column| column.name.as_str()).collect()
+}
+
+fn input(s: &mut EditSession, inputs: &[(u32, u32, &str)]) -> Result<()> {
+    let inputs: Vec<_> = inputs
+        .iter()
+        .map(|&(row, col, raw)| CellInput { row, col, raw })
+        .collect();
+    s.set_cell_inputs_on(0, &inputs, day()).map(drop)
+}
+
+type Way = fn(&mut EditSession, &str) -> Result<()>;
+
+/// Every way to give B1 another text and no other link.
+const WAYS: [(&str, Way); 6] = [
+    ("typed", |s, text| s.set_cell_input(0, 0, 1, text).map(drop)),
+    ("many", |s, text| input(s, &[(0, 1, text)])),
+    ("replaced", |s, text| {
+        s.replace("Price", text, FindOptions::default(), ReplaceIn::Sheet(0))
+            .map(drop)
+    }),
+    ("spelled", |s, text| {
+        let whole = std::iter::once(0..5).collect();
+        s.correct_spelling(0, BTreeMap::from([(TextPlace::Cell(0, 1), whole)]), text)
+    }),
+    ("text", |s, text| {
+        let clip = Clip::from_text(text).unwrap();
+        s.paste(0, at("B1"), &clip, PasteMode::All).map(drop)
+    }),
+    ("values", |s, text| {
+        let from = session(&[("A1", text)]);
+        let clip = copy(&from, "A1");
+        s.paste(0, at("B1"), &clip, PasteMode::Values).map(drop)
+    }),
+];
+
+/// Nothing at all changed, and no step was added or lost.
+fn refused(s: &mut EditSession, why: &str, edit: impl FnOnce(&mut EditSession) -> Result<()>) {
+    let before = (saved(s), s.revision(), s.can_undo(), s.can_redo());
+    let error = edit(s).unwrap_err().to_string();
+    assert!(error.contains(why), "{error}");
+    let now = (saved(s), s.revision(), s.can_undo(), s.can_redo());
+    assert!(before == now, "a refused edit changed something");
+}
+
+#[test]
+fn a_linked_header_gets_another_name_and_keeps_its_link() {
+    for (way, edit) in WAYS {
+        let mut s = sales();
+        let revision = s.revision();
+        edit(&mut s, "Cost").unwrap();
+        let check = |s: &EditSession| {
+            assert_eq!(names(s, 0), ["Item", "Cost"], "{way}");
+            assert_eq!(shown(s, "B1"), "Cost", "{way}");
+            let link = link_of(s, "B1").expect(way);
+            assert_eq!(&*link.target, LINK, "{way}");
+            // The label in the dialog of the link is the text of the cell.
+            assert_eq!(link.display.as_deref(), Some("Cost"), "{way}");
+            assert_eq!(formula(s, "H1"), "SUM(Sales[Cost])", "{way}");
+            assert_eq!(shown(s, "H1"), "3", "{way}");
+        };
+        check(&s);
+        check(&EditSession::from_workbook(reopened(s.workbook())));
+        assert!(s.undo());
+        assert_eq!(s.revision(), revision);
+        assert_eq!(names(&s, 0), ["Item", "Price"]);
+        assert_eq!(formula(&s, "H1"), "SUM(Sales[Price])");
+        let link = link_of(&s, "B1").unwrap();
+        assert_eq!(link.display.as_deref(), Some("Price"));
+        assert!(s.redo());
+        check(&s);
+    }
+}
+
+#[test]
+fn a_name_has_room_for_255_units_and_is_never_cut() {
+    for (way, edit) in WAYS {
+        for fits in ["n".repeat(255), "س".repeat(255), "😀".repeat(127) + "x"] {
+            let mut s = sales();
+            edit(&mut s, &fits).unwrap();
+            for s in [&s, &EditSession::from_workbook(reopened(s.workbook()))] {
+                assert_eq!(names(s, 0)[1], fits, "{way}");
+                assert_eq!(shown(s, "B1"), fits, "{way}");
+                assert_eq!(target(s, "B1").as_deref(), Some(LINK), "{way}");
+            }
+        }
+        for long in ["n".repeat(256), "س".repeat(256), "😀".repeat(128)] {
+            refused(&mut sales(), TABLE_NAME_MESSAGE, |s| edit(s, &long));
+        }
+        // The other column has the name, so this one would need a number.
+        let taken = "n".repeat(255);
+        let mut s = sales();
+        put(&mut s, "A1", &taken);
+        let why = if way == "many" {
+            INPUT_HEADER_MESSAGE
+        } else {
+            TABLE_NAME_MESSAGE
+        };
+        refused(&mut s, why, |s| edit(s, &taken));
+    }
+}
+
+#[test]
+fn names_that_are_taken_or_empty_still_get_one_of_their_own() {
+    let mut s = sales();
+    put(&mut s, "B1", "item");
+    assert_eq!(names(&s, 0), ["Item", "item2"]);
+    assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[item2])");
+    put(&mut s, "B1", "");
+    assert_eq!(names(&s, 0), ["Item", "Column1"]);
+    assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+}
+
+#[test]
+fn one_bad_header_refuses_all_of_the_inputs() {
+    let long = "n".repeat(256);
+    for (name, why) in [
+        (long.as_str(), TABLE_NAME_MESSAGE),
+        ("cost", INPUT_HEADER_MESSAGE),
+        (" ", INPUT_HEADER_MESSAGE),
+    ] {
+        refused(&mut sales(), why, |s| {
+            input(s, &[(4, 4, "1"), (0, 1, "Cost"), (1, 1, "9"), (0, 0, name)])
+        });
+    }
+    // Two columns swap their names, and the link stays where it is.
+    let mut s = sales();
+    put(&mut s, "H2", "=COUNTA(Sales[Item])");
+    input(&mut s, &[(0, 0, "Price"), (0, 1, "Item")]).unwrap();
+    assert_eq!(names(&s, 0), ["Price", "Item"]);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[Item])");
+    assert_eq!(formula(&s, "H2"), "COUNTA(Sales[Price])");
+    assert_eq!(target(&s, "A1"), None);
+    assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+}
+
+/// The same table on two sheets, and a formula on the first one that uses both.
+fn two_sheets(second: &str) -> EditSession {
+    let mut s = sales();
+    s.add_sheet("Other", false).unwrap();
+    for (row, col, text) in [(0, 0, "Kind"), (0, 1, second), (1, 0, "y"), (1, 1, "4")] {
+        s.set_cell_input(1, row, col, text).unwrap();
+    }
+    s.set_hyperlink(1, 0, 1, Some(OTHER), "").unwrap();
+    let options = TableCreateOptions {
+        name: Some("More".into()),
+        ..TableCreateOptions::default()
+    };
+    s.create_table(1, 0, 0, 1, 1, options).unwrap();
+    let both = format!("=SUM(Sales[Price])+SUM(More[{second}])");
+    put(&mut s, "H2", &both);
+    s
+}
+
+#[test]
+fn replace_all_renames_on_every_sheet_or_on_none() {
+    let all = |s: &mut EditSession, with: &str| {
+        s.replace("Price", with, FindOptions::default(), ReplaceIn::Workbook)
+    };
+    let mut s = two_sheets("PriceNet");
+    let revision = s.revision();
+    assert_eq!(all(&mut s, "Cost").unwrap().cells, 2);
+    let check = |s: &EditSession| {
+        assert_eq!(names(s, 0), ["Item", "Cost"]);
+        assert_eq!(names(s, 1), ["Kind", "CostNet"]);
+        assert_eq!(formula(s, "H2"), "SUM(Sales[Cost])+SUM(More[CostNet])");
+        assert_eq!(shown(s, "H2"), "7");
+        assert_eq!(target(s, "B1").as_deref(), Some(LINK));
+        let other = s.workbook().sheets[1].get_cell(0, 1).unwrap();
+        assert_eq!(&*other.hyperlink.as_ref().unwrap().target, OTHER);
+    };
+    check(&s);
+    check(&EditSession::from_workbook(reopened(s.workbook())));
+    assert!(s.undo());
+    assert_eq!(s.revision(), revision);
+    assert_eq!((names(&s, 0)[1], names(&s, 1)[1]), ("Price", "PriceNet"));
+    assert!(s.redo());
+    check(&s);
+
+    // There is room on the first sheet, and not on the second.
+    let mut s = two_sheets("PriceNet");
+    put(&mut s, "D5", "Price");
+    refused(&mut s, TABLE_NAME_MESSAGE, |s| {
+        all(s, &"n".repeat(253)).map(drop)
+    });
+    assert_eq!(shown(&s, "D5"), "Price");
+}
+
+#[test]
+fn headers_that_are_replaced_together_are_not_in_each_others_way() {
+    let mut s = sales();
+    input(&mut s, &[(0, 0, "a"), (0, 1, "aa")]).unwrap();
+    put(&mut s, "H2", "=COUNTA(Sales[a])");
+    s.replace("a", "aa", FindOptions::default(), ReplaceIn::Cell(0, 0, 0))
+        .unwrap();
+    // Alone, the first one finds its new name taken.
+    assert_eq!(names(&s, 0), ["aa2", "aa"]);
+    assert!(s.undo());
+    for (from, to) in [("A1", "a"), ("B1", "aa")] {
+        assert_eq!(shown(&s, from), to);
+    }
+    s.replace("a", "aa", FindOptions::default(), ReplaceIn::Sheet(0))
+        .unwrap();
+    assert_eq!(names(&s, 0), ["aa", "aaaa"]);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[aaaa])");
+    assert_eq!(formula(&s, "H2"), "COUNTA(Sales[aa])");
+}
+
+fn bold(text: &str) -> RichTextRun {
+    RichTextRun {
+        text: text.into(),
+        font: Some(FontStyle {
+            bold: true,
+            ..FontStyle::default()
+        }),
+    }
+}
+
+/// The parts of a text, and which of them are bold.
+fn parts(s: &EditSession, cell: &str) -> Vec<(String, bool)> {
+    let CellValue::RichText(runs) = value(s, cell) else {
+        panic!("the fonts are gone");
+    };
+    let is_bold = |run: &RichTextRun| run.font.as_ref().is_some_and(|font| font.bold);
+    runs.iter()
+        .map(|run| (run.text.to_string(), is_bold(run)))
+        .collect()
+}
+
+/// The same with `Price per box` in B1, where only the first word is bold.
+fn with_fonts() -> EditSession {
+    let mut wb = sales().workbook().clone();
+    let plain = RichTextRun {
+        text: " per box".into(),
+        font: None,
+    };
+    wb.sheets[0].tables[0].columns[1].name = "Price per box".into();
+    wb.sheets[0].tables[0].dirty = true;
+    let cell = wb.sheets[0].get_cell_mut(0, 1).unwrap();
+    cell.value = CellValue::RichText(vec![bold("Price"), plain].into());
+    let cell = wb.sheets[0].get_cell_mut(0, 7).unwrap();
+    cell.formula = Some("SUM(Sales[Price per box])".into());
+    EditSession::from_workbook(wb)
+}
+
+#[test]
+fn a_replaced_word_keeps_the_fonts_of_a_header() {
+    let wanted = [("Cost".to_owned(), true), (" per box".to_owned(), false)];
+    for (way, edit) in [WAYS[2], WAYS[3]] {
+        let mut s = with_fonts();
+        edit(&mut s, "Cost").unwrap();
+        for s in [&s, &EditSession::from_workbook(reopened(s.workbook()))] {
+            assert_eq!(parts(s, "B1"), wanted, "{way}");
+            assert_eq!(names(s, 0)[1], "Cost per box", "{way}");
+            assert!(formula(s, "H1").contains("[Cost per box]"), "{way}");
+            assert_eq!(shown(s, "H1"), "3", "{way}");
+            assert_eq!(target(s, "B1").as_deref(), Some(LINK), "{way}");
+        }
+    }
+}
+
+#[test]
+fn whole_cells_bring_their_own_link_or_none() {
+    let mut s = sales();
+    put(&mut s, "D1", "Cost");
+    put(&mut s, "E1", "Plain");
+    s.set_hyperlink(0, 0, 3, Some(OTHER), "").unwrap();
+
+    let clip = copy(&s, "D1");
+    paste(&mut s, "B1", &clip);
+    assert_eq!(names(&s, 0)[1], "Cost");
+    assert_eq!(target(&s, "B1").as_deref(), Some(OTHER));
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    assert_eq!(target(&again, "B1").as_deref(), Some(OTHER));
+    assert!(s.undo());
+
+    let clip = copy(&s, "E1");
+    paste(&mut s, "B1", &clip);
+    assert_eq!((names(&s, 0)[1], target(&s, "B1")), ("Plain", None));
+    assert!(s.undo());
+    assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+
+    // Filled from the other header, which has no link, and the other way round.
+    s.fill_range(0, 0, 0, 0, 1, FillDirection::Right).unwrap();
+    assert_eq!(names(&s, 0), ["Item", "Item2"]);
+    assert_eq!(target(&s, "B1"), None);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[Item2])");
+    assert!(s.undo());
+    s.set_hyperlink(0, 0, 0, Some(OTHER), "").unwrap();
+    s.fill_range(0, 0, 0, 0, 1, FillDirection::Right).unwrap();
+    assert_eq!(target(&s, "B1").as_deref(), Some(OTHER));
+    assert!(s.undo());
+
+    put(&mut s, "A1", &"n".repeat(255));
+    refused(&mut s, TABLE_NAME_MESSAGE, |s| {
+        s.fill_range(0, 0, 0, 0, 1, FillDirection::Right).map(drop)
+    });
+}
+
+#[test]
+fn fonts_come_along_with_a_copied_header() {
+    let mut s = with_fonts();
+    let mut wb = s.workbook().clone();
+    let cell = Cell {
+        value: CellValue::RichText(vec![bold("Net")].into()),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(0, 3, cell);
+    s = EditSession::from_workbook(wb);
+    let clip = copy(&s, "D1");
+    paste(&mut s, "A1:B1", &clip);
+    assert_eq!(names(&s, 0), ["Net", "Net2"]);
+    assert_eq!(parts(&s, "A1"), [("Net".to_owned(), true)]);
+    assert_eq!(parts(&s, "B1"), [("Net2".to_owned(), true)]);
+}
+
+#[test]
+fn a_link_that_was_removed_does_not_come_back() {
+    let mut s = sales();
+    s.set_hyperlink(0, 0, 1, None, "").unwrap();
+    assert_eq!((names(&s, 0)[1], target(&s, "B1")), ("Price", None));
+    for (way, edit) in WAYS {
+        edit(&mut s, "Cost").unwrap();
+        assert_eq!((names(&s, 0)[1], target(&s, "B1")), ("Cost", None), "{way}");
+        let again = EditSession::from_workbook(reopened(s.workbook()));
+        assert_eq!(target(&again, "B1"), None, "{way}");
+        assert!(s.undo());
+    }
+    assert!(s.undo());
+    assert_eq!(target(&s, "B1").as_deref(), Some(LINK));
+
+    // A new link with a new label is one edit, and it is refused as a whole.
+    s.set_hyperlink(0, 0, 1, Some(OTHER), "Cost").unwrap();
+    assert_eq!(names(&s, 0)[1], "Cost");
+    assert_eq!(target(&s, "B1").as_deref(), Some(OTHER));
+    let long = "n".repeat(256);
+    refused(&mut s, TABLE_NAME_MESSAGE, |s| {
+        s.set_hyperlink(0, 0, 1, Some(LINK), &long)
+    });
+    let range = MergedRange::clamped(0, 1, 0, 1);
+    s.clear_areas(0, &[range]).unwrap();
+    assert_eq!(target(&s, "B1").as_deref(), Some(OTHER));
+}

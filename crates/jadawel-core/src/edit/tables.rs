@@ -165,6 +165,26 @@ fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
     }
 }
 
+/// The value of a header that says `text`, when its column gets `name`: the same text, perhaps
+/// with a number after it. The parts of the text keep their fonts. An error if the name is cut.
+pub(super) fn named(old: Option<&CellValue>, text: &str, name: &str) -> Result<CellValue> {
+    let shown = column_text(name);
+    // As the names of columns have them.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(added) = shown.strip_prefix(text.as_str()) else {
+        tracing::debug!("refused a header that is too long");
+        return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
+    };
+    let Some(CellValue::RichText(runs)) = old else {
+        return Ok(CellValue::text(&*shown));
+    };
+    let mut runs = with_plain_breaks(runs);
+    if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
+        last.text = format!("{}{added}", last.text).into();
+    }
+    Ok(CellValue::RichText(runs.into()))
+}
+
 /// The cells of `row` as the header of a table, each with the name that its column gets. A blank
 /// one gets the name in `names` or a new one. Where a name is there already, a number is added.
 ///
@@ -177,8 +197,6 @@ pub(super) fn header_cells<'a>(
     cols: std::ops::RangeInclusive<u32>,
     names: impl Fn(usize) -> Option<&'a str>,
 ) -> Result<Vec<(String, Cell)>> {
-    // As the names of columns have them.
-    let with_breaks = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
     let mut used = HashSet::new();
     let mut out = Vec::new();
     for (index, col) in cols.enumerate() {
@@ -192,21 +210,11 @@ pub(super) fn header_cells<'a>(
         };
         let name = unique_column_name_against(wanted.as_deref(), &used);
         used.insert(name.to_lowercase());
-        let shown = column_text(&name);
-        let mut value = CellValue::text(&*shown);
-        if !is_blank {
-            let Some(added) = shown.strip_prefix(with_breaks(&text).as_str()) else {
-                tracing::debug!("refused a header that is too long");
-                return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
-            };
-            if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
-                let mut runs = with_plain_breaks(runs);
-                if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
-                    last.text = format!("{}{added}", last.text).into();
-                }
-                value = CellValue::RichText(runs.into());
-            }
-        }
+        let value = if is_blank {
+            CellValue::text(column_text(&name))
+        } else {
+            named(old.map(|cell| &cell.value), &text, &name)?
+        };
         let cell = Cell {
             value,
             style_id: old.map_or(0, |cell| cell.style_id),
