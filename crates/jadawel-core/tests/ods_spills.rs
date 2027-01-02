@@ -5,6 +5,8 @@ use jadawel_core::edit::StylePatch;
 use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, RichTextRun, Workbook};
 use jadawel_core::{parse_bytes, write_fods, write_ods, write_ots, EditSession, SecurityLimits};
 
+use sha2::{Digest, Sha256};
+
 mod cells;
 mod package;
 use cells::*;
@@ -595,7 +597,7 @@ fn an_array_with_a_fixed_size_comes_before_a_mark() {
         // It goes over F3 too.
         (format!(r#" {COLS}="2" {ROWS}="2""#), Some("E2:F3")),
         // One has a damaged mark, and the other one leaves the sheet.
-        (format!(r#" {COLS}="2" {ROWS}="1" {MARK}="3 x""#), None),
+        (format!(r#" {COLS}="2" {ROWS}="1" {MARK}="4 x""#), None),
         (format!(r#" {COLS}="2" {ROWS}="9999999""#), None),
         (format!(r#" {COLS}="3" {ROWS}="1""#), Some("E2:G2")),
     ] {
@@ -1008,18 +1010,19 @@ fn a_sheet_is_known_by_its_name() {
     }
 }
 
-/// Files with the first two kinds of marks were only made before a release. Some have columns where
-/// the formula had rows, and none says which sheet it was, so nobody knows whose the cells are. They
-/// stay as they are.
+/// Files with the first three kinds of marks were only made before a release. Some have columns where
+/// the formula had rows, some do not say which sheet it was, and some do not tell a day from its
+/// number, so nobody knows whose the cells are. They stay as they are.
 #[test]
 fn a_mark_from_before_a_release_takes_no_cells() {
-    for (format, version) in FORMATS.iter().flat_map(|&f| [(f, "1"), (f, "2")]) {
+    let versions = |format| ["1", "2", "3"].map(|version| (format, version));
+    for (format, version) in FORMATS.into_iter().flat_map(versions) {
         for has_size in [false, true] {
             for columns in [false, true] {
                 let s = book("0", "=INDEX({3;9;5},A1)");
                 let mut s = changed(s.workbook(), format, |xml| {
                     let mark = &xml[attribute(xml, MARK)];
-                    let old = format!("{version}{}", mark.strip_prefix('3').unwrap());
+                    let old = format!("{version}{}", mark.strip_prefix('4').unwrap());
                     let mut xml = with(xml, MARK, &old);
                     if has_size {
                         xml = with_size(&xml, "3", "1");
@@ -1036,6 +1039,175 @@ fn a_mark_from_before_a_release_takes_no_cells() {
                 assert_eq!(filled(&s), "9|9|5", "{what}");
                 let s = again(s.workbook(), format);
                 assert_eq!(filled(&s), "9|9|5", "{what}");
+            }
+        }
+    }
+}
+
+/// The last part of a mark for numbers in F2 and F3 beside a formula in F1. It is made as the files
+/// with a 3 had it, with this byte before a number in F2.
+fn results_of_3(sheet: &str, kind: u8, numbers: [&str; 2]) -> String {
+    let place = Sha256::new()
+        .chain_update(b"sheet\0")
+        .chain_update(sheet.as_bytes())
+        .finalize();
+    let mut hash = Sha256::new();
+    hash.update(b"results\0");
+    hash.update(&place[..16]);
+    for number in [0_u32, 5, 3, 1] {
+        hash.update(number.to_le_bytes());
+    }
+    for (kind, number) in [kind, 2].into_iter().zip(numbers) {
+        hash.update([kind]);
+        hash.update((number.len() as u64).to_le_bytes());
+        hash.update(number.as_bytes());
+    }
+    let hash = hash.finalize();
+    hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Some files with a 3 had the number of a day in the hash as if it was written as a number. So a
+/// number that somebody wrote in its place looked like the result, and was deleted with it.
+#[test]
+fn a_number_in_the_place_of_a_day_from_before_a_release_stays() {
+    const FLOAT: &str = r#"office:value-type="float" office:value="9""#;
+    const DAY: &str = r#"office:value-type="date" office:date-value="1900-01-09""#;
+    let all = Some(at("F1:F3"));
+    let plain = book("0", "=INDEX({3;9;5},A1)");
+    let sheet = plain.workbook().sheets[0].name.to_string();
+    let before = results_of_3(&sheet, 2, ["9", "5"]);
+    // Plain numbers are still hashed in the same way, so this is what those files had.
+    let xml = flat(&plain);
+    assert!(xml[attribute(&xml, MARK)].ends_with(&before));
+
+    let mut first = book("0", "=INDEX({3;9;5},A1)");
+    let style = StylePatch {
+        num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+        ..StylePatch::default()
+    };
+    restyle(&mut first, "F2", style);
+    // Later ones with a 3 had another byte before a day.
+    let later = results_of_3(&sheet, 6, ["9", "5"]);
+    for format in FORMATS {
+        let with_mark = |version: &str, results: &str, new: &str| {
+            changed(first.workbook(), format, |xml| {
+                let mark = &xml[attribute(xml, MARK)];
+                let formula = mark.split(' ').nth(3).unwrap();
+                let mark = format!("{version} 3 1 {formula} {results}");
+                let xml = with(xml, MARK, &mark);
+                let changed = after_formula(&xml, DAY, new);
+                assert_eq!(changed == xml, new == DAY, "{new} in {format}");
+                changed
+            })
+        };
+        // Only the number of the mark keeps the old hash from taking what somebody wrote.
+        assert_eq!(state(&with_mark("4", &before, FLOAT), "F1"), (true, all));
+        for (results, new) in [
+            (&before, FLOAT),
+            (&before, DAY),
+            (&later, FLOAT),
+            (&later, DAY),
+        ] {
+            let what = format!("{results} and {new} in {format}");
+            let mut s = with_mark("3", results, new);
+            assert_eq!(state(&s, "F1"), (false, None), "{what}");
+            for input in ["2", "0", "2"] {
+                put(&mut s, "A1", input);
+                for _ in 0..2 {
+                    assert_eq!(value(&s, "F2"), CellValue::Number(9.), "{what}");
+                    assert_eq!(value(&s, "F3"), CellValue::Number(5.), "{what}");
+                    s = again(s.workbook(), format);
+                }
+            }
+        }
+        // A file of today gives the day back to the formula, and not a number in its place.
+        for (new, is_ours) in [(DAY, true), (FLOAT, false)] {
+            let what = format!("{new} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| after_formula(xml, DAY, new));
+            let range = all.filter(|_| is_ours);
+            assert_eq!(state(&s, "F1"), (true, range), "{what}");
+            put(&mut s, "A1", "2");
+            let wanted = match is_ours {
+                true => [CellValue::Empty, CellValue::Empty],
+                false => [CellValue::Number(9.), CellValue::Number(5.)],
+            };
+            for _ in 0..2 {
+                assert_eq!([value(&s, "F2"), value(&s, "F3")], wanted, "{what}");
+                s = again(s.workbook(), format);
+            }
+        }
+    }
+}
+
+/// Times that are close to each other have the same number here. Another one in the file is still
+/// not the result of the formula, also in a book from 1904.
+#[test]
+fn another_time_with_the_same_number_belongs_to_the_one_who_wrote_it() {
+    let date = |text: &str| format!(r#"office:value-type="date" office:date-value="{text}""#);
+    let all = at("F1:F3");
+    for (number, old, new) in [
+        (182_623., "2400-01-01", "2400-01-01"),
+        (182_623., "2400-01-01", "2400-01-01T00:00:00.000001"),
+        (
+            182_623.5,
+            "2400-01-01T12:00:00.000000",
+            "2400-01-01T12:00:00.000000",
+        ),
+        (
+            182_623.5,
+            "2400-01-01T12:00:00.000000",
+            "2400-01-01T12:00:00.000001",
+        ),
+    ] {
+        for date_1904 in [false, true] {
+            let mut wb = book("0", "").workbook().clone();
+            wb.date_1904 = date_1904;
+            let mut first = EditSession::from_workbook(wb);
+            // The same day has another number there.
+            let input = if date_1904 { number - 1_462. } else { number };
+            put(&mut first, "B3", &input.to_string());
+            put(&mut first, "F1", "=INDEX(B2:B4,A1)");
+            for range in ["B2:B4", "F1:F3"] {
+                let style = StylePatch {
+                    num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+                    ..StylePatch::default()
+                };
+                restyle(&mut first, range, style);
+            }
+            let is_ours = old == new;
+            for format in FORMATS {
+                let what = format!("{new} for {old} in {format}, 1904: {date_1904}");
+                let mut s = changed(first.workbook(), format, |xml| {
+                    let changed = after_formula(xml, &date(old), &date(new));
+                    assert!(xml.contains(&date(old)), "{what}");
+                    assert_eq!(changed == xml, is_ours, "{what}");
+                    changed
+                });
+                // It is the same number with both of them.
+                assert_eq!(value(&s, "F2"), CellValue::Number(number), "{what}");
+                let range = is_ours.then_some(all);
+                assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                let there = [value(&s, "F2"), value(&s, "F3")];
+                let wanted = match is_ours {
+                    true => [CellValue::Empty, CellValue::Empty],
+                    false => there.clone(),
+                };
+                put(&mut s, "A1", "2");
+                for _ in 0..2 {
+                    assert_eq!([value(&s, "F2"), value(&s, "F3")], wanted, "{what}");
+                    assert_eq!(state(&s, "F1"), (true, None), "{what}");
+                    s = again(s.workbook(), format);
+                }
+                put(&mut s, "A1", "0");
+                for _ in 0..2 {
+                    assert_eq!([value(&s, "F2"), value(&s, "F3")], there, "{what}");
+                    assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                    assert_eq!(shown(&s, "F1") == "#SPILL!", !is_ours, "{what}");
+                    s = again(s.workbook(), format);
+                }
             }
         }
     }
@@ -1100,29 +1272,29 @@ fn a_damaged_mark_takes_no_cells() {
     let mark = &xml[attribute(&xml, MARK)];
     let [version, rows, cols, formula, results] =
         mark.split(' ').collect::<Vec<_>>().try_into().unwrap();
-    assert_eq!([version, rows, cols], ["3", "3", "1"]);
+    assert_eq!([version, rows, cols], ["4", "3", "1"]);
     let long = "1".repeat(200);
     let marks = [
         String::new(),
-        "3".to_owned(),
+        "4".to_owned(),
         long.clone(),
-        format!("4 3 1 {formula} {results}"),
-        format!("2 3 1 {formula} {results}"),
-        format!("3 0 1 {formula} {results}"),
-        format!("3 +3 1 {formula} {results}"),
-        format!("3 -3 1 {formula} {results}"),
-        format!("3 4294967299 1 {formula} {results}"),
-        format!("3 3 1 {formula}"),
-        format!("3 3 1 {formula} -"),
-        format!("3 1 1 {formula} {results}"),
-        format!("3 3 1 {formula} {results} 1"),
-        format!("3  3 1 {formula} {results}"),
-        format!("3 3 1 {} {results}", &formula[1..]),
-        format!("3 3 1 ع{} {results}", &formula[2..]),
+        format!("5 3 1 {formula} {results}"),
+        format!("3 3 1 {formula} {results}"),
+        format!("4 0 1 {formula} {results}"),
+        format!("4 +3 1 {formula} {results}"),
+        format!("4 -3 1 {formula} {results}"),
+        format!("4 4294967299 1 {formula} {results}"),
+        format!("4 3 1 {formula}"),
+        format!("4 3 1 {formula} -"),
+        format!("4 1 1 {formula} {results}"),
+        format!("4 3 1 {formula} {results} 1"),
+        format!("4  3 1 {formula} {results}"),
+        format!("4 3 1 {} {results}", &formula[1..]),
+        format!("4 3 1 ع{} {results}", &formula[2..]),
         mark.to_uppercase() + "G",
     ];
     // This one can be read, and is that of another formula.
-    let foreign = format!("3 3 1 {results} {formula}");
+    let foreign = format!("4 3 1 {results} {formula}");
     for mark in marks.iter().chain([&foreign]) {
         let mut s = open_flat(&with(&xml, MARK, mark));
         assert_eq!(state(&s, "F1"), (false, None), "{mark}");
@@ -1133,11 +1305,11 @@ fn a_damaged_mark_takes_no_cells() {
     // The results are not the ones that it was made for, or not as many. The formula still fills
     // the cells that it needs, and none of these is its own.
     let others = [
-        format!("3 3 1 {formula} {formula}"),
-        format!("3 2 1 {formula} {results}"),
-        format!("3 4 1 {formula} {results}"),
-        format!("3 3 2 {formula} {results}"),
-        format!("3 1 3 {formula} {results}"),
+        format!("4 3 1 {formula} {formula}"),
+        format!("4 2 1 {formula} {results}"),
+        format!("4 4 1 {formula} {results}"),
+        format!("4 3 2 {formula} {results}"),
+        format!("4 1 3 {formula} {results}"),
     ];
     for mark in &others {
         let mut s = open_flat(&with(&xml, MARK, mark));

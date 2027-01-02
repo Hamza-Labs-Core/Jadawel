@@ -23,6 +23,7 @@ use roxmltree::Node;
 use sha2::{Digest, Sha256};
 
 use crate::edit::MAX_RANGE_EDIT_CELLS;
+use crate::hijri::parse_iso_datetime_to_serial;
 use crate::model::{
     Cell, CellError, CellValue, MergedRange, Sheet, Spill, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -37,10 +38,12 @@ const ROWS: &str = "number-matrix-rows-spanned";
 const COLS: &str = "number-matrix-columns-spanned";
 const MARK: &str = "spill";
 /// The first part of the mark. One with another number says something else, and then the formula is
-/// an ordinary one and the values in the cells stay. No release wrote 1 or 2: in some files with 1
-/// the rows of a list were columns and a text looked like an error, and with 2 nothing said which
-/// sheet it was and how an error was written.
-const VERSION: &str = "3";
+/// an ordinary one and the values in the cells stay. No release wrote 1, 2 or 3: in some files with 1
+/// the rows of a list were columns and a text looked like an error, with 2 nothing said which sheet
+/// it was and how an error was written, and with 3 a day was the same as its number in some files
+/// and the same as another time close to it in the others. It has to be another one whenever the
+/// hashes are made in another way.
+const VERSION: &str = "4";
 /// No mark is longer.
 const MOST_BYTES: usize = 128;
 /// So many bytes of a text are as much work as one cell.
@@ -48,7 +51,8 @@ const BYTES_PER_CELL: usize = 32;
 /// The format has dates and no serial numbers, and they are read as those of a book from 1900.
 const READ_FROM_1904: bool = false;
 
-/// What the hash has before a number and before a day, which can be the same number here.
+/// What the hash has before a number and before a day. A day has its text there and not its number,
+/// as times that are close to each other can have the same one.
 const NUMBER: u8 = 2;
 const DAY: u8 = 6;
 /// What it has before a text and before an error, which can have the same letters.
@@ -123,8 +127,8 @@ pub(crate) enum Written {
     /// An error that has other letters than here, such as `#n/a`. As a value it is the same one, but
     /// somebody else wrote it.
     Error(Arc<str>),
-    /// A number that is written as a day.
-    Day,
+    /// A number that is written as this day. The text is as short as [`is_our_day`] says.
+    Day(Arc<str>),
     /// Nothing here writes it like that, such as a number as a percentage or a text without a type.
     Other,
 }
@@ -139,9 +143,12 @@ impl Written {
             (CellValue::Number(number), Some("float")) => {
                 given("value").is_some_and(|text| text == crate::write::number(*number))
             }
-            (CellValue::Number(_), Some("date")) => {
-                let is_ours = given("date-value").is_some_and(is_our_day);
-                return Some(if is_ours { Self::Day } else { Self::Other });
+            (CellValue::Number(number), Some("date")) => {
+                let day = given("date-value").filter(|text| {
+                    is_our_day(text)
+                        && parse_iso_datetime_to_serial(text, READ_FROM_1904) == Some(*number)
+                });
+                return Some(day.map_or(Self::Other, |text| Self::Day(text.into())));
             }
             (CellValue::Bool(is_true), Some("boolean")) => {
                 given("boolean-value") == Some(if *is_true { "true" } else { "false" })
@@ -284,15 +291,6 @@ fn hash_of_sheet(name: &str) -> Hash {
     hash.update(b"sheet\0");
     hash.update(name.as_bytes());
     finish(hash)
-}
-
-/// The number that a file gives back for this one, and whether it is written as one or as a day.
-fn kept_number(wb: &Workbook, cell: &Cell, number: f64) -> Option<(u8, f64)> {
-    match iso_date(wb, cell, number) {
-        Some(date) => crate::hijri::parse_iso_datetime_to_serial(&date, READ_FROM_1904)
-            .map(|number| (DAY, number)),
-        None => Some((NUMBER, number)),
-    }
 }
 
 fn size_of(range: MergedRange) -> (u32, u32) {
@@ -544,12 +542,16 @@ impl Arrays {
                     CellValue::Empty => add(0, ""),
                     CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
                     CellValue::Number(number) => {
-                        let (kind, number) = match (saved, written) {
-                            (Some(wb), _) => kept_number(wb, &cell, *number)?,
-                            (None, Some(Written::Day)) => (DAY, *number),
-                            (None, _) => (NUMBER, *number),
+                        // Both are short.
+                        let day: Option<Cow<str>> = match (saved, written) {
+                            (Some(wb), _) => iso_date(wb, &cell, *number).map(Cow::Owned),
+                            (None, Some(Written::Day(day))) => Some(Cow::Borrowed(&**day)),
+                            (None, _) => None,
                         };
-                        add(kind, &crate::write::number(number));
+                        match day {
+                            Some(day) => add(DAY, &day),
+                            None => add(NUMBER, &crate::write::number(*number)),
+                        }
                     }
                     value if saved.is_some() => {
                         let text = text.insert(self.saved_text(value)?);
