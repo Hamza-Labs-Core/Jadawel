@@ -940,6 +940,150 @@ fn many_cells_that_tables_do_not_have_take_their_share_of_the_work() {
     }
 }
 
+/// Tables with 4096 cells each, of which a file only has the first one, from the column K on.
+fn with_sparse_tables(e: &EditSession, tables: u32, mode: Mode) -> EditSession {
+    let mut wb = e.workbook().clone();
+    wb.calculation.mode = mode;
+    for table in 0..tables {
+        let col = 2 * table + 10;
+        let body = MergedRange {
+            start_row: 1,
+            start_col: col,
+            end_row: 4096,
+            end_col: col,
+        };
+        let cells = [("A1*10", 0, None), ("TABLE(,A1)", 1, Some(body))];
+        for (formula, row, array_range) in cells {
+            let cell = Cell {
+                value: CellValue::Number(10.),
+                formula: Some(formula.into()),
+                array_range,
+                ..Cell::default()
+            };
+            wb.sheets[0].set_cell(row, col, cell);
+        }
+    }
+    EditSession::from_workbook(wb)
+}
+
+/// What F1:F3 and G1 have.
+fn results_in_f(e: &EditSession) -> [Option<f64>; 4] {
+    ["F1", "F2", "F3", "G1"].map(|at| {
+        let cell = e.workbook().sheets[0].cells.get(&parse_cell_ref(at)?)?;
+        cell.value.as_f64()
+    })
+}
+
+fn with_limit(e: &mut EditSession, max_steps: usize) {
+    e.set_eval_limits(EvalLimits {
+        max_steps,
+        ..EvalLimits::default()
+    });
+}
+
+const SPILLED: [(&str, &str); 6] = [
+    ("A1", "0"),
+    ("B2", "3"),
+    ("B3", "9"),
+    ("B4", "5"),
+    ("F1", "=INDEX(B2:B4,A1)"),
+    ("G1", "=SUM(F1:F3)"),
+];
+
+/// An edit takes the results out of their cells. Without room for the tables nothing is worked out
+/// after that, and they come back.
+#[test]
+fn results_stay_in_their_cells_if_there_is_no_room_for_the_tables() {
+    let all = [Some(3.), Some(9.), Some(5.), Some(17.)];
+    let area = parse_range_ref("F1:F3");
+    let range = |e: &EditSession| e.workbook().sheets[0].cells[&(0, 5)].array_range;
+    let book = book(&SPILLED);
+    assert_eq!((results_in_f(&book), range(&book)), (all, area));
+    for (tables, mode, most) in [
+        (128, Mode::AutoNoTable, EvalLimits::default().max_steps),
+        (2, Mode::AutoNoTable, 5_000),
+        (2, Mode::Automatic, 5_000),
+    ] {
+        let what = format!("{tables}, {mode:?}");
+        let mut e = with_sparse_tables(&book, tables, mode);
+        with_limit(&mut e, most);
+        for input in ["1", "2"] {
+            e.set_cell_input(0, 20, 0, input).unwrap();
+            assert!(e.recalc_report().timed_out, "{what}");
+            assert_eq!((results_in_f(&e), range(&e)), (all, area), "{what}");
+            let bytes = write_xlsx(e.workbook()).unwrap();
+            let file = Package::read_all(&bytes);
+            assert!(file.text(SALES).contains(r#"ref="F1:F3""#), "{what}");
+            e = open(&bytes, "sparse.xlsx");
+            with_limit(&mut e, most);
+            assert_eq!((results_in_f(&e), range(&e)), (all, area), "{what}: opened");
+        }
+        if tables > 2 {
+            continue;
+        }
+        // What is typed over one of them stays, and the others come back after it.
+        e.set_cell_input(0, 1, 5, "50").unwrap();
+        assert_eq!(results_in_f(&e)[1..3], [Some(50.), None], "{what}");
+        assert!(
+            e.recalc_report().blocked_coords.contains(&(0, 0, 5)),
+            "{what}"
+        );
+        e.set_cell_input(0, 1, 5, "").unwrap();
+        assert_eq!(
+            (results_in_f(&e), range(&e)),
+            (all, area),
+            "{what}: free again"
+        );
+        if mode == Mode::AutoNoTable {
+            // With room for them there are new ones.
+            with_limit(&mut e, 100_000);
+            e.set_cell_input(0, 0, 0, "2").unwrap();
+            assert!(!e.recalc_report().timed_out, "{what}");
+            let new = [Some(9.), None, None, Some(9.)];
+            assert_eq!(results_in_f(&e), new, "{what}");
+        }
+    }
+}
+
+/// A result that gets another size takes two passes. Both of them share what there is, the cells that
+/// the table does not have are counted once, and without room nothing changes.
+#[test]
+fn all_passes_together_keep_to_the_limit_beside_a_table_with_few_cells() {
+    let mut cells = SPILLED;
+    cells[0].1 = "2";
+    let book = with_sparse_tables(&book(&cells), 1, Mode::AutoNoTable);
+    let old = [Some(9.), None, None, Some(9.)];
+    let new = [Some(3.), Some(9.), Some(5.), Some(17.)];
+    assert_eq!(results_in_f(&book), old);
+    let calculate = |most: usize| {
+        let mut e = EditSession::from_workbook(book.workbook().clone());
+        with_limit(&mut e, most);
+        e.set_cell_input(0, 0, 0, "0").unwrap();
+        assert_eq!(number(&e, 0, "A1"), 0.);
+        let report = e.recalc_report();
+        assert!(report.steps_used <= most, "{most}: {}", report.steps_used);
+        if report.timed_out {
+            assert_eq!(results_in_f(&e), old, "{most}");
+            // Nobody takes them for the ones that belong to the new number.
+            for at in [(0, 0, 5), (0, 0, 6)] {
+                assert!(report.timed_out_coords.contains(&at), "{most}");
+                assert!(report.old_results.contains_key(&at), "{most}");
+            }
+        } else {
+            assert_eq!(results_in_f(&e), new, "{most}");
+            assert!(report.steps_used > 4095, "{most}");
+        }
+        (report.timed_out, report.steps_used)
+    };
+    let (is_late, steps) = calculate(6_000);
+    assert!(!is_late);
+    // With as much as it takes it works, and with anything less it does not.
+    assert_eq!(calculate(steps), (false, steps));
+    for most in (4_090..steps).step_by(3).chain([steps - 1]) {
+        assert!(calculate(most).0, "{most} of {steps}");
+    }
+}
+
 /// A file can have `#NAME?` as the result of a table. It goes out of date like any other result,
 /// and the next file says so.
 #[test]

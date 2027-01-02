@@ -76,7 +76,8 @@ pub(crate) fn lacks_result(wb: &Workbook, sheet: usize, cells: &[(u32, u32)]) ->
 
 /// A calculation that had no room for the cells of the tables. Everything stays as it is, and what
 /// was out of date before still is.
-pub(super) fn not_begun(wb: &Workbook, limits: &EvalLimits) -> RecalcReport {
+pub(super) fn not_begun(wb: &mut Workbook, limits: &EvalLimits) -> RecalcReport {
+    let blocked_coords = spill::keep_all(wb);
     let sheets = wb.sheets.iter().enumerate();
     let formulas = sheets.flat_map(|(index, sheet)| {
         let cells = sheet.cells.busy();
@@ -93,6 +94,7 @@ pub(super) fn not_begun(wb: &Workbook, limits: &EvalLimits) -> RecalcReport {
         steps_used: limits.max_steps,
         old_results,
         timed_out_coords: late,
+        blocked_coords,
         ..Default::default()
     }
 }
@@ -335,6 +337,8 @@ pub(super) fn calculate(
         (report, unknown) = pass(&mut staged, cells, &told)?;
     }
     if report.timed_out {
+        // An edit has taken the results out of their cells, and only the copy got new ones.
+        let blocked_coords = spill::keep_all(wb);
         let late = wb
             .sheets
             .iter()
@@ -351,6 +355,7 @@ pub(super) fn calculate(
             steps_used: report.steps_used,
             old_results: super::old_results::all_late(wb, &late),
             timed_out_coords: late,
+            blocked_coords,
             ..Default::default()
         });
     }

@@ -680,11 +680,9 @@ impl<'a> Past<'a> {
         if !self.find_formulas() {
             return found;
         }
-        for &(sheet, table) in tables {
-            let body = table.body;
-            let first = table.source((body.start_row, body.start_col));
-            let last = table.source((body.end_row, body.end_col));
-            self.take((sheet, first.0, first.1, last.0, last.1), &mut reached);
+        // Without any number all of them count as changed.
+        if !self.find_read(tables, &mut reached) {
+            return found;
         }
         let wb = self.inputs.wb;
         let mut next = 0;
@@ -697,18 +695,25 @@ impl<'a> Past<'a> {
             let ranges = Reads::of(wb, at, formula).ranges;
             found.push((at, self.sources.number(&ranges)));
             let is_done = self.inputs.spend(4 + formula.len() / 4)
-                && ranges.into_iter().all(|range| {
-                    let before = reached.len();
-                    let columns = self.take(range, &mut reached);
-                    let work = columns + self.areas.len() + reached.len() - before;
-                    self.inputs.spend(1 + work)
-                });
+                && ranges
+                    .into_iter()
+                    .all(|range| self.take_counted(range, &mut reached));
             // Those that are left have no number, so they count as changed.
             if !is_done {
                 break;
             }
         }
         found
+    }
+
+    /// Take the formulas of these tables. Returns whether that was not too much work.
+    fn find_read(&mut self, tables: &[(usize, DataTable)], reached: &mut Vec<CellCoord>) -> bool {
+        tables.iter().all(|&(sheet, table)| {
+            let body = table.body;
+            let first = table.source((body.start_row, body.start_col));
+            let last = table.source((body.end_row, body.end_col));
+            self.take_counted((sheet, first.0, first.1, last.0, last.1), reached)
+        })
     }
 
     /// Whether the numbers and formulas around a table are those of the file. Whether one of them
@@ -728,20 +733,21 @@ impl<'a> Past<'a> {
         }
         // It is not there any more if another formula read it, and nothing was found.
         let mut seen = Vec::new();
-        self.take((at.0, at.1, at.2, at.1, at.2), &mut seen);
+        let mut is_same = self.take_counted((at.0, at.1, at.2, at.1, at.2), &mut seen);
         let mut next = 0;
-        while let Some(&at) = seen.get(next) {
+        while is_same {
+            let Some(&at) = seen.get(next) else {
+                return true;
+            };
             next += 1;
-            if !self.follow(at, &mut seen) {
-                // Another formula can read some of them and not what was found.
-                for (sheet, row, col) in seen {
-                    let formulas = self.formulas.get_or_insert_default();
-                    formulas.entry((sheet, col)).or_default().insert(row);
-                }
-                return false;
-            }
+            is_same = self.follow(at, &mut seen);
         }
-        true
+        // Another formula can read some of them and not what was found.
+        for (sheet, row, col) in seen {
+            let formulas = self.formulas.get_or_insert_default();
+            formulas.entry((sheet, col)).or_default().insert(row);
+        }
+        false
     }
 
     /// Take the formulas that this one reads. Returns whether it is as it was.
@@ -763,12 +769,17 @@ impl<'a> Past<'a> {
         if sources == 0 || sources != cell.inputs.1 {
             return false;
         }
-        ranges.into_iter().all(|range| {
-            let before = found.len();
-            let columns = self.take(range, found);
-            let work = columns + self.areas.len() + found.len() - before;
-            self.inputs.spend(1 + work)
-        })
+        ranges
+            .into_iter()
+            .all(|range| self.take_counted(range, found))
+    }
+
+    /// [`Self::take`], and count what was looked at. Returns whether there is still room for more.
+    fn take_counted(&mut self, range: RangeKey, found: &mut Vec<CellCoord>) -> bool {
+        let before = found.len();
+        let columns = self.take(range, found);
+        let work = columns + self.areas.len() + found.len() - before;
+        self.inputs.spend(1 + work)
     }
 
     /// Returns how many columns with formulas there were.
@@ -881,4 +892,65 @@ pub(super) fn loose(
     }
     ranges.retain(|&(_, r1, c1, ..)| r1 < MAX_EXCEL_ROWS && c1 < MAX_EXCEL_COLS);
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Sheet, SourceFormat};
+
+    /// `count` tables of one cell, each with a formula of its own, and as many fixed arrays.
+    fn tables_and_arrays(count: u32) -> Workbook {
+        let mut sheet = Sheet::new("Data");
+        let mut put = |row: u32, col: u32, formula: String, area: Option<MergedRange>| {
+            let cell = Cell {
+                value: CellValue::Number(1.),
+                formula: Some(formula.into()),
+                array_range: area,
+                ..Cell::default()
+            };
+            sheet.set_cell(row, col, cell);
+        };
+        for index in 0..count {
+            let (row, last) = (2 * index, 2 * index + 1);
+            put(row, 3, format!("J{}", row + 1), None);
+            let body = MergedRange::clamped(last, 3, last, 3);
+            put(last, 3, "TABLE(,A1)".into(), Some(body));
+            let area = MergedRange::clamped(row, 9, row, 10);
+            put(row, 9, "A1+1".into(), Some(area));
+        }
+        let mut wb = Workbook::new("Tables", SourceFormat::Xlsx);
+        wb.sheets.push(sheet);
+        wb
+    }
+
+    /// Each table looks at all arrays to find what it reads. That counts from the first one on.
+    #[test]
+    fn what_many_tables_read_is_only_looked_for_as_long_as_there_is_room() {
+        for (count, is_all) in [(10, true), (10_000, false)] {
+            let mut wb = tables_and_arrays(count);
+            let tables = super::super::what_if::tables(&wb);
+            assert_eq!(tables.len(), count as usize);
+            let mut past = Past::new(&wb, BTreeSet::new(), Vec::new());
+            assert!(past.find_formulas());
+            assert_eq!(past.areas.len(), count as usize);
+            let mut reached = Vec::new();
+            assert_eq!(past.find_read(&tables, &mut reached), is_all);
+            if is_all {
+                assert_eq!(reached.len(), tables.len());
+            } else {
+                assert_eq!(past.inputs.left, 0);
+                assert!(
+                    reached.len() <= MAX_WORK / tables.len(),
+                    "{}",
+                    reached.len()
+                );
+            }
+            // Without its number a formula counts as changed, which is the safe side.
+            note(&mut wb, |_| false);
+            let source = wb.sheets[0].get_cell(0, 3).unwrap();
+            assert!(source.inputs.0 > WAS_OLD, "{count}");
+            assert_eq!(source.inputs.1 != 0, is_all, "{count}");
+        }
+    }
 }
