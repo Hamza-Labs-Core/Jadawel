@@ -1211,3 +1211,51 @@ fn long_headers_that_are_pasted_together_keep_their_last_letter() {
         check(&again);
     }
 }
+
+/// A pasted name in ASCII moves to another number for a later one. The sign for Kelvin may not
+/// share the number that it had before, or a formula would go to that column.
+#[test]
+fn formulas_keep_their_columns_when_pasted_headers_move_to_other_numbers() {
+    let end = "n".repeat(252);
+    let (short, kelvin) = (format!("K{end}"), format!("\u{212a}{end}"));
+    let long = format!("{short}1");
+    let first = [&short, &long, &long, &kelvin, &kelvin, &short, &long].map(String::clone);
+    let others = (3..100).filter(|number| !(12..14).contains(number));
+    let others = others.map(|number| format!("{short}{number}"));
+    let headers: Vec<String> = first.into_iter().chain(others).collect();
+
+    let old: Vec<String> = (1..=headers.len()).map(|i| format!("Name{i}")).collect();
+    let values: Vec<String> = (1..=headers.len()).map(|i| i.to_string()).collect();
+    let text = format!("{}\n{}", old.join("\t"), values.join("\t"));
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &Clip::from_text(&text).unwrap());
+    let options = TableCreateOptions {
+        name: Some("Tbl".into()),
+        ..TableCreateOptions::default()
+    };
+    let last = headers.len() as u32 - 1;
+    s.create_table(0, 0, 0, 1, last, options).unwrap();
+    for i in 1..=7 {
+        put(
+            &mut s,
+            &format!("A{}", i + 4),
+            &format!("=SUM(Tbl[Name{i}])"),
+        );
+    }
+    paste(&mut s, "A1", &Clip::from_text(&headers.join("\t")).unwrap());
+    let check = |s: &EditSession| {
+        let names = names(s, 0);
+        assert!(names.iter().zip(&headers).all(|(a, b)| a.starts_with(&**b)));
+        for i in 1..=7 {
+            let cell = format!("A{}", i + 4);
+            assert_eq!(formula(s, &cell), format!("SUM(Tbl[{}])", names[i - 1]));
+            assert_eq!(shown(s, &cell), i.to_string());
+        }
+    };
+    check(&s);
+    s.recalculate_with_date(None).unwrap();
+    check(&s);
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    again.recalculate_with_date(None).unwrap();
+    check(&again);
+}
