@@ -1512,6 +1512,126 @@ fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
     }
 }
 
+/// Groups with different numbers of rows are rounded in different places when they are multiplied.
+/// What they add up to is the same in any order and with any groups, without that.
+#[test]
+fn groups_of_many_rows_add_up_to_the_same_however_they_are_put_together() {
+    const LARGE: &str = "10000000001";
+    // The sign and the number, how often it is there, and the sum.
+    type Group = (char, &'static str, u32);
+    let cases: &[(&[Group], f64)] = &[
+        (
+            &[
+                ('-', LARGE, 1_000_000),
+                ('+', LARGE, 1_000_001),
+                ('-', LARGE, 1),
+            ],
+            0.,
+        ),
+        (
+            &[
+                ('-', LARGE, 1_000_000),
+                ('+', LARGE, 400_001),
+                ('+', LARGE, 600_000),
+                ('-', LARGE, 1),
+            ],
+            0.,
+        ),
+        // One is left, in two ways.
+        (
+            &[('-', LARGE, 1_000_000), ('+', LARGE, 1_000_001)],
+            10_000_000_001.,
+        ),
+        (
+            &[
+                ('-', LARGE, 999_999),
+                ('+', LARGE, 1_000_001),
+                ('-', LARGE, 1),
+            ],
+            10_000_000_001.,
+        ),
+        (&[('+', "0.1", 1_000_001), ('-', "0.1", 1_000_000)], 0.1),
+        (
+            &[('+', "1E-300", 1_000_001), ('-', "1E-300", 1_000_000)],
+            1e-300,
+        ),
+        // Here it is the sum that has no room for the small ones.
+        (
+            &[
+                ('+', "1E20", 1_000_000),
+                ('+', "3", 999_999),
+                ('-', "1E20", 1_000_000),
+            ],
+            2_999_997.,
+        ),
+        // The same where a step on the way is too large.
+        (
+            &[
+                ('-', "1E308", 1_000_000),
+                ('+', "1E308", 1_000_001),
+                ('-', "1E308", 1),
+            ],
+            0.,
+        ),
+        (
+            &[
+                ('-', "1E308", 1_000_000),
+                ('+', "1E308", 400_001),
+                ('+', "1E308", 600_000),
+                ('-', "1E308", 1),
+            ],
+            0.,
+        ),
+        (
+            &[('+', "1E308", 1_000_001), ('-', "1E308", 1_000_000)],
+            1e308,
+        ),
+        (
+            &[
+                ('+', "1E308", 1_000_000),
+                ('+', "0.25", 999_999),
+                ('+', "3", 1),
+                ('-', "1E308", 1_000_000),
+            ],
+            250_002.75,
+        ),
+    ];
+    for &(groups, sum) in cases {
+        let count: u32 = groups.iter().map(|(_, _, rows)| rows).sum();
+        let mut backwards = groups.to_vec();
+        backwards.reverse();
+        let mut turned = groups.to_vec();
+        turned.rotate_left(1);
+        for order in [groups.to_vec(), backwards, turned] {
+            for (is_turned, sum) in [(false, sum), (true, -sum)] {
+                let values: Vec<String> = order
+                    .iter()
+                    .map(|&(sign, number, rows)| {
+                        let sign = if (sign == '-') != is_turned { '-' } else { '+' };
+                        match rows {
+                            1 => format!("0{sign}{number}"),
+                            // The last rows of the sheet, so one value is there for all of them.
+                            _ => format!("0*ROW(A{}:A1048576){sign}{number}", 1_048_577 - rows),
+                        }
+                    })
+                    .collect();
+                for (op, wanted) in [(9, sum), (1, sum / f64::from(count))] {
+                    let formula = format!("=AGGREGATE({op},6,{})", values.join(","));
+                    let new = book("", "", &formula);
+                    let again = EditSession::from_workbook(reopened(new.workbook()));
+                    for mut s in [new, again] {
+                        for _ in 0..2 {
+                            assert_eq!(value(&s, "F1"), CellValue::Number(wanted), "{formula}");
+                            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                            s.recalculate_with_date(None).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The same for numbers in cells, each of which is there once.
 #[test]
 fn a_subtotal_of_cells_keeps_what_is_left_of_large_numbers() {
