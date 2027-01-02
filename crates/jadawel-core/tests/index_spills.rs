@@ -656,26 +656,31 @@ fn a_fallback_that_is_needed_or_has_no_certain_size_makes_no_result() {
     }
 }
 
-/// A fallback that is used has all rows for a zero that comes from a cell, also without a function.
+/// A fallback that is used follows the cell that its place is made of, also without a function.
+/// `let_functions.rs` has more of these places.
 #[test]
-fn a_zero_from_a_named_cell_gives_all_rows_of_a_fallback() {
+fn a_named_cell_in_a_used_fallback_gives_all_rows_or_one() {
+    let all = "30|90|50";
     for name in ["IFERROR", "IFNA"] {
-        for (place, wanted) in [
-            ("i-i", "30|90|50"),
-            ("i*2-i-i", "30|90|50"),
-            ("i=9", "30|90|50"),
-            ("1-(i=3)", "30|90|50"),
-            ("MOD(i,3)", "30|90|50"),
-            ("ROUND(0.5-ABS(i/10),0)", "30|90|50"),
-            ("1+(i=3)", "90"),
-            ("i-i+1", "30"),
+        for (place, steps) in [
+            ("i-i", [("3", all), ("9", all), ("0", all)]),
+            ("i=9", [("3", all), ("9", "30"), ("0", all)]),
+            ("1-(i=3)", [("3", all), ("9", "30"), ("3", all)]),
+            ("MOD(i,3)", [("3", all), ("5", "90"), ("4", "30")]),
+            (
+                "ROUND(0.5-ABS(i/10),0)",
+                [("3", all), ("0", "30"), ("-3", all)],
+            ),
+            ("1+(i=3)", [("3", "90"), ("9", "30"), ("3", "90")]),
+            ("i-i+1", [("3", "30"), ("9", "30"), ("0", "30")]),
         ] {
             let formula = format!("={name}(NA(),LET(i,{name}(NA(),A1),INDEX(C2:C4,{place})))");
-            let s = book("3", "", &formula);
-            assert_eq!(filled(&s), wanted, "{formula}");
-            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
-            let again = EditSession::from_workbook(reopened(s.workbook()));
-            assert_eq!(filled(&again), wanted, "{formula}");
+            let mut s = book(steps[0].0, "", &formula);
+            assert_eq!(filled(&s), steps[0].1, "{formula}");
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            assert_eq!(filled(&again), steps[0].1, "{formula}");
+            follow(&mut s, &formula, &steps);
+            follow(&mut again, &formula, &steps);
         }
     }
 }
