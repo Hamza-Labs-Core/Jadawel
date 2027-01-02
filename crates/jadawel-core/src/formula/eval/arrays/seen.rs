@@ -255,12 +255,16 @@ struct Number {
     is_told: bool,
     /// It is there because of an error, as what `ISERROR` says about one, or a function made it out
     /// of something else, as `N` does. It can be certain, but what is made of it in a way that is
-    /// not looked at can be a zero. What such a number chooses is no different. See
-    /// [`Self::settled`].
+    /// not looked at can be a zero. What such a number chooses is no different. This is where it
+    /// comes from, so nothing that is made of it loses that. See [`Self::settled`].
     is_answer: bool,
     /// It is not known, and that is only because of what is in cells. A number of the formula that
-    /// a cell only chooses is not one.
+    /// a cell only chooses is not one. This says nothing about its size. See [`Self::is_small`].
     is_cell: bool,
+    /// It is not known, and can be less than one with cells that are good places, as a tenth of
+    /// one is. `INDEX` leaves out what comes after the point, and then it is a zero. What is made
+    /// of it stays that.
+    is_small: bool,
 }
 
 impl Number {
@@ -274,6 +278,7 @@ impl Number {
             is_told: false,
             is_answer: false,
             is_cell: false,
+            is_small: false,
         }
     }
 
@@ -316,6 +321,7 @@ impl Number {
             is_told,
             is_answer: false,
             is_cell: false,
+            is_small: false,
         }
     }
 
@@ -327,16 +333,26 @@ impl Number {
         }
     }
 
+    /// The same if the cells are places that somebody wants, which are no zeros.
+    fn with_places(self) -> Self {
+        Self {
+            never_zero: self.never_zero || (self.is_cell && !self.is_small),
+            ..self
+        }
+    }
+
     /// Whether it is known, or would be with the cells.
     fn is_of_cells(&self) -> bool {
         self.is.is_some() || self.is_cell
     }
 
     /// The same where it is used. One that is there because of an answer and was not looked at can
-    /// be a zero, as if a function was told it.
+    /// be a zero, as if a function was told it. With a cell it is as ordinary as the cell, but not
+    /// if it was made smaller.
     fn settled(self) -> Self {
+        let is_open = !self.is_of_cells() || (self.is.is_none() && self.is_small);
         Self {
-            is_told: self.is_told || (self.is_answer && !self.is_of_cells()),
+            is_told: self.is_told || (self.is_answer && is_open),
             ..self
         }
     }
@@ -431,6 +447,7 @@ impl Number {
         }
         Self {
             is_cell: !all.is_empty() && all.iter().all(|number| number.is_cell),
+            is_small: all.iter().any(|number| number.is_small),
             ..Self::unknown(is_told)
         }
         .sized(
@@ -441,7 +458,10 @@ impl Number {
 
     /// What is worked out with these in a way that is not looked at.
     fn from(all: &[Self]) -> Self {
-        Self::unknown(all.iter().any(|number| number.is_told))
+        Self {
+            is_answer: all.iter().any(|number| number.is_answer),
+            ..Self::unknown(all.iter().any(|number| number.is_told))
+        }
     }
 
     fn binary(self, op: BinaryOp, other: Self) -> Self {
@@ -485,6 +505,9 @@ impl Number {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
         );
         let (never_zero, at_least_one) = self.size_of(op, other);
+        // A sum with a place is as ordinary as the place, but a part of one can be too small.
+        let is_scaled = matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
+        let (stays, _) = self.with_places().size_of(op, other.with_places());
         match known {
             Some(number) => Self {
                 is_told,
@@ -494,6 +517,7 @@ impl Number {
             None => Self {
                 is_answer,
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
+                is_small: self.is_small || other.is_small || (is_scaled && !stays),
                 ..Self::unknown(is_told || is_nothing)
             }
             .sized(never_zero, at_least_one),
@@ -710,6 +734,7 @@ impl Look<'_> {
                     UnaryOp::Percent => n / 100.,
                 });
                 number.kind = Kind::Number;
+                number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
                 number.never_zero &= *op != UnaryOp::Percent;
                 number.at_least_one &= *op == UnaryOp::Pos;
                 value
@@ -838,12 +863,10 @@ impl Look<'_> {
                     }
                 }
                 let mut found = result(name, args, &seen);
-                // What is made of an error, or of what was said about one, is not looked at.
+                // What is made of an error is not looked at. What was said about one stays that in
+                // the number itself. See [`Number::settled`].
                 let is_choice = matches!(name, "IFERROR" | "IFNA" | "IFS" | "SWITCH");
-                let has_error = seen.iter().any(|value| {
-                    let is_open = value.number.is_answer && name != "INDEX";
-                    value.number.is_error() || (is_open && !found.number.is_cell)
-                });
+                let has_error = seen.iter().any(|value| value.number.is_error());
                 // `INDEX` says more itself. The others here get a function that says anything.
                 let is_open = self.is_inside && name != "INDEX"
                     || has_error && !is_choice
@@ -1160,6 +1183,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             Number {
                 is_answer: from.number.is_answer,
                 is_cell: from.number.is_cell,
+                is_small: from.number.is_small,
                 ..Number::unknown(is_told)
             }
             .sized(from.number.is_never_zero(), from.number.is_over())
@@ -1376,14 +1400,15 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     );
     let is_over =
         |value: &Seen| value.number.kind == Kind::Number && value.known().is_some_and(|n| n >= 1.);
-    // These leave out the sign or what comes after the point, and a number that is not too small
-    // stays one. What they make of a cell is as ordinary as the cell.
-    let is_rounded = match (name, numbers) {
-        ("ABS" | "SIGN" | "INT" | "TRUNC", [_]) => true,
+    // These leave out the sign or some of the digits, so what they make of cells depends on the
+    // cells alone. A number that is not too small stays one if only what comes after the point is
+    // left out.
+    let (is_digits, is_rounded) = match (name, numbers) {
+        ("ABS" | "SIGN" | "INT" | "TRUNC", [_]) => (true, true),
         ("ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC", [_, digits]) => {
-            digits.is.is_some_and(|digits| digits >= 0.)
+            (true, digits.is.is_some_and(|digits| digits >= 0.))
         }
-        _ => false,
+        _ => (false, false),
     };
     let (never_zero, at_least_one) = match numbers.first() {
         Some(number) if is_rounded => {
@@ -1395,7 +1420,8 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     };
     Number {
         is_told: found.is_told || is_unsure,
-        is_cell: is_rounded && numbers.first().is_some_and(|number| number.is_cell),
+        is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
+        is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
         ..found
     }
     .sized(never_zero, at_least_one)
