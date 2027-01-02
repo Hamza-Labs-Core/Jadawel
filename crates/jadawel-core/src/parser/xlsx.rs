@@ -2903,6 +2903,7 @@ pub(crate) fn parse_cell_node(
             array_range,
             spill: None,
             worked_out: Default::default(),
+            unresolved: false,
             inputs: Default::default(),
             picture: None,
         },

@@ -639,6 +639,9 @@ pub struct Cell {
     /// array). Without this, `array_range` was chosen by somebody and stays as it is.
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
+    /// This cell of a data table has no result: what it shows is an older one, or an error that
+    /// says so. The same error can also be the result, and then this is not set.
+    pub unresolved: bool,
     pub inputs: InputsBefore,
     /// What it shows in place of its value, as long as nobody changes that.
     pub picture: Option<Arc<crate::picture::CellPicture>>,
