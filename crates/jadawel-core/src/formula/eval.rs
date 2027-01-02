@@ -1243,12 +1243,19 @@ pub(crate) fn evaluate_with_steps(
         seed: random_seed(),
         draw: 0,
     };
-    if let Some(written) = written {
-        expr = ctx.place(wb, at, &written, true).0;
+    if let Some(written) = &written {
+        expr = ctx.place(wb, at, written, true).0;
         settle_lines(wb, at, &mut expr, None);
     }
     let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
-    ctx.result_of_no_cell(value)
+    let value = ctx.result_of_no_cell(value);
+    let is_literal = matches!(expr, Expr::Number(_) | Expr::Text(_) | Expr::Bool(_));
+    if let (Some(written), Some(log), true) = (&written, ctx.audit, is_literal) {
+        // `LET(x,INDIRECT(A1),7)` is only a 7 by now, which is no step. The ones that were made to
+        // find that out are not the end.
+        super::audit::record(log, written, &value);
+    }
+    value
 }
 
 /// Evaluate a single ad-hoc formula string with an explicit optional [`CivilDate`]
