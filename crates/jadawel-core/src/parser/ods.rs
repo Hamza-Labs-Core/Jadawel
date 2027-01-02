@@ -1423,8 +1423,12 @@ fn read_ods_cells(
         } else {
             None
         };
-        let (value, hyperlink, error) =
-            parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
+        let OdsValue {
+            value,
+            link: hyperlink,
+            address,
+            error,
+        } = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
         let mut frames = Vec::new();
         for frame in cell_node
@@ -1454,10 +1458,10 @@ fn read_ods_cells(
         // Without a formula it means nothing.
         let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
         // The results of a formula come after it.
-        let written = match error {
-            _ if !has_mark => None,
-            Some(error) => Some(Written::Error(error)),
-            None => Written::of(cell_node, &value),
+        let written = if has_mark {
+            Written::of(cell_node, &value, error, address)
+        } else {
+            None
         };
         has_mark |= matches!(array, Some(Array::Filling(_)));
 
@@ -1865,17 +1869,25 @@ pub(crate) fn link_target(href: &str) -> String {
     }
 }
 
-/// The value of a cell, its link, and how an error is written if that is not as here.
-type OdsValue = (CellValue, Option<Arc<Hyperlink>>, Option<Arc<str>>);
+/// What a cell of a file has in it.
+struct OdsValue<'a> {
+    value: CellValue,
+    link: Option<Arc<Hyperlink>>,
+    /// The address of the link as the file has it, which [`link_target`] changes.
+    address: Option<&'a str>,
+    /// How an error is written, if that is not as here.
+    error: Option<Arc<str>>,
+}
 
-fn parse_ods_cell_value(
-    cell_node: Node<'_, '_>,
+fn parse_ods_cell_value<'a>(
+    cell_node: Node<'a, 'a>,
     date_1904: bool,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
-) -> Result<OdsValue> {
+) -> Result<OdsValue<'a>> {
     let vtype = attr_local(cell_node, "value-type").unwrap_or("");
     let mut link: Option<Arc<Hyperlink>> = None;
+    let mut address = None;
     let mut error = None;
     let mut text_parts: Vec<String> = Vec::new();
 
@@ -1907,6 +1919,7 @@ fn parse_ods_cell_value(
                     account_bytes(total_bytes, href.len(), limits)?;
                     let is_ext = crate::Workbook::safe_external_link(href);
                     linked = Some(d);
+                    address = Some(href);
                     link = Some(Arc::new(Hyperlink {
                         target: link_target(href).into(),
                         display: None,
@@ -1941,7 +1954,7 @@ fn parse_ods_cell_value(
         }
     }
 
-    let val = match vtype {
+    let value = match vtype {
         "float" | "currency" | "percentage" => {
             if let Some(num) = attr_local(cell_node, "value").and_then(|s| s.parse::<f64>().ok()) {
                 CellValue::Number(num)
@@ -1963,7 +1976,12 @@ fn parse_ods_cell_value(
         "date" => {
             if let Some(iso) = attr_local(cell_node, "date-value") {
                 if let Some(serial) = hijri::parse_iso_datetime_to_serial(iso, date_1904) {
-                    return Ok((CellValue::Number(serial), link, None));
+                    return Ok(OdsValue {
+                        value: CellValue::Number(serial),
+                        link,
+                        address,
+                        error: None,
+                    });
                 }
             }
             account_bytes(total_bytes, display_text.len(), limits)?;
@@ -1988,7 +2006,12 @@ fn parse_ods_cell_value(
         }
     };
 
-    Ok((val, link, error))
+    Ok(OdsValue {
+        value,
+        link,
+        address,
+        error,
+    })
 }
 
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)

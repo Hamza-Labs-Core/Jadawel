@@ -3,6 +3,7 @@
 //! they need, those with a fixed size, and files that another program changed or damaged.
 use jadawel_core::edit::StylePatch;
 use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, RichTextRun, Workbook};
+use jadawel_core::parser::check_saved;
 use jadawel_core::{parse_bytes, write_fods, write_ods, write_ots, EditSession, SecurityLimits};
 
 use sha2::{Digest, Sha256};
@@ -53,16 +54,18 @@ fn again(wb: &Workbook, format: &str) -> EditSession {
 
 /// The same after another program changed the cells in the file.
 fn changed(wb: &Workbook, format: &str, change: impl Fn(&str) -> String) -> EditSession {
-    let bytes = written(wb, format);
-    let bytes = if format == "fods" {
-        change(std::str::from_utf8(&bytes).unwrap()).into_bytes()
-    } else {
-        let mut file = Package::read_all(&bytes);
-        let xml = change(file.text("content.xml"));
-        file.parts.insert("content.xml".into(), xml.into());
-        file.bytes()
-    };
+    let bytes = rewritten(&written(wb, format), format, change);
     opened(&bytes, format, &SecurityLimits::default())
+}
+
+fn rewritten(bytes: &[u8], format: &str, change: impl Fn(&str) -> String) -> Vec<u8> {
+    if format == "fods" {
+        return change(std::str::from_utf8(bytes).unwrap()).into_bytes();
+    }
+    let mut file = Package::read_all(bytes);
+    let xml = change(file.text("content.xml"));
+    file.parts.insert("content.xml".into(), xml.into());
+    file.bytes()
 }
 
 /// A file that somebody can change here.
@@ -377,6 +380,153 @@ fn a_changed_link_belongs_to_the_one_who_changed_it() {
     }
 }
 
+/// `#B2` is a cell of this book and `B2` is a file beside it, but a cell has B2 for both of them. So
+/// what the file has decides whose the link is.
+#[test]
+fn a_link_with_another_address_belongs_to_the_one_who_wrote_it() {
+    let mut first = book("0", "=INDEX(B2:B4,A1)");
+    first.add_sheet("Other.Sheet", false).unwrap();
+    let name = first.workbook().sheets[0].name.to_string();
+    let here = format!("{name}!B2");
+    let here_in_file = format!("#{name}.B2");
+    let here_with_sign = format!("#{name}!B2");
+    let other = "'Other.Sheet'!B2";
+    let other_in_file = "#'Other.Sheet'.B2";
+    let page = "https://example.org/a.b";
+    let (here, here_in_file) = (here.as_str(), here_in_file.as_str());
+    // The link, what the file has for it, what somebody writes there, and whether a cell has the
+    // same for both.
+    for (target, old, new, is_same) in [
+        ("B2", "#B2", "B2", true),
+        ("#B2", "#B2", "B2", true),
+        ("#B2:C3", "#B2:C3", "B2:C3", true),
+        (here, here_in_file, here, true),
+        (here, here_in_file, here_with_sign.as_str(), true),
+        (other, other_in_file, other, true),
+        ("B2", "#B2", "#B3", false),
+        ("B2", "#B2", here_in_file, false),
+        (other, other_in_file, "#'Other.Sheet'.B3", false),
+        (page, page, "https://example.org/a.B", false),
+        (page, page, "#https://example.org/a.b", false),
+        (
+            "mailto:one@example.org",
+            "mailto:one@example.org",
+            "mailto:two@example.org",
+            false,
+        ),
+    ] {
+        let mut s = EditSession::from_workbook(first.workbook().clone());
+        s.set_hyperlink(0, 1, 5, Some(target), "").unwrap();
+        for format in FORMATS {
+            let with_address = |new: &str| {
+                changed(s.workbook(), format, |xml| {
+                    let address = |text: &str| format!("xlink:href=\"{text}\"");
+                    let changed = after_formula(xml, &address(old), &address(new));
+                    assert!(xml.contains(&address(old)), "{old} in {format}");
+                    assert_eq!(changed == xml, new == old, "{new} in {format}");
+                    changed
+                })
+            };
+            let there =
+                |s: &EditSession| cell_of(s, "F2").hyperlink.as_ref().unwrap().target.clone();
+            let before = there(&with_address(old));
+            for (new, is_ours) in [(old, true), (new, false)] {
+                let what = format!("{new} for {old} in {format}");
+                let mut s = with_address(new);
+                assert_eq!(there(&s) == before, is_ours || is_same, "{what}");
+                let range = is_ours.then(|| at("F1:F3"));
+                assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                assert_eq!(filled(&s), "3|9|5", "{what}");
+                for input in ["2", "0", "2", "0"] {
+                    put(&mut s, "A1", input);
+                    let (wanted, range) = match (input, is_ours) {
+                        ("2", true) => ("9", None),
+                        ("2", false) => ("9|9|5", None),
+                        (_, true) => ("3|9|5", range),
+                        (_, false) => ("#SPILL!|9|5", None),
+                    };
+                    let what = format!("{what} for {input}");
+                    for _ in 0..2 {
+                        s = again(s.workbook(), format);
+                        assert_eq!(filled(&s), wanted, "{what}");
+                        assert_eq!(state(&s, "F1").1, range, "{what}");
+                        assert!(state(&s, "F1").0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The smallest limit for text that a file opens with. What looks at a file after it was saved has
+/// the same one.
+fn least_text(bytes: &[u8], format: &str) -> usize {
+    let name = format!("again.{format}");
+    let opens = |most: usize| {
+        let limits = SecurityLimits {
+            max_materialized_bytes: most,
+            ..SecurityLimits::default()
+        };
+        let is_read = parse_bytes(bytes, Some(&name), &limits).is_ok();
+        // With so many cells it only counts them.
+        let is_checked = check_saved(bytes, &name, usize::MAX, &limits).is_ok();
+        assert_eq!(is_read, is_checked, "{most} in {format}");
+        is_read
+    };
+    let (mut low, mut high) = (0, 1_000_000);
+    assert!(opens(high), "{format}");
+    while low < high {
+        let middle = (low + high) / 2;
+        if opens(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
+/// What is taken down after a mark has a fixed size for each cell, or is counted as text anyway. So
+/// a file with many days and links that are no results needs as much with a mark as without one.
+#[test]
+fn days_and_links_after_a_mark_have_the_limit_of_the_saved_file() {
+    let mut s = book("0", "=INDEX(B2:B4,A1)");
+    for row in 1..=200 {
+        put(&mut s, &format!("J{row}"), &format!("{}.5", 46_000 + row));
+    }
+    let style = StylePatch {
+        num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+        ..StylePatch::default()
+    };
+    restyle(&mut s, "J1:J200", style);
+    s.set_hyperlink(0, 1, 5, Some("B2"), "").unwrap();
+    for row in 0..50 {
+        let col = at("K1").start_col;
+        s.set_hyperlink(0, row, col, Some("https://example.org/"), "")
+            .unwrap();
+    }
+    for format in FORMATS {
+        let bytes = written(s.workbook(), format);
+        let plain = rewritten(&bytes, format, |xml| {
+            assert_eq!(xml.matches("office:date-value=").count(), 200, "{format}");
+            without(xml, MARK)
+        });
+        let least = least_text(&bytes, format);
+        // The addresses of the links are in it.
+        assert!(least > 50 * "https://example.org/".len(), "{format}");
+        assert_eq!(least, least_text(&plain, format), "{format}");
+        // And with no more than that the results are known.
+        let limits = SecurityLimits {
+            max_materialized_bytes: least,
+            ..SecurityLimits::default()
+        };
+        let mut s = opened(&bytes, format, &limits);
+        assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{format}");
+        put(&mut s, "A1", "2");
+        assert_eq!(filled(&s), "9", "{format}");
+    }
+}
+
 /// A note beside a result is no part of it.
 #[test]
 fn a_note_stays_when_a_result_goes() {
@@ -597,7 +747,7 @@ fn an_array_with_a_fixed_size_comes_before_a_mark() {
         // It goes over F3 too.
         (format!(r#" {COLS}="2" {ROWS}="2""#), Some("E2:F3")),
         // One has a damaged mark, and the other one leaves the sheet.
-        (format!(r#" {COLS}="2" {ROWS}="1" {MARK}="4 x""#), None),
+        (format!(r#" {COLS}="2" {ROWS}="1" {MARK}="5 x""#), None),
         (format!(r#" {COLS}="2" {ROWS}="9999999""#), None),
         (format!(r#" {COLS}="3" {ROWS}="1""#), Some("E2:G2")),
     ] {
@@ -1010,19 +1160,20 @@ fn a_sheet_is_known_by_its_name() {
     }
 }
 
-/// Files with the first three kinds of marks were only made before a release. Some have columns where
+/// Files with the first four kinds of marks were only made before a release. Some have columns where
 /// the formula had rows, some do not say which sheet it was, and some do not tell a day from its
-/// number, so nobody knows whose the cells are. They stay as they are.
+/// number or a link to a cell from one to a file, so nobody knows whose the cells are. They stay as
+/// they are.
 #[test]
 fn a_mark_from_before_a_release_takes_no_cells() {
-    let versions = |format| ["1", "2", "3"].map(|version| (format, version));
+    let versions = |format| ["1", "2", "3", "4"].map(|version| (format, version));
     for (format, version) in FORMATS.into_iter().flat_map(versions) {
         for has_size in [false, true] {
             for columns in [false, true] {
                 let s = book("0", "=INDEX({3;9;5},A1)");
                 let mut s = changed(s.workbook(), format, |xml| {
                     let mark = &xml[attribute(xml, MARK)];
-                    let old = format!("{version}{}", mark.strip_prefix('4').unwrap());
+                    let old = format!("{version}{}", mark.strip_prefix('5').unwrap());
                     let mut xml = with(xml, MARK, &old);
                     if has_size {
                         xml = with_size(&xml, "3", "1");
@@ -1047,6 +1198,11 @@ fn a_mark_from_before_a_release_takes_no_cells() {
 /// The last part of a mark for numbers in F2 and F3 beside a formula in F1. It is made as the files
 /// with a 3 had it, with this byte before a number in F2.
 fn results_of_3(sheet: &str, kind: u8, numbers: [&str; 2]) -> String {
+    results_before(sheet, &[(kind, numbers[0]), (2, numbers[1])])
+}
+
+/// The same for all that F2 and F3 have, each with its byte.
+fn results_before(sheet: &str, parts: &[(u8, &str)]) -> String {
     let place = Sha256::new()
         .chain_update(b"sheet\0")
         .chain_update(sheet.as_bytes())
@@ -1057,10 +1213,10 @@ fn results_of_3(sheet: &str, kind: u8, numbers: [&str; 2]) -> String {
     for number in [0_u32, 5, 3, 1] {
         hash.update(number.to_le_bytes());
     }
-    for (kind, number) in [kind, 2].into_iter().zip(numbers) {
-        hash.update([kind]);
-        hash.update((number.len() as u64).to_le_bytes());
-        hash.update(number.as_bytes());
+    for (kind, text) in parts {
+        hash.update([*kind]);
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
     }
     let hash = hash.finalize();
     hash[..16]
@@ -1104,7 +1260,7 @@ fn a_number_in_the_place_of_a_day_from_before_a_release_stays() {
             })
         };
         // Only the number of the mark keeps the old hash from taking what somebody wrote.
-        assert_eq!(state(&with_mark("4", &before, FLOAT), "F1"), (true, all));
+        assert_eq!(state(&with_mark("5", &before, FLOAT), "F1"), (true, all));
         for (results, new) in [
             (&before, FLOAT),
             (&before, DAY),
@@ -1137,6 +1293,36 @@ fn a_number_in_the_place_of_a_day_from_before_a_release_stays() {
             for _ in 0..2 {
                 assert_eq!([value(&s, "F2"), value(&s, "F3")], wanted, "{what}");
                 s = again(s.workbook(), format);
+            }
+        }
+    }
+}
+
+/// Files with a 4 had the same hash for a link to B2 and for one to a file with that name.
+#[test]
+fn a_link_from_before_a_release_stays_with_its_value() {
+    let mut first = book("0", "=INDEX({3;9;5},A1)");
+    first.set_hyperlink(0, 1, 5, Some("B2"), "").unwrap();
+    let sheet = first.workbook().sheets[0].name.to_string();
+    let before = results_before(&sheet, &[(2, "9"), (4, "B2"), (4, "9"), (2, "5")]);
+    for format in FORMATS {
+        for version in ["4", "5"] {
+            for address in ["#B2", "B2"] {
+                let what = format!("{version} and {address} in {format}");
+                let mut s = changed(first.workbook(), format, |xml| {
+                    let mark = &xml[attribute(xml, MARK)];
+                    let formula = mark.split(' ').nth(3).unwrap();
+                    let xml = with(xml, MARK, &format!("{version} 3 1 {formula} {before}"));
+                    assert!(xml.contains("xlink:href=\"#B2\""), "{what}");
+                    let new = format!("xlink:href=\"{address}\"");
+                    after_formula(&xml, "xlink:href=\"#B2\"", &new)
+                });
+                assert_eq!(state(&s, "F1"), (version == "5", None), "{what}");
+                put(&mut s, "A1", "2");
+                for _ in 0..2 {
+                    assert_eq!(filled(&s), "9|9|5", "{what}");
+                    s = again(s.workbook(), format);
+                }
             }
         }
     }
@@ -1272,29 +1458,29 @@ fn a_damaged_mark_takes_no_cells() {
     let mark = &xml[attribute(&xml, MARK)];
     let [version, rows, cols, formula, results] =
         mark.split(' ').collect::<Vec<_>>().try_into().unwrap();
-    assert_eq!([version, rows, cols], ["4", "3", "1"]);
+    assert_eq!([version, rows, cols], ["5", "3", "1"]);
     let long = "1".repeat(200);
     let marks = [
         String::new(),
-        "4".to_owned(),
+        "5".to_owned(),
         long.clone(),
-        format!("5 3 1 {formula} {results}"),
-        format!("3 3 1 {formula} {results}"),
-        format!("4 0 1 {formula} {results}"),
-        format!("4 +3 1 {formula} {results}"),
-        format!("4 -3 1 {formula} {results}"),
-        format!("4 4294967299 1 {formula} {results}"),
-        format!("4 3 1 {formula}"),
-        format!("4 3 1 {formula} -"),
-        format!("4 1 1 {formula} {results}"),
-        format!("4 3 1 {formula} {results} 1"),
-        format!("4  3 1 {formula} {results}"),
-        format!("4 3 1 {} {results}", &formula[1..]),
-        format!("4 3 1 ع{} {results}", &formula[2..]),
+        format!("6 3 1 {formula} {results}"),
+        format!("4 3 1 {formula} {results}"),
+        format!("5 0 1 {formula} {results}"),
+        format!("5 +3 1 {formula} {results}"),
+        format!("5 -3 1 {formula} {results}"),
+        format!("5 4294967299 1 {formula} {results}"),
+        format!("5 3 1 {formula}"),
+        format!("5 3 1 {formula} -"),
+        format!("5 1 1 {formula} {results}"),
+        format!("5 3 1 {formula} {results} 1"),
+        format!("5  3 1 {formula} {results}"),
+        format!("5 3 1 {} {results}", &formula[1..]),
+        format!("5 3 1 ع{} {results}", &formula[2..]),
         mark.to_uppercase() + "G",
     ];
     // This one can be read, and is that of another formula.
-    let foreign = format!("4 3 1 {results} {formula}");
+    let foreign = format!("5 3 1 {results} {formula}");
     for mark in marks.iter().chain([&foreign]) {
         let mut s = open_flat(&with(&xml, MARK, mark));
         assert_eq!(state(&s, "F1"), (false, None), "{mark}");
@@ -1305,11 +1491,11 @@ fn a_damaged_mark_takes_no_cells() {
     // The results are not the ones that it was made for, or not as many. The formula still fills
     // the cells that it needs, and none of these is its own.
     let others = [
-        format!("4 3 1 {formula} {formula}"),
-        format!("4 2 1 {formula} {results}"),
-        format!("4 4 1 {formula} {results}"),
-        format!("4 3 2 {formula} {results}"),
-        format!("4 1 3 {formula} {results}"),
+        format!("5 3 1 {formula} {formula}"),
+        format!("5 2 1 {formula} {results}"),
+        format!("5 4 1 {formula} {results}"),
+        format!("5 3 2 {formula} {results}"),
+        format!("5 1 3 {formula} {results}"),
     ];
     for mark in &others {
         let mut s = open_flat(&with(&xml, MARK, mark));

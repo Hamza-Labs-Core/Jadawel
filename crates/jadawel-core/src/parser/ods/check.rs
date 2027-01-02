@@ -211,6 +211,7 @@ impl<'l> Count<'l> {
             }
         }
         // No formula gets its cells back here, so nothing has to say how a value is written.
+        // What the reader takes down for that is no text that it counts and this does not.
         let cells = read_ods_cells(
             node,
             false,

@@ -13,8 +13,9 @@
 //! sheets got another order, and not in a copy on another sheet or after another program gave the
 //! sheet another name. An array with a fixed size comes before every mark, also one in its own cell:
 //! nothing here writes both, so somebody else made the array. A result also has to be written as it is
-//! here, as a day is not the same as its number. What nobody can tell apart are cells in which another
-//! program wrote the same again that was there.
+//! here, as a day is not the same as its number, and a link has to have the same address in the file:
+//! `#B2` is a cell of this book and `B2` is another file, also if both are B2 here. What nobody can
+//! tell apart are cells in which another program wrote the same again that was there.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -38,12 +39,12 @@ const ROWS: &str = "number-matrix-rows-spanned";
 const COLS: &str = "number-matrix-columns-spanned";
 const MARK: &str = "spill";
 /// The first part of the mark. One with another number says something else, and then the formula is
-/// an ordinary one and the values in the cells stay. No release wrote 1, 2 or 3: in some files with 1
-/// the rows of a list were columns and a text looked like an error, with 2 nothing said which sheet
-/// it was and how an error was written, and with 3 a day was the same as its number in some files
-/// and the same as another time close to it in the others. It has to be another one whenever the
-/// hashes are made in another way.
-const VERSION: &str = "4";
+/// an ordinary one and the values in the cells stay. No release wrote 1, 2, 3 or 4: in some
+/// files with 1 the rows of a list were columns and a text looked like an error, with 2 nothing said
+/// which sheet it was and how an error was written, with 3 a day was the same as its number in some
+/// files and the same as another time close to it in the others, and with 4 a link to another file was
+/// the same as one to a cell. It has to be another one whenever the hashes are made in another way.
+const VERSION: &str = "5";
 /// No mark is longer.
 const MOST_BYTES: usize = 128;
 /// So many bytes of a text are as much work as one cell.
@@ -58,6 +59,11 @@ const DAY: u8 = 6;
 /// What it has before a text and before an error, which can have the same letters.
 const TEXT: u8 = 3;
 const ERROR: u8 = 5;
+/// What it has before the address of a link and before its text.
+const LINK: u8 = 4;
+
+/// A day with its time, as [`iso_date`] writes it. No day is longer.
+const LONGEST_DAY: usize = "0000-00-00T00:00:00.000000".len();
 
 type At = (u32, u32);
 type Hash = [u8; 16];
@@ -121,21 +127,47 @@ impl Found {
     }
 }
 
+/// What a file says about a cell, if the cell that was read does not say it. There can be one for
+/// each cell, so it has a fixed size. Only the letters of an error are not in it, and the reader has
+/// counted those as text.
+#[derive(Debug, Clone)]
+pub(crate) struct Written {
+    value: Option<Form>,
+    /// The hash of the address of its link, as the file has it.
+    link: Option<Hash>,
+}
+
+impl Written {
+    /// `error` is an error with other letters than here, and `address` is that of the link.
+    pub(crate) fn of(
+        node: Node<'_, '_>,
+        value: &CellValue,
+        error: Option<Arc<str>>,
+        address: Option<&str>,
+    ) -> Option<Self> {
+        let written = Self {
+            value: error.map_or_else(|| Form::of(node, value), |text| Some(Form::Error(text))),
+            link: address.map(hash_of_link),
+        };
+        (written.value.is_some() || written.link.is_some()).then_some(written)
+    }
+}
+
 /// How a value is written in a file, if the value does not say that.
 #[derive(Debug, Clone)]
-pub(crate) enum Written {
+enum Form {
     /// An error that has other letters than here, such as `#n/a`. As a value it is the same one, but
     /// somebody else wrote it.
     Error(Arc<str>),
-    /// A number that is written as this day. The text is as short as [`is_our_day`] says.
-    Day(Arc<str>),
+    /// A number that is written as this day.
+    Day(Day),
     /// Nothing here writes it like that, such as a number as a percentage or a text without a type.
     Other,
 }
 
-impl Written {
+impl Form {
     /// What a cell says about the value that was read from it.
-    pub(crate) fn of(node: Node<'_, '_>, value: &CellValue) -> Option<Self> {
+    fn of(node: Node<'_, '_>, value: &CellValue) -> Option<Self> {
         let given = |name: &str| node.attribute((OFFICE, name));
         let is_ours = match (value, given("value-type")) {
             // There is nothing in it that could get lost.
@@ -145,10 +177,9 @@ impl Written {
             }
             (CellValue::Number(number), Some("date")) => {
                 let day = given("date-value").filter(|text| {
-                    is_our_day(text)
-                        && parse_iso_datetime_to_serial(text, READ_FROM_1904) == Some(*number)
+                    parse_iso_datetime_to_serial(text, READ_FROM_1904) == Some(*number)
                 });
-                return Some(day.map_or(Self::Other, |text| Self::Day(text.into())));
+                return Some(day.and_then(Day::of).map_or(Self::Other, Self::Day));
             }
             (CellValue::Bool(is_true), Some("boolean")) => {
                 given("boolean-value") == Some(if *is_true { "true" } else { "false" })
@@ -159,6 +190,35 @@ impl Written {
             _ => false,
         };
         (!is_ours).then_some(Self::Other)
+    }
+}
+
+/// The text of a day, here and not in memory of its own.
+#[derive(Debug, Clone, Copy)]
+struct Day {
+    bytes: [u8; LONGEST_DAY],
+    len: usize,
+}
+
+impl Day {
+    /// Nothing if it is not written as here.
+    fn of(text: &str) -> Option<Self> {
+        if !is_our_day(text) {
+            return None;
+        }
+        let mut bytes = [0; LONGEST_DAY];
+        bytes
+            .get_mut(..text.len())?
+            .copy_from_slice(text.as_bytes());
+        Some(Self {
+            bytes,
+            len: text.len(),
+        })
+    }
+
+    fn text(&self) -> &str {
+        // It has digits and a few signs, so this is always a text.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
 
@@ -282,6 +342,15 @@ fn hash_of(formula: &str) -> Hash {
     let mut hash = Sha256::new();
     hash.update(b"formula\0");
     hash.update(formula.as_bytes());
+    finish(hash)
+}
+
+/// The hash of the address of a link, as a file has it. What a cell has of it can be the same for
+/// several addresses.
+fn hash_of_link(address: &str) -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"link\0");
+    hash.update(address.as_bytes());
     finish(hash)
 }
 
@@ -533,7 +602,8 @@ impl Arrays {
                     continue;
                 };
                 let written = written.get(&(row, col));
-                if matches!(written, Some(Written::Other)) {
+                let form = written.and_then(|written| written.value.as_ref());
+                if matches!(form, Some(Form::Other)) {
                     return None;
                 }
                 // What the file has as the text of this cell, if the value is not read yet.
@@ -543,9 +613,9 @@ impl Arrays {
                     CellValue::Bool(is_true) => add(1, if *is_true { "1" } else { "0" }),
                     CellValue::Number(number) => {
                         // Both are short.
-                        let day: Option<Cow<str>> = match (saved, written) {
+                        let day: Option<Cow<str>> = match (saved, form) {
                             (Some(wb), _) => iso_date(wb, &cell, *number).map(Cow::Owned),
-                            (None, Some(Written::Day(day))) => Some(Cow::Borrowed(&**day)),
+                            (None, Some(Form::Day(day))) => Some(Cow::Borrowed(day.text())),
                             (None, _) => None,
                         };
                         match day {
@@ -562,8 +632,8 @@ impl Arrays {
                     }
                     // Here it is what it is. Another program can write a text that looks like an
                     // error, and that is no result of the formula.
-                    CellValue::Error(error) => match written {
-                        Some(Written::Error(text)) => {
+                    CellValue::Error(error) => match form {
+                        Some(Form::Error(text)) => {
                             if !self.spend_text(text.len()) {
                                 return None;
                             }
@@ -579,8 +649,9 @@ impl Arrays {
                         if !self.spend_text(link.target.len() + text.len()) {
                             return None;
                         }
-                        add(4, &link.target);
-                        add(4, text);
+                        let address = written.and_then(|written| written.link)?;
+                        add(LINK, &hex(&address));
+                        add(LINK, text);
                         continue;
                     }
                     // A file has the value as the text of the link, and no other one.
@@ -592,12 +663,15 @@ impl Arrays {
                     if !self.spend_text(bytes) {
                         return None;
                     }
-                    let target = link_target(&without_lost(&link_address(link)));
+                    let address = link_address(link);
+                    let address = without_lost(&address);
+                    // The one who reads pays for what the cell has then.
+                    let target = link_target(&address);
                     if !self.settle_text(bytes, target.len() + text.len()) {
                         return None;
                     }
-                    add(4, &target);
-                    add(4, &text);
+                    add(LINK, &hex(&hash_of_link(&address)));
+                    add(LINK, &text);
                 }
             }
         }
