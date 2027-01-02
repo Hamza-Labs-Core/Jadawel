@@ -189,6 +189,13 @@ pub fn round(value: f64, places: i32, rounding: Rounding) -> f64 {
         // Without the sign of a zero.
         return value + 0.0;
     }
+    round_digits(value, places, rounding)
+}
+
+/// The same with the 15 digits of `value`, also for a whole number that has more of them. Of two
+/// numbers the larger one never gets a smaller result. [`round`] leaves whole numbers alone, so
+/// for more than 15 digits that is not true of it.
+pub(crate) fn round_digits(value: f64, places: i32, rounding: Rounding) -> f64 {
     let places = places.clamp(-400, 400);
     Decimal::of(value)
         .rounded(places, rounding)
