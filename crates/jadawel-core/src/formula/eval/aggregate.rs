@@ -79,62 +79,91 @@ fn two_to(power: i64) -> f64 {
     f64::from_bits(((power + 1_023) as u64) << 52)
 }
 
-/// The mean of numbers that can be there many times, and how far they are from it.
+/// A sum of numbers that can be there many times. Each one is rounded the same way with either sign,
+/// so what is added and taken away again leaves nothing.
+#[derive(Default)]
+struct Total {
+    plain: f64,
+    /// The same in small, for when a step on the way is too large and the sum is not.
+    small: f64,
+}
+
+impl Total {
+    /// There is room for 2^100 of the largest numbers.
+    const POWER: i64 = 100;
+
+    fn add(&mut self, number: f64, copies: f64) {
+        self.plain += number * copies;
+        self.small += number * two_to(-Self::POWER) * copies;
+    }
+
+    /// The sum divided by `count`.
+    fn part(&self, count: f64) -> f64 {
+        if self.plain.is_finite() {
+            self.plain / count
+        } else {
+            self.small / count * two_to(Self::POWER)
+        }
+    }
+}
+
+/// How far numbers that can be there many times are from their mean.
 #[derive(Default)]
 struct Moments {
     count: f64,
     first: f64,
     /// How far the mean is from the first number. Near large numbers the mean itself has no room
-    /// for the digits that count.
+    /// for the digits that count. One that is far away can still take the digits of the others,
+    /// which are nothing beside its distance, but not beside the mean. See [`Total`] for that.
     mean: f64,
     /// The squares of the distances from the mean.
     squares: f64,
-    /// The mean and the mean square again, as parts of the whole. They have fewer digits, but are
-    /// never larger than what goes into them. For when one of those above is too large.
-    bounded: (f64, f64),
 }
 
 impl Moments {
-    fn add(&mut self, number: f64, copies: usize) {
-        let (before, times) = (self.count, copies as f64);
-        self.count += times;
+    fn add(&mut self, number: f64, copies: f64) {
+        let before = self.count;
+        self.count += copies;
         if before == 0. {
             self.first = number;
-            self.bounded.0 = number;
             return;
         }
-        let (old, new) = (before / self.count, times / self.count);
         let distance = (number - self.first) - self.mean;
-        let step = distance * times / self.count;
-        self.mean += if step.is_finite() {
-            step
+        self.mean += distance * copies / self.count;
+        self.squares += distance * distance * (before * (copies / self.count));
+    }
+}
+
+/// How far numbers are spread, also if the squares of their distances are too large.
+#[derive(Default)]
+struct Spread {
+    plain: Moments,
+    /// The same in small. It only counts if the other one is too large, and what is lost here of a
+    /// small number is nothing beside that.
+    small: Moments,
+}
+
+impl Spread {
+    /// The square of the largest distance has room with this.
+    const POWER: i64 = 600;
+
+    fn add(&mut self, number: f64, copies: f64) {
+        self.plain.add(number, copies);
+        self.small.add(number * two_to(-Self::POWER), copies);
+    }
+
+    /// The variance, or the standard deviation if `is_root`. A sample has one less to divide by.
+    fn value(&self, is_sample: bool, is_root: bool) -> f64 {
+        let (found, size) = if self.plain.squares.is_finite() {
+            (&self.plain, 1.)
         } else {
-            distance * new
+            (&self.small, two_to(Self::POWER))
         };
-        let square = distance * distance;
-        self.squares += square * (before * new);
-        self.bounded = (
-            self.bounded.0 * old + number * new,
-            self.bounded.1 * old + square * old * new,
-        );
-    }
-
-    fn mean(&self) -> f64 {
-        let mean = self.first + self.mean;
-        if mean.is_finite() {
-            mean
+        let variance = found.squares / (found.count - f64::from(u8::from(is_sample)));
+        if is_root {
+            variance.sqrt() * size
         } else {
-            self.bounded.0
-        }
-    }
-
-    /// The square of the standard deviation. A sample has one less to divide by.
-    fn variance(&self, is_sample: bool) -> f64 {
-        let count = self.count - f64::from(u8::from(is_sample));
-        if self.squares.is_finite() {
-            self.squares / count
-        } else {
-            self.bounded.1 * (self.count / count)
+            variance * size * size
         }
     }
 }
@@ -201,8 +230,8 @@ impl EvalCtx<'_, '_> {
         let mut list = Vec::new();
         let mut n = 0usize;
         let mut nonempty = 0usize;
-        let (mut sum, mut product) = (0_f64, Product::of(1.));
-        let mut moments = Moments::default();
+        let (mut total, mut product) = (Total::default(), Product::of(1.));
+        let mut spread = Spread::default();
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         // The last row of a whole column can stand for many. They are added at once, and a list has
         // the number once, with how often it is there.
@@ -221,12 +250,15 @@ impl EvalCtx<'_, '_> {
             if let CellValue::Number(v) = *value {
                 n = n.saturating_add(copies);
                 match op {
-                    1 | 7 | 8 | 10 | 11 => moments.add(v, copies),
+                    1 => {
+                        total.add(v, copies as f64);
+                        (min, max) = (min.min(v), max.max(v));
+                    }
+                    7 | 8 | 10 | 11 => spread.add(v, copies as f64),
                     4 => max = max.max(v),
                     5 => min = min.min(v),
                     6 => product = product.times(Product::repeated(v, copies)),
-                    // Rounded once, so that only the sum can be too large.
-                    9 => sum = v.mul_add(copies as f64, sum),
+                    9 => total.add(v, copies as f64),
                     12.. => list.push((v, copies)),
                     _ => {}
                 }
@@ -353,22 +385,23 @@ impl EvalCtx<'_, '_> {
         let value = match op {
             2 => n as f64,
             3 => nonempty as f64,
-            9 => sum,
+            9 => total.part(1.),
             1 | 7 | 8 | 10 | 11 if n == 0 => return Err(CellError::Div0),
             7 | 10 if n < 2 => return Err(CellError::Div0),
             _ if n == 0 => 0.,
-            1 => moments.mean(),
+            1 => {
+                let mean = total.part(n as f64);
+                // What is rounded cannot put it outside of the numbers.
+                if min <= max {
+                    mean.clamp(min, max)
+                } else {
+                    mean
+                }
+            }
             4 => max,
             5 => min,
             6 => product.value(),
-            7 | 8 | 10 | 11 => {
-                let v = moments.variance(op == 7 || op == 10);
-                if op <= 8 {
-                    v.sqrt()
-                } else {
-                    v
-                }
-            }
+            7 | 8 | 10 | 11 => spread.value(op == 7 || op == 10, op <= 8),
             _ => return Err(CellError::Value),
         };
         math::number(value)
