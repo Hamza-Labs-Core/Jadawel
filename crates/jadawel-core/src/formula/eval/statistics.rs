@@ -263,6 +263,10 @@ pub(super) fn percentile_of(
     part: f64,
     is_exclusive: bool,
 ) -> Attempt<f64> {
+    if !part.is_finite() {
+        // One that is not known passes every comparison below.
+        return Err(CellError::Num);
+    }
     let count = len as f64;
     let place = if is_exclusive {
         if part <= 0. || part >= 1. {
