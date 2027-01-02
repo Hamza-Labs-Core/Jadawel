@@ -74,6 +74,14 @@ fn bad() -> JadawelError {
 }
 type Writes = Vec<((usize, u32, u32), Change)>;
 
+/// What a cell shows here.
+fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
+    let cell = wb.sheets[sheet].get_cell(row, col);
+    cell.map_or_else(String::new, |cell| {
+        wb.format_cell_value(&cell.value, cell.style_id)
+    })
+}
+
 impl EditSession {
     fn cleanup_range(&self, index: usize, a: MergedRange) -> Result<()> {
         self.ensure_editable()?;
