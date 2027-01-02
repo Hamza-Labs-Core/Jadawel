@@ -516,6 +516,18 @@ fn nothing_new(
     }
 }
 
+/// Put all results back that an edit took out of their cells, if nothing is worked out after it.
+/// Returns the formulas whose cells are not free any more.
+pub(super) fn keep_all(wb: &mut Workbook) -> BTreeSet<CellCoord> {
+    retract(wb);
+    let mut spills = Spills::of(wb);
+    spills.leave_the_rest(wb);
+    let blocked = spills.held.iter().filter(|(_, held)| held.blocked);
+    let blocked = blocked.map(|(&at, _)| at).collect();
+    spills.finish(wb);
+    blocked
+}
+
 /// Run `pass` until every result has the size that the others were told.
 pub(super) fn settle(
     wb: &mut Workbook,
