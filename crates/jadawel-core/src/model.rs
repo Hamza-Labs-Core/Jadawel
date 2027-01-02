@@ -1992,6 +1992,7 @@ impl Workbook {
 
     // Unqualified references in a local name resolve on its owning sheet.
     pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
+        let name = crate::formula::ast::without_outside(name);
         let (sheet, name) = match name.rsplit_once('!') {
             Some((on, key)) => (self.sheet_index_by_name(on)?, key),
             None => (sheet, name),

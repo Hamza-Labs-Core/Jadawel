@@ -202,7 +202,7 @@ fn places_of(text: &[char], marks: &[Vec<char>]) -> Option<Vec<(usize, usize)>> 
 /// Formula text only. File numbers and formula tokens always use a point.
 /// Microsoft Support, "TRIM function", distinguishes ASCII space from NBSP (160).
 /// VALUE doesn't specify trimming fixed spaces. Only trust them as known group marks.
-fn regional_number(wb: &Workbook, text: &str) -> Option<Attempt<f64>> {
+pub(super) fn regional_number(wb: &Workbook, text: &str) -> Option<Attempt<f64>> {
     let [decimal, group] = own_signs(wb);
     let text = text.trim_matches(' ');
     let digits = dates::plain_digits(text);
@@ -1161,7 +1161,8 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<Grid> {
         let text = self.only_value(wb, at, &args[0])?;
         let pattern = self.only_value(wb, at, &args[1])?;
-        let [text, pattern] = [text, pattern].map(|value| Expr::Text(value.to_plain_string()));
+        let [text, pattern] =
+            [text, pattern].map(|value| Expr::Text(value.to_plain_string().into()));
         let (text, pattern) = self.pattern_of(wb, at, &text, &pattern, args.get(3))?;
         let found = if mode == 1. {
             pattern.find_all(&text, &mut |work| self.charge_work(work))?

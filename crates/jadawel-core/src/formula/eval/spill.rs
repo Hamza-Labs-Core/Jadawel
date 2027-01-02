@@ -26,6 +26,7 @@ const ANY: &[&str] = &[
     "TEXTSPLIT",
     "WRAPCOLS",
     "WRAPROWS",
+    TOO_MUCH,
 ];
 /// From this pass on, a result that still changes its size is not shown.
 const SETTLED_AFTER: usize = 8;
@@ -972,6 +973,15 @@ impl EvalCtx<'_, '_> {
         spills: &mut Spills,
     ) -> CellValue {
         spills.touched = false;
+        // What was said about the cells that it filled until now goes with them.
+        let filled = spills.held.get(&at).and_then(|held| held.now);
+        let had_limit = filled.is_some_and(|range| {
+            let first = cells(at, range).next();
+            first.is_some_and(|cell| self.limit_coords.contains(&cell))
+        });
+        if let Some(range) = filled {
+            self.is_known(at, range);
+        }
         let before = spills.withdraw(wb, Some(at));
         let doubted = self.no_doubt(at, spills);
         let Some(held) = spills.held.get_mut(&at) else {
@@ -1053,6 +1063,13 @@ impl EvalCtx<'_, '_> {
             // Another formula may have been in doubt about them.
             if let Some(range) = spills.held.get(&at).and_then(|held| held.now) {
                 self.is_known(at, range);
+                // An older result stays in all of its cells, and what reads any of them has none,
+                // just as what reads the first one.
+                let has_limit = is_saved && self.limit_hit;
+                if has_limit {
+                    self.limit_coords.extend(cells(at, range));
+                }
+                spills.touched |= had_limit != has_limit;
             }
         }
         self.own(wb, at, first, is_saved)

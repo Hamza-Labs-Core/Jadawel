@@ -403,3 +403,70 @@ fn a_twin_keeps_its_references_in_names_of_a_sheet() {
     let again = EditSession::from_workbook(reopened(s.workbook()));
     check(&again, once.0, once.1, "opened");
 }
+
+/// Functions and values that `LET` and `LAMBDA` give a name are neither the column nor the table
+/// with that name, and what they get from other columns stays.
+#[test]
+fn a_deleted_column_leaves_the_names_in_a_formula_alone() {
+    // Each formula, what it gives, and what it is without the first column.
+    let cases = [
+        (
+            "LET(f,LAMBDA(x,x*2),f(SUM(Tbl[Levy])))",
+            "6",
+            "LET(f,LAMBDA(x,x*2),f(SUM(#REF!)))",
+        ),
+        ("LET(f,LAMBDA(x,x*2),f(SUM(Tbl[Levy2])))", "10", ""),
+        ("LET(f,LAMBDA(x,x*2),f(SUM(Tbl[Levy'[x']])))", "14", ""),
+        ("LET(Levy,LAMBDA(x,x*2),Levy(SUM(Tbl[Levy2])))", "10", ""),
+        (
+            "LET(Levy,4,f,LAMBDA(x,x*Levy),f(SUM(Tbl[Levy2])))",
+            "20",
+            "",
+        ),
+        ("LET(Tbl,LAMBDA(Levy,Levy+1),Tbl(SUM(Tbl[Levy2])))", "6", ""),
+        ("LET(Fee,LAMBDA(x,x+1),Fee(SUM(Tbl[Levy2])))", "6", ""),
+        ("LAMBDA([Levy],Levy+1)(SUM(Tbl[Levy2]))", "6", ""),
+    ];
+    let mut s = book(["Levy", "Levy2", "Levy[x]", "End"], &[]);
+    s.set_name(None, None, "Fee", "Tbl[Levy]", "").unwrap();
+    for (row, (text, ..)) in (1..).zip(cases) {
+        put(&mut s, &format!("A{row}"), &format!("={text}"));
+    }
+    // In the table a parameter looks like a column without the name of the table.
+    let inside = "LET(g,LAMBDA([Levy],Levy*2),g([@Levy2]))";
+    put(&mut s, "F2", &format!("={inside}"));
+    let check = |s: &EditSession, is_gone: bool, has_text: bool, when: &str| {
+        for (row, (text, value, without)) in (1..).zip(cases) {
+            let cell = format!("A{row}");
+            let is_broken = is_gone && !without.is_empty();
+            let (text, value) = if is_broken {
+                (without, "#REF!")
+            } else {
+                (text, value)
+            };
+            assert_eq!(shown(s, &cell), value, "{text} {when}");
+            if has_text {
+                assert_eq!(formula(s, &cell), text, "{when}");
+            }
+        }
+        let cell = if is_gone { "E2" } else { "F2" };
+        assert_eq!(shown(s, cell), "10", "{when}");
+        if has_text {
+            assert_eq!(formula(s, cell), inside, "{when}");
+        }
+        let fee = &s.workbook().defined_names["Fee"];
+        assert_eq!(fee, if is_gone { "#REF!" } else { "Tbl[Levy]" }, "{when}");
+    };
+    check(&s, false, true, "before");
+    s.delete_cols(0, 2, 1).unwrap();
+    check(&s, true, true, "deleted");
+    assert_eq!(names(&s, 0), ["Levy2", "Levy[x]", "End"]);
+    assert!(s.undo());
+    check(&s, false, true, "undone");
+    assert!(s.redo());
+    check(&s, true, true, "done again");
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    check(&again, true, false, "opened");
+    again.recalculate_in_place_with_date(None).unwrap();
+    check(&again, true, false, "opened and worked out");
+}

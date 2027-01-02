@@ -1,20 +1,142 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lexical parameters, callbacks and grouped arrays.
 use super::*;
+use crate::formula::ast::{without_mark, without_outside, OUTSIDE};
 
-pub(super) fn plain(name: &str) -> &str {
+/// The parts that a function with a name of its own may have, with the functions in it.
+const MOST_PARTS: u64 = 5_000;
+/// A copy takes longer than a look.
+pub(super) const WORK_PER_COPY: u64 = 16;
+/// The work after which one `LET` or call makes no more copies of functions.
+pub(super) const MOST_COPIED: u64 = 20_000 * WORK_PER_COPY;
+
+pub(in crate::formula::eval) fn plain(name: &str) -> &str {
     name.strip_prefix("_xlpm.")
         .or_else(|| name.strip_prefix("_xlop."))
         .unwrap_or(name)
 }
 
-pub(in crate::formula::eval) fn named_lambda(
+pub(in crate::formula::eval) fn is_lambda(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
+}
+
+/// The letters that count as one more part. Long names, and references to tables and files, are
+/// in every copy. Texts and blocks of values are shared by all of them.
+const LETTERS_PER_PART: usize = 64;
+
+/// What a copy of this needs, without the parts in it.
+fn own_parts(expr: &Expr) -> u64 {
+    let letters = match expr {
+        Expr::Name(text) | Expr::ExternalInert(text) | Expr::StructuredRef(text) => text.len(),
+        Expr::CellRef { sheet, .. } | Expr::RangeRef { sheet, .. } => {
+            sheet.as_ref().map_or(0, String::len)
+        }
+        Expr::Call { name, .. } => name.len(),
+        _ => 0,
+    };
+    1 + (letters / LETTERS_PER_PART) as u64
+}
+
+/// How many parts a formula has.
+pub(in crate::formula::eval) fn parts(expr: &Expr) -> u64 {
+    own_parts(expr)
+        + match expr {
+            Expr::Unary { expr, .. } | Expr::Spilled(expr) => parts(expr),
+            Expr::Binary { left, rest } => {
+                parts(left) + rest.iter().map(|(_, right)| parts(right)).sum::<u64>()
+            }
+            Expr::Call { args, .. } => args.iter().map(parts).sum(),
+            _ => 0,
+        }
+}
+
+/// Whether a formula has at most `left` parts, and none deeper than `depth`. It looks no further
+/// than that, and copies nothing.
+fn is_small(expr: &Expr, left: &mut u64, depth: usize) -> bool {
+    let Some(rest) = left.checked_sub(own_parts(expr)).filter(|_| depth > 0) else {
+        return false;
+    };
+    *left = rest;
+    let depth = depth - 1;
+    match expr {
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => is_small(expr, left, depth),
+        Expr::Binary { left: first, rest } => {
+            is_small(first, left, depth)
+                && rest.iter().all(|(_, right)| is_small(right, left, depth))
+        }
+        Expr::Call { args, .. } => args.iter().all(|arg| is_small(arg, left, depth)),
+        _ => true,
+    }
+}
+
+/// Whether a function is small enough to be copied.
+fn can_copy(function: &Expr, depth: usize) -> bool {
+    let mut left = MOST_PARTS;
+    is_small(function, &mut left, depth)
+}
+
+/// Mark the names that a function does not give itself.
+fn close(expr: &mut Expr, own: &mut Vec<String>) {
+    match expr {
+        Expr::Name(name) => {
+            if !name.ends_with(OUTSIDE) && !own.iter().any(|own| same_name(own, plain(name))) {
+                name.push(OUTSIDE);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => close(expr, own),
+        Expr::Binary { left, rest } => {
+            close(left, own);
+            for (_, right) in rest {
+                close(right, own);
+            }
+        }
+        Expr::Call { name, args } => {
+            let known = own.len();
+            let last = args.len().saturating_sub(1);
+            let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let mut next = None;
+            for (index, arg) in args.iter_mut().enumerate() {
+                let gives = index < last && (is_lambda || is_let && index % 2 == 0);
+                if let (true, Expr::Name(name)) = (gives, &*arg) {
+                    let name = plain(name).to_owned();
+                    if is_lambda {
+                        own.push(name);
+                    } else {
+                        next = Some(name);
+                    }
+                    continue;
+                }
+                close(arg, own);
+                // A value does not know its own name.
+                own.extend(next.take());
+            }
+            own.truncate(known);
+        }
+        _ => {}
+    }
+}
+
+pub(in crate::formula) fn named_lambda(
+    wb: &Workbook,
+    at: CellCoord,
+    name: &str,
+) -> Option<(usize, Expr)> {
+    defined_lambda(wb, at, without_user_defined(name))
+}
+
+/// The name of a function without what a file puts before one that is not of Excel. That is there
+/// once: what comes after it is the name, also if it starts the same way.
+pub(in crate::formula) fn without_user_defined(name: &str) -> &str {
+    name.strip_prefix("_XLUDF.").unwrap_or(name)
+}
+
+/// The function with exactly this name in the workbook.
+pub(in crate::formula) fn defined_lambda(
     wb: &Workbook,
     at: CellCoord,
     name: &str,
 ) -> Option<(usize, Expr)> {
     let sheet = at.0;
-    let name = name.strip_prefix("_XLUDF.").unwrap_or(name);
     if wb.defined_names.is_empty() && wb.sheets.get(sheet)?.local_names.is_empty() {
         return None;
     }
@@ -35,6 +157,31 @@ pub(in crate::formula::eval) fn named_lambda(
     matches!(&def, Expr::Call { name, .. } if name == "LAMBDA").then_some((scope, def))
 }
 
+/// What a `LAMBDA` works out and the names of its parameters, if it can be called with this many
+/// values.
+pub(super) fn signature(function: &Expr, given: usize) -> Attempt<(&Expr, Vec<&str>)> {
+    let Expr::Call { name, args } = function else {
+        return Err(CellError::Value);
+    };
+    let (body, params) = args.split_last().ok_or(CellError::Value)?;
+    if name != "LAMBDA" || given > params.len() || params.len() > 253 {
+        return Err(CellError::Value);
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(params.len());
+    for (index, param) in params.iter().enumerate() {
+        let Expr::Name(name) = param else {
+            return Err(CellError::Value);
+        };
+        let is_left_out = index >= given && !name.starts_with("_xlop.");
+        let is_there = |other: &&str| same_name(plain(name), plain(other));
+        if is_left_out || names.iter().any(is_there) {
+            return Err(CellError::Value);
+        }
+        names.push(name);
+    }
+    Ok((body, names))
+}
+
 fn array(grid: Grid) -> Expr {
     Expr::Array(Arc::new(grid))
 }
@@ -50,7 +197,14 @@ impl EvalCtx<'_, '_> {
         Some(match (name, args) {
             ("LAMBDA", _) => Err(CellError::Calc),
             ("ISOMITTED", [arg]) => Ok(Grid::one(CellValue::Bool(*arg == Expr::Missing))),
-            ("@APPLY", [function, values @ ..]) => self.invoke(wb, at, function, values),
+            ("@APPLY", [function, values @ ..]) if is_lambda(function) => {
+                self.invoke(wb, at, function, values)
+            }
+            // Excel may know a function here that this does not, such as the result of another.
+            ("@APPLY", _) => {
+                self.unsupported = true;
+                Err(CellError::Value)
+            }
             ("PERCENTOF", [part, whole]) => {
                 let mut sum =
                     |arg: &Expr| self.call(wb, at, "SUM", std::slice::from_ref(arg)).first();
@@ -69,6 +223,38 @@ impl EvalCtx<'_, '_> {
         })
     }
 
+    /// Count one more call of a `LAMBDA`, or `None` if there are too many. [`Self::leave`] ends it.
+    pub(in crate::formula::eval) fn enter(&mut self, depth: usize) -> Option<()> {
+        // Keep headroom for evaluating the terminating test and its arguments.
+        if self.lambda_depth >= 12
+            || depth >= self.limits.max_depth.min(40)
+            || self.lambda_calls >= 1024
+        {
+            tracing::debug!(depth = self.lambda_depth, "lambda evaluation limit reached");
+            return None;
+        }
+        self.lambda_calls += 1;
+        self.lambda_depth += 1;
+        Some(())
+    }
+
+    pub(in crate::formula::eval) fn leave(&mut self) {
+        self.lambda_depth -= 1;
+        if self.lambda_depth == 0 {
+            self.lambda_calls = 0;
+        }
+    }
+
+    /// A `LAMBDA` that can be put in another place of the formula and still means the same.
+    pub(super) fn closed(&mut self, function: &Expr) -> Attempt<Expr> {
+        if !can_copy(function, self.limits.max_depth) {
+            return Err(self.hit_limit());
+        }
+        let mut function = function.clone();
+        close(&mut function, &mut Vec::new());
+        Ok(function)
+    }
+
     fn invoke(
         &mut self,
         wb: &Workbook,
@@ -76,21 +262,9 @@ impl EvalCtx<'_, '_> {
         function: &Expr,
         args: &[Expr],
     ) -> Attempt<Grid> {
-        // Keep headroom for evaluating the terminating test and its arguments.
-        if self.lambda_depth >= 12
-            || self.depth >= self.limits.max_depth.min(40)
-            || self.lambda_calls >= 1024
-        {
-            tracing::debug!(depth = self.lambda_depth, "lambda evaluation limit reached");
-            return Err(CellError::Num);
-        }
-        self.lambda_calls += 1;
-        self.lambda_depth += 1;
+        self.enter(self.depth).ok_or(CellError::Num)?;
         let result = self.apply_lambda(wb, at, function, args);
-        self.lambda_depth -= 1;
-        if self.lambda_depth == 0 {
-            self.lambda_calls = 0;
-        }
+        self.leave();
         result
     }
 
@@ -102,47 +276,54 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
     ) -> Attempt<Grid> {
         if let Expr::Name(name) = function {
+            let name = without_outside(name);
             let name = name.strip_prefix("_xleta.").unwrap_or(name);
             if let Some((_, def)) = named_lambda(wb, at, name) {
                 return self.apply_lambda(wb, at, &def, args);
             }
             return Ok(self.call(wb, at, &name.to_ascii_uppercase(), args));
         }
-        let Expr::Call {
-            name,
-            args: definition,
-        } = function
-        else {
-            return Err(CellError::Value);
-        };
-        let (body, params) = definition.split_last().ok_or(CellError::Value)?;
-        if name != "LAMBDA" || args.len() > params.len() || params.len() > 253 {
-            return Err(CellError::Value);
-        }
+        let body = self.applied(wb, at, function, args, false)?;
+        Ok(self.grid(wb, at, &body))
+    }
+
+    /// What a `LAMBDA` works out, with these in the place of its parameters. `is_placed` if that
+    /// takes the place of the call in the formula. Then cells stay cells, as in `LET`.
+    pub(in crate::formula::eval) fn applied(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        function: &Expr,
+        args: &[Expr],
+        is_placed: bool,
+    ) -> Attempt<Expr> {
+        let (body, params) = signature(function, args.len())?;
         let mut body = body.clone();
         let mut work = 0;
-        for (i, param) in params.iter().enumerate() {
-            let Expr::Name(n) = param else {
-                return Err(CellError::Value);
-            };
-            if params[..i]
-                .iter()
-                .any(|p| matches!(p,Expr::Name(other) if same_name(plain(n),plain(other))))
-            {
-                return Err(CellError::Value);
-            }
+        for (i, n) in params.into_iter().enumerate() {
             let value = match args.get(i) {
-                None if !n.starts_with("_xlop.") => return Err(CellError::Value),
                 None | Some(Expr::Missing) => Expr::Missing,
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
-                Some(arg) => array(self.grid(wb, at, arg)),
+                Some(arg) if is_lambda(arg) => self.closed(arg)?,
+                Some(arg) if is_placed && is_reference(arg) => arg.clone(),
+                Some(arg) => {
+                    let grid = self.grid(wb, at, arg);
+                    if is_placed {
+                        in_place(wb, grid)
+                    } else {
+                        array(grid)
+                    }
+                }
             };
             substitute(&mut body, n, &value, &mut work);
+            if is_lambda(&value) && work > MOST_COPIED {
+                return Err(self.hit_limit());
+            }
         }
         if let Some(error) = self.charge_work(work) {
             return Err(error);
         }
-        Ok(self.grid(wb, at, &body))
+        Ok(body)
     }
 
     fn callback(
@@ -351,7 +532,10 @@ impl EvalCtx<'_, '_> {
         };
         let mut vertical = Groups::default();
         let mut horizontal = Groups::default();
-        let percent = matches!(function, Expr::Name(n) if n.eq_ignore_ascii_case("PERCENTOF") || n.eq_ignore_ascii_case("_xleta.PERCENTOF"));
+        let percent = matches!(function, Expr::Name(n)
+            if ["PERCENTOF", "_xleta.PERCENTOF"]
+                .iter()
+                .any(|name| without_mark(n).eq_ignore_ascii_case(name)));
         let mut buckets: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
         for i in start..rows.rows {
             if let Some(e) = self.tick() {
@@ -463,5 +647,79 @@ impl EvalCtx<'_, '_> {
             }
         }
         Ok(Grid::new(height, width, cells))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            name: name.into(),
+            args,
+        }
+    }
+
+    /// A function without parameters that gives this.
+    fn function(body: Expr) -> Expr {
+        call("LAMBDA", vec![body])
+    }
+
+    /// `SUM(f,f,...)` with this in the place of each `f`, and the work for it.
+    fn copies(count: usize, value: &Expr) -> (Vec<Expr>, u64) {
+        let mut sum = call("SUM", vec![Expr::Name("f".into()); count]);
+        let mut work = 0;
+        substitute(&mut sum, "f", value, &mut work);
+        let Expr::Call { args, .. } = sum else {
+            unreachable!();
+        };
+        (args, work)
+    }
+
+    #[test]
+    fn copies_of_a_function_share_its_long_text() {
+        let text: Arc<str> = "x".repeat(MAX_CELL_TEXT_CHARS).into();
+        let value = function(literal(&CellValue::Text(text.clone())));
+        // Two owners: this one, and the function.
+        assert_eq!(Arc::strong_count(&text), 2);
+        let (copied, work) = copies(1_000, &value);
+        assert!(work <= MOST_COPIED);
+        assert!(copied.iter().all(|one| *one == value));
+        assert_eq!(Arc::strong_count(&text), 1_002);
+        // Copies of copies have the same text, too.
+        let (again, _) = copies(10, &function(call("SUM", copied[..10].to_vec())));
+        assert_eq!(Arc::strong_count(&text), 1_102);
+        drop((copied, again));
+        assert_eq!(Arc::strong_count(&text), 2);
+    }
+
+    #[test]
+    fn long_names_count_before_they_are_copied() {
+        let long = "x".repeat(8_000);
+        for value in [
+            Expr::Name(long.clone()),
+            Expr::StructuredRef(long.clone()),
+            Expr::ExternalInert(long.clone()),
+            Expr::CellRef {
+                sheet: Some(long.clone()),
+                row: 0,
+                col: 0,
+            },
+        ] {
+            let value = function(value);
+            let each = parts(&value);
+            assert!(each > 8_000 / LETTERS_PER_PART as u64);
+            let (copied, work) = copies(1_000, &value);
+            assert!(work > MOST_COPIED, "the result must not be used");
+            let made = copied.iter().filter(|one| **one == value).count() as u64;
+            assert!(made > 0 && made * each * WORK_PER_COPY <= MOST_COPIED);
+        }
+        // Many of them in one function are refused without a copy.
+        let many = call("SUM", vec![Expr::Name(long); 100]);
+        assert!(!can_copy(&many, 64));
+        let few = call("SUM", vec![Expr::Name("x".into()); 100]);
+        assert!(can_copy(&few, 64));
+        assert!(!can_copy(&few, 1));
     }
 }

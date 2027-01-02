@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
+use crate::formula::eval::{defined_lambda, without_user_defined};
 use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
@@ -210,7 +211,8 @@ impl Grid {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),
-    Text(String),
+    /// Shared, because a formula can have many copies of a long text that was worked out.
+    Text(Arc<str>),
     Bool(bool),
     Error(CellError),
     CellRef {
@@ -250,6 +252,24 @@ pub enum Expr {
     },
 }
 
+/// After a name in a `LAMBDA` that was given a name itself. It is one of the workbook, whatever
+/// has the same name where the function is called. Nobody can type this.
+pub(crate) const OUTSIDE: char = '\u{1}';
+
+/// After a name that `LET` or `LAMBDA` gives, where it is given and where it is used. It is never
+/// one of the workbook. Nobody can type this.
+pub(crate) const INSIDE: char = '\u{2}';
+
+/// A name without [`OUTSIDE`], to look for it in the workbook.
+pub(crate) fn without_outside(name: &str) -> &str {
+    name.strip_suffix(OUTSIDE).unwrap_or(name)
+}
+
+/// A name as somebody typed it, without [`OUTSIDE`] and [`INSIDE`].
+pub(crate) fn without_mark(name: &str) -> &str {
+    name.trim_end_matches([OUTSIDE, INSIDE])
+}
+
 /// Unique coordinates of a cell inside a [`Workbook`]: `(sheet_index, row, col)`.
 pub type CellCoord = (usize, u32, u32);
 
@@ -265,6 +285,9 @@ pub struct DependencyGraph {
     shared: SharedRanges,
     /// More cells that depend on a cell. They have no part in the order of calculation.
     pub(super) loose: HashMap<CellCoord, Vec<CellCoord>>,
+    /// Formulas that call too much to find all that they read. None of what they read is here, since
+    /// a part of it could look like a circle. What reads them is, and they have no new result.
+    pub(super) incomplete: BTreeSet<CellCoord>,
 }
 
 /// Formulas that a graph needs for the cells that depend on them, and not for the order.
@@ -283,7 +306,8 @@ impl DependencyGraph {
     ///
     /// Native targets rely on wall-clock bounding; `wasm32` callers must use
     /// [`Self::try_build`] or [`Self::build_budgeted`] so step-budget exhaustion
-    /// cannot silently return a partial dependency graph.
+    /// cannot silently return a partial dependency graph. So must everybody who has to know about
+    /// a formula that calls too many functions to follow: the graph ends there as well.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn build(wb: &Workbook, parsed: &HashMap<CellCoord, Expr>) -> Self {
         let (g, _, _) = Self::build_budgeted(
@@ -332,6 +356,7 @@ impl DependencyGraph {
         // Only formula cells participate in topological ordering / cycles, so
         // pre-index formula coordinates per sheet for fast sparse range scans.
         let formula_cells = FormulaCells::new(wb.sheets.len(), parsed);
+        let has_functions = has_functions(wb);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -340,19 +365,30 @@ impl DependencyGraph {
             }
 
             let mut cell_deps = Vec::new();
-            if collect_expr_deps_budgeted(
-                wb,
-                &formula_cells,
-                coord,
-                expr,
-                &mut cell_deps,
-                &mut steps,
-                max_steps,
-                start,
-                max_duration,
-                0,
-            ) {
+            let called = if has_functions {
+                called_by(wb, coord, [expr], &mut steps)
+            } else {
+                Some(Vec::new())
+            };
+            let Some(called) = called else {
                 return (graph, steps, true);
+            };
+            let called = called.iter().map(|(at, body)| (*at, body));
+            for (at, expr) in std::iter::once((coord, expr)).chain(called) {
+                if collect_expr_deps_budgeted(
+                    wb,
+                    &formula_cells,
+                    at,
+                    expr,
+                    &mut cell_deps,
+                    &mut steps,
+                    max_steps,
+                    start,
+                    max_duration,
+                    0,
+                ) {
+                    return (graph, steps, true);
+                }
             }
             cell_deps.sort_unstable();
             cell_deps.dedup();
@@ -388,10 +424,15 @@ impl DependencyGraph {
             max_steps,
             false,
         )
+        .map(|(graph, steps, timed_out)| {
+            let is_partial = timed_out || !graph.incomplete.is_empty();
+            (graph, steps, is_partial)
+        })
     }
 
     /// `spilled` are the ranges that some of the formulas fill, and the cells of those.
-    /// `also` has what formulas read besides what they say.
+    /// `also` has what formulas read besides what they say. A caller has to look at
+    /// [`Self::incomplete`] as well.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_with_deadline(
         wb: &Workbook,
@@ -411,6 +452,7 @@ impl DependencyGraph {
             .with_spilled(spilled)
             .with_unread(loose.unread.iter().copied())
             .with_areas(loose.areas);
+        let has_functions = has_functions(wb);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -420,11 +462,23 @@ impl DependencyGraph {
 
             let mut cell_deps = Vec::new();
             let also = also.get(&coord).into_iter().flatten();
-            for expr in std::iter::once(expr).chain(also) {
+            let said = std::iter::once(expr).chain(also);
+            let called = if has_functions {
+                called_by(wb, coord, said.clone(), &mut steps)
+            } else {
+                Some(Vec::new())
+            };
+            let Some(called) = called else {
+                graph.incomplete.insert(coord);
+                graph.deps.insert(coord, Vec::new());
+                continue;
+            };
+            let called = called.iter().map(|(at, body)| (*at, body));
+            for (at, expr) in said.map(|expr| (coord, expr)).chain(called) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     &formula_cells,
-                    coord,
+                    at,
                     expr,
                     &mut cell_deps,
                     &mut shared,
@@ -616,6 +670,15 @@ impl DependencyGraph {
 /// How many defined names may be followed through one another while collecting
 /// dependencies (a name that refers to itself must not recurse forever).
 const MAX_NAME_DEPTH: usize = 8;
+
+/// The most names and functions that are followed for what one formula calls. One with more of them
+/// has no result, see [`DependencyGraph::incomplete`].
+const MAX_FUNCTIONS: usize = 256;
+/// The same name can be written in several ways and on several sheets, and each of them has to be
+/// looked up to know that it is the same one.
+const MAX_LOOKED_UP: usize = 4 * MAX_FUNCTIONS;
+/// A function that only says that the formula takes more work than there is. Nobody can type this.
+pub(super) const TOO_MUCH: &str = "@LIMIT";
 /// Parser nesting allowed inside a defined name's definition.
 pub(super) const NAME_PARSE_DEPTH: usize = 64;
 
@@ -632,6 +695,34 @@ pub(super) fn asks_where(function: &str, args: &[Expr], index: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Which argument of a function is one that it calls for each value, as in `MAP(A1:A9,Twice)`.
+fn callback_place(function: &str, count: usize) -> Option<usize> {
+    match function {
+        "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => count.checked_sub(1),
+        "GROUPBY" => Some(2),
+        "PIVOTBY" => Some(3),
+        _ => None,
+    }
+}
+
+/// The same if only its name is there. That is no value, so nothing in it is read where the name
+/// is defined: the function is worked out for the sheet of the formula.
+pub(super) fn callback(function: &str, args: &[Expr]) -> Option<usize> {
+    let index = callback_place(function, args.len())?;
+    matches!(args.get(index), Some(Expr::Name(_))).then_some(index)
+}
+
+/// The name of such a function without what a file puts before it.
+pub(super) fn callback_name(name: &str) -> &str {
+    let name = without_outside(name);
+    name.strip_prefix("_xleta.").unwrap_or(name)
+}
+
+/// Whether this is a function. The name of one has no value without a call, and reads nothing.
+fn is_function(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
 }
 
 /// Find the formulas in a range. Returns whether the steps or the time ran out.
@@ -666,7 +757,199 @@ fn add_range_deps(
     Ok(false)
 }
 
-/// Whether an argument is nothing but such cells. The formula can be in one of them.
+/// Whether any name of the workbook can stand for a function.
+fn has_functions(wb: &Workbook) -> bool {
+    let is_one = |text: &String| {
+        let found = text.as_bytes().windows(6);
+        let mut found = found.filter(|part| part.eq_ignore_ascii_case(b"LAMBDA"));
+        found.next().is_some()
+    };
+    let mut sheets = wb.sheets.iter();
+    wb.defined_names.values().any(is_one)
+        || sheets.any(|sheet| sheet.local_names.values().any(is_one))
+}
+
+/// The functions with a name in the workbook that a formula calls, directly or in another one or
+/// in a name, each of them once, also if it calls itself. What they read is read by the formula,
+/// with their sheet and its cell. What was looked at is added to `steps`. `None` if there are too
+/// many to find all of them.
+fn called_by<'a>(
+    wb: &Workbook,
+    at: CellCoord,
+    formula: impl IntoIterator<Item = &'a Expr>,
+    steps: &mut usize,
+) -> Option<Vec<(CellCoord, Expr)>> {
+    let mut found = Vec::new();
+    let mut looked_up = HashSet::new();
+    let mut counted = HashSet::new();
+    let mut followed = HashSet::new();
+    let mut names = Vec::new();
+    let mut own = HashMap::new();
+    for expr in formula {
+        names_in(at.0, expr, &mut own, &mut names, steps);
+    }
+    while let Some((sheet, name, is_call)) = names.pop() {
+        let written = without_outside(&name);
+        let mut name = written;
+        if is_call {
+            name = without_user_defined(written);
+        }
+        let key = (sheet, spelling(wb, sheet, name), is_call);
+        if looked_up.contains(&key) {
+            continue;
+        }
+        let mut definition = wb.resolve_name(sheet, name);
+        if definition.is_none() && is_call && name == written {
+            // Only the name of a callback still has small letters.
+            if let Some(rest) = in_small_letters(name) {
+                name = rest;
+                definition = wb.resolve_name(sheet, name);
+            }
+        }
+        // One that is used as a value and called, or reached from two sheets, is still one.
+        let meant = match definition {
+            Some((_, text)) => Ok(text.as_ptr()),
+            None => Err(name.to_lowercase()),
+        };
+        // These only hold a formula together, and the last one is put around a part of it.
+        let is_form = is_call && meant.is_err() && matches!(name, "LAMBDA" | "LET" | "SINGLE");
+        let is_new = !is_form && !counted.contains(&meant);
+        let is_full = is_new && counted.len() >= MAX_FUNCTIONS;
+        if is_full || looked_up.len() >= MAX_LOOKED_UP {
+            return None;
+        }
+        looked_up.insert(key);
+        if is_new {
+            counted.insert(meant.clone());
+        }
+        // Written in another way, it is still the same for the same sheet.
+        if !followed.insert((sheet, meant, is_call)) {
+            continue;
+        }
+        let from = (sheet, at.1, at.2);
+        if is_call {
+            // A function is worked out for the sheet where it is called.
+            if let Some((_, body)) = defined_lambda(wb, from, name) {
+                names_in(sheet, &body, &mut own, &mut names, steps);
+                found.push((from, body));
+            }
+        } else if let Some((scope, value)) = tables::definition(wb, from, name, NAME_PARSE_DEPTH) {
+            // The cells that it means are found where it is used.
+            if !is_function(&value) {
+                names_in(scope, &value, &mut own, &mut names, steps);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The rest of a name that starts like one that is not of Excel, in small letters.
+fn in_small_letters(name: &str) -> Option<&str> {
+    let (start, rest) = name.split_at_checked("_xludf.".len())?;
+    start.eq_ignore_ascii_case("_xludf.").then_some(rest)
+}
+
+/// One way to write a name for all that mean the same, and the sheet where it is looked for. A file
+/// can have two names that only differ in their case, and then each of them means itself. The last
+/// part says so: written in a third way, it is one of them, and nobody can tell which.
+fn spelling(wb: &Workbook, sheet: usize, name: &str) -> (usize, String, bool) {
+    let (sheet, name) = match name.rsplit_once('!') {
+        Some((on, key)) => match wb.sheet_index_by_name(on) {
+            Some(sheet) => (sheet, key),
+            // There is no such name.
+            None => return (usize::MAX, name.to_lowercase(), false),
+        },
+        None => (sheet, name),
+    };
+    let on_sheet = wb.sheets.get(sheet);
+    let is_there = on_sheet.is_some_and(|sheet| sheet.local_names.contains_key(name))
+        || wb.defined_names.contains_key(name);
+    if is_there {
+        (sheet, name.to_owned(), true)
+    } else {
+        (sheet, name.to_lowercase(), false)
+    }
+}
+
+/// Whether a `LET` or `LAMBDA` around this part of a formula gives this name.
+fn is_given(own: &HashMap<String, usize>, name: &str) -> bool {
+    name.ends_with(INSIDE)
+        || !own.is_empty() && own.contains_key(&tables::plain(name).to_lowercase())
+}
+
+/// The names in a formula, and the functions that it calls, which the last part says. `own` has how
+/// often a `LET` or `LAMBDA` around this part gives a name, if nobody has marked it. Those are none
+/// of the workbook, and neither is what only stands around a part, such as a call of a result.
+fn names_in(
+    sheet: usize,
+    expr: &Expr,
+    own: &mut HashMap<String, usize>,
+    names: &mut Vec<(usize, String, bool)>,
+    steps: &mut usize,
+) {
+    *steps += 1;
+    match expr {
+        Expr::Name(name) => {
+            if !is_given(own, name) {
+                names.push((sheet, name.clone(), false));
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => names_in(sheet, expr, own, names, steps),
+        Expr::Binary { left, rest } => {
+            names_in(sheet, left, own, names, steps);
+            for (_, right) in rest {
+                names_in(sheet, right, own, names, steps);
+            }
+        }
+        Expr::Call { name, args } => {
+            if !name.is_empty() && !name.starts_with(['@', '{']) {
+                names.push((sheet, name.clone(), true));
+            }
+            let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let callback = callback(name, args);
+            let mut given = Vec::new();
+            let mut next = None;
+            for (index, arg) in args.iter().enumerate() {
+                let gives = is_let && tables::gives_name(index, args.len())
+                    || is_lambda && index + 1 < args.len();
+                match arg {
+                    Expr::Name(name) if gives => {
+                        *steps += 1;
+                        if !name.ends_with(INSIDE) {
+                            next = Some(tables::plain(name).to_lowercase());
+                        }
+                    }
+                    Expr::Name(function) if callback == Some(index) => {
+                        *steps += 1;
+                        if !is_given(own, function) {
+                            names.push((sheet, callback_name(function).to_owned(), true));
+                        }
+                    }
+                    _ => names_in(sheet, arg, own, names, steps),
+                }
+                // The value in a `LET` does not know its own name yet.
+                if !(is_let && gives) {
+                    if let Some(name) = next.take() {
+                        *own.entry(name.clone()).or_insert(0) += 1;
+                        given.push(name);
+                    }
+                }
+            }
+            for name in given {
+                if let Some(count) = own.get_mut(&name) {
+                    *count -= 1;
+                    if *count == 0 {
+                        own.remove(&name);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an argument is nothing but such cells, or no value at all. The formula can be in one of
+/// them.
 fn is_only_located(
     wb: &Workbook,
     at: CellCoord,
@@ -674,6 +957,9 @@ fn is_only_located(
     args: &[Expr],
     index: usize,
 ) -> bool {
+    if callback(function, args) == Some(index) {
+        return true;
+    }
     asks_where(function, args, index)
         && match &args[index] {
             Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
@@ -837,6 +1123,9 @@ fn collect_expr_deps_budgeted(
             let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return false;
             };
+            if is_function(&sub) {
+                return false;
+            }
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
@@ -1006,6 +1295,9 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, sub)) = tables::definition(wb, at, name, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
+            if is_function(&sub) {
+                return Ok(false);
+            }
             collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,

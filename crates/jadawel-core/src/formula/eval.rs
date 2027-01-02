@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,14 +8,16 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
-use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
+use crate::formula::ast::{
+    BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp, TOO_MUCH,
+};
 use crate::formula::cells::{FormulaCells, RangeKey};
 use crate::formula::over_sheets::{is_one_block, Allowance};
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
-    Cell, CellError, CellValue, Workbook, WorkedOut, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
-    MAX_EXCEL_ROWS,
+    Cell, CellError, CellValue, MergedRange, Workbook, WorkedOut, MAX_CELL_TEXT_CHARS,
+    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::numfmt;
 use crate::security::SecurityLimits;
@@ -42,6 +44,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+pub(super) use arrays::{defined_lambda, without_user_defined};
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -478,6 +481,19 @@ fn recalculate_once(
         );
         return Ok(report);
     }
+    // Nobody knows what these have to wait for, or whether they wait for themselves. They have no
+    // new result, and neither has what reads them. All the others are worked out.
+    for &at in &graph.incomplete {
+        let expr = Expr::Call {
+            name: TOO_MUCH.into(),
+            args: Vec::new(),
+        };
+        spills.moving.replace(at, &expr);
+        if let Some(block) = blocks.get_mut(&at) {
+            *block = expr.clone();
+        }
+        parsed.insert(at, expr);
+    }
 
     // Snapshot formula cells and sheet extents before any mutation so an invalid/regressing
     // monotonic reading mid-pass (including during array spill) leaves workbook state untouched.
@@ -576,6 +592,7 @@ fn recalculate_once(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
+        limit_areas: BTreeMap::new(),
         unknown_coords,
         lacks: Default::default(),
         totals: Some(HashMap::new()),
@@ -764,6 +781,7 @@ fn recalculate_once(
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
             let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
+            let mut too_large: HashMap<CellCoord, MergedRange> = HashMap::new();
             for (coord, range, _) in array_anchors {
                 let rows = range
                     .end_row
@@ -776,6 +794,7 @@ fn recalculate_once(
                 if rows.saturating_mul(cols) > 4096 {
                     // Skipping an oversized array leaves its cached followers stale.
                     unsupported_coords.insert(coord);
+                    too_large.insert(coord, range);
                     continue;
                 }
                 if let Some(mut expr) = blocks.remove(&coord) {
@@ -789,7 +808,15 @@ fn recalculate_once(
                 }
             }
 
-            if !parsed_anchors.is_empty() {
+            // Without a result for the first cell there is none for the others, and what reads one of
+            // them may have been worked out before that was known.
+            for (&coord, &range) in &too_large {
+                if ctx.limit_coords.contains(&coord) {
+                    ctx.limit_areas.insert(coord, range);
+                }
+            }
+            let mut has_new_areas = !ctx.limit_areas.is_empty();
+            if !parsed_anchors.is_empty() || has_new_areas {
                 for &((s, _, _), range, _) in &parsed_anchors {
                     for r in range.start_row..=range.end_row {
                         for c in range.start_col..=range.end_col {
@@ -809,7 +836,12 @@ fn recalculate_once(
                     .iter()
                     .map(|s| s.cells.len())
                     .fold(0usize, usize::saturating_add);
-                let max_passes = parsed_anchors.len().saturating_add(1).min(33);
+                let more_passes = if has_new_areas {
+                    too_large.len() + 1
+                } else {
+                    0
+                };
+                let max_passes = (parsed_anchors.len() + 1 + more_passes).min(33);
                 let mut converged = false;
 
                 for _pass in 0..max_passes {
@@ -817,7 +849,7 @@ fn recalculate_once(
                         ctx.timed_out = true;
                         break;
                     }
-                    let mut any_array_changed = false;
+                    let mut any_array_changed = std::mem::take(&mut has_new_areas);
                     for &((s, ar_r, ar_c), range, ref base_expr) in &parsed_anchors {
                         if ctx.is_exhausted() {
                             ctx.timed_out = true;
@@ -952,7 +984,12 @@ fn recalculate_once(
                     // Re-evaluate dependent ordinary formulas in topological order whenever any array cell changed.
                     let mut any_ordinary_changed = false;
                     for &coord in &order {
-                        if anchor_coords.contains(&coord) {
+                        // One that is too large only has to be worked out again if another one
+                        // that it reads can be without a result.
+                        let area = too_large
+                            .get(&coord)
+                            .filter(|_| !ctx.limit_areas.is_empty());
+                        if anchor_coords.contains(&coord) && area.is_none() {
                             continue;
                         }
                         if ctx.is_exhausted() {
@@ -979,6 +1016,16 @@ fn recalculate_once(
                         ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
+                        if let Some(&area) = area {
+                            let had_none = ctx.limit_areas.contains_key(&coord);
+                            if hit_limit {
+                                ctx.limit_areas.insert(coord, area);
+                            } else {
+                                ctx.limit_areas.remove(&coord);
+                            }
+                            has_new_areas |= had_none != hit_limit;
+                            any_ordinary_changed |= had_none != hit_limit;
+                        }
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
@@ -1053,6 +1100,7 @@ fn recalculate_once(
                     ctx.timed_out = true;
                     unsettled.extend(&anchor_coords);
                 }
+                unsupported_coords.extend(too_large.keys());
             }
         }
     }
@@ -1190,6 +1238,7 @@ pub(super) fn evaluate_with_steps(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
+        limit_areas: BTreeMap::new(),
         unknown_coords: BTreeSet::new(),
         lacks: Default::default(),
         totals: Some(HashMap::new()),
@@ -1256,6 +1305,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
+        limit_areas: BTreeMap::new(),
         unknown_coords: BTreeSet::new(),
         lacks: Default::default(),
         totals: Some(HashMap::new()),
@@ -1343,6 +1393,9 @@ struct EvalCtx<'a, 'c> {
     /// or missing wall-clock error (as opposed to a user-entered error literal),
     /// so dependent formulas preserve their cached values instead of overwriting them.
     limit_coords: BTreeSet<CellCoord>,
+    /// The same for all cells of older array formulas that are too large to be worked out, by the
+    /// cell with the formula. Most of these cells may not even be there.
+    limit_areas: BTreeMap<CellCoord, MergedRange>,
     /// Set when a formula needed the time of day and there is no clock.
     no_clock: bool,
     /// Cells whose own formula is not supported and that have no saved result. What another
@@ -1420,7 +1473,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
     /// Take note of a cell that a formula reads.
     fn reads(&mut self, at: CellCoord) {
-        self.limit_hit |= self.limit_coords.contains(&at);
+        let (sheet, row, col) = at;
+        self.limit_hit |=
+            self.limit_coords.contains(&at) || self.is_in_limit_area((sheet, row, col, row, col));
         self.unsupported |= self.unknown_coords.contains(&at);
     }
 
@@ -1430,12 +1485,29 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         self.unsupported |= self.range_has(false, s, r1, c1, r2, c2);
     }
 
+    /// Whether a range has a cell of [`Self::limit_areas`].
+    fn is_in_limit_area(&mut self, (s, r1, c1, r2, c2): RangeKey) -> bool {
+        if self.limit_areas.is_empty() {
+            return false;
+        }
+        if self.charge_work(self.limit_areas.len() as u64).is_some() {
+            return true;
+        }
+        let mut areas = self.limit_areas.range((s, 0, 0)..=(s, u32::MAX, u32::MAX));
+        areas.any(|(_, area)| {
+            area.start_row <= r2 && area.end_row >= r1 && area.start_col <= c2 && area.end_col >= c1
+        })
+    }
+
     /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
     /// evaluator-generated limit or missing-clock error, or if not `limited` a result that
     /// is not known — including unmaterialized array followers that are absent from
     /// `sheet.cells`. Uses the ordered index and charges scanned entries against the work
     /// budget so wide ranges stay bounded.
     fn range_has(&mut self, limited: bool, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if limited && self.is_in_limit_area((s, r1, c1, r2, c2)) {
+            return true;
+        }
         let is_empty = match limited {
             true => self.limit_coords.is_empty(),
             false => self.unknown_coords.is_empty(),
@@ -1609,7 +1681,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     ) -> CellValue {
         match expr {
             Expr::Number(n) => CellValue::Number(*n),
-            Expr::Text(s) => bounded_text(s.clone()),
+            Expr::Text(s) if s.chars().count() > MAX_CELL_TEXT_CHARS => {
+                CellValue::Error(CellError::Value)
+            }
+            Expr::Text(s) => CellValue::Text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(raw) => {
@@ -1714,6 +1789,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
                 lv
             }
+            // No name is looked up for this. It says itself that there is no result.
+            Expr::Call { name, .. } if name == TOO_MUCH => CellValue::Error(self.hit_limit()),
             Expr::Call { name, .. }
                 if has_blocks(expr)
                     || arrays::named_lambda(wb, (sheet_idx, cur_row, cur_col), name).is_some() =>
@@ -2141,6 +2218,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 return CellValue::Number(number);
             }
         }
+        // From here on, each function has one name.
+        let Some(name) = crate::formula::functions::built_in(name) else {
+            self.lacks_function(name);
+            return CellValue::Error(CellError::Name);
+        };
         match name {
             "SUBTOTAL" | "AGGREGATE" => self
                 .subtotal(wb, at, name == "AGGREGATE", args)
@@ -2422,6 +2504,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                         }
                     }
                     if empty_matches {
+                        // Cells that are not there can have a result that nobody knows.
+                        self.limit_hit |= self.is_in_limit_area((ss, sr1, sc1, sum_r2, sum_c2));
                         // The criteria cells that match are then mostly cells that do
                         // not exist, so the walk is over the stored cells of the sum
                         // range instead: only a number stored there can add to the
@@ -3012,7 +3096,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => {
                 self.date_function(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
-            "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
+            "TODAY" | "HIJRI.TODAY" | "NOW" => {
                 let Some(now) = self.now else {
                     self.no_clock = true;
                     self.unsupported = true;
@@ -3029,7 +3113,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             // === First-class Umm al-Qura Hijri Functions ===
-            "HIJRI.DATE" | "HIJRI_DATE" | "GREGORIAN.FROM.HIJRI" | "HIJRI.TO.GREGORIAN" => {
+            "HIJRI.DATE" => {
                 let (Some(y), Some(m), Some(d)) = (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
@@ -3047,7 +3131,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.YEAR" | "HIJRI_YEAR" => {
+            "HIJRI.YEAR" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3056,7 +3140,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.MONTH" | "HIJRI_MONTH" => {
+            "HIJRI.MONTH" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3065,7 +3149,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.DAY" | "HIJRI_DAY" => {
+            "HIJRI.DAY" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3074,7 +3158,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.DAYS.IN.MONTH" | "HIJRI_DAYS_IN_MONTH" => {
+            "HIJRI.DAYS.IN.MONTH" => {
                 let (Some(y), Some(m)) = (
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
                     self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
@@ -3086,7 +3170,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "HIJRI.MONTH.NAME" | "HIJRI_MONTH_NAME" => {
+            "HIJRI.MONTH.NAME" => {
                 let Some(v) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
@@ -3110,7 +3194,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 };
                 CellValue::Text(Arc::from(hijri::month_full(month, lang)))
             }
-            "HIJRI.TEXT" | "HIJRI_TEXT" => {
+            "HIJRI.TEXT" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };

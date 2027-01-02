@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// Functions that Excel saves with `_xlfn.`, in order. Taken from a workbook that Excel
 /// saved. Newer looking ones that are not here, such as `NETWORKDAYS.INTL`, have none.
-const PREFIXED: &[&str] = &[
+pub(super) const PREFIXED: &[&str] = &[
     "ACOT",
     "ACOTH",
     "AGGREGATE",
@@ -209,7 +209,7 @@ fn without<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Whether a call of this name is one of Excel, also if `LET` or `LAMBDA` has it for a value.
 fn is_function(name: &str) -> bool {
-    is_prefixed(name) || super::functions::function(name).is_some()
+    is_prefixed(name) || super::functions::built_in(name).is_some()
 }
 
 /// Whether a call starts here. There can be spaces before the parenthesis.
@@ -1095,6 +1095,20 @@ mod tests {
             (
                 "LET(f,LAMBDA(x,x*2),f(3)+f (4))",
                 "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f(3)+_xlpm.f (4))",
+            ),
+            // That goes for each name that such a function has.
+            (
+                "LET(HIJRI_YEAR,3,HIJRI_YEAR(1)+hijri_year (1)+HIJRI_YEAR)",
+                "_xlfn.LET(_xlpm.HIJRI_YEAR,3,HIJRI_YEAR(1)+hijri_year (1)+_xlpm.HIJRI_YEAR)",
+            ),
+            (
+                "LAMBDA(INFO,INFO(\"release\")&INFO)(1)",
+                "_xlfn.LAMBDA(_xlpm.INFO,INFO(\"release\")&_xlpm.INFO)(1)",
+            ),
+            // The value of a name does not know it, and can mean one of the workbook.
+            (
+                "LET(Twice,LAMBDA(x,Twice(x)+1),Twice(3))",
+                "_xlfn.LET(_xlpm.Twice,_xlfn.LAMBDA(_xlpm.x,Twice(_xlpm.x)+1),_xlpm.Twice(3))",
             ),
             // A file can call a value with such a name, and that is another thing.
             (

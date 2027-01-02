@@ -2,6 +2,7 @@
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
 mod lambda;
+mod seen;
 mod shape;
 use super::lookup::Attempt;
 use super::moving::is_moving;
@@ -10,6 +11,9 @@ use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
 pub(super) use lambda::named_lambda;
+use lambda::MOST_COPIED;
+pub(in crate::formula) use lambda::{defined_lambda, without_user_defined};
+pub(super) use lambda::{is_lambda, parts, plain};
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -494,7 +498,39 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
     };
     tables::resolve(wb, at, &mut expr);
     block(wb, at, &expr, &mut Vec::new(), 0, false)
+        || match seen::takes_all(wb, at, &expr) {
+            seen::All::Yes => true,
+            // A whole column beside it would not stay one value, also if the block is not used.
+            seen::All::Maybe => !has_whole_line(wb, at, &expr, 0),
+            seen::All::No => false,
+        }
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
+}
+
+/// Whether a whole row or column stands for its one cell beside the formula here. Inside of a
+/// function it is a [`block`].
+fn has_whole_line(wb: &Workbook, at: CellCoord, expr: &Expr, depth: usize) -> bool {
+    match expr {
+        Expr::RangeRef { .. } => is_whole_line(expr),
+        Expr::Name(name) => lines::definition(wb, at, name)
+            .filter(|_| depth < 8)
+            .is_some_and(|(scope, def)| has_whole_line(wb, (scope, at.1, at.2), &def, depth + 1)),
+        Expr::Unary { expr, .. } => has_whole_line(wb, at, expr, depth),
+        Expr::Binary { left, rest } => {
+            has_whole_line(wb, at, left, depth)
+                || rest
+                    .iter()
+                    .any(|(_, right)| has_whole_line(wb, at, right, depth))
+        }
+        _ => false,
+    }
+}
+
+/// Whether this is a range of whole rows or columns.
+fn is_whole_line(expr: &Expr) -> bool {
+    matches!(expr, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
+        if (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1)
+            || (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1))
 }
 
 /// `inside` a function whole columns are blocks as well.
@@ -520,11 +556,7 @@ fn block(
             end_row,
             end_col,
             ..
-        } => {
-            let whole = (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1)
-                || (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1);
-            (start_row, start_col) != (end_row, end_col) && (inside || !whole)
-        }
+        } => (start_row, start_col) != (end_row, end_col) && (inside || !is_whole_line(expr)),
         Expr::Name(name) => {
             if let Some((_, block)) = names.iter().rev().find(|(n, _)| same_name(n, name)) {
                 return *block;
@@ -679,7 +711,7 @@ pub(super) fn same_name(a: &str, b: &str) -> bool {
 pub(super) fn literal(value: &CellValue) -> Expr {
     match value {
         CellValue::Number(n) => Expr::Number(*n),
-        CellValue::Text(text) => Expr::Text(text.to_string()),
+        CellValue::Text(text) => Expr::Text(text.clone()),
         CellValue::Bool(b) => Expr::Bool(*b),
         CellValue::Error(error) => Expr::Error(*error),
         CellValue::Empty | CellValue::RichText(_) => {
@@ -716,11 +748,39 @@ pub(super) fn unknown(value: &CellValue) -> bool {
     matches!(value, CellValue::Number(n) if n.is_nan())
 }
 
-/// Put `value` where a formula uses `name`, and count the parts that were looked at.
+/// A value that was worked out, in the place of its formula. Cells stay cells.
+fn in_place(wb: &Workbook, grid: Grid) -> Expr {
+    match grid.place {
+        Some(range) => reference(wb, range),
+        None if grid.is_one() => literal(&grid.first()),
+        None => Expr::Array(Arc::new(grid)),
+    }
+}
+
+/// Put `value` where a formula uses `name`, and count the parts that were looked at. Copies of a
+/// `LAMBDA` count more. They end at [`MOST_COPIED`], and then the result must not be used.
 pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u64) {
+    let copy = if lambda::is_lambda(value) {
+        lambda::parts(value).saturating_mul(lambda::WORK_PER_COPY)
+    } else {
+        0
+    };
+    substitute_part(expr, name, (value, copy), work);
+}
+
+fn substitute_part(expr: &mut Expr, name: &str, value: (&Expr, u64), work: &mut u64) {
+    if value.1 > 0 && *work > MOST_COPIED {
+        return;
+    }
     *work += 1;
+    let substitute = substitute_part;
     match expr {
-        Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => *expr = value.clone(),
+        Expr::Name(n) if same_name(lambda::plain(n), lambda::plain(name)) => {
+            *work += value.1;
+            if value.1 == 0 || *work <= MOST_COPIED {
+                *expr = value.0.clone();
+            }
+        }
         Expr::Unary { expr, .. } => substitute(expr, name, value, work),
         Expr::Binary { left, rest } => {
             substitute(left, name, value, work);
@@ -746,7 +806,8 @@ pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u
             for (i, arg) in args.iter_mut().enumerate() {
                 if is_let && i % 2 == 0 && i < last {
                     // From its own value on, the inner name is what counts.
-                    again |= matches!(arg, Expr::Name(n) if same_name(n, name));
+                    again |= matches!(arg, Expr::Name(n)
+                        if same_name(lambda::plain(n), lambda::plain(name)));
                     continue;
                 }
                 substitute(arg, name, value, work);
@@ -985,6 +1046,7 @@ impl EvalCtx<'_, '_> {
                 }
                 left
             }
+            Expr::Call { name, .. } if name == TOO_MUCH => Grid::error(self.hit_limit()),
             Expr::Call { name, args } => self.call(wb, at, name, args),
             _ => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
         }
@@ -1197,7 +1259,7 @@ impl EvalCtx<'_, '_> {
                     }
                     _ => {
                         // Whether one value is repeated for a block here is not described.
-                        self.unsupported |= block(wb, at, &args[1], &mut Vec::new(), 0, true);
+                        self.unsupported |= seen::can_fill(wb, at, &args[1]);
                         Ok(value)
                     }
                 }
@@ -1933,6 +1995,8 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         }
         let mut args = args.to_vec();
+        // All names together, so that functions in functions do not grow without end.
+        let mut work = 0;
         for i in (0..args.len() - 1).step_by(2) {
             let Expr::Name(name) = args[i].clone() else {
                 return Err(CellError::Name);
@@ -1944,18 +2008,17 @@ impl EvalCtx<'_, '_> {
             if let Some(placing) = placing.as_deref_mut() {
                 self.walk(wb, at, &mut args[i + 1], false, placing);
             }
+            let is_lambda = lambda::is_lambda(&args[i + 1]);
             let value = if is_reference(&args[i + 1]) {
                 args[i + 1].clone()
+            } else if is_lambda {
+                // The names before this one are in it already.
+                self.closed(&args[i + 1])?
             } else {
                 let value = args[i + 1].clone();
-                let grid = self.grid(wb, at, &value);
-                match grid.place {
-                    Some(range) => reference(wb, range),
-                    None if grid.is_one() => literal(&grid.first()),
-                    None => Expr::Array(Arc::new(grid)),
-                }
+                in_place(wb, self.grid(wb, at, &value))
             };
-            let mut work = 0;
+            let before = work;
             let last = args.len() - 1;
             for (j, arg) in args.iter_mut().enumerate().skip(i + 2) {
                 // The others are names. The last one is the result.
@@ -1963,7 +2026,10 @@ impl EvalCtx<'_, '_> {
                     substitute(arg, &name, &value, &mut work);
                 }
             }
-            if let Some(error) = self.charge_work(work) {
+            if is_lambda && work > MOST_COPIED {
+                return Err(self.hit_limit());
+            }
+            if let Some(error) = self.charge_work(work - before) {
                 return Err(error);
             }
         }

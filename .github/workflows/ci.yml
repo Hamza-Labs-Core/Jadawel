@@ -72,6 +72,11 @@ jobs:
           cargo tree --locked -p jadawel-core -e normal --prefix none | grep '^tracing-appender '
           cargo tree --locked -p jadawel-core -e normal --prefix none | grep '^tracing-subscriber '
 
+      # Alone and with the same features, so that the end of the log says which formula is wrong.
+      # The next step and the other jobs run it with all other tests.
+      - name: Check calls of named functions first
+        run: cargo test -p jadawel-core -p jadawel-render --no-default-features --locked --test let_functions
+
       - name: Run native tests with runtime fonts from the locked Nosos checkout
         shell: bash
         run: |

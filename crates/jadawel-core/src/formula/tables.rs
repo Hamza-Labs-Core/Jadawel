@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::formula::ast::{CellCoord, Expr};
+use crate::formula::ast::{CellCoord, Expr, INSIDE};
 use crate::formula::over_sheets::{self, Allowance};
 use crate::model::Workbook;
 use crate::table::{column_text, Table};
@@ -280,7 +280,7 @@ pub(super) fn resolve_part(
 pub(super) const NOT_KNOWN: &str = "";
 
 /// A name of `LET` or `LAMBDA` without what a file puts before it.
-fn plain(name: &str) -> &str {
+pub(super) fn plain(name: &str) -> &str {
     let plain = name.strip_prefix("_xlpm.");
     plain
         .or_else(|| name.strip_prefix("_xlop."))
@@ -312,8 +312,15 @@ pub(crate) fn let_names(expr: &Expr, found: &mut Vec<String>) {
 }
 
 /// Whether an argument of `LET` is a name that the next one gives a value.
-fn gives_name(index: usize, count: usize) -> bool {
+pub(super) fn gives_name(index: usize, count: usize) -> bool {
     index.is_multiple_of(2) && index + 1 < count
+}
+
+/// Mark a name of `LET` or `LAMBDA`, so that nothing looks for it in the workbook later.
+fn mark(name: &mut String) {
+    if !name.ends_with(INSIDE) {
+        name.push(INSIDE);
+    }
 }
 
 /// `own` has the names that a `LET` or `LAMBDA` around this part gives.
@@ -335,6 +342,7 @@ fn resolve_beside(
         }
         Expr::Name(name) => {
             if own.iter().any(|n| same(n, plain(name))) {
+                mark(name);
                 return;
             }
             match wb.resolve_name(at.0, name) {
@@ -367,12 +375,14 @@ fn resolve_beside(
                 if name == "LET" && gives_name(index, count) {
                     if let Expr::Name(given) = arg {
                         next = Some(plain(given).to_owned());
+                        mark(given);
                         continue;
                     }
                 }
                 if name == "LAMBDA" && index + 1 < count {
                     if let Expr::Name(given) = arg {
                         own.push(plain(given).to_owned());
+                        mark(given);
                         continue;
                     }
                 }
@@ -382,7 +392,7 @@ fn resolve_beside(
             }
             own.truncate(known);
             if over_sheets::takes_sheets(name) {
-                let is_own = |name: &str| own.iter().any(|n| same(n, plain(name)));
+                let is_own = |name: &str| name.ends_with(INSIDE);
                 over_sheets::spread(wb, at, name, args, is_own, allowance);
             }
         }

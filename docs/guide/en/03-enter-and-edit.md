@@ -189,6 +189,8 @@ Type `=LAMBDA(x,x*2)(4)` and press <kbd>Enter</kbd>. The result is 8. In **Name 
 
 Use brackets for an optional argument. In `=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5)`, leaving out y gives 5.
 
+`LET` can give a function a name for one formula: `=LET(f,LAMBDA(x,x*2),f(3))` gives 6. A function of Excel such as `SUM` keeps its meaning, even if you use its name.
+
 Leave adjacent cells free for results that fill several cells.
 
 - `=MAP(B2:B6,LAMBDA(x,x*2))` doubles each number.
