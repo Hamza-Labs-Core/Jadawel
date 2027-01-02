@@ -180,7 +180,11 @@ impl EvalCtx<'_, '_> {
                 let ignore = mode(self.setting(wb, at, args, 1, 0.)?)?;
                 let by_col = match args.get(2) {
                     None | Some(Expr::Missing) => false,
-                    Some(arg) => coerce_bool(&self.grid(wb, at, arg).first())?,
+                    Some(arg) => {
+                        let by_col = self.grid(wb, at, arg).first();
+                        self.unsupported |= unknown(&by_col);
+                        coerce_bool(&by_col)?
+                    }
                 };
                 self.flatten_range(&source, ignore, by_col, name == "TOCOL")
             }

@@ -1269,7 +1269,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_bool(&test.first()) {
-                    _ if unknown(&test.first()) => Ok(test),
+                    _ if unknown(&test.first()) => self.not_chosen(wb, at, test, &args[1..]),
                     Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
                         Some(arg) => self.chosen(wb, at, arg),
@@ -1284,7 +1284,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match self.coerce_number(wb, &which.first()) {
-                    _ if unknown(&which.first()) => Ok(which),
+                    _ if unknown(&which.first()) => self.not_chosen(wb, at, which, &args[1..]),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
                     }
@@ -1324,6 +1324,11 @@ impl EvalCtx<'_, '_> {
                 if is_caught(&value.first()) {
                     return self.grid(wb, at, &args[1]);
                 }
+                // What is made of one number for many can be an error for some of them.
+                if unknown(&value.first()) {
+                    let found = self.not_chosen(wb, at, value, &args[1..]);
+                    return found.unwrap_or_else(Grid::error);
+                }
                 // Whether one value is repeated for a block here is not described. A formula that
                 // only fills other cells for some values keeps the one that it has without them.
                 self.unsupported |= seen::can_fill(wb, at, &args[1]) && !self.is_one_by_now(wb);
@@ -1347,6 +1352,25 @@ impl EvalCtx<'_, '_> {
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// What there is instead of one of these parts if it is not known which one counts: a value that
+    /// is not known either. It is only one value if each of them is, and otherwise nobody knows how
+    /// many there are.
+    fn not_chosen(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        which: Grid,
+        choices: &[Expr],
+    ) -> Attempt<Grid> {
+        let work: u64 = choices.iter().map(parts).sum();
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        let is_one = |choice: &Expr| seen::is_always_one(wb, at, choice);
+        self.unsupported |= !choices.iter().all(is_one);
+        Ok(which)
     }
 
     /// A result that a function was told. One that is left out is zero.

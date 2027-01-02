@@ -580,6 +580,17 @@ fn values_stay_beside_a_fallback_of_which_only_the_size_is_known() {
             "EXPAND({1;2}+#,2)",
             "VSTACK(#,2+#)",
             "TOCOL({1,2}+#)",
+            "TOCOL({1,2}+#,0)",
+            "TOCOL({1,2}+#,)",
+            "TOCOL({1,2}+#,0,TRUE)",
+            "x,0,TOCOL({1,2}+#,x)",
+            "TRANSPOSE(TOROW({1,2}+#,0))",
+            "REGEXEXTRACT(\"\"&#,\"[0-9]+\")*1+2",
+            "REGEXEXTRACT(\"\"&#,\"[0-9]+\",0)*1+2",
+            // Both parts have one value.
+            "IF(INDEX(v,B2)=5000,1,2)+#",
+            "CHOOSE(1+(INDEX(v,B2)=5000),2,1)+#",
+            "IFERROR(INDEX(v,B2)/1,2)+#",
         ] {
             let fallback = fallback.replace('#', sum);
             let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
@@ -710,6 +721,79 @@ fn a_place_that_is_not_known_is_not_taken_for_an_error() {
                     put(&mut s, "B2", "2");
                     assert_eq!(filled(&s), "2|9", "{formula}");
                     assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                }
+            }
+        }
+    }
+}
+
+/// What is not known can also decide how many cells there are by choosing a part, by being an error or
+/// by what is found in it. The number of cells that it would have as one value is not certain then.
+/// A result from before is not one for the new value either, and counts as not worked out.
+#[test]
+fn a_size_that_something_unknown_decides_makes_no_result() {
+    let sum = "SUM(INDEX(v,B2))";
+    for name in ["IFERROR", "IFNA"] {
+        for fallback in [
+            "IF(INDEX(v,B2)=5000,C2:C4,0)+#",
+            "IF(INDEX(v,B2)=5000,C2:C4,0)",
+            "IF(INDEX(v,B2)=5000,C2:C4)+#",
+            "IF(INDEX(v,B2)<>5000,0,C2:C4)+#",
+            "IF(INDEX(v,B2)=5000,INDEX(C2:C4,A1),0)+#",
+            "ABS(IF(INDEX(v,B2)=5000,C2:C4,0))+#",
+            "VSTACK(IF(INDEX(v,B2)=5000,C2:C4,0),#)",
+            "x,INDEX(v,B2),IF(x=5000,C2:C4,0)+#",
+            "x,IF(INDEX(v,B2)=5000,C2:C4,0),x+#",
+            "g,LAMBDA(x,IF(x=5000,C2:C4,0)),g(INDEX(v,B2))+#",
+            "CHOOSE(1+(INDEX(v,B2)=5000),0,C2:C4)+#",
+            "CHOOSE(1+(INDEX(v,B2)=5000),0,C2:C4)",
+            "IFERROR(1/(INDEX(v,B2)-5000),INDEX(C2:C4,A1))+#",
+            "IFERROR(1/(INDEX(v,B2)-5000),INDEX(C2:C4,A1))",
+            "REGEXEXTRACT(\"\"&#,\"[0-9]\",1)",
+            "m,1,REGEXEXTRACT(\"\"&#,\"[0-9]\",m)",
+            "TRANSPOSE(REGEXEXTRACT(\"\"&#,\"[0-9]\",1))",
+            "TOCOL({1,2}+#,1)",
+            "TOROW({1;2}+#,3)",
+            "TOCOL({1,2}+#,0,INDEX(v,B2))",
+        ] {
+            let fallback = fallback.replace('#', sum);
+            let formula = format!("={name}(B2:B3,LET(v,ROW(A:A),{fallback}))");
+            let mut new = book("", "", &formula);
+            put(&mut new, "B2", "1");
+            let first = filled(&new);
+            assert!(
+                first.starts_with("1|9") || first.starts_with("1,"),
+                "{first}"
+            );
+            assert_eq!(new.recalc_report().unsupported_cells, 0, "{formula}");
+            let again = EditSession::from_workbook(reopened(new.workbook()));
+            for (mut s, is_new) in [(new, true), (again, false)] {
+                put(&mut s, "B2", "5000");
+                for again in ["", " again"] {
+                    let shown = filled(&s);
+                    assert!(!shown.starts_with("5000"), "{formula}{again}: {shown}");
+                    // The first time, an opened file still has what was saved in it.
+                    if is_new {
+                        assert!(shown.starts_with("#UNKNOWN!"), "{formula}{again}: {shown}");
+                    }
+                    assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}{again}");
+                    s.recalculate_with_date(None).unwrap();
+                }
+                // It is no good result in the next file either.
+                let mut next = EditSession::from_workbook(reopened(s.workbook()));
+                next.recalculate_with_date(None).unwrap();
+                assert!(!filled(&next).starts_with("5000"), "{formula}");
+                assert_eq!(next.recalc_report().unsupported_cells, 1, "{formula}");
+                for s in [&mut s, &mut next] {
+                    put(s, "B2", "2");
+                    assert_eq!(filled(s), first.replace('1', "2"), "{formula}");
+                    assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+                    // Now that it has another result, nothing from the file is left.
+                    put(s, "B2", "5000");
+                    assert!(filled(s).starts_with("#UNKNOWN!"), "{formula}");
+                    assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
+                    put(s, "B2", "1");
+                    assert_eq!(filled(s), first, "{formula}");
                 }
             }
         }

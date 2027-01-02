@@ -62,17 +62,15 @@ fn told(value: &CellValue) -> Expr {
 
 /// Whether a function takes the values of this argument to other places, and looks at no more of
 /// them than it says.
-fn moves(name: &str, count: usize, index: usize) -> bool {
+fn moves(name: &str, index: usize) -> bool {
     match name {
         "HSTACK" | "VSTACK" => true,
-        "INDEX" | "TRANSPOSE" | "SORT" | "TAKE" | "DROP" | "CHOOSECOLS" | "CHOOSEROWS" => {
-            index == 0
-        }
+        // The last two only if they leave out nothing. See [`EvalCtx::is_zero`].
+        "INDEX" | "TRANSPOSE" | "SORT" | "TAKE" | "DROP" | "CHOOSECOLS" | "CHOOSEROWS"
+        | "TOCOL" | "TOROW" => index == 0,
         "SORTBY" => index == 0 || index % 2 == 1,
         "FILTER" | "WRAPCOLS" | "WRAPROWS" => index == 0 || index == 2,
         "EXPAND" => index == 0 || index == 3,
-        // It can leave out errors, and an open value can be one.
-        "TOCOL" | "TOROW" => count == 1,
         _ => false,
     }
 }
@@ -437,13 +435,23 @@ impl EvalCtx<'_, '_> {
                         .then_some(value),
                 }
             }
-            _ if (0..args.len()).any(|index| moves(name, args.len(), index)) => {
+            // These can leave out errors, and an open value can be one.
+            ("TOCOL" | "TOROW", _) if !self.is_zero(wb, at, args, 1) => None,
+            // It has as many columns as there are matches, and that depends on the text.
+            ("REGEXEXTRACT", _) if !self.is_zero(wb, at, args, 2) => None,
+            _ if (0..args.len()).any(|index| moves(name, index)) => {
                 self.known_of_moved(wb, at, name, args)
             }
             // One value for each that it gets.
             _ if takes_each(name) => self.known_of_each(wb, at, name, args),
             _ => None,
         }
+    }
+
+    /// Whether a setting is certainly zero, which it also is if it is left out.
+    fn is_zero(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr], index: usize) -> bool {
+        let found = self.certain(Goal::Value, |ctx| ctx.setting(wb, at, args, index, 0.));
+        found == Some(Ok(0.))
     }
 
     fn known_of_lambda(
@@ -553,7 +561,7 @@ impl EvalCtx<'_, '_> {
             if *arg == Expr::Missing {
                 continue;
             }
-            if !moves(name, args.len(), index) {
+            if !moves(name, index) {
                 if self.value_of(wb, at, arg).is_some() {
                     continue;
                 }
