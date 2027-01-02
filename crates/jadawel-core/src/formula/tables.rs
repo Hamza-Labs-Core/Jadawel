@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! References to tables (`Sales[Amount]`, `[@Price]`, `Sales`) as plain ranges. A formula
 //! keeps its text. Only what is worked out reads cells, so every function takes a table.
-use crate::formula::ast::{CellCoord, Expr};
+use crate::formula::ast::{CellCoord, Expr, INSIDE};
 use crate::formula::over_sheets::{self, Allowance};
 use crate::model::Workbook;
 use crate::table::{column_text, Table};
@@ -240,6 +240,13 @@ fn gives_name(index: usize, count: usize) -> bool {
     index.is_multiple_of(2) && index + 1 < count
 }
 
+/// Mark a name of `LET` or `LAMBDA`, so that nothing looks for it in the workbook later.
+fn mark(name: &mut String) {
+    if !name.ends_with(INSIDE) {
+        name.push(INSIDE);
+    }
+}
+
 /// `own` has the names that a `LET` or `LAMBDA` around this part gives.
 fn resolve_beside(
     wb: &Workbook,
@@ -259,6 +266,7 @@ fn resolve_beside(
         }
         Expr::Name(name) => {
             if own.iter().any(|n| same(n, plain(name))) {
+                mark(name);
                 return;
             }
             match wb.resolve_name(at.0, name) {
@@ -291,12 +299,14 @@ fn resolve_beside(
                 if name == "LET" && gives_name(index, count) {
                     if let Expr::Name(given) = arg {
                         next = Some(plain(given).to_owned());
+                        mark(given);
                         continue;
                     }
                 }
                 if name == "LAMBDA" && index + 1 < count {
                     if let Expr::Name(given) = arg {
                         own.push(plain(given).to_owned());
+                        mark(given);
                         continue;
                     }
                 }
@@ -306,7 +316,7 @@ fn resolve_beside(
             }
             own.truncate(known);
             if over_sheets::takes_sheets(name) {
-                let is_own = |name: &str| own.iter().any(|n| same(n, plain(name)));
+                let is_own = |name: &str| name.ends_with(INSIDE);
                 over_sheets::spread(wb, at, name, args, is_own, allowance);
             }
         }

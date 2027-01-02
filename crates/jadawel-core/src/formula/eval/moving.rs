@@ -3,11 +3,11 @@
 //! mean. Those cells take the place of the call before the formula is worked out, so every
 //! function reads them as it reads any other cells. If one of them was worked out after its
 //! reader, the workbook is worked out again with the reader behind it.
-use super::arrays::{is_reference, reference, Source};
+use super::arrays::{is_lambda, is_reference, parts, plain, reference, same_name, Source};
 use super::lookup::Attempt;
 use super::spill::Spills;
 use super::*;
-use crate::formula::ast::asks_where;
+use crate::formula::ast::{asks_where, INSIDE};
 use crate::formula::cells::FormulaCells;
 use std::collections::BTreeMap;
 
@@ -16,11 +16,21 @@ const MOVING: &[&str] = &["INDIRECT", "OFFSET"];
 const SETTLED_AFTER: usize = 7;
 /// From this one on, that goes for all of them.
 const LAST_PASS: usize = 9;
+/// How many calls of functions are replaced by what they work out in one formula, and the parts
+/// that they may have. Every call that is left can go on to call others.
+const MOST_PLACED: usize = 64;
+const MOST_PARTS: u64 = 20_000;
 /// How many names may stand for one another.
 const MAX_NAMES: usize = 8;
 
 pub(super) fn is_moving(expr: &Expr) -> bool {
     matches!(expr, Expr::Call { name, .. } if MOVING.contains(&&**name))
+}
+
+/// Whether this calls a `LAMBDA` that is written in it.
+fn is_applied(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, args }
+        if name == "@APPLY" && args.first().is_some_and(is_lambda))
 }
 
 /// Whether a text can have one of these functions.
@@ -51,6 +61,44 @@ pub(super) fn moves(wb: &Workbook, at: CellCoord, expr: &Expr, in_names: bool) -
         }
     }
     search(wb, at, expr, if in_names { 0 } else { MAX_NAMES })
+}
+
+/// Whether a part of a formula uses a name that a `LET` or `LAMBDA` around it gives. What that
+/// stands for is not known there. `own` has the names that the part gives itself.
+fn is_open<'a>(expr: &'a Expr, own: &mut Vec<&'a str>) -> bool {
+    match expr {
+        Expr::Name(name) => {
+            name.ends_with(INSIDE) && !own.iter().any(|own| same_name(own, plain(name)))
+        }
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => is_open(expr, own),
+        Expr::Binary { left, rest } => {
+            is_open(left, own) || rest.iter().any(|(_, right)| is_open(right, own))
+        }
+        Expr::Call { name, args } => {
+            let outside = own.len();
+            let last = args.len().saturating_sub(1);
+            let (is_let, is_lambda) = (name == "LET", name == "LAMBDA");
+            let mut next = None;
+            let found = args.iter().enumerate().any(|(index, arg)| {
+                let gives = index < last && (is_lambda || is_let && index % 2 == 0);
+                if let (true, Expr::Name(name)) = (gives, arg) {
+                    if is_lambda {
+                        own.push(plain(name));
+                    } else {
+                        next = Some(plain(name));
+                    }
+                    return false;
+                }
+                let found = is_open(arg, own);
+                // A value does not know its own name.
+                own.extend(next.take());
+                found
+            });
+            own.truncate(outside);
+            found
+        }
+        _ => false,
+    }
 }
 
 /// Functions that only use some of what they are told. The first argument always counts.
@@ -277,6 +325,11 @@ pub(super) struct Placing {
     home: CellCoord,
     read: Vec<RangeKey>,
     names: usize,
+    /// How deep the part in work is in the formula.
+    depth: usize,
+    /// The calls that were replaced, and the parts that came from them.
+    calls: usize,
+    parts: u64,
     /// The formula has one value and does not work with blocks.
     is_plain: bool,
 }
@@ -330,6 +383,9 @@ impl EvalCtx<'_, '_> {
             home: at,
             read: Vec::new(),
             names: 0,
+            depth: 0,
+            calls: 0,
+            parts: 0,
             is_plain,
         };
         self.walk(wb, at, &mut expr, false, &mut placing);
@@ -345,6 +401,21 @@ impl EvalCtx<'_, '_> {
         is_located: bool,
         placing: &mut Placing,
     ) {
+        placing.depth += 1;
+        self.walk_part(wb, at, expr, is_located, placing);
+        placing.depth -= 1;
+    }
+
+    fn walk_part(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &mut Expr,
+        is_located: bool,
+        placing: &mut Placing,
+    ) {
+        let is_let = matches!(expr, Expr::Call { name, .. } if name == "LET");
+        let is_whole_let = is_let && !is_open(expr, &mut Vec::new());
         match expr {
             Expr::Unary { expr, .. } => self.walk(wb, at, expr, false, placing),
             Expr::Binary { left, rest } => {
@@ -356,7 +427,7 @@ impl EvalCtx<'_, '_> {
             Expr::Name(_) if placing.names < MAX_NAMES => {
                 self.place_name(wb, at, expr, is_located, placing);
             }
-            Expr::Call { name, .. } if name == "LET" => {
+            Expr::Call { .. } if is_whole_let => {
                 if moves(wb, at, expr, true) {
                     self.place_let(wb, at, expr, placing);
                 }
@@ -366,8 +437,16 @@ impl EvalCtx<'_, '_> {
                     let is_located = asks_where(name, args, index);
                     self.walk(wb, at, &mut args[index], is_located, placing);
                 }
+                // In a function that is not called here, a parameter has no value yet.
                 if is_moving(expr) {
-                    self.place_call(wb, at, expr, is_located, placing);
+                    if !is_open(expr, &mut Vec::new()) {
+                        self.place_call(wb, at, expr, is_located, placing);
+                    }
+                } else if is_applied(expr)
+                    && moves(wb, at, expr, true)
+                    && !is_open(expr, &mut Vec::new())
+                {
+                    self.place_function(wb, at, expr, is_located, placing);
                 }
             }
             _ => {}
@@ -388,6 +467,45 @@ impl EvalCtx<'_, '_> {
             }
             Err(error) => *expr = Expr::Error(error),
         }
+    }
+
+    /// What a `LAMBDA` works out in the place of its call, so that its parameters can say where
+    /// something is, as in `LAMBDA(a,INDIRECT(a))("B1")`.
+    fn place_function(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &mut Expr,
+        is_located: bool,
+        placing: &mut Placing,
+    ) {
+        let Expr::Call { args, .. } = &*expr else {
+            return;
+        };
+        let Some((function, args)) = args.split_first() else {
+            return;
+        };
+        // Otherwise the call stays. It has no result if it gets to such a function.
+        let is_full = placing.calls >= MOST_PLACED || placing.parts > MOST_PARTS;
+        if is_full || self.enter(placing.depth).is_none() {
+            return;
+        }
+        placing.calls += 1;
+        let before = std::mem::take(&mut self.unsupported);
+        let found = self.applied(wb, at, function, args, true);
+        let is_known = !self.unsupported && !self.limit_hit;
+        self.unsupported = before;
+        if is_known {
+            *expr = match found {
+                Ok(mut result) => {
+                    placing.parts += parts(&result);
+                    self.walk(wb, at, &mut result, is_located, placing);
+                    result
+                }
+                Err(error) => Expr::Error(error),
+            };
+        }
+        self.leave();
     }
 
     /// A name that stands for such a function, as in `OFFSET(Data!$A$1,0,0,COUNTA(Data!$A:$A))`.

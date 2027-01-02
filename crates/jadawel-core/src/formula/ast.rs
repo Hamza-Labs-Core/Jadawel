@@ -255,9 +255,18 @@ pub enum Expr {
 /// has the same name where the function is called. Nobody can type this.
 pub(crate) const OUTSIDE: char = '\u{1}';
 
-/// A name without [`OUTSIDE`].
-pub(crate) fn without_mark(name: &str) -> &str {
+/// After a name that `LET` or `LAMBDA` gives, where it is given and where it is used. It is never
+/// one of the workbook. Nobody can type this.
+pub(crate) const INSIDE: char = '\u{2}';
+
+/// A name without [`OUTSIDE`], to look for it in the workbook.
+pub(crate) fn without_outside(name: &str) -> &str {
     name.strip_suffix(OUTSIDE).unwrap_or(name)
+}
+
+/// A name as somebody typed it, without [`OUTSIDE`] and [`INSIDE`].
+pub(crate) fn without_mark(name: &str) -> &str {
+    name.trim_end_matches([OUTSIDE, INSIDE])
 }
 
 /// Unique coordinates of a cell inside a [`Workbook`]: `(sheet_index, row, col)`.
@@ -676,8 +685,7 @@ fn add_range_deps(
     Ok(false)
 }
 
-/// Whether an argument is nothing but such cells. The formula can be in one of them. The
-/// function that `LET` gave a name reads nothing where it is called.
+/// Whether an argument is nothing but such cells. The formula can be in one of them.
 fn is_only_located(
     wb: &Workbook,
     at: CellCoord,
@@ -685,9 +693,6 @@ fn is_only_located(
     args: &[Expr],
     index: usize,
 ) -> bool {
-    if function == "@APPLY" && index == 0 && matches!(args[0], Expr::Name(_)) {
-        return true;
-    }
     asks_where(function, args, index)
         && match &args[index] {
             Expr::CellRef { .. } | Expr::RangeRef { .. } => true,

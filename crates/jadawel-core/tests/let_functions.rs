@@ -240,3 +240,233 @@ fn calls_are_the_same_in_a_reopened_file() {
         check(&EditSession::from_workbook(reopened(s.workbook())), 1);
     }
 }
+
+/// 11, 22 and 33 in A1:C1, the text B1 in D1, and names for the text A1 and for cells.
+fn places() -> EditSession {
+    let mut wb = session(&[("A1", "11"), ("B1", "22"), ("C1", "33"), ("D1", "B1")])
+        .workbook()
+        .clone();
+    for (name, text) in [
+        ("addr", "\"A1\""),
+        ("f", "$E$1"),
+        ("Loop", "$E$1"),
+        ("Rate", "$E$3"),
+    ] {
+        wb.defined_names.insert(name.into(), text.into());
+    }
+    EditSession::from_workbook(wb)
+}
+
+/// A formula, and its result for the numbers in A1:C1 and in the cell that D1 says.
+type Placed = (&'static str, fn([i32; 4]) -> i32);
+
+/// `addr` is a name of the workbook too, and has nothing to do with the parameter.
+const PLACED: [Placed; 15] = [
+    ("INDIRECT(addr)", |[a, ..]| a),
+    ("LET(addr,D1,INDIRECT(addr))", |[.., d]| d),
+    ("LAMBDA(addr,INDIRECT(addr))(D1)", |[.., d]| d),
+    ("LET(f,LAMBDA(addr,INDIRECT(addr)),f(D1))", |[.., d]| d),
+    (
+        "LET(f,LAMBDA(addr,INDIRECT(addr)),f(\"B1\"))",
+        |[_, b, ..]| b,
+    ),
+    (
+        "LET(f,LAMBDA(addr,INDIRECT(addr)),f(\"A1\")+f(\"B1\")*2+f(\"C1\")*3)",
+        |[a, b, c, _]| a + b * 2 + c * 3,
+    ),
+    // Here the one of the workbook is meant.
+    ("LET(f,LAMBDA(x,INDIRECT(addr)+x),f(1)+f(2))", |[a, ..]| {
+        a * 2 + 3
+    }),
+    (
+        "LET(addr,\"C1\",f,LAMBDA(addr,INDIRECT(addr)),f(\"B1\")+INDIRECT(addr))",
+        |[_, b, c, _]| b + c,
+    ),
+    (
+        "LET(addr,\"C1\",f,LAMBDA(x,INDIRECT(addr)+x),f(1))",
+        |[_, _, c, _]| c + 1,
+    ),
+    (
+        "LET(f,LAMBDA(x,LET(addr,x&\"1\",INDIRECT(addr))),f(\"B\"))",
+        |[_, b, ..]| b,
+    ),
+    (
+        "LET(f,LAMBDA(addr,INDIRECT(addr)),g,f,g(D1))+INDIRECT(addr)",
+        |[a, _, _, d]| a + d,
+    ),
+    (
+        "LAMBDA(g,g(\"B1\"))(LAMBDA(addr,INDIRECT(addr)))",
+        |[_, b, ..]| b,
+    ),
+    (
+        "LET(f,LAMBDA(addr,addr&\"1\"),INDIRECT(f(\"B\")))",
+        |[_, b, ..]| b,
+    ),
+    (
+        "LET(f,LAMBDA(from,by,OFFSET(from,0,by)),f(A1,1)+f(A1,2))",
+        |[_, b, c, _]| b + c,
+    ),
+    // The branches that are not used may say anything.
+    (
+        "LET(f,LAMBDA(me,n,IF(n<2,INDIRECT(\"A\"&n),me(me,n-1))),f(f,3))",
+        |[a, ..]| a,
+    ),
+];
+
+#[test]
+fn a_parameter_says_where_to_look() {
+    let mut s = places();
+    for (row, (input, _)) in (3..).zip(PLACED) {
+        put(&mut s, &format!("H{row}"), &format!("={input}"));
+    }
+    let check = |s: &mut EditSession, [a, b, c]: [i32; 3], d: i32| {
+        for is_explicit in [false, true] {
+            if is_explicit {
+                s.recalculate_with_date(None).unwrap();
+            }
+            for (row, (input, wanted)) in (3..).zip(PLACED) {
+                let wanted = wanted([a, b, c, d]).to_string();
+                assert_eq!(shown(s, &format!("H{row}")), wanted, "{input}");
+            }
+            let report = s.recalc_report();
+            assert_eq!((report.unsupported_cells, report.circular_cells), (0, 0));
+        }
+    };
+    check(&mut s, [11, 22, 33], 22);
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    for mut s in [s, again] {
+        check(&mut s, [11, 22, 33], 22);
+        put(&mut s, "B1", "25");
+        check(&mut s, [11, 25, 33], 25);
+        put(&mut s, "A1", "12");
+        check(&mut s, [12, 25, 33], 25);
+        // A cell that is worked out, and another one to look at.
+        put(&mut s, "B1", "=A1*2");
+        check(&mut s, [12, 24, 33], 24);
+        put(&mut s, "A1", "13");
+        check(&mut s, [13, 26, 33], 26);
+        put(&mut s, "D1", "C1");
+        check(&mut s, [13, 26, 33], 33);
+        assert!(s.undo());
+        check(&mut s, [13, 26, 33], 26);
+    }
+}
+
+/// What a parameter says for each of several values is not worked out, and not guessed.
+#[test]
+fn a_place_for_each_value_gets_no_wrong_result() {
+    let mut s = places();
+    for input in [
+        "=MAP(D1,LAMBDA(addr,INDIRECT(addr)))",
+        "=LET(f,LAMBDA(addr,INDIRECT(addr)),MAP(D1,f))",
+        "=REDUCE(0,D1,LAMBDA(sum,addr,sum+INDIRECT(addr)))",
+    ] {
+        put(&mut s, "H1", input);
+        assert_eq!(shown(&s, "H1"), "#UNKNOWN!", "{input}");
+    }
+    // Two calls in each one have an end.
+    let start = std::time::Instant::now();
+    put(
+        &mut s,
+        "H1",
+        "=LET(f,LAMBDA(me,n,at,IF(n<2,INDIRECT(at),me(me,n-1,at)+me(me,n-1,at))),f(f,30,\"A1\"))",
+    );
+    assert!(shown(&s, "H1").starts_with('#'));
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+/// `f` and `Loop` are names for E1, where the formulas are.
+#[test]
+fn only_a_formula_that_needs_itself_is_a_circle() {
+    let mut s = places();
+    put(&mut s, "E2", "=E1+1");
+    for (input, wanted) in [
+        ("=LET(f,LAMBDA(x,x*2),f(3))", "6"),
+        ("=LET(f,5,f+1)", "6"),
+        ("=LET(f,2,g,f+1,f*g)", "6"),
+        ("=LAMBDA(Loop,Loop*2)(3)", "6"),
+        ("=LET(g,LAMBDA(Loop,[f],Loop*2),g(3))", "6"),
+        ("=LET(f,A1:C1,INDEX(f,1))-5", "6"),
+        // These mean the cell itself.
+        ("=LET(g,LAMBDA(x,x+Loop),g(1))", "#CIRC!"),
+        ("=LET(f,f+1,f)", "#CIRC!"),
+        ("=LET(f,LAMBDA(f,f*2),f(Loop))", "#CIRC!"),
+        ("=LET(g,LAMBDA(a,INDIRECT(a)),g(\"E1\"))", "#CIRC!"),
+        ("=LET(g,LAMBDA(a,INDIRECT(a)),g(\"E2\"))", "#CIRC!"),
+    ] {
+        put(&mut s, "E1", input);
+        for is_explicit in [false, true] {
+            if is_explicit {
+                s.recalculate_with_date(None).unwrap();
+            }
+            assert_eq!(shown(&s, "E1"), wanted, "{input}");
+            let is_circle = wanted == "#CIRC!";
+            assert_eq!(s.recalc_report().circular_cells > 0, is_circle, "{input}");
+            let next = if is_circle { "#CIRC!" } else { "7" };
+            assert_eq!(shown(&s, "E2"), next, "{input}");
+        }
+    }
+}
+
+/// A name for a cell in the function still comes before the formula.
+#[test]
+fn a_function_waits_for_the_cells_of_its_names() {
+    let mut s = places();
+    put(&mut s, "E1", "=LET(f,LAMBDA(x,x+Rate),f(1)+f(2))");
+    put(&mut s, "E3", "=A1*2");
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    for mut s in [s, again] {
+        for (input, wanted) in [("11", "47"), ("5", "23"), ("20", "83")] {
+            put(&mut s, "A1", input);
+            assert_eq!(shown(&s, "E1"), wanted);
+            s.recalculate_with_date(None).unwrap();
+            assert_eq!(shown(&s, "E1"), wanted);
+        }
+    }
+}
+
+#[test]
+fn a_function_that_is_not_needed_does_not_count() {
+    for name in ["IFERROR", "IFNA"] {
+        for (rest, wanted) in [
+            ("(7,f(3))", "7"),
+            ("(7,f(\"x\"))", "7"),
+            ("(NA(),f(3))", "6"),
+            ("(NA(),f(B2:B4))", "6|18|10"),
+            ("(7,LAMBDA(x,x*2)(3))", "7"),
+            ("(7,Twice(3))", "7"),
+            ("(7,LET(g,LAMBDA(x,x+1),g(f(3))))", "7"),
+            ("(7,LAMBDA(g,g(3))(f))", "7"),
+            // One value from several.
+            ("(7,LAMBDA(v,SUM(v*2))(B2:B4))", "7"),
+            // Whether a block repeats the value is not known.
+            ("(7,f(B2:B4))", "#UNKNOWN!"),
+            ("(7,LAMBDA(n,SEQUENCE(n))(3))", "#UNKNOWN!"),
+            ("(7,Twice(B2:B4))", "#UNKNOWN!"),
+            // For each value of a block.
+            ("(IF(B2:B4=9,NA(),B2:B4),f(3))", "3|6|5"),
+        ] {
+            let input = format!("=LET(f,LAMBDA(x,x*2),{name}{rest})");
+            let found = results(&input);
+            if wanted == "#UNKNOWN!" {
+                assert!(found.starts_with(wanted), "{input}: {found}");
+            } else {
+                assert_eq!(found, wanted, "{input}");
+            }
+        }
+        let mut s = book();
+        put(&mut s, "A1", "5");
+        let input = format!("=LET(f,LAMBDA(x,x*2),{name}(A1,f(3)))");
+        put(&mut s, "E1", &input);
+        let again = EditSession::from_workbook(reopened(s.workbook()));
+        for mut s in [s, again] {
+            for (value, wanted) in [("5", "5"), ("=NA()", "6"), ("8", "8")] {
+                put(&mut s, "A1", value);
+                assert_eq!(shown(&s, "E1"), wanted, "{input}");
+                s.recalculate_with_date(None).unwrap();
+                assert_eq!(shown(&s, "E1"), wanted, "{input}");
+                assert_eq!(s.recalc_report().unsupported_cells, 0, "{input}");
+            }
+        }
+    }
+}

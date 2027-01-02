@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lexical parameters, callbacks and grouped arrays.
 use super::*;
-use crate::formula::ast::{without_mark, OUTSIDE};
+use crate::formula::ast::{without_mark, without_outside, OUTSIDE};
 
 /// The parts that a function with a name of its own may have, with the functions in it.
 const MOST_PARTS: u64 = 5_000;
@@ -10,13 +10,13 @@ pub(super) const WORK_PER_COPY: u64 = 16;
 /// The work after which one `LET` or call makes no more copies of functions.
 pub(super) const MOST_COPIED: u64 = 20_000 * WORK_PER_COPY;
 
-pub(super) fn plain(name: &str) -> &str {
+pub(in crate::formula::eval) fn plain(name: &str) -> &str {
     name.strip_prefix("_xlpm.")
         .or_else(|| name.strip_prefix("_xlop."))
         .unwrap_or(name)
 }
 
-pub(super) fn is_lambda(expr: &Expr) -> bool {
+pub(in crate::formula::eval) fn is_lambda(expr: &Expr) -> bool {
     matches!(expr, Expr::Call { name, .. } if name == "LAMBDA")
 }
 
@@ -38,7 +38,7 @@ fn own_parts(expr: &Expr) -> u64 {
 }
 
 /// How many parts a formula has.
-pub(super) fn parts(expr: &Expr) -> u64 {
+pub(in crate::formula::eval) fn parts(expr: &Expr) -> u64 {
     own_parts(expr)
         + match expr {
             Expr::Unary { expr, .. } | Expr::Spilled(expr) => parts(expr),
@@ -184,6 +184,28 @@ impl EvalCtx<'_, '_> {
         })
     }
 
+    /// Count one more call of a `LAMBDA`, or `None` if there are too many. [`Self::leave`] ends it.
+    pub(in crate::formula::eval) fn enter(&mut self, depth: usize) -> Option<()> {
+        // Keep headroom for evaluating the terminating test and its arguments.
+        if self.lambda_depth >= 12
+            || depth >= self.limits.max_depth.min(40)
+            || self.lambda_calls >= 1024
+        {
+            tracing::debug!(depth = self.lambda_depth, "lambda evaluation limit reached");
+            return None;
+        }
+        self.lambda_calls += 1;
+        self.lambda_depth += 1;
+        Some(())
+    }
+
+    pub(in crate::formula::eval) fn leave(&mut self) {
+        self.lambda_depth -= 1;
+        if self.lambda_depth == 0 {
+            self.lambda_calls = 0;
+        }
+    }
+
     /// A `LAMBDA` that can be put in another place of the formula and still means the same.
     pub(super) fn closed(&mut self, function: &Expr) -> Attempt<Expr> {
         if !can_copy(function, self.limits.max_depth) {
@@ -201,21 +223,9 @@ impl EvalCtx<'_, '_> {
         function: &Expr,
         args: &[Expr],
     ) -> Attempt<Grid> {
-        // Keep headroom for evaluating the terminating test and its arguments.
-        if self.lambda_depth >= 12
-            || self.depth >= self.limits.max_depth.min(40)
-            || self.lambda_calls >= 1024
-        {
-            tracing::debug!(depth = self.lambda_depth, "lambda evaluation limit reached");
-            return Err(CellError::Num);
-        }
-        self.lambda_calls += 1;
-        self.lambda_depth += 1;
+        self.enter(self.depth).ok_or(CellError::Num)?;
         let result = self.apply_lambda(wb, at, function, args);
-        self.lambda_depth -= 1;
-        if self.lambda_depth == 0 {
-            self.lambda_calls = 0;
-        }
+        self.leave();
         result
     }
 
@@ -227,13 +237,27 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
     ) -> Attempt<Grid> {
         if let Expr::Name(name) = function {
-            let name = without_mark(name);
+            let name = without_outside(name);
             let name = name.strip_prefix("_xleta.").unwrap_or(name);
             if let Some((_, def)) = named_lambda(wb, at, name) {
                 return self.apply_lambda(wb, at, &def, args);
             }
             return Ok(self.call(wb, at, &name.to_ascii_uppercase(), args));
         }
+        let body = self.applied(wb, at, function, args, false)?;
+        Ok(self.grid(wb, at, &body))
+    }
+
+    /// What a `LAMBDA` works out, with these in the place of its parameters. `is_placed` if that
+    /// takes the place of the call in the formula. Then cells stay cells, as in `LET`.
+    pub(in crate::formula::eval) fn applied(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        function: &Expr,
+        args: &[Expr],
+        is_placed: bool,
+    ) -> Attempt<Expr> {
         let Expr::Call {
             name,
             args: definition,
@@ -262,7 +286,15 @@ impl EvalCtx<'_, '_> {
                 None | Some(Expr::Missing) => Expr::Missing,
                 Some(Expr::Array(grid)) => Expr::Array(grid.clone()),
                 Some(arg) if is_lambda(arg) => self.closed(arg)?,
-                Some(arg) => array(self.grid(wb, at, arg)),
+                Some(arg) if is_placed && is_reference(arg) => arg.clone(),
+                Some(arg) => {
+                    let grid = self.grid(wb, at, arg);
+                    if is_placed {
+                        in_place(wb, grid)
+                    } else {
+                        array(grid)
+                    }
+                }
             };
             substitute(&mut body, n, &value, &mut work);
             if is_lambda(&value) && work > MOST_COPIED {
@@ -272,7 +304,7 @@ impl EvalCtx<'_, '_> {
         if let Some(error) = self.charge_work(work) {
             return Err(error);
         }
-        Ok(self.grid(wb, at, &body))
+        Ok(body)
     }
 
     fn callback(

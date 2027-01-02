@@ -9,8 +9,8 @@ use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
-pub(super) use lambda::named_lambda;
 use lambda::MOST_COPIED;
+pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -494,8 +494,87 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
         return false;
     };
     tables::resolve(wb, at, &mut expr);
-    block(wb, at, &expr, &mut Vec::new(), 0, false)
+    block(wb, at, &expr, &mut Known::default(), 0, false)
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
+}
+
+/// What is known where a part of a formula is looked at.
+#[derive(Default)]
+struct Known {
+    /// The names that are given around it, and whether each one is a block.
+    names: Vec<(String, bool)>,
+    /// Only the result counts, and not what it is made of: calls of a `LAMBDA` are looked into,
+    /// and a total is one value.
+    only_result: bool,
+}
+
+impl Known {
+    fn result() -> Self {
+        Self {
+            names: Vec::new(),
+            only_result: true,
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<bool> {
+        let mut names = self.names.iter().rev();
+        names
+            .find(|(own, _)| same_name(own, lambda::plain(name)))
+            .map(|&(_, is_block)| is_block)
+    }
+
+    fn give(&mut self, name: &str, is_block: bool) {
+        self.names.push((lambda::plain(name).to_owned(), is_block));
+    }
+}
+
+/// Whether a call of this function with these arguments can give a block.
+fn gives_several(
+    wb: &Workbook,
+    at: CellCoord,
+    (scope, function): (usize, &Expr),
+    args: &[Expr],
+    known: &mut Known,
+    depth: usize,
+) -> bool {
+    let Expr::Call {
+        args: definition, ..
+    } = function
+    else {
+        return true;
+    };
+    let Some((body, params)) = definition.split_last() else {
+        return true;
+    };
+    // One that calls itself has no end here.
+    if depth >= 8 || !is_lambda(function) {
+        return true;
+    }
+    let mut body = body.clone();
+    let mut work = 0;
+    let mut given = Vec::new();
+    for (index, param) in params.iter().enumerate() {
+        let Expr::Name(name) = param else {
+            return true;
+        };
+        match args.get(index) {
+            Some(function) if is_lambda(function) => {
+                substitute(&mut body, name, function, &mut work);
+            }
+            Some(arg) => given.push((name, block(wb, at, arg, known, depth, true))),
+            None => given.push((name, false)),
+        }
+        if work > MOST_COPIED {
+            return true;
+        }
+    }
+    let outside = known.names.len();
+    for (name, is_block) in given {
+        known.give(name, is_block);
+    }
+    let found = block(wb, (scope, at.1, at.2), &body, known, depth + 1, true);
+    known.names.truncate(outside);
+    found
 }
 
 /// `inside` a function whole columns are blocks as well.
@@ -503,13 +582,13 @@ fn block(
     wb: &Workbook,
     at: CellCoord,
     expr: &Expr,
-    names: &mut Vec<(String, bool)>,
+    known: &mut Known,
     depth: usize,
     inside: bool,
 ) -> bool {
-    let named_table = |arg: &Expr, names: &[(String, bool)]| {
+    let named_table = |arg: &Expr, known: &Known| {
         matches!(arg, Expr::Name(name)
-            if !names.iter().any(|(n, _)| same_name(n, name))
+            if known.find(name).is_none()
                 && lines::definition(wb, at, name).is_some_and(|(_, def)| is_table(&def)))
     };
     match expr {
@@ -527,69 +606,101 @@ fn block(
             (start_row, start_col) != (end_row, end_col) && (inside || !whole)
         }
         Expr::Name(name) => {
-            if let Some((_, block)) = names.iter().rev().find(|(n, _)| same_name(n, name)) {
-                return *block;
+            if let Some(is_block) = known.find(name) {
+                return is_block;
             }
             lines::definition(wb, at, name)
                 .filter(|_| depth < 8)
                 .is_some_and(|(scope, def)| {
                     let at = (scope, at.1, at.2);
-                    block(wb, at, &def, &mut Vec::new(), depth + 1, inside)
+                    let mut known = Known {
+                        only_result: known.only_result,
+                        ..Known::default()
+                    };
+                    block(wb, at, &def, &mut known, depth + 1, inside)
                 })
         }
-        Expr::Unary { expr, .. } => block(wb, at, expr, names, depth, inside),
+        Expr::Unary { expr, .. } => block(wb, at, expr, known, depth, inside),
         Expr::Binary { left, rest } => {
-            block(wb, at, left, names, depth, inside)
+            block(wb, at, left, known, depth, inside)
                 || rest
                     .iter()
-                    .any(|(_, right)| block(wb, at, right, names, depth, inside))
+                    .any(|(_, right)| block(wb, at, right, known, depth, inside))
         }
         // How many cells they mean is not known before.
         _ if is_moving(expr) => true,
         Expr::Call { name, args } => match name.as_str() {
             "LET" => {
-                let known = names.len();
+                let outside = known.names.len();
+                let mut args = std::borrow::Cow::Borrowed(args.as_slice());
+                let last = args.len().saturating_sub(1);
                 let mut found = false;
-                for (i, arg) in args.iter().enumerate() {
-                    if i % 2 == 0 && i + 1 < args.len() {
+                let mut work = 0;
+                for i in 0..args.len() {
+                    if i % 2 == 0 && i < last {
                         continue;
                     }
-                    let is_block = block(wb, at, arg, names, depth, true);
-                    match args.get(i.wrapping_sub(1)) {
-                        Some(Expr::Name(name)) if i % 2 == 1 => {
-                            names.push((name.clone(), is_block));
-                            found |= has_blocks(arg) && is_block;
+                    let name = match args.get(i.wrapping_sub(1)) {
+                        Some(Expr::Name(name)) if i % 2 == 1 => Some(name.clone()),
+                        _ => None,
+                    };
+                    if let Some(name) = name.as_ref().filter(|_| known.only_result) {
+                        if is_lambda(&args[i]) {
+                            let function = args[i].clone();
+                            let rest = args.to_mut().iter_mut().enumerate().skip(i + 1);
+                            for (_, arg) in rest.filter(|(j, _)| j % 2 == 1 || *j == last) {
+                                substitute(arg, name, &function, &mut work);
+                            }
+                            found |= work > MOST_COPIED;
+                            continue;
                         }
-                        _ => found |= is_block,
+                    }
+                    let is_block = block(wb, at, &args[i], known, depth, true);
+                    match name {
+                        Some(name) => {
+                            known.give(&name, is_block);
+                            found |= !known.only_result && has_blocks(&args[i]) && is_block;
+                        }
+                        None => found |= is_block,
                     }
                 }
-                names.truncate(known);
+                known.names.truncate(outside);
                 found
             }
+            name if known.only_result && is_total(name) => false,
+            "@APPLY" if known.only_result => args.split_first().is_none_or(|(function, args)| {
+                gives_several(wb, at, (at.0, function), args, known, depth)
+            }),
             "XLOOKUP" => {
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
-                        .is_some_and(|arg| block(wb, at, arg, names, depth, true))
+                        .is_some_and(|arg| block(wb, at, arg, known, depth, true))
                     || args.get(2).is_some_and(|arg| {
-                        is_table(arg) || is_moving(arg) || named_table(arg, names)
+                        is_table(arg) || is_moving(arg) || named_table(arg, known)
                     })
             }
             "XMATCH" => {
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
-                        .is_some_and(|arg| block(wb, at, arg, names, depth, true))
+                        .is_some_and(|arg| block(wb, at, arg, known, depth, true))
             }
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
             "INDEX" if args.iter().skip(1).any(is_all) => true,
             // The whole row of a table.
-            "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], names)) => {
+            "INDEX" if args.len() == 2 && (is_table(&args[0]) || named_table(&args[0], known)) => {
                 true
             }
             "@APPLY" => true,
-            name if is_spilling(name) || named_lambda(wb, at, name).is_some() => true,
+            name if is_spilling(name) => true,
+            name if named_lambda(wb, at, name).is_some() => {
+                let function = named_lambda(wb, at, name).filter(|_| known.only_result);
+                function.is_none_or(|(scope, function)| {
+                    gives_several(wb, at, (scope, &function), args, known, depth)
+                })
+            }
             _ => args.iter().enumerate().any(|(i, arg)| {
                 // `SUM(A1:A3)` is one value and no work for this, `SUM(A1:A3*2)` is.
                 let plain = is_reference(arg)
@@ -597,7 +708,7 @@ fn block(
                     || matches!(arg, Expr::Name(_) | Expr::Array(_));
                 !(plain && takes_whole(name, i) && !matches!(arg, Expr::Spilled(_)))
                     && !is_one_number(name, arg)
-                    && block(wb, at, arg, names, depth, true)
+                    && block(wb, at, arg, known, depth, true)
             }),
         },
         _ => false,
@@ -715,6 +826,15 @@ const NUMBERS_KEPT: u32 = 1_000;
 /// Only what does not depend on it is known.
 pub(super) fn unknown(value: &CellValue) -> bool {
     matches!(value, CellValue::Number(n) if n.is_nan())
+}
+
+/// A value that was worked out, in the place of its formula. Cells stay cells.
+fn in_place(wb: &Workbook, grid: Grid) -> Expr {
+    match grid.place {
+        Some(range) => reference(wb, range),
+        None if grid.is_one() => literal(&grid.first()),
+        None => Expr::Array(Arc::new(grid)),
+    }
 }
 
 /// Put `value` where a formula uses `name`, and count the parts that were looked at. Copies of a
@@ -1218,7 +1338,7 @@ impl EvalCtx<'_, '_> {
                     }
                     _ => {
                         // Whether one value is repeated for a block here is not described.
-                        self.unsupported |= block(wb, at, &args[1], &mut Vec::new(), 0, true);
+                        self.unsupported |= block(wb, at, &args[1], &mut Known::result(), 0, true);
                         Ok(value)
                     }
                 }
@@ -1975,12 +2095,7 @@ impl EvalCtx<'_, '_> {
                 self.closed(&args[i + 1])?
             } else {
                 let value = args[i + 1].clone();
-                let grid = self.grid(wb, at, &value);
-                match grid.place {
-                    Some(range) => reference(wb, range),
-                    None if grid.is_one() => literal(&grid.first()),
-                    None => Expr::Array(Arc::new(grid)),
-                }
+                in_place(wb, self.grid(wb, at, &value))
             };
             let before = work;
             let last = args.len() - 1;
