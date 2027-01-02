@@ -458,6 +458,203 @@ fn a_link_with_another_address_belongs_to_the_one_who_wrote_it() {
     }
 }
 
+/// A cell has one link here, and a number has no other text. So what somebody adds in the file cannot
+/// be seen in the cell, but it is theirs, and the cell with it.
+#[test]
+fn a_cell_with_more_than_its_value_and_link_belongs_to_the_one_who_wrote_it() {
+    let link = |target: &str, text: &str| {
+        format!(r#"<text:a xlink:type="simple" xlink:href="{target}">{text}</text:a>"#)
+    };
+    let line = |text: &str| format!("<text:p>{text}</text:p>");
+    let own = link("#B2", "9");
+    let more = link("https://example.org/", "Details");
+    let (whole, details) = (line(&own), line(&more));
+    let kept = whole.as_str();
+    let no_address = r#"<text:a xlink:type="simple">Details</text:a>"#;
+    let list = format!("<text:list><text:list-item>{details}</text:list-item></text:list>");
+    let number = |text: &str| format!("office:value=\"9\">{text}</table:table-cell>");
+    let plain = r#"office:value="9"/>"#;
+    let text = r#"office:value-type="string"><text:p>nine</text:p>"#;
+    let told =
+        |lines: &str| format!(r#"office:value-type="string" office:string-value="nine">{lines}"#);
+    let nine = line("nine");
+    // The value, its link, what the file has, what somebody writes there, and whether the cell is
+    // still that of the formula.
+    for (value, target, old, new, is_ours) in [
+        ("9", Some("B2"), kept, whole.clone(), true),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            line(&format!("<text:span>{own}</text:span>")),
+            true,
+        ),
+        ("9", Some("B2"), kept, format!("{whole}{details}"), false),
+        ("9", Some("B2"), kept, format!("{details}{whole}"), false),
+        ("9", Some("B2"), kept, line(&format!("{own}{more}")), false),
+        ("9", Some("B2"), kept, line(&format!("{more}{own}")), false),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            line(&format!("<text:span>{own}{more}</text:span>")),
+            false,
+        ),
+        // The first one leads nowhere, and the second one is the link of the cell.
+        (
+            "9",
+            Some("B2"),
+            kept,
+            line(&format!("{no_address}{own}")),
+            false,
+        ),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            format!("{}{whole}", line(no_address)),
+            false,
+        ),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            format!("{}{whole}", line(&link("", "Details"))),
+            false,
+        ),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            format!("{whole}{}", line(&link("", "Details"))),
+            false,
+        ),
+        // The same link twice, and something that is no link.
+        ("9", Some("B2"), kept, format!("{whole}{whole}"), false),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            format!("{whole}{}", line("checked")),
+            false,
+        ),
+        (
+            "9",
+            Some("B2"),
+            kept,
+            line(&format!("{own} checked")),
+            false,
+        ),
+        ("9", Some("B2"), kept, format!("{whole}{list}"), false),
+        // Without a link of its own. Other programs write how a number is shown.
+        ("9", None, plain, number(&line("9")), true),
+        (
+            "9",
+            None,
+            plain,
+            number(&format!("{}{}", line("9"), line("checked"))),
+            false,
+        ),
+        ("9", None, plain, number(&line(no_address)), false),
+        ("9", None, plain, number(&list), false),
+        // The paragraphs are the text, if the file does not say it once more.
+        ("nine", None, text, told(&nine), true),
+        ("nine", None, text, told(&format!("{nine}{details}")), false),
+        ("nine", None, text, told(&line("nine, checked")), false),
+        ("nine", None, text, format!("{text}{list}"), false),
+    ] {
+        let mut s = book("0", "=INDEX(B2:B4,A1)");
+        put(&mut s, "B3", value);
+        if target.is_some() {
+            s.set_hyperlink(0, 1, 5, target, "").unwrap();
+        }
+        for format in FORMATS {
+            let what = format!("{new} in {format}");
+            let bytes = rewritten(&written(s.workbook(), format), format, |xml| {
+                let changed = after_formula(xml, old, &new);
+                assert_eq!(changed == xml, old == new, "{what}");
+                changed
+            });
+            // What checks a large file counts the same text.
+            least_text(&bytes, format);
+            let mut s = opened(&bytes, format, &SecurityLimits::default());
+            let all = is_ours.then(|| at("F1:F3"));
+            assert_eq!(state(&s, "F1"), (true, all), "{what}");
+            assert_eq!(filled(&s), format!("3|{value}|5"), "{what}");
+            let link_of = |s: &EditSession| {
+                let link = cell_of(s, "F2").hyperlink.as_ref();
+                // An empty one is saved as `#`.
+                link.map(|link| link.target.trim_start_matches('#').to_owned())
+            };
+            let there = link_of(&s);
+            for input in ["2", "0", "2", "0"] {
+                put(&mut s, "A1", input);
+                let (wanted, range) = match (input, is_ours) {
+                    ("2", true) => (value.to_owned(), None),
+                    ("2", false) => (format!("{value}|{value}|5"), None),
+                    (_, true) => (format!("3|{value}|5"), all),
+                    (_, false) => (format!("#SPILL!|{value}|5"), None),
+                };
+                let what = format!("{what} for {input}");
+                for _ in 0..2 {
+                    s = again(s.workbook(), format);
+                    assert_eq!(filled(&s), wanted, "{what}");
+                    assert_eq!(state(&s, "F1"), (true, range), "{what}");
+                    if !is_ours {
+                        // Only the first link was read, and that one stays.
+                        assert_eq!(link_of(&s), there, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A book from 1904 has days after the year 9999. The file has them with a sign, and here they are
+/// numbers that no day has.
+#[test]
+fn a_day_after_the_year_9999_is_known_again() {
+    let old = "+10000-01-01T12:00:00.000000";
+    let mut wb = book("0", "").workbook().clone();
+    wb.date_1904 = true;
+    let mut first = EditSession::from_workbook(wb);
+    put(&mut first, "B3", "2957004.5");
+    put(&mut first, "F1", "=INDEX(B2:B4,A1)");
+    for range in ["B2:B4", "F1:F3"] {
+        let style = StylePatch {
+            num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+            ..StylePatch::default()
+        };
+        restyle(&mut first, range, style);
+    }
+    for (new, is_ours) in [(old, true), ("+10000-01-01T12:00:00.000001", false)] {
+        for format in FORMATS {
+            let what = format!("{new} in {format}");
+            let mut s = changed(first.workbook(), format, |xml| {
+                assert!(xml.contains(old), "{what}");
+                after_formula(xml, old, new)
+            });
+            let day = value(&s, "F2");
+            assert!(matches!(day, CellValue::Number(_)), "{what}: {day:?}");
+            let all = is_ours.then(|| at("F1:F3"));
+            assert_eq!(state(&s, "F1"), (true, all), "{what}");
+            for input in ["2", "0", "2", "0"] {
+                put(&mut s, "A1", input);
+                let (wanted, range) = match (input, is_ours) {
+                    ("2", true) => (CellValue::Empty, None),
+                    (_, true) => (day.clone(), all),
+                    (_, false) => (day.clone(), None),
+                };
+                for _ in 0..2 {
+                    s = again(s.workbook(), format);
+                    assert_eq!(value(&s, "F2"), wanted, "{what} for {input}");
+                    assert_eq!(state(&s, "F1"), (true, range), "{what} for {input}");
+                }
+            }
+        }
+    }
+}
+
 /// The smallest limit for text that a file opens with. What looks at a file after it was saved has
 /// the same one.
 fn least_text(bytes: &[u8], format: &str) -> usize {

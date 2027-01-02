@@ -14,8 +14,9 @@
 //! sheet another name. An array with a fixed size comes before every mark, also one in its own cell:
 //! nothing here writes both, so somebody else made the array. A result also has to be written as it is
 //! here, as a day is not the same as its number, and a link has to have the same address in the file:
-//! `#B2` is a cell of this book and `B2` is another file, also if both are B2 here. What nobody can
-//! tell apart are cells in which another program wrote the same again that was there.
+//! `#B2` is a cell of this book and `B2` is another file, also if both are B2 here. A cell has one link
+//! here, so one with more of them in the file, or with more text beside its value, is somebody else's.
+//! What nobody can tell apart are cells in which another program wrote the same again that was there.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -63,7 +64,7 @@ const ERROR: u8 = 5;
 const LINK: u8 = 4;
 
 /// A day with its time, as [`iso_date`] writes it. No day is longer.
-const LONGEST_DAY: usize = "0000-00-00T00:00:00.000000".len();
+const LONGEST_DAY: usize = "+10000-00-00T00:00:00.000000".len();
 
 type At = (u32, u32);
 type Hash = [u8; 16];
@@ -138,15 +139,23 @@ pub(crate) struct Written {
 }
 
 impl Written {
-    /// `error` is an error with other letters than here, and `address` is that of the link.
+    /// `error` is an error with other letters than here, and `address` is that of the link. With
+    /// `has_more` the file has something in the cell that is not read, such as a second link. Nothing
+    /// here writes that, and it would be lost with the cell.
     pub(crate) fn of(
         node: Node<'_, '_>,
         value: &CellValue,
         error: Option<Arc<str>>,
         address: Option<&str>,
+        has_more: bool,
     ) -> Option<Self> {
+        let value = match error {
+            _ if has_more => Some(Form::Other),
+            Some(text) => Some(Form::Error(text)),
+            None => Form::of(node, value),
+        };
         let written = Self {
-            value: error.map_or_else(|| Form::of(node, value), |text| Some(Form::Error(text))),
+            value,
             link: address.map(hash_of_link),
         };
         (written.value.is_some() || written.link.is_some()).then_some(written)
@@ -161,7 +170,8 @@ enum Form {
     Error(Arc<str>),
     /// A number that is written as this day.
     Day(Day),
-    /// Nothing here writes it like that, such as a number as a percentage or a text without a type.
+    /// Nothing here writes it like that, such as a number as a percentage, a text without a type or
+    /// a cell with two links.
     Other,
 }
 
@@ -223,7 +233,7 @@ impl Day {
 }
 
 /// Whether a day is written as [`iso_date`] does: with a time only if it is not midnight, and with
-/// all of its digits then.
+/// all of its digits then. A book from 1904 has days after the year 9999, which have a sign.
 fn is_our_day(text: &str) -> bool {
     let fits = |text: &str, like: &str| {
         text.len() == like.len()
@@ -240,7 +250,8 @@ fn is_our_day(text: &str) -> bool {
         Some((day, time)) => (day, Some(time)),
         None => (text, None),
     };
-    fits(day, "0000-00-00") && time.is_none_or(|time| time != MIDNIGHT && fits(time, MIDNIGHT))
+    (fits(day, "0000-00-00") || fits(day, "+10000-00-00"))
+        && time.is_none_or(|time| time != MIDNIGHT && fits(time, MIDNIGHT))
 }
 
 /// The mark of a formula that fills the cells that it needs.

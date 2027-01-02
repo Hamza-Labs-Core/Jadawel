@@ -39,6 +39,8 @@ struct OdsTableStyle {
     rtl: bool,
 }
 
+const TEXT: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+
 enum ParsedOdsCellItem {
     Covered {
         repeat: u32,
@@ -1429,6 +1431,7 @@ fn read_ods_cells(
             link: hyperlink,
             address,
             error,
+            has_more,
         } = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
 
         let mut frames = Vec::new();
@@ -1460,7 +1463,7 @@ fn read_ods_cells(
         let array = formula.as_ref().and_then(|_| ods_arrays::read(cell_node));
         // The results of a formula come after it.
         let written = if has_mark {
-            Written::of(cell_node, &value, error, address).map(Box::new)
+            Written::of(cell_node, &value, error, address, has_more).map(Box::new)
         } else {
             None
         };
@@ -1878,6 +1881,8 @@ struct OdsValue<'a> {
     address: Option<&'a str>,
     /// How an error is written, if that is not as here.
     error: Option<Arc<str>>,
+    /// The cell of the file has something that is in none of these, such as a second link.
+    has_more: bool,
 }
 
 fn parse_ods_cell_value<'a>(
@@ -1891,6 +1896,13 @@ fn parse_ods_cell_value<'a>(
     let mut address = None;
     let mut error = None;
     let mut text_parts: Vec<String> = Vec::new();
+    // Headings, lists and tables in a cell are not read.
+    let mut has_more = cell_node.children().any(|n| {
+        let name = n.tag_name();
+        (name.namespace() == Some(TEXT) && name.name() != "p") || name.name() == "table"
+    });
+    // Also those without an address.
+    let mut links = 0_usize;
 
     for p in cell_node
         .children()
@@ -1899,6 +1911,7 @@ fn parse_ods_cell_value<'a>(
         let mut line = String::new();
         let mut linked = None;
         for d in p.descendants() {
+            links += usize::from(d.is_element() && d.tag_name().name() == "a");
             if d.is_text() {
                 if let Some(t) = d.text() {
                     line.push_str(t);
@@ -1931,14 +1944,12 @@ fn parse_ods_cell_value<'a>(
             }
         }
         if let (Some(anchor), Some(link)) = (linked, link.as_mut()) {
-            let display = if p
-                .children()
-                .filter(|n| n.is_element() || n.is_text())
-                .count()
-                == 1
-            {
+            let parts = p.children().filter(|n| n.is_element() || n.is_text());
+            let display = if parts.count() == 1 {
                 line.as_str()
             } else {
+                // What is beside the link is not in its text.
+                has_more = true;
                 anchor.text().unwrap_or_default()
             };
             account_bytes(total_bytes, display.len(), limits)?;
@@ -1946,11 +1957,21 @@ fn parse_ods_cell_value<'a>(
         }
         text_parts.push(line);
     }
+    has_more |= links != usize::from(link.is_some());
+    if matches!(
+        vtype,
+        "float" | "currency" | "percentage" | "boolean" | "date"
+    ) {
+        // These have their value beside the text. One line is how it is shown.
+        has_more |= text_parts.len() > 1;
+    }
+    let has_text = !text_parts.is_empty();
     let mut display_text = text_parts.join("\n");
     // `office:string-value` is the cell's real value when present; the paragraphs are
     // only how it is shown (and are often missing altogether).
     if vtype == "string" {
         if let Some(explicit) = attr_local(cell_node, "string-value") {
+            has_more |= has_text && display_text != explicit;
             display_text = explicit.to_string();
         }
     }
@@ -1982,6 +2003,7 @@ fn parse_ods_cell_value<'a>(
                         link,
                         address,
                         error: None,
+                        has_more,
                     });
                 }
             }
@@ -2012,6 +2034,7 @@ fn parse_ods_cell_value<'a>(
         link,
         address,
         error,
+        has_more,
     })
 }
 
