@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
+use crate::formula::eval::named_lambda;
 use crate::formula::narrow::narrowed;
 use crate::formula::tables;
 use crate::formula::EvalStart;
@@ -351,6 +352,7 @@ impl DependencyGraph {
         // Only formula cells participate in topological ordering / cycles, so
         // pre-index formula coordinates per sheet for fast sparse range scans.
         let formula_cells = FormulaCells::new(wb.sheets.len(), parsed);
+        let has_functions = has_functions(wb);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -359,19 +361,27 @@ impl DependencyGraph {
             }
 
             let mut cell_deps = Vec::new();
-            if collect_expr_deps_budgeted(
-                wb,
-                &formula_cells,
-                coord,
-                expr,
-                &mut cell_deps,
-                &mut steps,
-                max_steps,
-                start,
-                max_duration,
-                0,
-            ) {
-                return (graph, steps, true);
+            let called = if has_functions {
+                called_by(wb, coord, [expr], &mut steps)
+            } else {
+                Vec::new()
+            };
+            let called = called.iter().map(|(at, body)| (*at, body));
+            for (at, expr) in std::iter::once((coord, expr)).chain(called) {
+                if collect_expr_deps_budgeted(
+                    wb,
+                    &formula_cells,
+                    at,
+                    expr,
+                    &mut cell_deps,
+                    &mut steps,
+                    max_steps,
+                    start,
+                    max_duration,
+                    0,
+                ) {
+                    return (graph, steps, true);
+                }
             }
             cell_deps.sort_unstable();
             cell_deps.dedup();
@@ -430,6 +440,7 @@ impl DependencyGraph {
             .with_spilled(spilled)
             .with_unread(loose.unread.iter().copied())
             .with_areas(loose.areas);
+        let has_functions = has_functions(wb);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -439,11 +450,18 @@ impl DependencyGraph {
 
             let mut cell_deps = Vec::new();
             let also = also.get(&coord).into_iter().flatten();
-            for expr in std::iter::once(expr).chain(also) {
+            let said = std::iter::once(expr).chain(also);
+            let called = if has_functions {
+                called_by(wb, coord, said.clone(), &mut steps)
+            } else {
+                Vec::new()
+            };
+            let called = called.iter().map(|(at, body)| (*at, body));
+            for (at, expr) in said.map(|expr| (coord, expr)).chain(called) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     &formula_cells,
-                    coord,
+                    at,
                     expr,
                     &mut cell_deps,
                     &mut shared,
@@ -635,6 +653,9 @@ impl DependencyGraph {
 /// How many defined names may be followed through one another while collecting
 /// dependencies (a name that refers to itself must not recurse forever).
 const MAX_NAME_DEPTH: usize = 8;
+
+/// The most names and functions that are looked up for what one formula calls.
+const MAX_FUNCTIONS: usize = 256;
 /// Parser nesting allowed inside a defined name's definition.
 pub(super) const NAME_PARSE_DEPTH: usize = 64;
 
@@ -683,6 +704,77 @@ fn add_range_deps(
     out.extend(formula_cells.spilling_into(range));
     shared.share(range, out, from);
     Ok(false)
+}
+
+/// Whether any name of the workbook can stand for a function.
+fn has_functions(wb: &Workbook) -> bool {
+    let is_one = |text: &String| {
+        let found = text.as_bytes().windows(6);
+        let mut found = found.filter(|part| part.eq_ignore_ascii_case(b"LAMBDA"));
+        found.next().is_some()
+    };
+    let mut sheets = wb.sheets.iter();
+    wb.defined_names.values().any(is_one)
+        || sheets.any(|sheet| sheet.local_names.values().any(is_one))
+}
+
+/// The functions with a name in the workbook that a formula calls, directly or in another one or
+/// in a name, each of them once, also if it calls itself. What they read is read by the formula,
+/// with their sheet and its cell. What was looked at is added to `steps`.
+fn called_by<'a>(
+    wb: &Workbook,
+    at: CellCoord,
+    formula: impl IntoIterator<Item = &'a Expr>,
+    steps: &mut usize,
+) -> Vec<(CellCoord, Expr)> {
+    let mut found = Vec::new();
+    let mut known = HashSet::new();
+    let mut names = Vec::new();
+    for expr in formula {
+        names_in(at.0, expr, &mut names, steps);
+    }
+    while let Some((sheet, name, is_call)) = names.pop() {
+        if known.len() >= MAX_FUNCTIONS {
+            break;
+        }
+        if !known.insert((sheet, name.clone(), is_call)) {
+            continue;
+        }
+        let from = (sheet, at.1, at.2);
+        if is_call {
+            // A function is worked out for the sheet where it is called.
+            if let Some((_, body)) = named_lambda(wb, from, &name) {
+                names_in(sheet, &body, &mut names, steps);
+                found.push((from, body));
+            }
+        } else if let Some((scope, value)) = tables::definition(wb, from, &name, NAME_PARSE_DEPTH) {
+            // The cells that it means are found where it is used.
+            names_in(scope, &value, &mut names, steps);
+        }
+    }
+    found
+}
+
+/// The names in a formula, and the functions that it calls, which the last part says.
+fn names_in(sheet: usize, expr: &Expr, names: &mut Vec<(usize, String, bool)>, steps: &mut usize) {
+    *steps += 1;
+    match expr {
+        Expr::Name(name) if !name.ends_with(INSIDE) => names.push((sheet, name.clone(), false)),
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => names_in(sheet, expr, names, steps),
+        Expr::Binary { left, rest } => {
+            names_in(sheet, left, names, steps);
+            for (_, right) in rest {
+                names_in(sheet, right, names, steps);
+            }
+        }
+        Expr::Call { name, args } => {
+            names.push((sheet, name.clone(), true));
+            for arg in args {
+                names_in(sheet, arg, names, steps);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether an argument is nothing but such cells. The formula can be in one of them.

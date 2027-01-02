@@ -1857,11 +1857,12 @@ impl Look<'_> {
             ("REDUCE", _) => return Seen::error(),
             _ => {}
         }
-        if let Some((sheet, definition)) = named_lambda(self.wb, at, name) {
+        if let Some((_, definition)) = named_lambda(self.wb, at, name) {
             let args = args.iter().map(|arg| self.told(at, arg, depth)).collect();
             let function = Function {
                 definition,
-                sheet,
+                // It is worked out for the sheet where it is called.
+                sheet: at.0,
                 names: None,
             };
             return self.called(at, &function, args, depth);

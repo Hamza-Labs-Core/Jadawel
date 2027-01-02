@@ -10,8 +10,9 @@ use super::sparse::{used_sheet_end, List};
 use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
+pub(in crate::formula) use lambda::named_lambda;
 use lambda::MOST_COPIED;
-pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
+pub(super) use lambda::{is_lambda, parts, plain};
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.

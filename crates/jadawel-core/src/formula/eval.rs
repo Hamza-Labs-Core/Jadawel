@@ -42,6 +42,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
+pub(super) use arrays::named_lambda;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};

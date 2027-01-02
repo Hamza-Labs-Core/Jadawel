@@ -2871,6 +2871,75 @@ fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
     }
 }
 
+/// What a function with a name in the workbook reads is worked out before the formula that calls it,
+/// also if that one is further up, and however the function is reached.
+#[test]
+fn what_a_function_of_the_workbook_reads_comes_first() {
+    let names = [
+        ("ReadZ", "LAMBDA(x,$Z$1)"),
+        ("Outer", "LAMBDA(x,ReadZ(x))"),
+        ("Wrapped", "ReadZ(1)"),
+        // These two call each other, which has no end but for a test.
+        ("Ping", "LAMBDA(n,IF(n<1,$Z$1,Pong(n-1)))"),
+        ("Pong", "LAMBDA(n,IF(n<1,$Z$1,Ping(n-1)))"),
+    ];
+    let reads = ["ReadZ(1)", "Outer(1)", "Wrapped"];
+    let start = |formulas: &[String]| {
+        let mut wb = book().workbook().clone();
+        for (name, text) in names {
+            wb.defined_names.insert(name.into(), text.into());
+        }
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "A1", "FALSE");
+        put(&mut s, "Z1", "=IF(A1,\"abc\",2)");
+        for (index, formula) in formulas.iter().enumerate() {
+            put(&mut s, &format!("E{}", 4 * index + 1), formula);
+        }
+        s
+    };
+    let check = |formulas: &[String], of_number: &str, of_text: &str| {
+        let mut s = start(formulas);
+        for (input, wanted) in [
+            ("FALSE", of_number),
+            ("TRUE", of_text),
+            ("FALSE", of_number),
+            ("TRUE", of_text),
+        ] {
+            put(&mut s, "A1", input);
+            let again = EditSession::from_workbook(reopened(s.workbook()));
+            let same = EditSession::from_workbook(s.workbook().clone());
+            for mut s in [same, again] {
+                for _ in 0..2 {
+                    for (index, formula) in formulas.iter().enumerate() {
+                        let found = shown(&s, &format!("E{}", 4 * index + 1));
+                        assert_eq!(found, wanted, "{formula}: A1 is {input}");
+                    }
+                    assert_eq!(s.recalc_report().circular_cells, 0, "{formulas:?}");
+                    s.recalculate_in_place_with_date(None).unwrap();
+                }
+            }
+        }
+    };
+    let all = |with: &dyn Fn(&str) -> String| reads.map(with).to_vec();
+    let mut shown_ones = all(&|read| format!("={read}&\"!\""));
+    shown_ones.push("=Ping(3)&\"!\"".into());
+    check(&shown_ones, "2!", "abc!");
+    for name in ["IFERROR", "IFNA"] {
+        let with = |value: &str, read: &str| {
+            let fallback = format!("LET(i,{read},j,SUM(i,1)-1,f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+            format!("={name}({value},{fallback})")
+        };
+        check(&all(&|read| with("7", read)), "7", "#UNKNOWN!");
+        check(&all(&|read| with("NA()", read)), "9", "3");
+    }
+    // One that reads its own cell this way is in a circle, as it would be without the function.
+    let mut s = start(&[]);
+    put(&mut s, "Z1", "=ReadZ(1)+1");
+    assert_eq!(s.recalc_report().circular_cells, 1);
+    put(&mut s, "Z1", "5");
+    assert_eq!(s.recalc_report().circular_cells, 0);
+}
+
 /// The first power of a value is the value.
 #[test]
 fn a_first_power_that_is_taken_away_from_its_value_is_a_zero() {
