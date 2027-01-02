@@ -147,7 +147,7 @@ impl Seen {
             _ => takes_all().max().unwrap_or(All::No).min(All::Maybe),
         };
         Self {
-            number: Number::either(&numbers, test.number.is_told),
+            number: Number::either(&numbers, test.number.is_told || test.number.is_answer),
             is_many: values.iter().all(|value| value.is_many),
             takes_all: test.takes_all.max(chosen),
             ..values.iter().copied().fold(test, Self::with)
@@ -251,8 +251,9 @@ struct Number {
     /// It comes from something that a function was told, known or not. Somebody who writes
     /// `INDEX(A1:A9,B1)` wants one of the cells, but a function can be called with anything.
     is_told: bool,
-    /// It is there because of an error, as what `ISERROR` says about one. It is certain, but what
-    /// is made of it in a way that is not looked at can be a zero.
+    /// It is there because of an error, as what `ISERROR` says about one, or a function made it out
+    /// of something else, as `N` does. It can be certain, but what is made of it in a way that is
+    /// not looked at can be a zero. What such a number chooses is no different.
     is_answer: bool,
 }
 
@@ -405,7 +406,10 @@ impl Number {
                 is_answer,
                 ..number
             },
-            None => Self::unknown(is_told || is_nothing || (is_answer && !is_sum)),
+            None => Self {
+                is_answer,
+                ..Self::unknown(is_told || is_nothing || (is_answer && !is_sum))
+            },
         }
     }
 }
@@ -698,6 +702,7 @@ impl Look<'_> {
                     let chosen = if number == 0. { no } else { yes };
                     let mut found = self.part(at, chosen, depth);
                     found.number.is_told |= test.number.is_told;
+                    found.number.is_answer |= test.number.is_answer;
                     return found;
                 }
                 let values = [self.part(at, yes, depth), self.part(at, no, depth)];
@@ -715,6 +720,7 @@ impl Look<'_> {
                     };
                     let mut found = self.part(at, arg, depth);
                     found.number.is_told |= which.number.is_told;
+                    found.number.is_answer |= which.number.is_answer;
                     return found;
                 }
                 let rest: Vec<Seen> = rest.iter().map(|arg| self.part(at, arg, depth)).collect();
@@ -742,6 +748,9 @@ impl Look<'_> {
                     || has_error && !is_choice
                     || matches!(name, "MAP" | "SCAN" | "BYROW" | "BYCOL");
                 found.number.is_told |= is_open && found.number.is.is_none();
+                // What a function makes of a value is known here, but not what comes of it outside.
+                let is_made = matches!(name, "N" | "NOT") || name.starts_with("IS");
+                found.number.is_answer |= self.is_inside && is_made && found.number.is.is_some();
                 found
             }
         }
@@ -1030,7 +1039,9 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
     // Which value it is depends on the places, also if they are known here.
     let is_told = from.number.is_told
         || from.number.can_mean_all()
-        || places.iter().any(|place| place.number.is_told);
+        || places
+            .iter()
+            .any(|place| place.number.is_told || place.number.is_answer);
     if let Some(fault) = index_fault(from, places, size) {
         return Seen::one(Number {
             is_told,
@@ -1072,6 +1083,7 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
     // `SWITCH` compares an error as well, and what comes of that is not looked at.
     let is_open = |value: &Seen| value.number.is_told || is_switch && value.number.is_error();
     let mut is_told = which.is_some_and(is_open);
+    let mut is_answer = which.is_some_and(|which| which.number.is_answer);
     let mut values = Vec::new();
     // Without one for all other cases it is #N/A.
     let mut end = Number::error(Fault::Missing);
@@ -1080,6 +1092,7 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
     }
     for [case, value] in pairs {
         is_told |= is_open(case);
+        is_answer |= case.number.is_answer;
         let test = match which {
             Some(which) => which
                 .is_same(*case)
@@ -1103,10 +1116,11 @@ fn chosen(is_switch: bool, seen: &[Seen]) -> Number {
     }
     if values.is_empty() {
         end.is_told |= is_told;
+        end.is_answer |= is_answer;
         return end;
     }
     values.push(end);
-    Number::either(&values, is_told)
+    Number::either(&values, is_told || is_answer)
 }
 
 /// What a function such as `ISERROR` says about one value, if that is certain.
