@@ -978,6 +978,19 @@ fn a_certain_size_beside_open_values_needs_no_unused_part() {
                 "FILTER({1;2},{1;1}*(COUNT(HSTACK(1/(@-5000)+NA(),1))=1),SEQUENCE(200001))",
                 "",
             ),
+            // TRUE and FALSE are no numbers in a block, whichever of them it is.
+            (
+                "FILTER({1;2},{1;1}*(COUNT(IFERROR(1/(@-5000)+NA(),{1;2}<@))=0),SEQUENCE(200001))",
+                "",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(COUNT(IFERROR(1/(@-5000)+NA(),1+({1;2}<@)))=2),C2:C4)",
+                "",
+            ),
+            (
+                "FILTER({1;2},{1;1}*(AGGREGATE(2,6,HSTACK({1;2}<@,{3;4}))=2),SEQUENCE(200001))",
+                "",
+            ),
             (
                 "FILTER({1;2},{1;1}*(COUNTA(HSTACK(1/(@-5000)+NA(),1))=2),C2:C4)",
                 "",
@@ -1034,7 +1047,35 @@ fn a_part_for_each_row_counts_only_beside_the_data() {
     ] {
         let new = session(&[("B2", "1"), ("B3", "9"), ("D1", formula)]);
         let again = EditSession::from_workbook(reopened(new.workbook()));
-        for mut s in [new, again] {
+        for (mut s, is_new) in [(new, true), (again, false)] {
+            // What is beside the numbers changes, also after the file was opened.
+            for (cell, value, part) in [
+                ("B2", "3", 4.5),
+                ("B3", "6", 3.5),
+                ("B2", "", 2.),
+                ("B2", "1", 2.5),
+                ("B3", "9", 3.5),
+            ] {
+                put(&mut s, cell, value);
+                let shown = shown(&s, "D1");
+                match wanted {
+                    Some(wanted) => {
+                        // Each of them is a multiple of the same sum.
+                        let wanted = wanted.parse::<f64>().unwrap() / 3.5 * part;
+                        assert_eq!(shown, wanted.to_string(), "{formula}: {cell} is {value}");
+                    }
+                    None if is_new => assert_eq!(shown, "#UNKNOWN!", "{formula}"),
+                    None => assert!(shown.parse::<f64>().is_err(), "{formula}: {shown}"),
+                }
+                let count = usize::from(wanted.is_none());
+                assert_eq!(s.recalc_report().unsupported_cells, count, "{formula}");
+                let mut next = EditSession::from_workbook(reopened(s.workbook()));
+                next.recalculate_with_date(None).unwrap();
+                assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
+                if wanted.is_some() {
+                    assert_eq!(self::shown(&next, "D1"), shown, "{formula} opened again");
+                }
+            }
             for _ in 0..2 {
                 if let Some(wanted) = wanted {
                     assert_eq!(shown(&s, "D1"), wanted, "{formula}");
@@ -1043,6 +1084,137 @@ fn a_part_for_each_row_counts_only_beside_the_data() {
                 let count = usize::from(wanted.is_none());
                 assert_eq!(s.recalc_report().unsupported_cells, count, "{formula}");
             }
+        }
+    }
+}
+
+/// What is made of a number far down, which is not known, and what is made of a known one. Without a
+/// result there is none at all, and never one that would be wrong for that number.
+#[test]
+fn what_a_number_that_is_not_known_decides_is_certain_or_has_no_result() {
+    let ones = "IFERROR(x/0,0*v+1)";
+    for (part, known, open) in [
+        // TRUE and FALSE are no numbers in a block.
+        (
+            "COUNT(IFERROR(1/(x-5000)+NA(),{1;2}<x))",
+            Some("0"),
+            Some("0"),
+        ),
+        (
+            "COUNT(IFERROR(1/(x-5000)+NA(),--({1;2}<x)))",
+            Some("2"),
+            Some("2"),
+        ),
+        ("COUNT(IFERROR({1;2}<x,7))", Some("0"), Some("0")),
+        ("COUNT(HSTACK(x<6000,x))", Some("1"), Some("1")),
+        ("COUNTA(HSTACK(x<6000,x))", Some("2"), Some("2")),
+        ("COUNT(HSTACK(1/(x-5000),x<6000))", Some("1"), None),
+        ("AGGREGATE(2,6,HSTACK(x<6000,x))", Some("1"), Some("1")),
+        ("AGGREGATE(3,6,HSTACK(x<6000,x))", Some("2"), Some("2")),
+        ("AGGREGATE(14,6,HSTACK(x<6000,7),1)", Some("7"), Some("7")),
+        // The last row stands for all that come after the data.
+        ("AGGREGATE(14,6,#,5000)", Some("1"), Some("1")),
+        ("AGGREGATE(14,6,#,1048576)", Some("1"), Some("1")),
+        ("AGGREGATE(14,6,#,1048577)", Some("#NUM!"), Some("#NUM!")),
+        ("AGGREGATE(15,6,#,5000)", Some("1"), Some("1")),
+        ("AGGREGATE(14,6,TRANSPOSE(#),5000)", Some("1"), Some("1")),
+        ("AGGREGATE(16,6,#,0.5)", Some("1"), Some("1")),
+        ("AGGREGATE(12,6,#)", Some("1"), Some("1")),
+        ("AGGREGATE(13,6,#)", Some("1"), Some("1")),
+        ("AGGREGATE(1,6,#)", Some("1"), Some("1")),
+        ("AGGREGATE(2,6,#)", Some("1048576"), Some("1048576")),
+        ("AGGREGATE(3,6,#)", Some("1048576"), Some("1048576")),
+        ("AGGREGATE(6,6,#)", Some("1"), Some("1")),
+        ("AGGREGATE(8,6,#)", Some("0"), Some("0")),
+        ("AGGREGATE(9,6,2*#)", Some("2097152"), Some("2097152")),
+        (
+            "AGGREGATE(2,6,IFERROR(x/0,v))",
+            Some("1048576"),
+            Some("1048576"),
+        ),
+        // The largest of them is one that is not known.
+        ("AGGREGATE(14,6,IFERROR(x/0,v),1)", None, None),
+        // The first error counts, also that of a text, and one that is not certain hides which.
+        (
+            "IFNA(FILTER({1;2;3},VSTACK(\"bad\",NA(),x)),77)",
+            Some("#VALUE!"),
+            Some("#VALUE!"),
+        ),
+        (
+            "IFNA(FILTER({1;2;3},VSTACK(\"bad\",x,1)),77)",
+            Some("#VALUE!"),
+            Some("#VALUE!"),
+        ),
+        (
+            "IFNA(FILTER({1;2;3},VSTACK(NA(),\"bad\",x)),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        (
+            "IFNA(FILTER({1;2;3},VSTACK(x,NA(),\"bad\")),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        (
+            "IFNA(FILTER({1;2;3},VSTACK(1/(x-5000),NA(),1)),77)",
+            Some("77"),
+            None,
+        ),
+        (
+            "IFERROR(FILTER({1;2;3},VSTACK(1/(x-5000),NA(),1)),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        // The row can be outside, which comes before an error for the column.
+        ("IFNA(INDEX({1;2},x,NA()),77)", Some("77"), None),
+        ("IFERROR(INDEX({1;2},x,NA()),77)", Some("77"), Some("77")),
+        ("IFNA(INDEX({1;2},NA(),x),77)", Some("77"), Some("77")),
+        (
+            "IFNA(INDEX({1;2},\"bad\",x),77)",
+            Some("#VALUE!"),
+            Some("#VALUE!"),
+        ),
+        ("IFNA(INDEX({1;2},5,x),77)", Some("#REF!"), Some("#REF!")),
+        ("IFNA(INDEX({1;2},1+0*x,NA()),77)", Some("77"), Some("77")),
+        (
+            "IFNA(INDEX({1;2},NA(),1/(x-5000)),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        ("IFNA(INDEX({1;2},1/(x-5000),NA()),77)", Some("77"), None),
+    ] {
+        let part = part.replace('#', ones);
+        let formula = format!("=LET(v,MOD(ROW(A:A),999999),x,INDEX(v,B2),{part})");
+        let mut new = book("", "", &formula);
+        put(&mut new, "B2", "2");
+        let again = EditSession::from_workbook(reopened(new.workbook()));
+        for (mut s, is_new) in [(new, true), (again, false)] {
+            for (value, wanted) in [("5000", open), ("2", known), ("5000", open)] {
+                put(&mut s, "B2", value);
+                for again in ["", " again"] {
+                    let shown = filled(&s);
+                    match wanted {
+                        Some(wanted) => assert_eq!(shown, wanted, "{formula} for {value}{again}"),
+                        None if is_new => assert_eq!(shown, "#UNKNOWN!", "{formula}{again}"),
+                        // An opened file can still have what was saved in it.
+                        None => {}
+                    }
+                    let count = usize::from(wanted.is_none());
+                    assert_eq!(
+                        s.recalc_report().unsupported_cells,
+                        count,
+                        "{formula}{again}"
+                    );
+                    s.recalculate_with_date(None).unwrap();
+                }
+            }
+            let mut next = EditSession::from_workbook(reopened(s.workbook()));
+            next.recalculate_with_date(None).unwrap();
+            if let Some(wanted) = open {
+                assert_eq!(filled(&next), wanted, "{formula} opened again");
+            }
+            let count = usize::from(open.is_none());
+            assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
         }
     }
 }

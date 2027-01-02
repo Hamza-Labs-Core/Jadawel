@@ -7,6 +7,8 @@
 //! - that it is an error for all of them, where nobody knows which one. `1/(x-5000)+NA()` is one. A
 //!   function that leaves out errors, or puts something else for them, does that here too.
 //! - that it is there, as a number, a text or an error. `COUNTA` counts it.
+//! - that it is TRUE or FALSE, as `x<5000` is. What is worked out with it has the size of a number,
+//!   but it is none for a function that looks for numbers in a block, as `COUNT` does.
 //!
 //! Where nothing is said about it, it can be anything.
 use super::*;
@@ -17,6 +19,7 @@ const NUMBER: u64 = 1 << 16;
 const ERROR: u64 = 1 << 17;
 const PRESENT: u64 = 1 << 18;
 const NEGATIVE: u64 = 1 << 19;
+const TRUTH: u64 = 1 << 32;
 /// The lowest bits of a number say how large it can be.
 const SIZE: u64 = 0xffff;
 /// Those from here on say how far it is from zero, with so much added to it. None of them is set if
@@ -126,6 +129,11 @@ pub(in crate::formula::eval) fn is_error(value: &CellValue) -> bool {
     matches!(value, CellValue::Error(_)) || says(value, ERROR)
 }
 
+/// Whether this is certainly TRUE or FALSE, and nobody knows which one.
+pub(in crate::formula::eval) fn is_open_truth(value: &CellValue) -> bool {
+    says(value, TRUTH)
+}
+
 /// Whether this is not known and can be a blank value.
 pub(in crate::formula::eval) fn can_be_blank(value: &CellValue) -> bool {
     unknown(value) && !says(value, NUMBER | ERROR | PRESENT)
@@ -136,16 +144,79 @@ pub(in crate::formula::eval) fn can_be_blank(value: &CellValue) -> bool {
 pub(super) fn first_error<'a>(
     values: impl IntoIterator<Item = &'a CellValue>,
 ) -> Option<CellValue> {
-    let mut is_known = true;
-    for value in values {
-        if is_error(value) {
-            return Some(if is_known {
-                value.clone()
-            } else {
-                some_error()
-            });
+    first_failure(values.into_iter().map(Outcome::of))
+}
+
+/// What is certain about one of several steps, the first error of which is the result.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Outcome {
+    Works,
+    /// This error, which can be one that nobody knows.
+    Fails(CellValue),
+    Unclear,
+}
+
+impl Outcome {
+    /// Of something that only an error stops.
+    fn of(value: &CellValue) -> Self {
+        match value {
+            value if is_error(value) => Self::Fails(value.clone()),
+            value if can_be_error(value) => Self::Unclear,
+            _ => Self::Works,
         }
-        is_known &= !can_be_error(value);
+    }
+
+    /// Of something that says itself whether it takes a value that is known.
+    pub(super) fn with<T>(value: &CellValue, take: impl FnOnce(&CellValue) -> Attempt<T>) -> Self {
+        if unknown(value) {
+            return Self::of(value);
+        }
+        match take(value) {
+            Ok(_) => Self::Works,
+            Err(error) => Self::Fails(CellValue::Error(error)),
+        }
+    }
+
+    /// Of a number that is not known as the place of a row or column, of which there are `count`.
+    /// `INDEX` has an error for one below zero and for one after the last.
+    pub(super) fn of_place(value: &CellValue, count: usize) -> Self {
+        let size = match (Self::of(value), value) {
+            (Self::Works, CellValue::Number(number)) => Size::of(*number),
+            (outcome, _) => return outcome,
+        };
+        let Some(size) = size else {
+            return Self::Unclear;
+        };
+        let count = count as f64;
+        let least = size.least.map(|least| 2_f64.powi(least));
+        // What comes after the point does not count.
+        let is_past = least.is_some_and(|least| least >= count + 1.);
+        let is_below = size.negative && least.is_some_and(|least| least >= 1.);
+        let is_within =
+            size.most <= 0 || (size.is_positive() && 2_f64.powi(size.most) <= count + 1.);
+        if is_below {
+            Self::Fails(CellValue::Error(CellError::Value))
+        } else if is_past && size.is_positive() {
+            Self::Fails(CellValue::Error(CellError::Ref))
+        } else if is_within {
+            Self::Works
+        } else {
+            Self::Unclear
+        }
+    }
+}
+
+/// The first of these errors, if there certainly is one. One before it that is unclear can be
+/// another error.
+pub(super) fn first_failure(outcomes: impl IntoIterator<Item = Outcome>) -> Option<CellValue> {
+    let mut is_known = true;
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Works => {}
+            Outcome::Unclear => is_known = false,
+            Outcome::Fails(error) if is_known => return Some(error),
+            Outcome::Fails(_) => return Some(some_error()),
+        }
     }
     None
 }
@@ -247,9 +318,11 @@ pub(super) fn of_two(op: BinaryOp, a: Attempt<f64>, b: Attempt<f64>) -> CellValu
 /// What a comparison of these is, at least one of which is not known, and none certainly an error.
 pub(super) fn compared(a: &CellValue, b: &CellValue) -> CellValue {
     if can_be_error(a) || can_be_error(b) {
-        perhaps_error()
-    } else {
-        Size::up_to(1).number()
+        return perhaps_error();
+    }
+    match Size::up_to(1).number() {
+        CellValue::Number(n) => CellValue::Number(f64::from_bits(n.to_bits() | TRUTH)),
+        value => value,
     }
 }
 
@@ -282,6 +355,12 @@ pub(super) fn of_call(name: &str, args: &[Expr]) -> CellValue {
     if passes_errors {
         if let Some(error) = first_error(&values) {
             return error;
+        }
+    }
+    // There is no error to put something else for.
+    if let ("IFERROR" | "IFNA", [value, _]) = (name, values.as_slice()) {
+        if size(0).is_some() {
+            return value.clone();
         }
     }
     let found = match (name, args.len()) {
@@ -327,8 +406,6 @@ pub(super) fn of_call(name: &str, args: &[Expr]) -> CellValue {
                     ..size
                 })
             }),
-        // There is no error to put something else for.
-        ("IFERROR" | "IFNA", 2) => size(0),
         _ => None,
     };
     match found {
@@ -417,6 +494,63 @@ mod tests {
         }
         assert_eq!(first_error([&known, &all[1]]), Some(known));
         assert_eq!(first_error([&all[0], &all[2], &all[3]]), None);
+    }
+
+    /// TRUE and FALSE count as a number only where something is worked out with them.
+    #[test]
+    fn what_is_true_or_false_stays_that() {
+        let truth = compared(&ROW, &CellValue::Number(1.));
+        assert!(is_open_truth(&truth) && unknown(&truth) && !can_be_error(&truth));
+        assert_eq!(size_of(&truth), Some(Size::up_to(1)));
+        let CellValue::Number(number) = truth else {
+            panic!("{truth:?}");
+        };
+        let kept = of_call("IFERROR", &[Expr::Number(number), Expr::Number(1.)]);
+        assert!(is_open_truth(&kept));
+        for value in [
+            of_one(UnaryOp::Neg, &truth),
+            of_one(UnaryOp::Pos, &truth),
+            with(BinaryOp::Add, &truth, &CellValue::Number(0.)),
+            of_call("ABS", &[Expr::Number(number)]),
+            compared(&perhaps_error(), &ROW),
+            ROW,
+            some_error(),
+            anything(),
+        ] {
+            assert!(!is_open_truth(&value), "{value:?}");
+        }
+    }
+
+    /// A row that is not known can be outside, which is an error before one that comes later.
+    #[test]
+    fn a_place_that_is_not_known_can_be_outside() {
+        let of = |op, number| of_two(op, Ok(SOME_ROW), Ok(number));
+        let outside = |error| Outcome::Fails(CellValue::Error(error));
+        for (value, count, wanted) in [
+            (ROW, 2, Outcome::Unclear),
+            (ROW, 2_097_151, Outcome::Works),
+            (ROW, 2_097_150, Outcome::Unclear),
+            (of(BinaryOp::Add, 1_024.), 1_023, outside(CellError::Ref)),
+            (of(BinaryOp::Add, 1_024.), 1_024, Outcome::Unclear),
+            (of(BinaryOp::Mul, -1.), 2, outside(CellError::Value)),
+            (of(BinaryOp::Sub, 1.), 2_097_151, Outcome::Unclear),
+            (
+                of_two(BinaryOp::Div, Ok(0.5), Ok(SOME_ROW)),
+                1,
+                Outcome::Works,
+            ),
+            (perhaps_error(), 2, Outcome::Unclear),
+            (some_error(), 2, Outcome::Fails(some_error())),
+        ] {
+            let found = Outcome::of_place(&value, count);
+            match (&found, &wanted) {
+                // Two that are not known are never equal.
+                (Outcome::Fails(found), Outcome::Fails(wanted)) if unknown(wanted) => {
+                    assert!(unknown(found) && is_error(found));
+                }
+                _ => assert_eq!(found, wanted, "{value:?} of {count}"),
+            }
+        }
     }
 
     #[test]

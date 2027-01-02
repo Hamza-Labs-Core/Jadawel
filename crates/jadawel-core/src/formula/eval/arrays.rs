@@ -16,7 +16,8 @@ pub(super) use extent::Goal;
 use extent::PARTS;
 use lambda::MOST_COPIED;
 pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
-pub(super) use open::{can_be_blank, can_be_error, is_error};
+use open::Outcome;
+pub(super) use open::{can_be_blank, can_be_error, is_error, is_open_truth};
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -1682,6 +1683,8 @@ impl EvalCtx<'_, '_> {
             }
             // Whether it is the same to have it once and to have it many times.
             let same = match (name, value) {
+                // It counts none of them.
+                ("COUNT", value) if is_open_truth(value) => true,
                 (_, value) if unknown(value) => false,
                 ("ARRAYTOTEXT", _) => false,
                 ("COUNTA" | "XOR", _) => false,
@@ -1829,9 +1832,12 @@ impl EvalCtx<'_, '_> {
         if let Some(value) = include.cells.last().filter(|_| include.is_cut()) {
             self.unsupported |= coerce_bool(value) != Ok(false);
         }
-        // An error makes one of all of it, whatever the others are.
+        // An error makes one of all of it, whatever the others are, and so does a text that is
+        // neither TRUE nor FALSE. The first of them counts.
         if include.cells.iter().any(unknown) {
-            if let Some(error) = open::first_error(&include.cells) {
+            let outcomes = include.cells.iter();
+            let outcomes = outcomes.map(|value| Outcome::with(value, coerce_bool));
+            if let Some(error) = open::first_failure(outcomes) {
                 return Ok(Grid::one(error));
             }
         }
@@ -2306,7 +2312,21 @@ impl EvalCtx<'_, '_> {
         }
         let places = [row.first(), col.first()];
         if places.iter().any(unknown) {
-            if let Some(error) = open::first_error(&places) {
+            // The row comes first, and can be outside as well.
+            let mut outcome = |value: &CellValue, size: usize| {
+                if unknown(value) {
+                    Outcome::of_place(value, size)
+                } else {
+                    Outcome::with(value, |value| place(self, value, size))
+                }
+            };
+            let outcomes = [outcome(&places[0], height), outcome(&places[1], width)];
+            let source = if can_fail {
+                Outcome::Unclear
+            } else {
+                Outcome::Works
+            };
+            if let Some(error) = open::first_failure(std::iter::once(source).chain(outcomes)) {
                 return Ok(Source::Block(Grid::one(error)));
             }
             self.unsupported = true;
