@@ -16,6 +16,7 @@ pub(super) use extent::Goal;
 use extent::PARTS;
 use lambda::MOST_COPIED;
 pub(super) use lambda::{is_lambda, named_lambda, parts, plain};
+pub(super) use open::{can_be_blank, can_be_error, is_error};
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -1043,7 +1044,7 @@ impl EvalCtx<'_, '_> {
                 let grid = self.grid(wb, at, expr);
                 self.each(&[&grid], |ctx, values| {
                     if unknown(&values[0]) {
-                        return values[0].clone();
+                        return open::of_one(*op, &values[0]);
                     }
                     ctx.eval_unary(wb, *op, &values[0])
                 })
@@ -1065,17 +1066,16 @@ impl EvalCtx<'_, '_> {
 
     /// Two values of blocks with an operator between them.
     fn combined(&mut self, wb: &Workbook, op: BinaryOp, a: &CellValue, b: &CellValue) -> CellValue {
+        if let Some(error) = open::first_error([a, b]) {
+            return error;
+        }
         match (a, b) {
-            (CellValue::Error(e), _) => CellValue::Error(*e),
-            // The first error counts, and this can be another one.
-            (a, CellValue::Error(_)) if open::can_be_error(a) => open::anything(),
-            (_, CellValue::Error(e)) => CellValue::Error(*e),
             (a, b) if unknown(a) || unknown(b) => match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
                     let (a, b) = (self.coerce_number(wb, a), self.coerce_number(wb, b));
                     open::of_two(op, a, b)
                 }
-                BinaryOp::Concat => open::anything(),
+                BinaryOp::Concat => open::joined(),
                 _ => open::compared(a, b),
             },
             (a, b) => self.eval_binary(wb, op, a.clone(), b.clone()),
@@ -1275,6 +1275,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_bool(&test.first()) {
+                    _ if is_error(&test.first()) => Ok(Grid::one(test.first())),
                     _ if unknown(&test.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
@@ -1290,6 +1291,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match self.coerce_number(wb, &which.first()) {
+                    _ if is_error(&which.first()) => Ok(Grid::one(which.first())),
                     _ if unknown(&which.first()) => self.not_chosen(wb, at, &args[1..]),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
@@ -1300,15 +1302,20 @@ impl EvalCtx<'_, '_> {
             }
             "IFERROR" | "IFNA" if args.len() == 2 => {
                 let value = self.grid(wb, at, &args[0]);
-                let is_caught = |value: &CellValue| {
-                    matches!(value, CellValue::Error(error)
-                        if name == "IFERROR" || *error == CellError::Na)
+                let is_caught = |value: &CellValue| match value {
+                    CellValue::Error(CellError::Na) => true,
+                    value => name == "IFERROR" && is_error(value),
+                };
+                // An error that is left can still be #N/A if nobody knows which one it is.
+                let left = |value: &CellValue| match value {
+                    value if unknown(value) && is_error(value) => open::anything(),
+                    value => value.clone(),
                 };
                 if !value.is_one() {
                     // One value has no size that counts. If nothing needs it, it is left alone as
                     // beside a single value, and so is what is not known about it.
                     if !value.cells.iter().any(is_caught) && seen::is_always_one(wb, at, &args[1]) {
-                        return self.each(&[&value], |_, values| values[0].clone());
+                        return self.each(&[&value], |_, values| left(&values[0]));
                     }
                     // Its size counts as well, and where the value has no more rows or columns
                     // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
@@ -1324,14 +1331,18 @@ impl EvalCtx<'_, '_> {
                         self.unsupported = true;
                     }
                     return self.each(&[&value, &fallback], |_, values| {
-                        values[usize::from(is_caught(&values[0]))].clone()
+                        if is_caught(&values[0]) {
+                            values[1].clone()
+                        } else {
+                            left(&values[0])
+                        }
                     });
                 }
                 if is_caught(&value.first()) {
                     return self.grid(wb, at, &args[1]);
                 }
                 // What is made of one number for many can be an error for some of them.
-                if open::can_be_error(&value.first()) {
+                if can_be_error(&value.first()) {
                     let found = self.not_chosen(wb, at, &args[1..]);
                     return found.unwrap_or_else(Grid::error);
                 }
@@ -1364,6 +1375,10 @@ impl EvalCtx<'_, '_> {
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return CellValue::Error(*error);
+            }
+            // An error has no rows, and what can be one may have none.
+            if grid.is_one() && can_be_error(&grid.first()) {
+                return grid.first();
             }
         }
         let (rows, cols) = source.size();
@@ -1468,6 +1483,13 @@ impl EvalCtx<'_, '_> {
         let size = sources.first().ok_or(CellError::Value)?.size();
         if sources.iter().any(|source| source.size() != size) {
             // An error says more than that.
+            let is_open = |source: &Source| match source {
+                Source::Block(grid) => grid.is_one() && can_be_error(&grid.first()),
+                Source::Cells(_) => false,
+            };
+            if sources.iter().any(is_open) {
+                return Ok(open::some_error());
+            }
             let mut error = None;
             for source in &sources {
                 error = error.or(self.only_error(wb, source));
@@ -1515,7 +1537,10 @@ impl EvalCtx<'_, '_> {
             for grid in &grids {
                 let value = grid.given(row, col, cut);
                 // Also beside a zero an error is the result.
-                self.unsupported |= open::can_be_error(&value);
+                if is_error(&value) && unknown(&value) {
+                    return Ok(value);
+                }
+                self.unsupported |= can_be_error(&value);
                 match value {
                     CellValue::Error(error) => return Err(error),
                     CellValue::Number(n) => {
@@ -1667,7 +1692,7 @@ impl EvalCtx<'_, '_> {
                 *value = CellValue::Number(0.);
             }
         }
-        // Whatever the number is, it counts as one.
+        // Whatever the number is, it counts as one. Those two look themselves at what can be an error.
         if !matches!(name, "COUNT" | "COUNTA") {
             self.unsupported |= grid.cells.iter().any(unknown);
         }
@@ -1813,8 +1838,10 @@ impl EvalCtx<'_, '_> {
         };
         let from = self.grid(wb, at, from);
         let include = self.grid(wb, at, include);
-        if let [CellValue::Error(error)] = include.cells.as_slice() {
-            return Err(*error);
+        if let [value] = include.cells.as_slice() {
+            if is_error(value) {
+                return Ok(Grid::one(value.clone()));
+            }
         }
         let ((rows, cols), size) = (from.size(), include.size());
         let by_row = size == (rows, 1);
@@ -1824,6 +1851,12 @@ impl EvalCtx<'_, '_> {
         // More rows than anyone can see.
         if let Some(value) = include.cells.last().filter(|_| include.is_cut()) {
             self.unsupported |= coerce_bool(value) != Ok(false);
+        }
+        // An error makes one of all of it, whatever the others are.
+        if include.cells.iter().any(unknown) {
+            if let Some(error) = open::first_error(&include.cells) {
+                return Ok(Grid::one(error));
+            }
         }
         // With one that is not known nobody knows how many rows there are, or whether there are any.
         self.unsupported |= include.cells.iter().any(unknown);
@@ -2228,7 +2261,13 @@ impl EvalCtx<'_, '_> {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return Err(*error);
             }
+            if grid.is_one() && unknown(&grid.first()) && is_error(&grid.first()) {
+                return Ok(Source::Block(Grid::one(grid.first())));
+            }
         }
+        // For an error there is that one, also for a place outside.
+        let can_fail = matches!(&source, Source::Block(grid)
+            if grid.is_one() && can_be_error(&grid.first()));
         let (height, width) = source.size();
         let mut row = self.grid(wb, at, &args[1]);
         let mut col = match args.get(2) {
@@ -2269,10 +2308,20 @@ impl EvalCtx<'_, '_> {
                 }
             })));
         }
-        self.unsupported |= unknown(&row.first()) || unknown(&col.first());
-        let row = place(self, &row.first(), height)?;
-        let col = place(self, &col.first(), width)?;
-        Ok(source.part(row, col))
+        let places = [row.first(), col.first()];
+        if places.iter().any(unknown) {
+            if let Some(error) = open::first_error(&places) {
+                return Ok(Source::Block(Grid::one(error)));
+            }
+            self.unsupported = true;
+        }
+        let row = place(self, &places[0], height);
+        let col = place(self, &places[1], width);
+        match (row, col) {
+            (Ok(row), Ok(col)) => Ok(source.part(row, col)),
+            _ if can_fail => Ok(Source::Block(Grid::one(open::some_error()))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
     }
 
     /// Whether a search by halves has only one way to go: all values are like the one that is

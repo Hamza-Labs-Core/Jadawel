@@ -103,7 +103,19 @@ impl EvalCtx<'_, '_> {
                     return Err(self.hit_limit());
                 }
                 for v in &grid.cells {
-                    add(v)?;
+                    if !unknown(v) {
+                        add(v)?;
+                        continue;
+                    }
+                    let counts = matches!(op, 2 | 3);
+                    if is_error(v) {
+                        // Which one it is only matters if it is the result.
+                        self.unsupported |= !skip_errors && !counts;
+                        add(&CellValue::Error(CellError::Value))?;
+                    } else {
+                        self.unsupported |= !counts || can_be_error(v);
+                        add(v)?;
+                    }
                 }
                 continue;
             }

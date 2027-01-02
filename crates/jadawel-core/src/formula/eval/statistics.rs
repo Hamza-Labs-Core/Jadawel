@@ -540,7 +540,10 @@ impl EvalCtx<'_, '_> {
         for value in &values {
             match value {
                 CellValue::Error(error) => return Err(*error),
-                CellValue::Number(number) => numbers.push(*number),
+                CellValue::Number(number) => {
+                    self.unsupported |= unknown(value);
+                    numbers.push(*number);
+                }
                 _ if from_cells => {}
                 _ => return self.not_described(),
             }
@@ -677,6 +680,7 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Limit);
         }
         for value in a.cells.iter().chain(&b.cells) {
+            self.unsupported |= can_be_error(value);
             if let CellValue::Error(error) = value {
                 return Err(*error);
             }

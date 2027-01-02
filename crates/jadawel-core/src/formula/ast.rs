@@ -18,9 +18,9 @@ pub enum UnaryOp {
 }
 
 /// The number of a row or column that stands for many different ones. Like every value that is not
-/// known it is none that can be compared, and its bits say that it is certainly a number and less than
-/// two to the power of 21. See `eval/arrays/open.rs`.
-pub(crate) const SOME_ROW: f64 = f64::from_bits(0x7ff8_0000_0001_0000 | 21);
+/// known it is none that can be compared, and its bits say that it is certainly a number, one or more
+/// and less than two to the power of 21. See `eval/arrays/open.rs`.
+pub(crate) const SOME_ROW: f64 = f64::from_bits(0x7ff8_0000_8001_0000 | 21);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
