@@ -280,7 +280,7 @@ pub(super) fn resolve_part(
 pub(super) const NOT_KNOWN: &str = "";
 
 /// A name of `LET` or `LAMBDA` without what a file puts before it.
-fn plain(name: &str) -> &str {
+pub(super) fn plain(name: &str) -> &str {
     let plain = name.strip_prefix("_xlpm.");
     plain
         .or_else(|| name.strip_prefix("_xlop."))
@@ -312,7 +312,7 @@ pub(crate) fn let_names(expr: &Expr, found: &mut Vec<String>) {
 }
 
 /// Whether an argument of `LET` is a name that the next one gives a value.
-fn gives_name(index: usize, count: usize) -> bool {
+pub(super) fn gives_name(index: usize, count: usize) -> bool {
     index.is_multiple_of(2) && index + 1 < count
 }
 
