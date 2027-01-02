@@ -74,7 +74,7 @@ use crate::security::SecurityLimits;
 use crate::table::{
     column_key, column_names, column_text, validate_table_name, whole_column_names,
     OpaqueTablePart, Table, TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
-    Wanted,
+    Wanted, MAX_TABLE_NAME_CHARS,
 };
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
@@ -3319,15 +3319,17 @@ impl EditSession {
             dup.entry_rules = own(crate::keep::Family::Entries);
 
             let mut next_id = wb.next_table_id();
-            let mut used_names: HashSet<String> =
-                wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
-            for s in &wb.sheets {
-                for k in s.local_names.keys() {
-                    used_names.insert(k.to_lowercase());
-                }
-                for t in &s.tables {
-                    used_names.insert(t.name.to_lowercase());
-                    used_names.insert(t.display_name.to_lowercase());
+            // Also the names of the workbook that the sheet comes from. Its formulas use them, and
+            // some come along. A table with one of them would take its formulas, or lose its own.
+            let mut used_names = HashSet::new();
+            for book in [Some(&*wb), foreign].into_iter().flatten() {
+                used_names.extend(book.defined_names.keys().map(|k| k.to_lowercase()));
+                for sheet in &book.sheets {
+                    used_names.extend(sheet.local_names.keys().map(|k| k.to_lowercase()));
+                    for table in &sheet.tables {
+                        used_names.insert(table.name.to_lowercase());
+                        used_names.insert(table.display_name.to_lowercase());
+                    }
                 }
             }
             let mut renames: Vec<(String, String, String)> = Vec::new();
@@ -3364,7 +3366,9 @@ impl EditSession {
                 }
                 renames.push((old_disp, old_internal, new_tname));
             }
-            let shadowed: HashSet<_> = wb
+            // A defined name goes before a table, where the formulas were written.
+            let shadowed: HashSet<_> = foreign
+                .unwrap_or(wb)
                 .defined_names
                 .keys()
                 .chain(dup.local_names.keys())
@@ -4161,14 +4165,35 @@ impl EditSession {
     }
 }
 
+/// A name for the copy of a table, as Excel gives it: `Sales2` for `Sales`. A long name gives up
+/// its end for the number, so that the new one has at most [`MAX_TABLE_NAME_CHARS`] units of
+/// UTF-16. Those are never fewer than its characters, which [`validate_table_name`] counts.
 fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> String {
-    let mut n = 2u32;
+    // A file can have a table with a name that no table may have.
+    let base = validate_table_name(base).unwrap_or_else(|_| "Table".into());
+    let with_end = |end: String| {
+        let mut room = MAX_TABLE_NAME_CHARS - end.len();
+        let fits = base.chars().take_while(|ch| {
+            let left = room.checked_sub(ch.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
+        fits.collect::<String>() + &end
+    };
+    // Numbers of the same length give different names, and only so many names are in use. So one
+    // is free long before the numbers end.
+    let mut n = 2u64;
     loop {
-        let cand = format!("{base}{n}");
-        if !used_lower.contains(&cand.to_lowercase()) && validate_table_name(&cand).is_ok() {
-            return cand;
+        // With a number at its end, a name such as `AB` would be a cell. This one never is.
+        let plain = with_end(n.to_string());
+        let name = match validate_table_name(&plain) {
+            Ok(name) => name,
+            Err(_) => with_end(format!("_{n}")),
+        };
+        if !used_lower.contains(&name.to_lowercase()) {
+            return name;
         }
-        n = n.saturating_add(1);
+        n += 1;
     }
 }
 
