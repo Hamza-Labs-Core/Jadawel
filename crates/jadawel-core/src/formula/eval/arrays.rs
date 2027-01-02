@@ -491,15 +491,32 @@ pub(super) fn needs_grid(expr: &Expr, legacy_array: bool) -> bool {
 /// Whether a formula that somebody types fills more than its own cell, or has to work
 /// with blocks on its way. Whole columns alone stay one value, that of the same row.
 pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
-    let Ok(mut expr) = wb.parse_formula(formula, EvalLimits::default().max_depth) else {
-        return false;
-    };
+    resolved(wb, at, formula).is_some_and(|expr| is_block(wb, at, &expr))
+}
+
+/// The same for a formula that is entered now, also if it only fills more than its own cell for
+/// some values of the cells that it reads, as `INDEX(B2:B4,A1)` does for a zero. One in a file
+/// that does not say so keeps its one value.
+pub(crate) fn can_give_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
+    resolved(wb, at, formula).is_some_and(|expr| {
+        is_block(wb, at, &expr)
+            || (seen::may_fill(wb, at, &expr) && !has_whole_line(wb, at, &expr, 0))
+    })
+}
+
+fn resolved(wb: &Workbook, at: CellCoord, formula: &str) -> Option<Expr> {
+    let depth = EvalLimits::default().max_depth;
+    let mut expr = wb.parse_formula(formula, depth).ok()?;
     tables::resolve(wb, at, &mut expr);
-    block(wb, at, &expr, &mut Vec::new(), 0, false)
-        || match seen::takes_all(wb, at, &expr) {
+    Some(expr)
+}
+
+fn is_block(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    block(wb, at, expr, &mut Vec::new(), 0, false)
+        || match seen::takes_all(wb, at, expr) {
             seen::All::Yes => true,
             // A whole column beside it would not stay one value, also if the block is not used.
-            seen::All::Maybe => !has_whole_line(wb, at, &expr, 0),
+            seen::All::Maybe => !has_whole_line(wb, at, expr, 0),
             seen::All::No => false,
         }
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
@@ -1160,6 +1177,20 @@ impl EvalCtx<'_, '_> {
         Ok(pairs)
     }
 
+    /// Whether the formula that fills other cells now would have one value without its mark, and
+    /// nothing but the cells that it reads says whether it is a block.
+    fn is_one_by_now(&self, wb: &Workbook) -> bool {
+        let Some(at) = self.filling else {
+            return false;
+        };
+        let cell = wb
+            .sheets
+            .get(at.0)
+            .and_then(|sheet| sheet.get_cell(at.1, at.2));
+        let formula = cell.and_then(|cell| cell.formula.as_deref());
+        formula.is_some_and(|formula| !gives_block(wb, at, formula))
+    }
+
     /// The value of a part that works with blocks, where one value is expected.
     pub(super) fn one_of(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> CellValue {
         let grid = self.grid_inner(wb, at, expr);
@@ -1247,19 +1278,32 @@ impl EvalCtx<'_, '_> {
             }
             "IFERROR" | "IFNA" if args.len() == 2 => {
                 let value = self.grid(wb, at, &args[0]);
+                let is_caught = |value: &CellValue| {
+                    matches!(value, CellValue::Error(error)
+                        if name == "IFERROR" || *error == CellError::Na)
+                };
                 if !value.is_one() {
-                    return self.one_by_one(wb, at, name, args);
+                    // A fallback with several values counts for the size. Another one is only
+                    // worked out if it is there for an error.
+                    let is_needed =
+                        value.cells.iter().any(is_caught) || seen::can_fill(wb, at, &args[1]);
+                    let fallback = if is_needed {
+                        self.grid(wb, at, &args[1])
+                    } else {
+                        Grid::one(CellValue::Empty)
+                    };
+                    return self.each(&[&value, &fallback], |_, values| {
+                        let is_other = unknown(&values[1]) || is_caught(&values[0]);
+                        values[usize::from(is_other)].clone()
+                    });
                 }
-                match value.first() {
-                    CellValue::Error(error) if name == "IFERROR" || error == CellError::Na => {
-                        Ok(self.grid(wb, at, &args[1]))
-                    }
-                    _ => {
-                        // Whether one value is repeated for a block here is not described.
-                        self.unsupported |= seen::can_fill(wb, at, &args[1]);
-                        Ok(value)
-                    }
+                if is_caught(&value.first()) {
+                    return self.grid(wb, at, &args[1]);
                 }
+                // Whether one value is repeated for a block here is not described. A formula that
+                // only fills other cells for some values keeps the one that it has without them.
+                self.unsupported |= seen::can_fill(wb, at, &args[1]) && !self.is_one_by_now(wb);
+                Ok(value)
             }
             "ROWS" | "COLUMNS" if args.len() == 1 => {
                 let source = self.source(wb, at, &args[0]);

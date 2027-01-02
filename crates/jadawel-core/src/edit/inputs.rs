@@ -89,7 +89,7 @@ pub(super) fn write(
         // `quotePrefix="1"` on the cell style, and hide the leading `'` in display.
         cell.value = CellValue::text(text);
     } else if let Some(formula) = input.formula {
-        let spills = gives_block(wb, (sheet, row, col), formula);
+        let spills = can_give_block(wb, (sheet, row, col), formula);
         cell.formula = Some(Arc::from(formula));
         cell.spill = spills.then(Arc::default);
     } else {

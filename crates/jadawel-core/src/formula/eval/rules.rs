@@ -211,6 +211,7 @@ impl<'a> Checks<'a> {
             lambda_calls: 0,
             timed_out: false,
             unsupported: false,
+            filling: None,
             limit_hit: false,
             no_clock: false,
             limit_coords: BTreeSet::new(),

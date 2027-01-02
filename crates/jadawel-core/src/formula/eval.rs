@@ -42,7 +42,7 @@ mod statistics;
 mod text_order;
 mod texts;
 mod what_if;
-pub(crate) use arrays::{gives_block, is_newer};
+pub(crate) use arrays::{can_give_block, gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
 pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
@@ -573,6 +573,7 @@ fn recalculate_once(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -1187,6 +1188,7 @@ pub(super) fn evaluate_with_steps(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -1253,6 +1255,7 @@ pub fn evaluate_formula_str_with_clock(
         lambda_depth: 0,
         timed_out: false,
         unsupported: false,
+        filling: None,
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
@@ -1366,6 +1369,9 @@ struct EvalCtx<'a, 'c> {
     /// See [`random_seed`].
     seed: u64,
     draw: u64,
+    /// The cell of a formula that can fill others, if only the cells that it reads say whether it
+    /// works with blocks.
+    filling: Option<CellCoord>,
 }
 
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.

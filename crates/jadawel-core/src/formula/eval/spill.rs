@@ -2,7 +2,7 @@
 //! Results that fill the cells around their formula. Before anything changes, those cells
 //! are emptied ([`retract`]), so an edit only sees what somebody typed. The recalculation
 //! fills them again: around new content, moved rows and other results.
-use super::arrays::{is_total, same_name, takes_whole};
+use super::arrays::{has_blocks, is_total, same_name, takes_whole};
 use super::moving::Moving;
 use super::sparse::used_sheet_end;
 use super::*;
@@ -983,7 +983,9 @@ impl EvalCtx<'_, '_> {
             self.unsupported |= error == CellError::Unknown;
             return CellValue::Error(error);
         }
+        self.filling = (!has_blocks(expr)).then_some(at);
         let mut grid = self.grid(wb, at, expr);
+        self.filling = None;
         let (rows, cols) = grid.size();
         // Past the edge of the sheet it fills nothing, whatever its values are.
         let fits = at.1 as usize + rows <= MAX_EXCEL_ROWS as usize

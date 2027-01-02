@@ -18,12 +18,7 @@ const FALSE: &Expr = &Expr::Bool(false);
 
 /// Whether this part of a formula can have more than one value.
 pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
-    let mut look = Look {
-        wb,
-        names: None,
-        is_inside: false,
-        seen: 0,
-    };
+    let mut look = Look::new(wb);
     let mut left = MOST_SEEN;
     // [`block`] knows nothing about what a function is told. Without one, what it says stays.
     look.part(at, expr, 0).fills()
@@ -35,18 +30,25 @@ pub(super) fn can_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
 /// `INDEX(B2:B4,IFERROR(NA(),1)-1)`. The zero has to be certain, and a fallback only counts if it
 /// is certainly used, so that a formula that shows one value without it keeps that.
 pub(super) fn takes_all(wb: &Workbook, at: CellCoord, expr: &Expr) -> All {
-    let mut look = Look {
-        wb,
-        names: None,
-        is_inside: false,
-        seen: 0,
-    };
+    let mut look = Look::new(wb);
     let found = look.part(at, expr, 0);
     if found.fills() {
         found.takes_all
     } else {
         All::No
     }
+}
+
+/// Whether an `INDEX` in this can have a zero later, as in `INDEX(B2:B4,A1)`, so that the result
+/// is a block for some values of the cells that it reads and one value for others. What would be
+/// worked out twice for a block, or would have no certain result as one, does not count.
+pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_grid: has_blocks(expr),
+        ..Look::new(wb)
+    };
+    let found = look.part(at, expr, 0);
+    found.may_fill && !look.is_barred && look.seen <= MOST_SEEN
 }
 
 /// Whether an `INDEX` gives all rows or columns for a zero that is worked out.
@@ -99,6 +101,10 @@ struct Seen {
     is_many: bool,
     /// An `INDEX` in it gives all rows or columns.
     takes_all: All,
+    /// An `INDEX` in it gives all rows or columns if a number that is not known is a zero.
+    may_fill: bool,
+    /// These are whole rows or columns of a sheet.
+    is_line: bool,
     /// Its first value, which is the only one if there are no others. What is said about zeros
     /// is true for the others as well.
     number: Number,
@@ -111,6 +117,8 @@ impl Seen {
             cols: false,
             is_many: false,
             takes_all: All::No,
+            may_fill: false,
+            is_line: false,
             number,
         }
     }
@@ -125,6 +133,8 @@ impl Seen {
             cols,
             is_many: false,
             takes_all: All::No,
+            may_fill: false,
+            is_line: false,
             number: Number::unknown(false),
         }
     }
@@ -173,6 +183,7 @@ impl Seen {
             cols: self.cols || other.cols,
             is_many: self.is_many || other.is_many,
             takes_all: self.takes_all.max(other.takes_all),
+            may_fill: self.may_fill || other.may_fill,
             ..self
         }
     }
@@ -439,8 +450,25 @@ struct Look<'a> {
     names: Names,
     /// This is in a function. There a number that is not looked at can always be a zero.
     is_inside: bool,
+    /// The whole formula is worked out with blocks, also where it gives one value.
+    is_grid: bool,
+    /// See [`may_fill`].
+    is_barred: bool,
     /// The parts that were looked at.
     seen: u64,
+}
+
+impl<'a> Look<'a> {
+    fn new(wb: &'a Workbook) -> Self {
+        Self {
+            wb,
+            names: None,
+            is_inside: false,
+            is_grid: false,
+            is_barred: false,
+            seen: 0,
+        }
+    }
 }
 
 impl Look<'_> {
@@ -579,7 +607,10 @@ impl Look<'_> {
                 end_row,
                 end_col,
                 ..
-            } => Seen::sure(start_row != end_row, start_col != end_col),
+            } => Seen {
+                is_line: is_whole_line(expr),
+                ..Seen::sure(start_row != end_row, start_col != end_col)
+            },
             // How many cells they mean is not known before.
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
@@ -667,6 +698,7 @@ impl Look<'_> {
                     .with(self.part(at, values, depth));
                 return Seen {
                     is_many: false,
+                    may_fill: false,
                     ..found
                 };
             }
@@ -700,6 +732,8 @@ impl Look<'_> {
                     found.number.is_told |= test.number.is_told;
                     return found;
                 }
+                // For several tests each part is worked out, and the test once more.
+                self.is_barred |= test.may_fill;
                 let values = [self.part(at, yes, depth), self.part(at, no, depth)];
                 Seen::either(test, &values)
             }
@@ -717,6 +751,7 @@ impl Look<'_> {
                     found.number.is_told |= which.number.is_told;
                     return found;
                 }
+                self.is_barred |= which.may_fill;
                 let rest: Vec<Seen> = rest.iter().map(|arg| self.part(at, arg, depth)).collect();
                 Seen::either(which, &rest)
             }
@@ -731,6 +766,15 @@ impl Look<'_> {
                         }
                     }
                 }
+                self.is_barred |= match (name, seen.as_slice()) {
+                    // With blocks all of their parts are worked out.
+                    ("IFS" | "SWITCH", _) => true,
+                    // Where blocks are worked out, one value with such a fallback is not certain.
+                    ("IFERROR" | "IFNA", [value, fallback]) => {
+                        self.is_grid && fallback.fills() && value.known().is_none()
+                    }
+                    _ => false,
+                };
                 let mut found = result(name, args, &seen);
                 // What is made of an error, or of what was said about one, is not looked at.
                 let is_choice = matches!(name, "IFERROR" | "IFNA" | "IFS" | "SWITCH");
@@ -860,6 +904,11 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 } else {
                     value.takes_all
                 },
+                may_fill: match is_used {
+                    Some(true) => fallback.may_fill,
+                    Some(false) => value.may_fill,
+                    None => value.may_fill || fallback.may_fill,
+                },
                 ..value.with(*fallback)
             }
         }
@@ -941,6 +990,8 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                     };
                     found = Seen {
                         takes_all,
+                        may_fill: found.may_fill
+                            || (value.may_fill && !is_whole && takes_each(name)),
                         ..found.with(*value)
                     };
                 }
@@ -1027,6 +1078,16 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         true => from.takes_all,
         false => All::No,
     };
+    // A cell can have a zero, if nothing says otherwise. Whole rows and columns of the sheet
+    // stay one value, unless the formula asks for all of them.
+    let can_be_zero = |place: &Seen| !place.number.is_never_zero();
+    let (has_rows, has_cols) = (from.rows || from.may_fill, from.cols || from.may_fill);
+    let may_fill = !from.is_line
+        && match places {
+            [row, col] => (has_rows && can_be_zero(row)) || (has_cols && can_be_zero(col)),
+            [place] => (has_rows && has_cols) || ((has_rows || has_cols) && can_be_zero(place)),
+            _ => false,
+        };
     // Which value it is depends on the places, also if they are known here.
     let is_told = from.number.is_told
         || from.number.can_mean_all()
@@ -1051,6 +1112,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             }
         },
         takes_all,
+        may_fill,
         ..Seen::block(rows, cols)
     };
     // Several numbers give a value for each of them.

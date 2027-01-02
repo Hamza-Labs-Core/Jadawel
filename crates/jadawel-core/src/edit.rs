@@ -58,8 +58,8 @@ use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::filter::{KnownRules, Pass};
 use crate::formula::{
-    gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
-    CellCoord, EvalLimits, OldResult, RecalcReport,
+    can_give_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock,
+    spill, CellCoord, EvalLimits, OldResult, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
@@ -1207,7 +1207,7 @@ impl EditSession {
 
     /// The mark of a formula that fills more than its own cell at `at`.
     fn spill_of(&self, at: CellCoord, formula: Option<&str>) -> Option<Arc<Spill>> {
-        let spills = formula.is_some_and(|formula| gives_block(&self.wb, at, formula));
+        let spills = formula.is_some_and(|formula| can_give_block(&self.wb, at, formula));
         spills.then(Arc::default)
     }
 
