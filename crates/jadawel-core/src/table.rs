@@ -3060,14 +3060,14 @@ mod tests {
     fn a_large_family_takes_no_long_time() {
         let start = std::time::Instant::now();
         let text = |bits: u32, more: &str| {
-            let letter = |bit| {
-                if (bits >> bit) & 1 == 1 {
+            let letter = |bit: u32| {
+                if (bits >> bit) & 1_u32 == 1_u32 {
                     "_X0041_"
                 } else {
                     "A"
                 }
             };
-            (0..12).map(letter).collect::<String>() + more
+            (0..12_u32).map(letter).collect::<String>() + more
         };
         let is_even = |bits: &u32| bits.count_ones().is_multiple_of(2);
         let own = (0..1 << 12).filter(is_even);
