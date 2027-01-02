@@ -216,6 +216,7 @@ impl<'a> Checks<'a> {
             limit_hit: false,
             no_clock: false,
             limit_coords: BTreeSet::new(),
+            limit_areas: BTreeMap::new(),
             unknown_coords: self.shared.in_doubt.take().unwrap_or_default(),
             lacks: Default::default(),
             totals: Some(std::mem::take(&mut self.shared.totals)),
