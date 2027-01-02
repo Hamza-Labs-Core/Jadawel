@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A file can have the results around a formula that fills several cells, and none for the cell of
 //! the formula itself. The others stay as long as nobody knows better ones.
-use jadawel_core::{model::CellValue, EditSession, EvalLimits, OldResult};
+use jadawel_core::formula::audit;
+use jadawel_core::validation::{EntryRule, EntryTest};
+use jadawel_core::{evaluate_formula_str, CellError, EditSession, EvalLimits, OldResult};
+use jadawel_core::{model::CellValue, Workbook};
 
 mod cells;
 mod package;
@@ -120,6 +123,54 @@ fn results_around_an_empty_first_cell_stay() {
         check(&s, false, "with readers");
         assert_eq!(column(&s, "L", 1..=3), [UNKNOWN, UNKNOWN, "16"]);
     }
+}
+
+/// A formula that is in no cell knows as well that the first one has no result.
+#[test]
+fn what_is_not_in_a_cell_does_not_take_it_for_an_empty_one() {
+    let mut s = file(OPEN, true);
+    put(&mut s, "Z9", "1");
+    let limits = EvalLimits::default();
+    let work_out = |wb: &Workbook, text: &str| evaluate_formula_str(wb, 0, 9, 9, text, &limits);
+    let unknown = CellValue::Error(CellError::Unknown);
+    for text in ["F1", "F1+1", "SUM(F1:F3)", "IFERROR(F1,0)", "F1=0"] {
+        assert_eq!(work_out(s.workbook(), text), unknown, "{text}");
+    }
+    for (text, number) in [("F3+1", 10.), ("SUM(F2:F3)", 17.), ("B2+1", 8.)] {
+        let result = work_out(s.workbook(), text);
+        assert_eq!(result, CellValue::Number(number), "{text}");
+    }
+
+    put(&mut s, "L1", "=F1+1");
+    put(&mut s, "L2", "=F3+1+F1");
+    let steps = |s: &EditSession, row| audit::steps(s.workbook(), (0, row, 11));
+    let first = ["F1 → #UNKNOWN!", "(F1 + 1) → #UNKNOWN!"];
+    assert_eq!(steps(&s, 0), first);
+    let second = ["F3 → 9", "F1 → #UNKNOWN!", "(F3 + 1 + F1) → #UNKNOWN!"];
+    assert_eq!(steps(&s, 1), second);
+
+    // A rule that nobody can check refuses nothing, and one about the others does.
+    for (row, text, fits) in [
+        (0, "=$F$1+1>1", true),
+        (1, "=$F$3>8", true),
+        (2, "=$F$3>9", false),
+    ] {
+        let rule = EntryRule {
+            test: EntryTest::Formula(text.into()),
+            ..Default::default()
+        };
+        let place = at(&format!("N{}", row + 1));
+        s.add_entry_rule(0, &[place], &rule).unwrap();
+        let misfit = s.check_entry(0, row, 13, "5").unwrap();
+        assert_eq!(misfit.is_none(), fits, "{text}");
+    }
+    check(&s, false, "only a look");
+
+    // Once there is a result all of them have it.
+    put(&mut s, "A1", "1");
+    assert_eq!(work_out(s.workbook(), "F1+1"), CellValue::Number(8.));
+    assert_eq!(steps(&s, 0), ["F1 → 7", "(F1 + 1) → 8"]);
+    assert!(s.check_entry(0, 0, 13, "5").unwrap().is_none());
 }
 
 #[test]

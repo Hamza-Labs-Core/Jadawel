@@ -163,6 +163,7 @@ pub fn steps(wb: &Workbook, at: CellCoord) -> Vec<String> {
         &EvalLimits::for_security_limits(&wb.limits),
         super::eval::local_now(),
         Some(&mut log),
+        &super::spill::lacking_first(wb),
     );
     if log.is_empty() || log.len() >= 512 {
         log.push(format!("={text} → {}", result.to_plain_string()));

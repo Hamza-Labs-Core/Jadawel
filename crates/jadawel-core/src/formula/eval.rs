@@ -1167,16 +1167,20 @@ pub fn evaluate_formula_str_at(
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
 ) -> CellValue {
-    evaluate_with_steps(wb, (sheet_idx, row, col), formula, limits, now, None)
+    let at = (sheet_idx, row, col);
+    let lacking = spill::lacking_first(wb);
+    evaluate_with_steps(wb, at, formula, limits, now, None, &lacking)
 }
 
-pub(super) fn evaluate_with_steps(
+/// `lacking` is [`spill::lacking_first`] of the workbook, which several formulas can share.
+pub(crate) fn evaluate_with_steps(
     wb: &Workbook,
     (sheet_idx, row, col): CellCoord,
     formula: &str,
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
     audit: Option<&mut Vec<String>>,
+    lacking: &BTreeSet<CellCoord>,
 ) -> CellValue {
     let mut expr = match wb.parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
@@ -1206,7 +1210,7 @@ pub(super) fn evaluate_with_steps(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
-        unknown_coords: BTreeSet::new(),
+        unknown_coords: lacking.clone(),
         lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
@@ -1222,7 +1226,8 @@ pub(super) fn evaluate_with_steps(
         expr = ctx.place(wb, at, &written, true).0;
         settle_lines(wb, at, &mut expr, None);
     }
-    ctx.eval_expr(wb, sheet_idx, row, col, &expr)
+    let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
+    ctx.told(value)
 }
 
 /// Evaluate a single ad-hoc formula string with an explicit optional [`CivilDate`]
@@ -1272,7 +1277,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_hit: false,
         no_clock: false,
         limit_coords: BTreeSet::new(),
-        unknown_coords: BTreeSet::new(),
+        unknown_coords: spill::lacking_first(wb),
         lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
@@ -1292,7 +1297,7 @@ pub fn evaluate_formula_str_with_clock(
     if let Some(err) = ctx.deadline.clock_error() {
         return Err(err.into());
     }
-    Ok(value)
+    Ok(ctx.told(value))
 }
 
 /// What a cell had before anything was worked out.
@@ -1423,6 +1428,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             _ if self.unsupported => CellValue::Error(CellError::Unknown),
             _ => value,
         }
+    }
+
+    /// What a formula gives that no cell has. In a workbook with cells that are known to have
+    /// no result it says so as a cell would.
+    fn told(&self, value: CellValue) -> CellValue {
+        if self.unsupported && !self.unknown_coords.is_empty() {
+            return self.without_result(value);
+        }
+        value
     }
 
     /// Returns whether that is new.
@@ -1607,9 +1621,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             self.depth -= 1;
             return CellValue::Error(self.hit_limit());
         }
+        // Each step says for itself whether it has a result.
+        let before = self.audit.is_some() && std::mem::take(&mut self.unsupported);
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
-        if let Some(log) = self.audit.as_deref_mut() {
-            super::audit::record(log, expr, &val);
+        if self.audit.is_some() {
+            let told = self.told(val.clone());
+            if let Some(log) = self.audit.as_deref_mut() {
+                super::audit::record(log, expr, &told);
+            }
+            self.unsupported |= before;
         }
         self.depth -= 1;
         val

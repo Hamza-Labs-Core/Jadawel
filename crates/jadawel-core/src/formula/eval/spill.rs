@@ -104,6 +104,18 @@ pub(super) fn lacks_first(wb: &Workbook, (sheet, row, col): CellCoord) -> bool {
     cell.is_some_and(Cell::lacks_first_result)
 }
 
+/// All cells of [`lacks_first`]. They look empty and are not: whatever reads one while nothing
+/// is worked out again has to be told.
+pub(crate) fn lacking_first(wb: &Workbook) -> BTreeSet<CellCoord> {
+    let sheets = wb.sheets.iter().enumerate();
+    let cells = sheets.flat_map(|(index, sheet)| {
+        let cells = sheet.cells.busy();
+        let cells = cells.filter(|(_, cell)| cell.lacks_first_result());
+        cells.map(move |(&(row, col), _)| (index, row, col))
+    });
+    cells.collect()
+}
+
 fn update_extents(sheet: &mut Sheet) {
     (sheet.max_row, sheet.max_col) = sheet.cells.extent();
 }
