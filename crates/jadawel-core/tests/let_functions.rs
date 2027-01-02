@@ -2572,6 +2572,174 @@ fn a_sum_of_numbers_that_are_the_same_for_every_value_is_certain() {
     }
 }
 
+/// What a function makes of such numbers is one as well. Where that is not looked at, it can still
+/// be all of another one.
+#[test]
+fn a_number_that_is_the_same_for_every_value_can_be_taken_away_in_a_function() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let mut places = Vec::new();
+    for same in [
+        "PRODUCT(#)",
+        "PRODUCT(#,#)",
+        "MAX(#)",
+        "MIN(#,2)",
+        "ABS(#)",
+        "ROUND(#,0)",
+        "SQRT(#)",
+        // Nobody looks at what these make of it.
+        "MEDIAN(#)",
+        "IF(i<>7,#,1)",
+    ] {
+        places.extend([
+            (format!("SUM(#,-{same})"), all, false),
+            (format!("SUM(-{same},#)"), all, false),
+            (format!("SUM({same},-(#))"), all, false),
+            (format!("SUM(-(#),{same})"), all, false),
+            (format!("SUM(#,-{same},#,-1)"), all, false),
+            // Nothing is taken away here.
+            (same.to_owned(), first, true),
+            (format!("SUM(#,{same})"), second, true),
+            (format!("SUM({same},#)"), second, true),
+        ]);
+    }
+    places.extend([
+        ("SUM(1,-PRODUCT(#))".into(), all, false),
+        ("#-PRODUCT(#)".into(), all, false),
+        ("PRODUCT(#)-1".into(), all, false),
+        ("MAX(#)-1".into(), all, false),
+        // Something is left, and it is the same for every value.
+        ("SUM(#,-PRODUCT(#),1)".into(), first, true),
+        ("SUM(1,#,-PRODUCT(#))".into(), first, true),
+        ("SUM(#,-PRODUCT(#),#,1)".into(), second, true),
+    ]);
+    let mut cases = Vec::new();
+    for one in ["i^0", "POWER(i,0)"] {
+        for (place, wanted, is_one) in &places {
+            cases.extend(captured(&place.replace('#', one), "j", *wanted, *is_one));
+        }
+    }
+    for cell in ["2", "0.5", "-3", "=2^53"] {
+        check_with_cell(cell, &cases);
+    }
+    // The function can be told the value, or read it itself.
+    let ways = [
+        ("SUM(i^0,-PRODUCT(i^0))", all, false, false),
+        ("SUM(-PRODUCT(i^0),i^0)", all, false, false),
+        ("SUM(i^0,-MEDIAN(i^0))", all, false, false),
+        ("SUM(i^0,PRODUCT(i^0))", second, true, true),
+        ("PRODUCT(i^0)", first, true, true),
+    ];
+    check_with_cell("2", &in_all_ways(&ways));
+}
+
+/// An average is worked out as it will be, and it is a zero for `INDEX` if less than one is left.
+#[test]
+fn an_average_that_is_known_says_whether_it_is_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        ("AVERAGE(1,-1)", all, false),
+        ("AVERAGE(-1,1)", all, false),
+        ("AVERAGE(1,0)", all, false),
+        ("AVERAGE(1,-3,2)", all, false),
+        ("AVERAGE(0)", all, false),
+        ("AVERAGE(1,1)-1", all, false),
+        ("AVERAGE(#,-1)", all, false),
+        ("AVERAGE(-1,#)", all, false),
+        ("AVERAGE(#,-(#))", all, false),
+        ("AVERAGE(#,-PRODUCT(#))", all, false),
+        ("AVERAGE(-PRODUCT(#),#)", all, false),
+        ("AVERAGE(#,-AVERAGE(#))", all, false),
+        ("AVERAGE(#,-MEDIAN(#))", all, false),
+        ("AVERAGE(#,-3,2)", all, false),
+        ("AVERAGE(-3,#,2)", all, false),
+        ("AVERAGE(#,0)", all, false),
+        ("AVERAGE(#)-1", all, false),
+        ("SUM(#,-AVERAGE(#))", all, false),
+        // TRUE and a text with a number count where they are written.
+        ("AVERAGE(TRUE,-1)", all, false),
+        ("AVERAGE(\"1\",-1)", all, false),
+        // The one is lost in the first two of these, and nothing large is left in the others.
+        ("AVERAGE(2^53,1,-(2^53))", all, false),
+        ("AVERAGE(#*2^53,#,-(2^53))", all, false),
+        ("AVERAGE(2^53,-(2^53),3)", first, true),
+        ("AVERAGE(#*2^53,-(2^53),3)", first, true),
+        // Something is left.
+        ("AVERAGE(1)", first, true),
+        ("AVERAGE(1,1)", first, true),
+        ("AVERAGE(1,2)", first, true),
+        ("AVERAGE(1,3)", second, true),
+        ("AVERAGE(-1,5)", second, true),
+        ("AVERAGE(1,-1)+1", first, true),
+        ("AVERAGE(TRUE,1)", first, true),
+        ("AVERAGE(\"3\",1)", second, true),
+        ("AVERAGE(#)", first, true),
+        ("AVERAGE(#,#)", first, true),
+        ("AVERAGE(#,3)", second, true),
+        ("AVERAGE(3,#)", second, true),
+        ("AVERAGE(#,PRODUCT(#))", first, true),
+        // What is left out between the commas is no number.
+        ("AVERAGE(1,)", first, true),
+        ("AVERAGE(#,)", first, true),
+        ("AVERAGE(1,-1,)", all, false),
+        // An error stays one.
+        ("AVERAGE(1/0,1)", ["#DIV/0!", "", ""], true),
+        ("AVERAGE(1,-1,1/0)", ["#DIV/0!", "", ""], true),
+        ("AVERAGE(NA(),1)", ["#N/A", "", ""], true),
+    ];
+    let mut cases = Vec::new();
+    for one in ["i^0", "POWER(i,0)"] {
+        for (place, wanted, is_one) in places {
+            cases.extend(captured(&place.replace('#', one), "j", wanted, is_one));
+        }
+    }
+    for cell in ["2", "0.5", "-3", "=2^53"] {
+        check_with_cell(cell, &cases);
+    }
+    let ways = [
+        ("AVERAGE(i^0,-1)", all, false, false),
+        ("AVERAGE(-1,i^0)", all, false, false),
+        ("AVERAGE(i^0,-PRODUCT(i^0))", all, false, false),
+        ("AVERAGE(i^0)", first, true, true),
+        ("AVERAGE(i^0,3)", second, true, true),
+    ];
+    check_with_cell("2", &in_all_ways(&ways));
+    // The one in the cell is lost as well.
+    check_with_cell("1", &captured("AVERAGE(2^53,i,-(2^53))", "j", all, false));
+}
+
+/// A text or TRUE in a cell is no number for an average, and without any it is an error.
+#[test]
+fn an_average_leaves_out_a_text_in_a_cell_with_a_name() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let none = ["#DIV/0!", "", ""];
+    let with = |place: &str| format!("LET(i,D1,j,{place},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))");
+    // What each of them gives for a text, whether that is certain to be one, and what it gives for
+    // a 3, which is certain.
+    let places = [
+        ("AVERAGE(i,1)-1", all, false, first),
+        ("AVERAGE(1,i)-1", all, false, first),
+        ("AVERAGE(i,1,-1)", all, false, first),
+        ("AVERAGE(i,1)", first, true, second),
+        ("AVERAGE(i)", none, true, ["5", "", ""]),
+    ];
+    let of_text: Vec<_> = places
+        .iter()
+        .map(|&(place, wanted, is_one, _)| (with(place), wanted, is_one))
+        .collect();
+    let of_number: Vec<_> = places
+        .iter()
+        .map(|&(place, _, _, wanted)| (with(place), wanted, true))
+        .collect();
+    for cell in ["abc", "=\"2\"", "TRUE"] {
+        check_with_cell(cell, &of_text);
+        check_with_cell(cell, &[(with("IFERROR(AVERAGE(i),0)"), all, false)]);
+    }
+    check_with_cell("3", &of_number);
+}
+
 /// Beside a number that is the same for every value, the others are no more certain than before.
 #[test]
 fn a_sum_with_such_a_number_and_another_one_is_as_certain_as_the_other_one() {
