@@ -79,31 +79,119 @@ fn two_to(power: i64) -> f64 {
     f64::from_bits(((power + 1_023) as u64) << 52)
 }
 
-/// A sum of numbers that can be there many times. Each one is rounded the same way with either sign,
-/// so what is added and taken away again leaves nothing.
+/// A sum without any rounding, as numbers that have no digit in common, from small to large. However
+/// much is added, no more than about forty of them fit in the range of a number.
+#[derive(Default)]
+struct Exact {
+    parts: Vec<f64>,
+}
+
+impl Exact {
+    /// There has to be room for the sum.
+    fn add(&mut self, number: f64) {
+        let mut sum = number;
+        let mut kept = 0;
+        for index in 0..self.parts.len() {
+            let part = self.parts[index];
+            let both = sum + part;
+            // What is rounded there is a number as well.
+            let added = both - sum;
+            let rest = (sum - (both - added)) + (part - added);
+            if rest != 0. {
+                self.parts[kept] = rest;
+                kept += 1;
+            }
+            sum = both;
+        }
+        self.parts.truncate(kept);
+        if sum != 0. {
+            self.parts.push(sum);
+        }
+    }
+
+    /// The number that is nearest to the sum, in whatever order it was added up.
+    fn value(&self) -> f64 {
+        let mut parts = self.parts.iter().rev().copied();
+        let mut sum = parts.next().unwrap_or(0.);
+        while let Some(part) = parts.next() {
+            let both = sum + part;
+            let rest = part - (both - sum);
+            sum = both;
+            if rest == 0. {
+                continue;
+            }
+            // If this is just between two numbers, what is left says which one is nearer.
+            if parts.next().is_some_and(|next| (next > 0.) == (rest > 0.)) {
+                let other = sum + rest * 2.;
+                if other - sum == rest * 2. {
+                    sum = other;
+                }
+            }
+            break;
+        }
+        sum
+    }
+}
+
+/// A sum of numbers that can be there many times. Then it is the same one however they are put
+/// together, and what is added and taken away again leaves nothing.
 #[derive(Default)]
 struct Total {
+    /// Each number added to the others, which is the sum if each of them is there once. That one is
+    /// rounded as `SUM` does it.
     plain: f64,
-    /// The same in small, for when a step on the way is too large and the sum is not.
-    small: f64,
+    has_copies: bool,
+    /// Numbers from one on, in small, so that no step on the way is too large. Nothing is lost of
+    /// them.
+    large: Exact,
+    /// The others, which have no room to get smaller.
+    small: Exact,
+    /// What is no finite number.
+    odd: f64,
 }
 
 impl Total {
     /// There is room for 2^100 of the largest numbers.
     const POWER: i64 = 100;
 
-    fn add(&mut self, number: f64, copies: f64) {
-        self.plain += number * copies;
-        self.small += number * two_to(-Self::POWER) * copies;
+    fn add(&mut self, number: f64, copies: usize) {
+        if !number.is_finite() {
+            self.odd += number;
+            return;
+        }
+        let times = copies as f64;
+        self.plain += number * times;
+        self.has_copies |= copies > 1;
+        let (sum, number) = if number.abs() >= 1. {
+            (&mut self.large, number * two_to(-Self::POWER))
+        } else {
+            (&mut self.small, number)
+        };
+        let product = number * times;
+        sum.add(product);
+        if copies > 1 {
+            // What the product has lost.
+            sum.add(number.mul_add(times, -product));
+        }
     }
 
     /// The sum divided by `count`.
-    fn part(&self, count: f64) -> f64 {
-        if self.plain.is_finite() {
-            self.plain / count
-        } else {
-            self.small / count * two_to(Self::POWER)
+    fn part(mut self, count: f64) -> f64 {
+        if self.odd != 0. {
+            return self.odd;
         }
+        if !self.has_copies && self.plain.is_finite() {
+            return self.plain / count;
+        }
+        let large = self.large.value();
+        // Beside one of this size the small ones are nothing.
+        if large.abs() >= two_to(900 - Self::POWER) {
+            return large / count * two_to(Self::POWER);
+        }
+        for part in self.large.parts {
+            self.small.add(part * two_to(Self::POWER));
+        }
+        self.small.value() / count
     }
 }
 
@@ -277,14 +365,14 @@ impl EvalCtx<'_, '_> {
                 n = n.saturating_add(copies);
                 match op {
                     1 => {
-                        total.add(v, copies as f64);
+                        total.add(v, copies);
                         (min, max) = (min.min(v), max.max(v));
                     }
                     7 | 8 | 10 | 11 => spread.add(v, copies as f64),
                     4 => max = max.max(v),
                     5 => min = min.min(v),
                     6 => product = product.times(Product::repeated(v, copies)),
-                    9 => total.add(v, copies as f64),
+                    9 => total.add(v, copies),
                     12.. => list.push((v, copies)),
                     _ => {}
                 }
