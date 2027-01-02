@@ -96,13 +96,14 @@ impl EditSession {
                         _ => CellValue::Text(new.as_str().into()),
                     };
                     check_length(&cell)?;
-                    let change = match sheet
+                    let is_header = sheet
                         .tables
                         .iter()
-                        .position(|t| t.is_header_row(r) && t.column_index_for_col(c).is_some())
-                    {
-                        Some(table) => Change::Header(table, format!("'{new}")),
-                        None => Change::Cell((cell, None)),
+                        .any(|t| t.is_header_row(r) && t.column_index_for_col(c).is_some());
+                    let change = if is_header {
+                        Change::Header(cell)
+                    } else {
+                        Change::Cell((cell, None))
                     };
                     plan.push(((index, r, c), change));
                 }

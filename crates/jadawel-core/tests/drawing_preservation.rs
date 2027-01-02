@@ -2,6 +2,7 @@
 //! Workbooks whose drawings hold more than plain charts, saved after edits.
 use jadawel_core::{
     model::{ChartKind, MergedRange},
+    table::{TableCreateOptions, TableOptionsPatch},
     write_xlsx, EditSession, SecurityLimits,
 };
 use std::collections::BTreeMap;
@@ -507,6 +508,59 @@ fn a_grouped_chart_and_a_linked_shape_follow_their_cells() {
     assert_eq!(link, Some("'Q1 & \"Q2\"'!$B$4"));
     assert!(session.undo() && session.undo());
     assert_eq!(save(&session, "grouped-undone"), untouched);
+}
+
+/// A tab or a line break in the name of a column is no space: that can be another column.
+#[test]
+fn a_linked_shape_keeps_to_its_column() {
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .drawing(
+            "drawing1.xml",
+            &anchored("", &shape(2, "Sales[Column1]")),
+            &[],
+        )
+        .build("shape-of-column");
+    let link = |session: &EditSession| {
+        let saved = save(session, "shape-of-column-named");
+        let doc = roxmltree::Document::parse(drawing(&saved, 1)).unwrap();
+        let link = doc.descendants().find_map(|n| n.attribute("textlink"));
+        link.unwrap().to_owned()
+    };
+    for first in ["Net\tPrice", "Net\nPrice", "Net \"&\" <Price>"] {
+        let mut session = open(&source);
+        session.set_cell_input(0, 0, 0, first).unwrap();
+        session.set_cell_input(0, 0, 1, "Net Price").unwrap();
+        let options = TableCreateOptions {
+            name: Some("Sales".into()),
+            header_row: false,
+            ..TableCreateOptions::default()
+        };
+        let id = session.create_table(0, 0, 0, 9, 1, options).unwrap();
+        assert_eq!(link(&session), "Sales[Column1]");
+        let header = TableOptionsPatch {
+            header_row: Some(true),
+            ..TableOptionsPatch::default()
+        };
+        session.update_table_options(0, id, &header).unwrap();
+        assert_eq!(link(&session), format!("Sales[[{first}]]"));
+
+        // The next change reads what the file has.
+        let mut again = open(&write_xlsx(session.workbook()).unwrap());
+        let id = again.workbook().sheets[0].tables[0].id;
+        again.rename_table(0, id, "Orders").unwrap();
+        assert_eq!(link(&again), format!("Orders[[{first}]]"));
+
+        assert!(session.undo());
+        assert_eq!(link(&session), "Sales[Column1]");
+        assert!(session.redo());
+        assert_eq!(link(&session), format!("Sales[[{first}]]"));
+
+        // The same when somebody types over the header.
+        let typed = first.replace("Price", "Cost");
+        session.set_cell_input(0, 0, 0, &typed).unwrap();
+        assert_eq!(link(&session), format!("Sales[[{typed}]]"));
+    }
 }
 
 fn placements() -> EditSession {

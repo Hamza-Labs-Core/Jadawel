@@ -17,7 +17,7 @@ use crate::ods_arrays::{self, Array, Arrays};
 use crate::parser::pieces::{self, Pieces};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::table::{
-    unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
+    column_names, validate_table_name, Table, TableAutoFilter, TableColumn, Wanted,
 };
 
 mod check;
@@ -1190,18 +1190,18 @@ fn parse_ods_database_ranges(
 
         let id = wb.next_table_id();
         let mut columns = Vec::new();
-        let mut used_col_names = HashSet::new();
-        for (i, c) in (range.start_col..=range.end_col).enumerate() {
-            let header_text = if header_row {
-                let t = wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, wb);
-                (!t.trim().is_empty()).then(|| crate::xml_text::to_column(&t).into_owned())
-            } else {
-                None
-            };
-            let col_name = unique_column_name_against(header_text.as_deref(), &used_col_names);
+        let header_texts = (range.start_col..=range.end_col).map(|c| {
+            if !header_row {
+                return String::new();
+            }
+            let t = wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, wb);
+            crate::xml_text::to_column(&t).into_owned()
+        });
+        let header_texts: Vec<String> = header_texts.collect();
+        let wanted: Vec<_> = header_texts.iter().map(|t| Wanted::Own(t)).collect();
+        for (id, col_name) in (1..).zip(column_names(&wanted)) {
             account_bytes(total_bytes, col_name.len(), limits)?;
-            used_col_names.insert(col_name.to_lowercase());
-            columns.push(TableColumn::new((i as u32) + 1, col_name));
+            columns.push(TableColumn::new(id, col_name));
         }
 
         wb.sheets[sheet_idx].tables.push(Table {

@@ -1112,7 +1112,9 @@ pub(crate) fn hyperlink(
         ("display", link.display.as_deref().unwrap_or_default()),
     ] {
         if !value.is_empty() {
-            xml += &format!(" {name}=\"{}\"", escape(value));
+            // The label of a link can be the text of its cell, with its line breaks.
+            let value = crate::table_xml::escape_xml_attr_exact(value);
+            xml += &format!(" {name}=\"{value}\"");
         }
     }
     xml + "/>"

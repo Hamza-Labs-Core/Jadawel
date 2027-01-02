@@ -21,8 +21,8 @@ use crate::model::{
 };
 use crate::security::SecurityLimits;
 use crate::table::{
-    column_text, unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart,
-    TableAutoFilter, TableColumn, TableRawPart,
+    column_names, column_text, validate_table_name, DxfStyle, OpaqueTablePart, TableAutoFilter,
+    TableColumn, TableRawPart, Wanted,
 };
 use crate::table_xml::{
     patch_table_xml, raw_table_has_invalid_dxf_id, rewrite_structured_refs_in_formula,
@@ -49,6 +49,44 @@ const SST_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 const TABLE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+
+/// The names of these tables, in lower case, that formulas of a workbook can have without
+/// brackets. A defined name goes before a table.
+pub(crate) fn bare_table_names<'a>(
+    wb: &Workbook,
+    tables: impl Iterator<Item = &'a str>,
+) -> HashSet<String> {
+    let mut names: HashSet<String> = tables.map(str::to_lowercase).collect();
+    for key in wb.defined_names.keys() {
+        names.remove(&key.to_lowercase());
+    }
+    names
+}
+
+/// A formula of a cell or of a defined name as the file has it. `table_names` are those of
+/// [`bare_table_names`], and `sheet` is where the formula is.
+pub(crate) fn encode_formula<'a>(
+    formula: &'a str,
+    table_names: &HashSet<String>,
+    sheet: Option<&crate::model::Sheet>,
+    own: &OwnFunctions,
+) -> Cow<'a, str> {
+    let repaired = match excel_format::formula(formula) {
+        Cow::Borrowed(same) => to_file(same, own),
+        Cow::Owned(new) => to_file(&new, own).into_owned().into(),
+    };
+    if table_names.is_empty() {
+        return repaired;
+    }
+    Cow::Owned(crate::table_xml::encode_table_references(
+        &repaired,
+        |ident| {
+            let name = ident.to_lowercase();
+            table_names.contains(&name)
+                && !sheet.is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
+        },
+    ))
+}
 
 /// Convert a 0-based column index (`0..16384`) into Excel A1 letters (`0 -> "A"`, `26 -> "AA"`).
 pub fn col_index_to_letters(mut col: u32) -> String {
@@ -679,7 +717,6 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
 
             let mut cols: Vec<TableColumn> = Vec::with_capacity(width);
             let mut used_col_ids: HashSet<u32> = HashSet::new();
-            let mut used_col_names: HashSet<String> = HashSet::new();
             let mut next_cid = 1u32;
             for i in 0..width {
                 let existing = tbl.columns.get(i);
@@ -695,30 +732,33 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         a
                     }
                 };
-                // Prefer existing column name (preserving spaces verbatim); when header_row is
-                // true and column name is empty, read header cell text; ensure unique names.
-                let preferred = existing
-                    .map(|c| c.name.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        if tbl.header_row {
-                            let c_idx = range.start_col.saturating_add(i as u32);
-                            let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
-                            (!txt.trim().is_empty())
-                                .then(|| crate::xml_text::to_column(&txt).into_owned())
-                        } else {
-                            None
-                        }
-                    });
-                let col_name = unique_column_name_against(preferred.as_deref(), &used_col_names);
-                used_col_names.insert(col_name.to_lowercase());
                 let mut col = existing
                     .cloned()
-                    .unwrap_or_else(|| TableColumn::new(cid, col_name.clone()));
+                    .unwrap_or_else(|| TableColumn::new(cid, String::new()));
                 col.id = cid;
-                col.name = col_name;
                 cols.push(col);
+            }
+            // Prefer existing column name (preserving spaces verbatim); when header_row is
+            // true and column name is empty, read header cell text; ensure unique names.
+            let header_texts = (range.start_col..).zip(&cols).map(|(c_idx, col)| {
+                if !tbl.header_row || !col.name.trim().is_empty() {
+                    return String::new();
+                }
+                let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
+                crate::xml_text::to_column(&txt).into_owned()
+            });
+            let header_texts: Vec<String> = header_texts.collect();
+            let wanted = cols.iter().zip(&header_texts).map(|(col, text)| {
+                if col.name.trim().is_empty() {
+                    Wanted::New(Some(text))
+                } else {
+                    Wanted::Own(&col.name)
+                }
+            });
+            let wanted: Vec<_> = wanted.collect();
+            let names = column_names(&wanted);
+            for (col, name) in cols.iter_mut().zip(names) {
+                col.name = name;
             }
 
             let eff_total_row =
@@ -1010,7 +1050,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     let name = column_text(&col.name);
                     let already_matches = sheet.get_cell(r, c).is_some_and(|cell| {
                         cell.formula.is_none()
-                            && matches!(&cell.value, CellValue::Text(t) if t.as_ref() == name)
+                            && match &cell.value {
+                                CellValue::Text(text) => **text == *name,
+                                // The same text with its fonts.
+                                value @ CellValue::RichText(_) => value.to_plain_string() == *name,
+                                _ => false,
+                            }
                     });
                     if !already_matches {
                         texts.insert((r, c), name);
@@ -1655,37 +1700,9 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         !claimed_table_paths.contains(&lower) && !all_table_rels_paths.contains(&lower)
     };
 
-    let mut table_names: HashSet<_> = prepared_tables_by_sheet
-        .iter()
-        .flatten()
-        .flat_map(|t| [t.name.to_lowercase(), t.display_name.to_lowercase()])
-        .collect();
-    for key in wb.defined_names.keys() {
-        table_names.remove(&key.to_lowercase());
-    }
-    fn encode_formula<'a>(
-        formula: &'a str,
-        table_names: &HashSet<String>,
-        sheet: Option<&crate::model::Sheet>,
-        own: &OwnFunctions,
-    ) -> std::borrow::Cow<'a, str> {
-        let repaired = match excel_format::formula(formula) {
-            std::borrow::Cow::Borrowed(same) => to_file(same, own),
-            std::borrow::Cow::Owned(new) => to_file(&new, own).into_owned().into(),
-        };
-        if table_names.is_empty() {
-            return repaired;
-        }
-        std::borrow::Cow::Owned(crate::table_xml::encode_table_references(
-            &repaired,
-            |ident| {
-                let name = ident.to_lowercase();
-                table_names.contains(&name)
-                    && !sheet
-                        .is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
-            },
-        ))
-    }
+    let tables = prepared_tables_by_sheet.iter().flatten();
+    let tables = tables.flat_map(|t| [t.name.as_str(), t.display_name.as_str()]);
+    let table_names = bare_table_names(wb, tables);
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     // Imported packages retain their own pivot IDs, relationships and opaque extensions.

@@ -1324,7 +1324,10 @@ fn rewrite_xml(raw: &str, is_copy: bool, transform: &impl Fn(&str) -> String) ->
         if let Some(link) = node.attribute_node("textlink") {
             let new = transform(link.value());
             if new != link.value() {
-                edits.push((link.range_value(), crate::table_xml::escape_xml_attr(&new)));
+                edits.push((
+                    link.range_value(),
+                    crate::table_xml::escape_xml_attr_exact(&new),
+                ));
             }
         }
         let tag = node.tag_name();

@@ -122,6 +122,8 @@ export component Gallery inherits FocusScope {
 
 export component TableDialog inherits Rectangle {
     in property <string> message;
+    /// Room for three lines of a message, which the preview gives up.
+    private property <length> more: root.message != "" ? 28px : 0px;
     /// The dark page that the pictures are drawn on.
     in property <int> shade;
     callback done();
@@ -269,13 +271,13 @@ export component TableDialog inherits Rectangle {
             }
         }
         Label {
-            x: root.side; y: 256px; width: 520px; height: 20px; font-size: 11px;
+            x: root.side; y: 256px; width: 520px; height: 20px + root.more; font-size: 11px; wrap: word-wrap;
             color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
             text: root.message != "" ? root.message : (Tokens.rtl ? "معاينة" : "Preview");
             accessible-live-region: polite;
         }
         Rectangle {
-            x: root.side; y: 278px; width: 520px; height: 148px; border-radius: 6px; clip: true;
+            x: root.side; y: 278px + root.more; width: 520px; height: 148px - root.more; border-radius: 6px; clip: true;
             border-width: 1px; border-color: Tokens.border-card; background: Tokens.base;
             Image { x: 1px; y: 1px; width: 518px; height: 146px; source: TableForm.preview; }
         }
