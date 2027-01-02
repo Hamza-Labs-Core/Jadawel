@@ -121,8 +121,8 @@ pub use sort_filter::{
     FILTER_TIME_MESSAGE, SORT_RULES_MESSAGE,
 };
 pub use tables::{
-    TableSetup, SHEET_END_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE, TABLE_ROOM_MESSAGE,
-    TABLE_ROWS_MESSAGE,
+    TableSetup, SHEET_END_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE, TABLE_PICTURE_MESSAGE,
+    TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE,
 };
 pub use views::{
     AppliedView, SHEET_VIEW_KEPT_MESSAGE, SHEET_VIEW_TABLE_MESSAGE, VIEW_NAME_MESSAGE,
@@ -3709,6 +3709,13 @@ impl EditSession {
             tracing::debug!("refused a table over results");
             return Err(JadawelError::MalformedContent(INPUT_SPILL_MESSAGE.into()));
         }
+        if opts.total_row {
+            let line = MergedRange {
+                start_row: range.end_row,
+                ..range
+            };
+            tables::check_no_pictures(&self.wb.sheets[sheet_idx], line)?;
+        }
         if opts.header_row {
             self.check_content_edit(
                 sheet_idx,
@@ -3949,6 +3956,7 @@ impl EditSession {
                     ));
                 }
                 results::check_no_results(&self.wb.sheets[sheet_idx], added_row)?;
+                tables::check_no_pictures(&self.wb.sheets[sheet_idx], added_row)?;
                 next.range.end_row = new_end_row;
                 next.total_row = true;
                 next.totals_row_shown = true;
@@ -4049,12 +4057,22 @@ impl EditSession {
                 })?;
             let pass = self.filter_pass(Pass::AFTER_EDIT);
             let change = |wb: &mut Workbook| {
+                let mut renamed = Vec::new();
                 let places = (header.start_col..).zip(&mut next.columns);
                 for ((col, column), (name, cell)) in places.zip(cells) {
-                    column.name = name;
+                    if column.name != name {
+                        renamed.push(paste::Renamed {
+                            display: next.display_name.clone(),
+                            internal: next.name.clone(),
+                            range: next.range,
+                            before: std::mem::replace(&mut column.name, name.clone()),
+                            after: name,
+                        });
+                    }
                     wb.sheets[sheet_idx].set_cell(header.start_row, col, cell);
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
+                paste::carry_names(wb, sheet_idx, &renamed);
                 sort_filter::refresh_visibility(wb, sheet_idx, pass);
             };
             let check = |edit: &Self, before: &Workbook, report: &RecalcReport| {

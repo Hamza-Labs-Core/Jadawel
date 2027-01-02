@@ -5,7 +5,7 @@ use super::format::{too_many_formats, MAX_CELL_FORMATS};
 use super::*;
 use crate::formula::parse_formula;
 use crate::formula::tables::{cells, let_names};
-use crate::model::col_index_to_name;
+use crate::model::{col_index_to_name, RichTextRun};
 use crate::table_looks::{install, paint, paint_again, painted, Painted};
 use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
@@ -25,10 +25,14 @@ pub const SHEET_END_MESSAGE: &str =
 /// Shown when a cell of a new header is more than its text says, such as a formula, a picture,
 /// or a number that is shown with fewer digits.
 pub const TABLE_HEADER_MESSAGE: &str =
-    "A cell in the header row would lose its formula, picture or exact value. Change it to text, or make the table without a header row.";
+    "A cell in the header row would lose its formula, picture or exact value. Change it to text first, or turn off the header row.";
 /// Shown when a header is too long for the name of a column.
 pub const TABLE_NAME_MESSAGE: &str =
     "A column name can have up to 255 characters. Shorten the header first.";
+
+/// Shown when a picture is in the cells of a new total row.
+pub const TABLE_PICTURE_MESSAGE: &str =
+    "There is a picture in the total row. Move the picture first, or turn off the total row.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -90,14 +94,49 @@ fn total_formula(table: &Table, column: &str, code: u32) -> String {
     }
 }
 
-/// Whether a number, or another value that is no text, can be read from `shown` again.
+/// Whether exactly this value, which is no text, can be read from `shown` again. There is no
+/// room for rounding: even the last digit of a time would be another value.
 fn says(wb: &Workbook, value: &CellValue, shown: &str) -> bool {
     match (value, crate::typing::typed(wb, 0, shown).0) {
-        // The last digit of a time can be another one.
-        (CellValue::Number(n), CellValue::Number(read)) => (n - read).abs() <= n.abs() * 1e-14,
+        (CellValue::Number(n), CellValue::Number(read)) => *n == read,
         (CellValue::Number(_), _) => false,
         (value, read) => *value == read || shown == value.to_plain_string(),
     }
+}
+
+/// These parts of a text with `\n` for every line break, also for one that two parts share.
+fn with_plain_breaks(runs: &[RichTextRun]) -> Vec<RichTextRun> {
+    let mut after_return = false;
+    let plain = runs.iter().map(|run| {
+        let mut text = String::with_capacity(run.text.len());
+        for ch in run.text.chars() {
+            match ch {
+                '\n' if after_return => {}
+                '\r' => text.push('\n'),
+                _ => text.push(ch),
+            }
+            after_return = ch == '\r';
+        }
+        RichTextRun {
+            text: text.into(),
+            font: run.font.clone(),
+        }
+    });
+    plain.filter(|run| !run.text.is_empty()).collect()
+}
+
+/// A picture in a new total row would become the total of its column, as an error.
+pub(super) fn check_no_pictures(sheet: &Sheet, line: MergedRange) -> Result<()> {
+    for row in line.start_row..=line.end_row {
+        let mut cells = sheet
+            .cells
+            .range((row, line.start_col)..=(row, line.end_col));
+        if cells.any(|(_, cell)| cell.picture().is_some()) {
+            tracing::debug!("refused a total row over a picture");
+            return Err(JadawelError::MalformedContent(TABLE_PICTURE_MESSAGE.into()));
+        }
+    }
+    Ok(())
 }
 
 /// What a cell says as a header. An error if that is not all there is to it.
@@ -161,18 +200,11 @@ pub(super) fn header_cells<'a>(
                 return Err(JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into()));
             };
             if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
-                let mut runs = runs.to_vec();
-                for run in &mut runs {
-                    run.text = with_breaks(&run.text).into();
-                }
+                let mut runs = with_plain_breaks(runs);
                 if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
                     last.text = format!("{}{added}", last.text).into();
                 }
                 value = CellValue::RichText(runs.into());
-                // A line break that two fonts share is one in the name.
-                if value.to_plain_string() != *shown {
-                    value = CellValue::text(&*shown);
-                }
             }
         }
         let cell = Cell {
@@ -634,7 +666,7 @@ impl EditSession {
     }
 
     /// Whether a row above or under a table has room for a header or a total. Results of a
-    /// formula take their room also where somebody cleared them.
+    /// formula take their room also where somebody cleared them, and so does a link without text.
     fn is_free(&self, index: usize, row: u32, table: &Table) -> bool {
         let sheet = &self.wb.sheets[index];
         let line = MergedRange {
@@ -642,7 +674,9 @@ impl EditSession {
             end_row: row,
             ..table.range
         };
-        let filled = |(_, cell): (_, &Cell)| !cell.value.is_empty() || cell.formula.is_some();
+        let filled = |(_, cell): (_, &Cell)| {
+            !cell.value.is_empty() || cell.formula.is_some() || cell.hyperlink.is_some()
+        };
         !sheet
             .cells
             .range((row, line.start_col)..=(row, line.end_col))
@@ -773,15 +807,16 @@ impl EditSession {
             for (index, name) in names.into_iter().enumerate() {
                 let col = first + index as u32;
                 if on {
-                    // The cell is blank, but it can have a link.
-                    let old = page.get_cell(row, col);
-                    let cell = Cell {
-                        value: CellValue::text(column_text(&name)),
-                        style_id: old.map_or(0, |cell| cell.style_id),
-                        hyperlink: old.and_then(|cell| cell.hyperlink.clone()),
-                        ..Cell::default()
-                    };
-                    page.set_cell(row, col, cell);
+                    let style_id = page.get_cell(row, col).map_or(0, |cell| cell.style_id);
+                    page.set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: CellValue::text(column_text(&name)),
+                            style_id,
+                            ..Cell::default()
+                        },
+                    );
                 } else {
                     page.cells.remove(&(row, col));
                 }

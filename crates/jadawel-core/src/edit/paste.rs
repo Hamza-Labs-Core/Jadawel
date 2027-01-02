@@ -1320,16 +1320,18 @@ pub(super) fn unused_names<'a>(
     free.take(count).map(|n| format!("{MARK}{n}")).collect()
 }
 
+/// A column with a new name, and the names and the cells of its table.
+pub(super) struct Renamed {
+    pub display: String,
+    pub internal: String,
+    pub range: MergedRange,
+    pub before: String,
+    pub after: String,
+}
+
 /// Header cells name the columns of their table: give each a text that no other column
 /// has, and carry new names over to the formulas that use them.
 pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
-    struct Renamed {
-        display: String,
-        internal: String,
-        range: MergedRange,
-        before: String,
-        after: String,
-    }
     let sheet = &mut wb.sheets[sheet_idx];
     let mut renamed: Vec<Renamed> = Vec::new();
     for t in 0..sheet.tables.len() {
@@ -1377,6 +1379,12 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             sheet.cells.insert(at, cell);
         }
     }
+    carry_names(wb, sheet_idx, &renamed);
+}
+
+/// Put the new names of columns in the formulas that use the old ones. The tables, which are on
+/// this sheet, have the new names already. Two columns can also swap theirs.
+pub(super) fn carry_names(wb: &mut Workbook, sheet_idx: usize, renamed: &[Renamed]) {
     // Columns that swap their names need a name in between that nobody has.
     let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
     let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
@@ -1405,7 +1413,7 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             rename(r, name, &r.after);
         }
     } else {
-        for r in &renamed {
+        for r in renamed {
             rename(r, &r.before, &r.after);
         }
     }

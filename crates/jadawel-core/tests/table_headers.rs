@@ -2,13 +2,14 @@
 //! What the cells of a header row keep when a range becomes a table, and what is refused.
 use std::sync::Arc;
 
+use jadawel_core::calculation::Mode;
 use jadawel_core::edit::{
     TableSetup, INPUT_SPILL_MESSAGE, TABLE_HEADER_MESSAGE, TABLE_NAME_MESSAGE,
 };
-use jadawel_core::model::{FontStyle, MergedRange, RichTextRun};
+use jadawel_core::model::{FontStyle, Hyperlink, MergedRange, RichTextRun};
 use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
 use jadawel_core::{
-    parse_bytes, write_xlsx, CellValue, EditSession, SecurityLimits, StylePatch, Workbook,
+    parse_bytes, write_xlsx, Cell, CellValue, EditSession, SecurityLimits, StylePatch, Workbook,
 };
 
 const LINK: &str = "https://example.org/prices";
@@ -160,6 +161,80 @@ fn a_header_keeps_the_fonts_of_its_text() {
     }
 }
 
+/// The return is in one font and the line feed in the next one. It is one line break.
+#[test]
+fn a_line_break_in_a_header_keeps_the_fonts_around_it() {
+    for way in WAYS {
+        let mut wb = book("x").workbook().clone();
+        let run = |text: &str, bold: bool| RichTextRun {
+            text: text.into(),
+            font: Some(FontStyle {
+                bold,
+                ..FontStyle::default()
+            }),
+        };
+        let runs = vec![
+            run("السعر\r", false),
+            run("\n", true),
+            run("é😀\r\nx", true),
+        ];
+        wb.sheets[0].get_cell_mut(0, 0).unwrap().value = CellValue::RichText(runs.into());
+        let mut s = EditSession::from_workbook(wb);
+        way(&mut s).unwrap();
+        for wb in [s.workbook(), &reopened(s.workbook())] {
+            let value = value(wb, 0, 0);
+            assert_eq!(value.to_plain_string(), "السعر\né😀\nx");
+            let CellValue::RichText(runs) = value else {
+                panic!("the fonts are gone");
+            };
+            let bold = |run: &RichTextRun| run.font.as_ref().is_some_and(|font| font.bold);
+            assert_eq!([bold(&runs[0]), bold(&runs[1])], [false, true]);
+        }
+    }
+}
+
+/// A new total goes under a link without text, as it goes under any other cell.
+#[test]
+fn a_total_row_leaves_a_blank_link_below_the_table() {
+    let mut wb = book("Price").workbook().clone();
+    let hyperlink = Hyperlink {
+        target: LINK.into(),
+        display: None,
+        tooltip: None,
+        is_external: true,
+    };
+    let blank = Cell {
+        hyperlink: Some(Arc::new(hyperlink)),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(3, 0, blank);
+    let link = |wb: &Workbook, row: u32| {
+        let cell = wb.sheets[0].get_cell(row, 0);
+        cell.and_then(|cell| Some(cell.hyperlink.as_ref()?.target.to_string()))
+    };
+    let on = TableSetup {
+        total_row: true,
+        ..setup()
+    };
+    let range = MergedRange::clamped(0, 0, 2, 1);
+    for at_once in [true, false] {
+        let mut s = EditSession::from_workbook(wb.clone());
+        if at_once {
+            s.format_as_table(0, range, &on).unwrap();
+        } else {
+            let id = s.format_as_table(0, range, &setup()).unwrap();
+            s.change_table(0, id, &on).unwrap();
+        }
+        for wb in [s.workbook(), &reopened(s.workbook())] {
+            assert_eq!(value(wb, 3, 0), CellValue::text("Total"));
+            assert_eq!(link(wb, 3), None);
+            assert_eq!(link(wb, 4).as_deref(), Some(LINK));
+        }
+        assert!(s.undo());
+        assert_eq!(link(s.workbook(), 3).as_deref(), Some(LINK));
+    }
+}
+
 #[test]
 fn a_number_becomes_a_header_only_if_all_of_it_is_shown() {
     for (raw, format, wanted) in [
@@ -169,6 +244,11 @@ fn a_number_becomes_a_header_only_if_all_of_it_is_shown() {
         ("TRUE", "General", Some("TRUE")),
         ("45000", "yyyy-mm-dd", Some("2023-03-15")),
         ("2024.456", "0", None),
+        // Exactly, however small the rest is beside the number.
+        ("80000000000000.5", "0", None),
+        ("45000.0000001", "yyyy-mm-dd", None),
+        ("0.25", "h:mm", Some("6:00")),
+        ("0.2500001", "h:mm", None),
         ("0.123", "0%", None),
         ("45000.25", "yyyy-mm-dd", None),
         ("45000", "mmm", None),
@@ -266,4 +346,154 @@ fn results_in_a_file_are_still_there_after_a_refused_table() {
             assert_eq!(column, [1., 2., 3.].map(CellValue::Number));
         }
     }
+}
+
+const ON: TableOptionsPatch = TableOptionsPatch {
+    header_row: Some(true),
+    total_row: None,
+    banded_rows: None,
+    banded_columns: None,
+    first_column: None,
+    last_column: None,
+    style_id: None,
+};
+
+/// `Sales` in A1:B3 without a header, and formulas with its columns in the table, beside it, in
+/// a name and on another sheet.
+fn sales(first: &str, second: &str) -> (EditSession, u32) {
+    let mut s = book(first);
+    s.set_cell_input(0, 0, 1, second).unwrap();
+    let options = TableCreateOptions {
+        name: Some("Sales".into()),
+        header_row: false,
+        ..TableCreateOptions::default()
+    };
+    let id = s.create_table(0, 0, 0, 2, 1, options).unwrap();
+    s.add_sheet("Other", false).unwrap();
+    for (sheet, row, col, formula) in [
+        (0, 2, 1, "=[@Column1]*2"),
+        (0, 4, 3, "=SUM(Sales[Column2])"),
+        (1, 0, 0, "=SUM(Sales[Column1])"),
+        (1, 1, 0, "=SUM(Sales[[Column1]:[Column2]])"),
+        (1, 2, 0, "=SUM(Price)"),
+    ] {
+        s.set_cell_input(sheet, row, col, formula).unwrap();
+    }
+    let mut wb = s.workbook().clone();
+    let price = "Sales[Column1]".to_string();
+    wb.defined_names.insert("Price".into(), price);
+    let mut s = EditSession::from_workbook(wb);
+    s.recalculate_with_date(None).unwrap();
+    (s, id)
+}
+
+fn formulas(wb: &Workbook) -> Vec<String> {
+    let cells = [(0, 2, 1), (0, 4, 3), (1, 0, 0), (1, 1, 0)];
+    let formula = |(sheet, row, col): (usize, u32, u32)| {
+        let cell = wb.sheets[sheet].get_cell(row, col).unwrap();
+        cell.formula.as_deref().unwrap().to_owned()
+    };
+    let mut out: Vec<String> = cells.map(formula).into();
+    out.push(wb.defined_names["Price"].clone());
+    out
+}
+
+/// What the formulas of [`sales`] show.
+fn sums(wb: &Workbook) -> [CellValue; 5] {
+    let cells = [(0, 2, 1), (0, 4, 3), (1, 0, 0), (1, 1, 0), (1, 2, 0)];
+    cells.map(|(sheet, row, col)| wb.sheets[sheet].get_cell(row, col).unwrap().value.clone())
+}
+
+/// The formulas with these names for the two columns.
+fn with_names(first: &str, second: &str) -> [String; 5] {
+    [
+        format!("[@{first}]*2"),
+        format!("SUM(Sales[{second}])"),
+        format!("SUM(Sales[{first}])"),
+        format!("SUM(Sales[[{first}]:[{second}]])"),
+        format!("Sales[{first}]"),
+    ]
+}
+
+#[test]
+fn formulas_follow_the_names_that_a_header_gives() {
+    let values = [6., 8., 4., 12., 4.].map(CellValue::Number);
+    for mode in [Mode::Automatic, Mode::Manual] {
+        // The second pair swaps the names that the columns had.
+        for (first, second) in [("Price", "Units"), ("Column2", "Column1")] {
+            let (mut s, id) = sales(first, second);
+            let mut wb = s.workbook().clone();
+            wb.calculation.mode = mode;
+            s = EditSession::from_workbook(wb);
+            let old = with_names("Column1", "Column2");
+            assert_eq!(formulas(s.workbook()), old);
+            assert_eq!(sums(s.workbook()), values);
+
+            s.update_table_options(0, id, &ON).unwrap();
+            let new = with_names(first, second);
+            let check = |wb: &Workbook| {
+                assert_eq!(names(wb), [first, second]);
+                assert_eq!(formulas(wb), new);
+                assert_eq!(sums(wb), values);
+            };
+            check(s.workbook());
+            s.recalculate_with_date(None).unwrap();
+            check(s.workbook());
+
+            // All of it is one step.
+            assert!(s.undo());
+            assert_eq!(names(s.workbook()), ["Column1", "Column2"]);
+            assert_eq!(formulas(s.workbook()), old);
+            assert!(!s.workbook().sheets[0].tables[0].header_row);
+            assert!(!s.undo());
+            assert!(s.redo());
+            s.recalculate_with_date(None).unwrap();
+            check(s.workbook());
+
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            again.recalculate_with_date(None).unwrap();
+            let wb = again.workbook();
+            assert_eq!(names(wb), [first, second]);
+            assert_eq!(sums(wb), values);
+            // In the table, the file has another way to say the same.
+            assert_eq!(formulas(wb)[1..], new[1..]);
+        }
+    }
+}
+
+#[test]
+fn a_refused_header_leaves_the_names_in_formulas() {
+    let (mut s, id) = sales("Price", "Units");
+    // The name in B1 would give D1 a third result, where there is no room.
+    for (row, col, input) in [(0, 1, ""), (2, 3, "x"), (0, 3, "=SEQUENCE(2+COUNTA(B1))")] {
+        s.set_cell_input(0, row, col, input).unwrap();
+    }
+    let before = s.workbook().clone();
+    let error = s.update_table_options(0, id, &ON).unwrap_err().to_string();
+    assert!(error.contains(INPUT_SPILL_MESSAGE), "{error}");
+    let now = s.workbook();
+    assert_eq!(formulas(now), with_names("Column1", "Column2"));
+    for (old, new) in before.sheets.iter().zip(&now.sheets) {
+        assert!(old.cells == new.cells && old.tables == new.tables);
+    }
+    assert_eq!(before.defined_names, now.defined_names);
+}
+
+/// The dialog takes no row of data for a header. The names stay, and get a row of their own.
+#[test]
+fn a_header_from_the_dialog_keeps_the_names_of_the_columns() {
+    let (mut s, id) = sales("Price", "Units");
+    let now = TableSetup::of(&s.workbook().sheets[0].tables[0]);
+    let on = TableSetup {
+        header_row: true,
+        ..now
+    };
+    s.change_table(0, id, &on).unwrap();
+    let wb = s.workbook();
+    assert_eq!(names(wb), ["Column1", "Column2"]);
+    assert_eq!(value(wb, 0, 0), CellValue::text("Column1"));
+    assert_eq!(value(wb, 1, 0), CellValue::text("Price"));
+    let other = wb.sheets[1].get_cell(0, 0).unwrap();
+    assert_eq!(other.formula.as_deref(), Some("SUM(Sales[Column1])"));
+    assert_eq!(other.value, CellValue::Number(4.));
 }

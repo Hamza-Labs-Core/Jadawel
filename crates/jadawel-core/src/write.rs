@@ -1010,7 +1010,12 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                     let name = column_text(&col.name);
                     let already_matches = sheet.get_cell(r, c).is_some_and(|cell| {
                         cell.formula.is_none()
-                            && matches!(&cell.value, CellValue::Text(t) if t.as_ref() == name)
+                            && match &cell.value {
+                                CellValue::Text(text) => **text == *name,
+                                // The same text with its fonts.
+                                value @ CellValue::RichText(_) => value.to_plain_string() == *name,
+                                _ => false,
+                            }
                     });
                     if !already_matches {
                         texts.insert((r, c), name);
