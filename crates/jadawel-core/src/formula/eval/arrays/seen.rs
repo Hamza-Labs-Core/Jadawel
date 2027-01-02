@@ -253,8 +253,11 @@ struct Number {
     is_told: bool,
     /// It is there because of an error, as what `ISERROR` says about one, or a function made it out
     /// of something else, as `N` does. It can be certain, but what is made of it in a way that is
-    /// not looked at can be a zero. What such a number chooses is no different.
+    /// not looked at can be a zero. What such a number chooses is no different. See
+    /// [`Self::settled`].
     is_answer: bool,
+    /// If it is not known, that is only because of what is in cells.
+    is_cell: bool,
 }
 
 impl Number {
@@ -266,6 +269,7 @@ impl Number {
             never_zero: false,
             is_told: false,
             is_answer: false,
+            is_cell: false,
         }
     }
 
@@ -306,6 +310,29 @@ impl Number {
             never_zero: false,
             is_told,
             is_answer: false,
+            is_cell: false,
+        }
+    }
+
+    /// A number in a cell. Somebody who asks `INDEX` for that one does not want all of them.
+    fn cell() -> Self {
+        Self {
+            is_cell: true,
+            ..Self::unknown(false)
+        }
+    }
+
+    /// Whether it is known, or would be with the cells.
+    fn is_of_cells(&self) -> bool {
+        self.is.is_some() || self.is_cell
+    }
+
+    /// The same where it is used. One that is there because of an answer and was not looked at can
+    /// be a zero, as if a function was told it.
+    fn settled(self) -> Self {
+        Self {
+            is_told: self.is_told || (self.is_answer && !self.is_of_cells()),
+            ..self
         }
     }
 
@@ -353,6 +380,7 @@ impl Number {
         }
         Self {
             never_zero: all.iter().all(|number| number.is_never_zero()),
+            is_cell: all.iter().all(Self::is_of_cells),
             ..Self::unknown(is_told)
         }
     }
@@ -397,9 +425,9 @@ impl Number {
         };
         // Nothing times any number is nothing, but it can be an error.
         let is_nothing = op == BinaryOp::Mul && (self.is == Some(0.) || other.is == Some(0.));
-        // A comparison with a text is not looked at, and can be FALSE. A sum that is not known has
-        // a number from a cell in it.
+        // A comparison with a text is not looked at, and can be FALSE.
         let is_sum = matches!(op, BinaryOp::Add | BinaryOp::Sub);
+        let is_worked_out = is_sum || matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
         match known {
             Some(number) => Self {
                 is_told,
@@ -408,6 +436,7 @@ impl Number {
             },
             None => Self {
                 is_answer,
+                is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
                 ..Self::unknown(is_told || is_nothing || (is_answer && !is_sum))
             },
         }
@@ -531,6 +560,14 @@ impl Look<'_> {
     }
 
     fn part(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
+        let found = self.unsettled(at, expr, depth);
+        Seen {
+            number: found.number.settled(),
+            ..found
+        }
+    }
+
+    fn unsettled(&mut self, at: CellCoord, expr: &Expr, depth: usize) -> Seen {
         self.seen = self.seen.saturating_add(1);
         if self.seen > MOST_SEEN {
             return Seen::anything();
@@ -583,7 +620,11 @@ impl Look<'_> {
                 end_row,
                 end_col,
                 ..
-            } => Seen::sure(start_row != end_row, start_col != end_col),
+            } => Seen {
+                number: Number::cell(),
+                ..Seen::sure(start_row != end_row, start_col != end_col)
+            },
+            Expr::CellRef { .. } => Seen::one(Number::cell()),
             // How many cells they mean is not known before.
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
@@ -851,7 +892,7 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                 Some(false) => value.number,
                 Some(true) => Number {
                     is_told: value.number.is_told || fallback.number.is_told,
-                    is_answer: fallback.number.is_answer || fallback.number.is.is_some(),
+                    is_answer: true,
                     ..fallback.number
                 },
                 // Which error it is decides between the two.
@@ -1058,6 +1099,8 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         } else {
             Number {
                 never_zero: from.number.is_never_zero(),
+                is_answer: from.number.is_answer,
+                is_cell: from.number.is_cell,
                 ..Number::unknown(is_told)
             }
         },
