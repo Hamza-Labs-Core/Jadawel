@@ -339,6 +339,8 @@ const BLOCKS: &[(&str, &str, &str)] = &[
         ARRAYS,
     ),
     ("IF(D1>0,7,INDEX(ROW(A:A),5000))", "7", IF),
+    // The part that is not chosen is not looked at, so it does not matter that it is not known.
+    ("IF(D1>0,7,INDEX(MOD(ROW(A:A),999999),5000))", "7", IF),
     ("ROUND(INDEX(ROW(A:A),2)/3,1)", "0.7", ARRAYS),
     // This is too large in every row.
     ("POWER(10,400)", "#NUM!", ARRAYS),
