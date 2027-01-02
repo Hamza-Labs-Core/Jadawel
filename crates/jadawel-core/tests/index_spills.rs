@@ -656,6 +656,30 @@ fn a_fallback_that_is_needed_or_has_no_certain_size_makes_no_result() {
     }
 }
 
+/// A fallback that is used has all rows for a zero that comes from a cell, also without a function.
+#[test]
+fn a_zero_from_a_named_cell_gives_all_rows_of_a_fallback() {
+    for name in ["IFERROR", "IFNA"] {
+        for (place, wanted) in [
+            ("i-i", "30|90|50"),
+            ("i*2-i-i", "30|90|50"),
+            ("i=9", "30|90|50"),
+            ("1-(i=3)", "30|90|50"),
+            ("MOD(i,3)", "30|90|50"),
+            ("ROUND(0.5-ABS(i/10),0)", "30|90|50"),
+            ("1+(i=3)", "90"),
+            ("i-i+1", "30"),
+        ] {
+            let formula = format!("={name}(NA(),LET(i,{name}(NA(),A1),INDEX(C2:C4,{place})))");
+            let s = book("3", "", &formula);
+            assert_eq!(filled(&s), wanted, "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+            let again = EditSession::from_workbook(reopened(s.workbook()));
+            assert_eq!(filled(&again), wanted, "{formula}");
+        }
+    }
+}
+
 /// A place that is not known is no error, so it can still mean all rows. Then nobody knows how
 /// many there are, and the shorter block would only look right.
 #[test]
