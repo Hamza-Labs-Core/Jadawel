@@ -138,6 +138,9 @@ struct Seen {
     cols: bool,
     /// There is certainly more than one cell, if this is no error.
     is_many: bool,
+    /// It counts as one value because nobody asks `INDEX` for a zero in a cell, and with one there
+    /// it has several. What adds up gets each of them, so nothing is certain about their total.
+    can_repeat: bool,
     /// An `INDEX` in it gives all rows or columns.
     takes_all: All,
     /// An `INDEX` in it gives all rows or columns if a number that is not known is a zero.
@@ -157,6 +160,7 @@ impl Seen {
             rows: false,
             cols: false,
             is_many: false,
+            can_repeat: false,
             takes_all: All::No,
             may_fill: false,
             is_fixed: false,
@@ -174,6 +178,7 @@ impl Seen {
             rows,
             cols,
             is_many: false,
+            can_repeat: false,
             takes_all: All::No,
             may_fill: false,
             is_fixed: rows || cols,
@@ -229,6 +234,7 @@ impl Seen {
             rows: self.rows || other.rows,
             cols: self.cols || other.cols,
             is_many: self.is_many || other.is_many,
+            can_repeat: self.can_repeat || other.can_repeat,
             takes_all: self.takes_all.max(other.takes_all),
             may_fill: self.may_fill || other.may_fill,
             is_fixed: self.is_fixed || other.is_fixed,
@@ -243,6 +249,19 @@ impl Seen {
         } else {
             self.number.range()
         }
+    }
+
+    /// Whether the total changes if this one value is there more than once, and it can be. Nothing for a sum
+    /// and a one for a product stay that, and the largest of some numbers is the same one.
+    fn repeats(self, name: &str) -> bool {
+        self.can_repeat
+            && !self.fills()
+            && !match name {
+                "SUM" => self.fixed() == Some(0.),
+                "PRODUCT" => matches!(self.fixed(), Some(0. | 1.)),
+                "AVERAGE" => false,
+                _ => true,
+            }
     }
 
     /// Whether it counts for a sum wherever it is.
@@ -394,15 +413,23 @@ impl Range {
 
     /// What `SUM` or `AVERAGE` certainly gives for these, if that is no zero for `INDEX`. Rounding
     /// keeps the order of two numbers, so what the ends of them give in the same steps are the
-    /// ends of the result. One that may be left out is nothing for a sum.
-    fn proven(name: &str, all: &[Seen]) -> Option<Self> {
+    /// ends of the result. One that may be left out is nothing for a sum. `as_one` if what can be
+    /// there several times is taken for one value. Otherwise it can be there any number of times,
+    /// and nobody knows how many an average has.
+    fn proven(name: &str, all: &[Seen], as_one: bool) -> Option<Self> {
+        let repeats = |value: &Seen| !as_one && value.repeats(name);
         let parts = match name {
+            "AVERAGE" if all.iter().any(repeats) => return None,
             "SUM" => 1.,
             "AVERAGE" if all.iter().all(|value| value.counts()) => all.len() as f64,
             _ => return None,
         };
         let total = all.iter().fold(Self::only(0.), |total, value| {
-            let range = value.total();
+            let range = if repeats(value) {
+                value.total().repeated()
+            } else {
+                value.total()
+            };
             total.plus(if value.counts() {
                 range
             } else {
@@ -420,6 +447,22 @@ impl Range {
     fn total(all: &[Seen]) -> Self {
         all.iter()
             .fold(Self::only(0.), |total, value| total.plus(value.total()))
+    }
+
+    /// What some of these add up to, and at least one.
+    fn repeated(self) -> Self {
+        Self {
+            least: if self.least >= 0. {
+                self.least
+            } else {
+                f64::NEG_INFINITY
+            },
+            most: if self.most <= 0. {
+                self.most
+            } else {
+                f64::INFINITY
+            },
+        }
     }
 
     /// All numbers of both.
@@ -2063,6 +2106,7 @@ impl Look<'_> {
                     }
                     let chosen = if number == 0. { no } else { yes };
                     let mut found = self.part(at, chosen, depth);
+                    found.can_repeat |= test.can_repeat;
                     found.number.is_told |= test.number.is_told;
                     found.number.is_answer |= test.number.is_answer;
                     return found;
@@ -2083,6 +2127,7 @@ impl Look<'_> {
                         return Seen::error();
                     };
                     let mut found = self.part(at, arg, depth);
+                    found.can_repeat |= which.can_repeat;
                     found.number.is_told |= which.number.is_told;
                     found.number.is_answer |= which.number.is_answer;
                     return found;
@@ -2227,6 +2272,7 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
     let all = || seen.iter().copied().reduce(Seen::with);
     let sized = |rows: bool, cols: bool| Seen {
         number: Number::from(&numbers),
+        can_repeat: seen.iter().any(|value| value.can_repeat),
         ..Seen::block(rows, cols)
     };
     let like = |value: Option<Seen>| value.map_or(sized(true, true), |v| sized(v.rows, v.cols));
@@ -2324,7 +2370,10 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
             ..like(Some(*value))
         },
         // The value of one cell is asked for.
-        ("SINGLE", _) => sized(false, false),
+        ("SINGLE", _) => Seen {
+            can_repeat: false,
+            ..sized(false, false)
+        },
         ("TRANSPOSE", [value]) => Seen {
             is_many: value.is_many,
             ..sized(value.cols, value.rows)
@@ -2480,6 +2529,14 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             [place] => (has_rows && has_cols) || ((has_rows || has_cols) && can_be_zero(place)),
             _ => false,
         };
+    // Any other place can be a zero later, as a cell can.
+    let is_open = |place: &Seen| !place.number.is_never_zero();
+    let can_repeat = from.can_repeat
+        || match places {
+            [row, col] => (from.rows && is_open(row)) || (from.cols && is_open(col)),
+            [place] => from.fills() && is_open(place),
+            _ => true,
+        };
     // Which value it is depends on the places, also if they are known here.
     let is_told = from.number.is_told
         || from.number.can_mean_all()
@@ -2517,6 +2574,7 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         takes_all,
         may_fill,
         is_fixed,
+        can_repeat,
         ..Seen::block(rows, cols)
     };
     // Several numbers give a value for each of them.
@@ -2818,7 +2876,10 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         let numbers: Option<Vec<f64>> = seen.iter().map(|value| one(*value)).collect();
         numbers.and_then(|numbers| worked_out(name, &numbers))
     };
-    let is = made_of(Seen::known);
+    // One that can be there several times is not known as a part of a total.
+    let repeats = seen.iter().any(|value| value.repeats(name));
+    let known = made_of(Seen::known);
+    let is = known.filter(|_| !repeats);
     // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, but
     // whether it counts for an average is not described, see [`known_gaps`].
     let can_be_left_out = |value: &Seen| {
@@ -2838,7 +2899,8 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     // What is made of numbers that are the same for every value is such a number, however much of
     // one is in another one. It is worked out as it will be, so what is rounded there is rounded
     // here.
-    let certain = made_of(Seen::fixed).filter(|_| !is_unsure).map(Range::only);
+    let fixed = made_of(Seen::fixed).filter(|_| !is_unsure);
+    let certain = fixed.filter(|_| !repeats).map(Range::only);
     if let Some((range, line)) = certain.and_then(|range| Some((range, range.constant()?))) {
         return Number {
             line: Some(line),
@@ -2862,7 +2924,19 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         }
     });
     let is_nothing = total.is_some_and(Range::is_all_zero);
-    let proven = Range::proven(name, seen);
+    let proven = Range::proven(name, seen, false);
+    // What is only certain for one of each can be a zero with more of them. So can a sum with
+    // something that is not looked at, if that can be taken away from the others. One of cells alone
+    // stays as ordinary as they are.
+    let is_open = |value: &Seen| {
+        value.repeats(name) && !value.number.is_of_cells() && value.number.range().least < 0.
+    };
+    let is_lost = repeats
+        && proven.is_none()
+        && (known.is_some()
+            || fixed.is_some()
+            || Range::proven(name, seen, true).is_some()
+            || seen.iter().any(is_open));
     // Beside others, such a number is as one that is written there, but for those that can be one
     // of its kind.
     let meets_fixed = name == "SUM" && meets_fixed(seen);
@@ -3031,7 +3105,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             {
                 Some(Line::LOST)
             }
-            _ if can_undo => Some(Line::LOST),
+            _ if can_undo || is_lost => Some(Line::LOST),
             _ => power(|number| number.line).or(found.line),
         },
         own: power(|number| number.own),

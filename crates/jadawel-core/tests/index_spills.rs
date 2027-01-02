@@ -81,6 +81,42 @@ fn follow(s: &mut EditSession, formula: &str, steps: &[(&str, &str)]) {
     }
 }
 
+/// With a zero in A1 the name has two values, and what adds up gets both. Then the place is a zero
+/// as well, although it is none for any single value.
+#[test]
+fn a_place_that_is_a_sum_of_several_values_can_be_a_zero() {
+    for place in [
+        "SUM(MAX(i,2),-(i^0))",
+        "SUM(-(i^0),MAX(i,2))",
+        "AVERAGE(2^53,ABS(i),-(2^53),4)",
+        "SUM(2,-(i^0))",
+        "SUM(2,-(i/i))",
+    ] {
+        let formula = format!("=LET(i,INDEX(C2:C3,A1),INDEX(B2:B4,{place}))");
+        for first in ["1", "0"] {
+            let mut s = book(first, "", "");
+            put(&mut s, "C2", "1");
+            put(&mut s, "C3", "1");
+            put(&mut s, "F1", &formula);
+            let (one, all) = ("3", "3|9|5");
+            assert_eq!(
+                filled(&s),
+                if first == "0" { all } else { one },
+                "{formula}"
+            );
+            let steps = [("1", one), ("0", all), ("2", one), ("0", all), ("1", one)];
+            follow(&mut s, &formula, &steps);
+        }
+    }
+    // One cell is one value, so these are never a zero and nothing has to be kept free for them.
+    for place in ["SUM(MAX(A1,2),-(A1^0))", "AVERAGE(2^53,ABS(A1),-(2^53),4)"] {
+        let formula = format!("=INDEX(B2:B4,{place})");
+        let mut s = book("1", "", &formula);
+        assert!(!is_marked(&s, "F1"), "{formula}");
+        follow(&mut s, &formula, &[("2", "3"), ("1", "3")]);
+    }
+}
+
 #[test]
 fn a_zero_in_a_cell_gives_all_rows_or_columns_and_another_number_takes_them_back() {
     for (formula, one, all) in [
