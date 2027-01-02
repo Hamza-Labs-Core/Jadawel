@@ -2599,6 +2599,74 @@ fn a_sum_with_such_a_number_and_another_one_is_as_certain_as_the_other_one() {
     }
 }
 
+/// What adds up leaves out a text or TRUE in a cell, also if the cell has a name. Then only the rest
+/// is there, and that can be a zero where the formula is an ordinary one for a number.
+#[test]
+fn a_sum_leaves_out_a_text_in_a_cell_with_a_name() {
+    let all = ["3", "9", "5"];
+    let (first, second, third) = (["3", "", ""], ["9", "", ""], ["5", "", ""]);
+    let with = |from: &str, place: &str| {
+        format!("LET(i,{from},j,{place},f,LAMBDA(v,INDEX(v,j)),f(B2:B4))")
+    };
+    // What each of them gives for a text, whether that is certain to be one, and what it gives for
+    // a 2, which is as certain as before.
+    let places = [
+        ("SUM(i,1)-1", all, false, second),
+        ("SUM(1,i)-1", all, false, second),
+        ("SUM(SUM(i,1),-1)", all, false, second),
+        ("SUM(i,1,-1)", all, false, second),
+        ("SUM(i)", all, false, second),
+        ("PRODUCT(i,1)-1", all, false, first),
+        ("MAX(i,1)-1", all, false, first),
+        ("SUM(i,1)", first, true, third),
+        ("SUM(i,2)-1", first, true, third),
+        ("SUM(i,1)-1+1", first, true, third),
+    ];
+    let mut texts = Vec::new();
+    let mut numbers = Vec::new();
+    for (place, of_text, is_one, of_number) in places {
+        // The cells below D1 are empty.
+        for from in ["D1", "D1:D3"] {
+            texts.push((with(from, place), of_text, is_one));
+            numbers.push((with(from, place), of_number, true));
+        }
+    }
+    for cell in ["abc", "9007199254740992", "=\"2\"", "TRUE"] {
+        check_with_cell(cell, &texts);
+    }
+    for cell in ["2", "=1+1"] {
+        check_with_cell(cell, &numbers);
+    }
+    // A number among the texts counts, and then something is left.
+    let among = [(with("C1:D2", "SUM(i,1)-30"), first, true)];
+    check_with_cell("abc", &among);
+}
+
+/// What is in the cell now decides, each time that it changes.
+#[test]
+fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
+    for name in ["IFERROR", "IFNA"] {
+        let fallback = "LET(i,D1,j,SUM(i,1)-1,f,LAMBDA(v,INDEX(v,j)),f(B2:B4))";
+        let formula = format!("={name}(7,{fallback})");
+        let mut s = book();
+        put(&mut s, "D1", "2");
+        put(&mut s, "E1", &formula);
+        for (value, wanted) in [
+            ("2", "7"),
+            ("abc", "#UNKNOWN!"),
+            ("3", "7"),
+            ("TRUE", "#UNKNOWN!"),
+            ("2", "7"),
+        ] {
+            put(&mut s, "D1", value);
+            assert_eq!(cells::shown(&s, "E1"), wanted, "{formula}: D1 is {value}");
+            let mut again = EditSession::from_workbook(reopened(s.workbook()));
+            again.recalculate_in_place_with_date(None).unwrap();
+            assert_eq!(cells::shown(&again, "E1"), wanted, "{formula} opened again");
+        }
+    }
+}
+
 /// The first power of a value is the value.
 #[test]
 fn a_first_power_that_is_taken_away_from_its_value_is_a_zero() {
