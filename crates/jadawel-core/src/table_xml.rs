@@ -2,7 +2,7 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
-use crate::formula::excel_names::{to_file, OwnFunctions};
+use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{Table, TableAutoFilter, TableColumn};
 
@@ -279,12 +279,19 @@ pub(crate) fn encode_table_references(formula: &str, is_table: impl Fn(&str) -> 
     rewrite_references(formula, None, is_table)
 }
 
+/// Change the references to tables, or put `[]` after those that `is_table` knows when there is
+/// no action. A name that `LET` or `LAMBDA` gives is no table where it is known.
 pub(crate) fn rewrite_references(
     formula: &str,
     action: Option<&StructuredRefRewrite<'_>>,
     is_table: impl Fn(&str) -> bool,
 ) -> String {
     let bytes = formula.as_bytes();
+    let given = std::cell::OnceCell::new();
+    let is_given = |name: &str, at: usize| {
+        let given = given.get_or_init(|| given_names(formula));
+        given.iter().any(|given| given.is(name, at))
+    };
     let mut out = String::with_capacity(formula.len());
     let mut i = 0usize;
 
@@ -366,7 +373,7 @@ pub(crate) fn rewrite_references(
                 // never touching function calls (`ident(`) or sheet prefixes (`ident!`).
                 let next_ch = formula[j..].chars().next();
                 let is_bare_ref = !matches!(next_ch, Some('(' | '!' | '.'));
-                if is_bare_ref && action.is_none() && is_table(ident) {
+                if is_bare_ref && action.is_none() && is_table(ident) && !is_given(ident, i) {
                     out.push_str(ident);
                     out.push_str("[]");
                     i = j;
@@ -377,13 +384,17 @@ pub(crate) fn rewrite_references(
                         StructuredRefRewrite::RenameTable {
                             old_table,
                             new_table,
-                        } if eq_case_insensitive(ident, old_table) => {
+                        } if eq_case_insensitive(ident, old_table) && !is_given(ident, i) => {
                             out.push_str(new_table);
+                            if is_given(new_table, i) {
+                                // Only with brackets it is the table here.
+                                out.push_str("[]");
+                            }
                             i = j;
                             continue;
                         }
                         StructuredRefRewrite::DeleteTable { deleted_table }
-                            if eq_case_insensitive(ident, deleted_table) =>
+                            if eq_case_insensitive(ident, deleted_table) && !is_given(ident, i) =>
                         {
                             out.push_str("#REF!");
                             i = j;

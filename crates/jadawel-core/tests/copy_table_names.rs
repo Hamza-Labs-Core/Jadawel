@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The names that tables get on the copy of a sheet, and the formulas that use them.
+use jadawel_core::formula::shown_formula;
 use jadawel_core::table::TableCreateOptions;
 use jadawel_core::{parse_bytes, write_xlsx, CellValue, EditSession, SecurityLimits, Workbook};
 
@@ -220,6 +221,117 @@ fn an_imported_formula_keeps_the_meaning_of_a_name() {
         };
         assert_eq!(cell.formula.as_deref(), Some(formula));
         assert_eq!(cell.value, CellValue::Number(value));
+    }
+}
+
+/// The table becomes `Sales3`, which these formulas give to values of their own.
+#[test]
+fn a_formula_with_names_of_its_own_still_means_the_table() {
+    // The formula, the one on the new sheet, and what it gives without the sum of the table and
+    // for each time that the sum is in it.
+    let formulas = [
+        (
+            "LET(Sales3,42,SUM(Sales))",
+            "LET(Sales3,42,SUM(Sales3[]))",
+            (0., 1.),
+        ),
+        (
+            "LET(Sales3,42,x,SUM(Sales),x+Sales3)",
+            "LET(Sales3,42,x,SUM(Sales3[]),x+Sales3)",
+            (42., 1.),
+        ),
+        // A value does not know its own name yet.
+        (
+            "LET(Sales3,SUM(Sales),Sales3*2)",
+            "LET(Sales3,SUM(Sales3),Sales3*2)",
+            (0., 2.),
+        ),
+        (
+            "LET(Sales,SUM(Sales),Sales+1)",
+            "LET(Sales,SUM(Sales3),Sales+1)",
+            (1., 1.),
+        ),
+        (
+            "LAMBDA(Sales3,SUM(Sales)+Sales3)(42)",
+            "LAMBDA(Sales3,SUM(Sales3[])+Sales3)(42)",
+            (42., 1.),
+        ),
+        (
+            "LET(Sales3,1,SUM(LAMBDA(Sales,Sales+Sales3)(2),SUM(Sales)))",
+            "LET(Sales3,1,SUM(LAMBDA(Sales,Sales+Sales3)(2),SUM(Sales3[])))",
+            (3., 1.),
+        ),
+        (
+            "LET(Sales3,1,Sales3)+SUM(Sales)+SUM(Sales[Amount])",
+            "LET(Sales3,1,Sales3)+SUM(Sales3)+SUM(Sales3[Amount])",
+            (1., 2.),
+        ),
+        // No table at all.
+        ("LET(Sales,42,Sales+1)", "LET(Sales,42,Sales+1)", (43., 0.)),
+    ];
+    let mut source = book(&["Sales"]);
+    source.set_name(Some(1), None, "Sales2", "7", "").unwrap();
+    for (row, (formula, _, _)) in formulas.iter().enumerate() {
+        let formula = format!("={formula}");
+        source.set_cell_input(0, row as u32, 4, &formula).unwrap();
+    }
+    let value = |wb: &Workbook, sheet: usize, row: usize, col: u32| {
+        let cell = wb.sheets[sheet].get_cell(row as u32, col).unwrap();
+        cell.value.clone()
+    };
+    let check = |wb: &Workbook, sheet: usize, name: &str, sum: f64| {
+        assert_eq!(names(wb, sheet), [name]);
+        for (row, (old, new, (plain, times))) in formulas.iter().enumerate() {
+            let wanted = CellValue::Number(plain + times * sum);
+            assert_eq!(value(wb, sheet, row, 4), wanted, "{old}");
+            let cell = wb.sheets[sheet].get_cell(row as u32, 4).unwrap();
+            let formula = shown_formula(cell.formula.as_deref().unwrap());
+            // A file has the brackets after each whole table.
+            let plain = |text: &str| text.replace("[]", "");
+            let wanted = if name == "Sales" { old } else { new };
+            assert_eq!(plain(&formula), plain(wanted));
+            if wanted.contains("[]") {
+                assert_eq!(formula, *wanted);
+            }
+        }
+    };
+    check(source.workbook(), 0, "Sales", 3.);
+
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "42").unwrap();
+    s.set_cell_input(0, 0, 1, "=LET(Sales3,A1,Sales3+1)")
+        .unwrap();
+    let at = s.import_sheet(source.workbook(), 0).unwrap();
+    check(s.workbook(), at, "Sales3", 3.);
+    assert!(s.undo());
+    assert_eq!(s.workbook().sheets.len(), at);
+    assert!(s.redo());
+    check(s.workbook(), at, "Sales3", 3.);
+
+    let file = EditSession::from_workbook(reopened(s.workbook()));
+    for mut s in [s, file] {
+        check(s.workbook(), at, "Sales3", 3.);
+        assert_eq!(value(s.workbook(), 0, 0, 1), CellValue::Number(43.));
+        s.set_cell_input(at, 1, 0, "5").unwrap();
+        check(s.workbook(), at, "Sales3", 7.);
+        check(&reopened(s.workbook()), at, "Sales3", 7.);
+        assert!(s.undo());
+        check(s.workbook(), at, "Sales3", 3.);
+        assert!(s.redo());
+        check(s.workbook(), at, "Sales3", 7.);
+        // The formula that was here before does not know the new table.
+        s.set_cell_input(0, 0, 0, "1").unwrap();
+        assert_eq!(value(s.workbook(), 0, 0, 1), CellValue::Number(2.));
+    }
+    // The source did not change.
+    check(source.workbook(), 0, "Sales", 3.);
+
+    // A copy in the same workbook gets `Sales3`, too.
+    let copy = source.copy_sheet(0, None).unwrap();
+    source.set_cell_input(copy, 1, 0, "5").unwrap();
+    for wb in [source.workbook(), &reopened(source.workbook())] {
+        check(wb, copy, "Sales3", 7.);
+        check(wb, 0, "Sales", 3.);
     }
 }
 
