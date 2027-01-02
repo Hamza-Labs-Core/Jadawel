@@ -499,93 +499,163 @@ fn filled(input: &str) -> Vec<String> {
     found
 }
 
-/// The size of a fallback is known from what its functions were told, and from the names that
-/// they knew where they were written. Without it, the one value has no certain result.
-#[test]
-fn a_fallback_that_is_not_used_has_the_size_that_it_would_have() {
-    let pick = "LET(f,LAMBDA(x,INDEX(B2:B4,x)),@f(#))";
-    let first = "LET(f,LAMBDA(p,INDEX(p,1)),@f(#))";
-    let all = ["3", "9", "5"];
-    let sums = ["6", "12", "8"];
-    // The formula, what the function is told, what it gives, and whether that is one value.
-    let cases = [
-        (pick, "0", all, false),
-        (pick, "1-1", all, false),
-        (pick, "FALSE", all, false),
-        (pick, "2", ["9", "", ""], true),
-        (pick, "3-1", ["9", "", ""], true),
-        (pick, "MATCH(9,B2:B4,0)", ["9", "", ""], true),
-        (pick, "1/0", ["#DIV/0!", "", ""], true),
-        // It could be a zero.
-        (pick, "B2", ["5", "", ""], false),
-        (pick, "B2-3", all, false),
-        (first, "B2:C4", ["3 30", "", ""], false),
-        (first, "B2:B4", ["3", "", ""], true),
-        (
-            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,5,f(0)))",
-            "0",
-            all,
-            false,
-        ),
-        (
-            "LET(x,#,f,LAMBDA(y,INDEX(B2:B4,x+y)),@LET(x,0,f(0)))",
-            "2",
-            ["9", "", ""],
-            true,
-        ),
-        // Both have an `x`, and the function knows the first one.
-        (
-            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,B2:B4,f(3)))",
-            "1",
-            ["4", "", ""],
-            true,
-        ),
-        (
-            "@LET(x,#,f,LAMBDA(y,x+y),LET(x,1,f(3)))",
-            "B2:B4",
-            sums,
-            false,
-        ),
-        // It is handed to another one that has an `x`, too.
-        (
-            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,h(x)),g(f,3))",
-            "B2:B4",
-            sums,
-            false,
-        ),
-        (
-            "@LET(x,#,f,LAMBDA(y,x+y),g,LAMBDA(h,x,SUM(x)+h(3)),g(f,B2:B4))",
-            "1",
-            ["21", "", ""],
-            true,
-        ),
-    ];
+/// A formula with the fallback after the `@` and something for the `#`, what it gives, and whether
+/// that is certain to be one value.
+type Fallback = (&'static str, &'static str, [&'static str; 3], bool);
+
+/// The fallbacks when they are used, and when they are not.
+fn check_fallbacks(cases: &[Fallback]) {
+    check_fallbacks(&cases);
     for name in ["IFERROR", "IFNA"] {
-        for (formula, told, wanted, is_one) in cases {
-            let with = |value: &str| {
-                let (before, fallback) = formula.split_once('@').unwrap();
-                // The fallback ends before the brackets of what is around it.
-                let end = fallback.len() - before.matches("LET(").count();
-                let (fallback, after) = fallback.split_at(end);
-                let input = format!("={before}{name}({value},{fallback}){after}");
-                input.replace('#', told)
-            };
-            let used = with("NA()");
-            assert_eq!(filled(&used), wanted, "{used}");
-            let unused = with("7");
-            let found = filled(&unused);
-            if is_one {
-                assert_eq!(found, ["7", "", ""], "{unused}");
-            } else {
-                assert!(found[0].starts_with("#UNKNOWN!"), "{unused}: {found:?}");
-            }
-        }
         // Nobody calls a function here, and one of these cells is what is wanted.
         assert_eq!(results(&format!("={name}(7,INDEX(B2:B4,B2))")), "7");
         let with = |x: &str| results(&format!("={name}(7,LET(x,{x},INDEX(B2:B4,x)))"));
         assert_eq!([with("2"), with("B2")], ["7", "7"]);
         assert!(with("0").starts_with("#UNKNOWN!"));
     }
+}
+
+/// What is worked out with something that a function was told can be a zero as well, for which
+/// `INDEX` gives all rows.
+#[test]
+fn a_zero_on_the_way_to_a_fallback_is_seen() {
+    let all = ["3", "9", "5"];
+    let second = ["9", "", ""];
+    let abs = "LET(f,LAMBDA(x,INDEX(B2:B4,ABS(x))),@f(#))";
+    let alias = "LET(f,LAMBDA(x,LET(y,x,z,ABS(y),INDEX(B2:B4,z))),@f(#))";
+    let wrapped = "LET(f,LAMBDA(x,INDEX(B2:B4,x)),g,LAMBDA(x,f(ABS(x))),@g(#))";
+    let handed = "LET(f,LAMBDA(x,INDEX(B2:B4,x)),g,LAMBDA(h,v,h(ABS(v))),@g(f,#))";
+    let direct = "@LAMBDA(x,INDEX(B2:B4,ABS(x)))(#)";
+    let inner = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,f(#)))";
+    let mut cases = Vec::new();
+    for formula in [abs, alias, wrapped, handed, direct, inner] {
+        cases.push((formula, "0", all, false));
+        cases.push((formula, "2", second, true));
+        // A cell can have a zero.
+        cases.push((formula, "B2-1", second, false));
+    }
+    for formula in [abs, alias, wrapped, handed, direct] {
+        cases.push((formula, "-2", second, true));
+    }
+    cases.extend([
+        // `LEN` is not looked at, so this could be a zero, and here it is one.
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,LEN(x)-1)),@f(#))",
+            "1",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x>1,x,0))),@f(#))",
+            "1",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x>1,x,1))),@f(#))",
+            "2",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IF(x,x,2))),@f(#))",
+            "0",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,CHOOSE(x,2,0))),@f(#))",
+            "1",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,CHOOSE(x,2,0))),@f(#))",
+            "2",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,MAX(1,x))),@f(#))",
+            "B2-1",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(x,0))),@f(#))",
+            "1/0",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,IFERROR(x,2))),@f(#))",
+            "1/0",
+            second,
+            true,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,ROUND(x,0))),@f(#))",
+            "0.4",
+            all,
+            false,
+        ),
+        (
+            "LET(f,LAMBDA(x,INDEX(B2:B4,ROUND(x,0))),@f(#))",
+            "1.6",
+            second,
+            true,
+        ),
+    ]);
+    check_fallbacks(&cases);
+    for name in ["IFERROR", "IFNA"] {
+        for (value, is_one) in [("0", false), ("-2", true), ("B2", true)] {
+            let input = format!("={name}(7,LET(x,{value},y,ABS(x),INDEX(B2:B4,y)))");
+            let wanted = if is_one { "7" } else { "#UNKNOWN!" };
+            assert!(results(&input).starts_with(wanted), "{input}");
+        }
+    }
+}
+
+/// A block keeps its rows and columns on its way through names and functions.
+#[test]
+fn a_block_on_the_way_to_a_fallback_keeps_its_size() {
+    let (table, list) = ("B2:C4", "B2:B4");
+    let row = ["3 30", "", ""];
+    let one = ["3", "", ""];
+    let named = "@LET(f,LAMBDA(x,x),t,f(#),INDEX(t,1))";
+    let twice = "@LET(f,LAMBDA(x,x),t,f(#),u,t,INDEX(u,1))";
+    let outside = "LET(f,LAMBDA(x,x),@LET(t,f(#),INDEX(t,1)))";
+    let wrapped = "@LET(f,LAMBDA(x,x),g,LAMBDA(x,LET(y,f(x),y)),t,g(#),INDEX(t,1))";
+    let handed = "@LET(f,LAMBDA(x,x),g,LAMBDA(h,v,INDEX(h(v),1)),g(f,#))";
+    let sorted = "@LET(f,LAMBDA(x,x),t,SORT(f(#)),INDEX(t,1))";
+    let worked_out = "@LET(f,LAMBDA(x,x*1),t,f(#),INDEX(t,1))";
+    let mut cases = Vec::new();
+    for formula in [named, twice, outside, wrapped, handed, sorted, worked_out] {
+        cases.push((formula, table, row, false));
+        cases.push((formula, list, one, true));
+    }
+    let cell = "@LET(f,LAMBDA(x,x),t,f(#),INDEX(t,2,1))";
+    let column = "@LET(f,LAMBDA(x,x),t,f(#),INDEX(t,0,2))";
+    let turned = "@LET(f,LAMBDA(x,TRANSPOSE(x)),t,f(#),INDEX(t,2))";
+    cases.extend([
+        (cell, table, ["9", "", ""], true),
+        (column, table, ["30", "90", "50"], false),
+        (turned, list, ["9", "", ""], true),
+        (turned, table, ["30 90", "", ""], false),
+        (
+            "@LET(f,LAMBDA(x,x),t,f(#),MAP(INDEX(t,1),LAMBDA(v,v+1)))",
+            table,
+            ["4 31", "", ""],
+            false,
+        ),
+        (
+            "@LET(f,LAMBDA(x,x),t,f(#),MAP(INDEX(t,1),LAMBDA(v,v+1)))",
+            list,
+            ["4", "", ""],
+            true,
+        ),
+    ]);
+    check_fallbacks(&cases);
 }
 
 /// Each function calls the one before it twice.
