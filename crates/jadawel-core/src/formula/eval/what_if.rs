@@ -48,6 +48,8 @@ pub(super) fn calculate(
     let mut staged = wb.clone();
     let mut report = pass(&mut staged, 0)?;
     let mut done = BTreeSet::new();
+    // Cells of tables for which the last trial had no result.
+    let mut unresolved = BTreeSet::new();
     let cells: usize = wb.sheets.iter().map(|s| s.cells.len()).sum();
     let mut room = wb.max_cells().saturating_sub(cells);
     for _ in 0..tables.len() {
@@ -55,6 +57,7 @@ pub(super) fn calculate(
             break;
         }
         let mut changed = false;
+        unresolved.clear();
         for &(index, t) in &tables {
             let mut trial = staged.clone();
             let mut values = Vec::new();
@@ -86,8 +89,13 @@ pub(super) fn calculate(
                 if !result.evaluated_coords.contains(&coord)
                     || result.old_results.contains_key(&coord)
                 {
-                    report.unsupported_coords.insert((index, at.0, at.1));
+                    unresolved.insert((index, at.0, at.1));
+                    done.remove(&(index, at.0, at.1));
                     continue;
+                }
+                if result.unsupported_coords.contains(&coord) {
+                    // The cell says that there is no result.
+                    unresolved.insert((index, at.0, at.1));
                 }
                 let value = trial.sheets[index].cells[&(r, c)].value.clone();
                 values.push((at, value));
@@ -118,10 +126,9 @@ pub(super) fn calculate(
         if !changed || report.timed_out {
             break;
         }
-        // Ordinary dependents, including headers of other tables.
-        let unsupported = report.unsupported_coords;
+        // Ordinary dependents, including headers of other tables. What had no result beside the
+        // older values of a table can have one now.
         report = pass(&mut staged, cells)?;
-        report.unsupported_coords.extend(unsupported);
     }
     if report.timed_out {
         let late = wb
@@ -143,6 +150,7 @@ pub(super) fn calculate(
             ..Default::default()
         });
     }
+    report.unsupported_coords.extend(unresolved);
     report.evaluated_coords.extend(done);
     report.evaluated_cells = report.evaluated_coords.len();
     report.unsupported_cells = report.unsupported_coords.len();

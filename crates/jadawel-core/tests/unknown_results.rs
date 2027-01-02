@@ -115,6 +115,52 @@ fn a_function_of_numbers_passes_on_an_error() {
     }
 }
 
+/// After the first error nothing else is worked out, so a part that is not known does not matter.
+/// One before it does.
+#[test]
+fn nothing_after_the_first_error_is_worked_out() {
+    let mut s = session(&[("A1", "=NA()"), ("C1", "2")]);
+    for (call, before) in [
+        ("MOD(A1,#)", "MOD(#,A1)"),
+        ("POWER(A1,#)", "POWER(#,A1)"),
+        ("DATE(A1,#,#)", "DATE(#,A1,1)"),
+        ("DATE(2020,A1,#)", "DATE(2020,#,A1)"),
+        ("HIJRI.DATE(A1,#,#)", "HIJRI.DATE(#,A1,1)"),
+        ("HIJRI.DATE(1446,A1,#)", "HIJRI.DATE(1446,#,A1)"),
+        ("HIJRI.DAYS.IN.MONTH(A1,#)", "HIJRI.DAYS.IN.MONTH(#,A1)"),
+        ("ROUND(A1,#)", "ROUND(#,A1)"),
+    ] {
+        // A function that nobody knows, and the same with a value in its place.
+        for part in ["NOSUCHTHING(1)", "IFERROR(NOSUCHTHING(1),C1)"] {
+            let formula = format!("=IFNA({},7)", call.replace('#', part));
+            put(&mut s, "E1", &formula);
+            assert_eq!(value(&s, "E1"), CellValue::Number(7.), "{formula}");
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+        let formula = format!(
+            "=IFNA({},7)",
+            before.replace('#', "IFERROR(NOSUCHTHING(1),C1)")
+        );
+        put(&mut s, "E1", &formula);
+        assert_eq!(shown(&s, "E1"), UNKNOWN, "{formula}");
+        assert_eq!(s.recalc_report().unsupported_cells, 1, "{formula}");
+    }
+    let mut s = session(&[("C1", "2")]);
+    for (formula, wanted) in [
+        // The rest is as before.
+        ("=MOD(-7,3)", "2"),
+        ("=MOD(7,0)", "#DIV/0!"),
+        ("=MOD(7)", "#VALUE!"),
+        ("=POWER(C1,3)", "8"),
+        ("=MONTH(DATE(2020,14,1))", "2"),
+        ("=HIJRI.MONTH(HIJRI.DATE(1446,9,1))", "9"),
+        ("=HIJRI.DAYS.IN.MONTH(1446,13)", "#NUM!"),
+    ] {
+        put(&mut s, "E1", formula);
+        assert_eq!(shown(&s, "E1"), wanted, "{formula}");
+    }
+}
+
 #[test]
 fn a_result_goes_when_it_can_no_longer_be_worked_out() {
     let mut s = session(TABLE);

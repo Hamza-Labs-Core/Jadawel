@@ -2644,12 +2644,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Number(res)
             }
             "MOD" => {
-                let (n, d) = match (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) {
-                    (Ok(n), Ok(d)) => (n, d),
-                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
+                let [n, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 if d == 0.0 {
                     CellValue::Error(CellError::Div0)
@@ -2658,12 +2655,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "POWER" => {
-                let (a, b) = match (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
+                let [a, b] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let r = a.powf(b);
                 if r.is_finite() {
@@ -3032,15 +3026,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === Gregorian Dates ===
             "DATE" => {
-                let (y, m, d) = match (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) {
-                    (Ok(y), Ok(m), Ok(d)) => (y, m, d),
-                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-                        return CellValue::Error(error)
-                    }
+                let [y, m, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::serial_of_parts(y, m, d, wb.date_1904) {
                     Some(serial) => CellValue::Number(serial),
@@ -3081,15 +3069,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
 
             // === First-class Umm al-Qura Hijri Functions ===
             "HIJRI.DATE" => {
-                let (y, m, d) = match (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2),
-                ) {
-                    (Ok(y), Ok(m), Ok(d)) => (y, m, d),
-                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-                        return CellValue::Error(error)
-                    }
+                let [y, m, d] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 let h = HijriDate {
                     year: y.trunc() as i32,
@@ -3132,12 +3114,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
             "HIJRI.DAYS.IN.MONTH" => {
-                let (y, m) = match (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) {
-                    (Ok(y), Ok(m)) => (y, m),
-                    (Err(error), _) | (_, Err(error)) => return CellValue::Error(error),
+                let [y, m] = match self.eval_num_args(wb, at, args) {
+                    Ok(numbers) => numbers,
+                    Err(error) => return CellValue::Error(error),
                 };
                 match hijri::days_in_month(y.trunc() as i32, m.trunc().clamp(0.0, 255.0) as u8) {
                     Some(days) => CellValue::Number(days as f64),
@@ -3245,6 +3224,20 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         // It may come from a name. No function may take it for a number out of range.
         self.unsupported |= unknown(&val);
         self.coerce_number(wb, &val)
+    }
+
+    /// The first numbers that a function gets. After an error nothing else is worked out.
+    fn eval_num_args<const N: usize>(
+        &mut self,
+        wb: &Workbook,
+        (sheet, row, col): CellCoord,
+        args: &[Expr],
+    ) -> lookup::Attempt<[f64; N]> {
+        let mut numbers = [0.; N];
+        for (index, number) in numbers.iter_mut().enumerate() {
+            *number = self.eval_num_arg(wb, sheet, row, col, args, index)?;
+        }
+        Ok(numbers)
     }
 
     fn eval_text_arg(

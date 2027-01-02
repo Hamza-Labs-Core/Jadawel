@@ -1348,7 +1348,7 @@ impl EvalCtx<'_, '_> {
         name: &str,
         arg: &Expr,
     ) -> CellValue {
-        let source = self.source(wb, at, arg);
+        let source = self.source_for(wb, at, arg, true);
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return CellValue::Error(*error);
@@ -2153,15 +2153,36 @@ impl EvalCtx<'_, '_> {
 
     /// An argument that a function looks into.
     pub(super) fn source(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        self.source_for(wb, at, expr, false)
+    }
+
+    /// `is_counted` if only its size matters.
+    fn source_for(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &Expr,
+        is_counted: bool,
+    ) -> Source {
         if let Some(range) = self.resolve_range_bounds(wb, at, expr) {
             return Source::Cells(range);
         }
-        self.reached(wb, at, expr)
+        self.reached_for(wb, at, expr, is_counted)
     }
 
     /// The cells that `INDEX` or a name leads to, or what else an argument gives. No cell of
     /// a range is read here.
     fn reached(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        self.reached_for(wb, at, expr, false)
+    }
+
+    fn reached_for(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        expr: &Expr,
+        is_counted: bool,
+    ) -> Source {
         match expr {
             Expr::Call { name, args } if name == "INDEX" && matches!(args.len(), 2 | 3) => {
                 if let Some(error) = self.tick() {
@@ -2171,7 +2192,7 @@ impl EvalCtx<'_, '_> {
                 let found = if self.depth > self.limits.max_depth {
                     Err(self.hit_limit())
                 } else {
-                    self.indexed(wb, at, args)
+                    self.indexed(wb, at, args, is_counted)
                 };
                 self.depth -= 1;
                 return found.unwrap_or_else(|error| Source::Block(Grid::error(error)));
@@ -2210,18 +2231,25 @@ impl EvalCtx<'_, '_> {
     }
 
     pub(super) fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        let part = self.indexed(wb, at, args)?;
+        let part = self.indexed(wb, at, args, false)?;
         Ok(self.values(wb, part))
     }
 
-    /// Which cells, or part of a block, `INDEX` means.
-    fn indexed(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Source> {
+    /// Which cells, or part of a block, `INDEX` means. If they are only counted, no cell of a range
+    /// is read, and the formulas in them do not have to come first. See `read_parts` in `ast`.
+    fn indexed(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+        is_counted: bool,
+    ) -> Attempt<Source> {
         let ([from, _] | [from, _, _]) = args else {
             // One of several areas.
             self.unsupported = true;
             return Err(CellError::Value);
         };
-        let source = self.source(wb, at, from);
+        let source = self.source_for(wb, at, from, is_counted);
         if let Source::Block(grid) = &source {
             if let [CellValue::Error(error)] = grid.cells.as_slice() {
                 return Err(*error);
@@ -2266,6 +2294,9 @@ impl EvalCtx<'_, '_> {
                         // A block of blocks.
                         ctx.unsupported |=
                             (row.is_none() && height > 1) || (col.is_none() && width > 1);
+                        if is_counted {
+                            return CellValue::Empty;
+                        }
                         let (row, col) = (row.unwrap_or(0), col.unwrap_or(0));
                         ctx.part(wb, &source, Some(row), Some(col)).first()
                     }

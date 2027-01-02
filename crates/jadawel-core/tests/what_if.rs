@@ -258,6 +258,101 @@ fn scenario_edit_apply_summary_and_delete_round_trip() {
         .text(SALES)
         .contains("<scenarios"));
 }
+
+/// A scenario with one changed cell.
+fn plan(at: &str, value: &str) -> Scenario {
+    Scenario {
+        name: "Plan".into(),
+        comment: "".into(),
+        inputs: vec![(parse_cell_ref(at).unwrap(), value.into())],
+    }
+}
+
+/// Before a table has its new values, a formula beside it can need something that is not known.
+/// Once it has a result, nothing is missing.
+#[test]
+fn a_result_after_the_table_is_ready_is_a_result() {
+    let mut e = book(&[("A1", "1"), ("C1", "=A1"), ("B2", "2"), ("B3", "5")]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    e.set_cell_input(0, 0, 5, "=IF(C2=B2,77,IFERROR(NOSUCHTHING(1),0))")
+        .unwrap();
+    assert_eq!(number(&e, 0, "F1"), 77.);
+    e.save_scenario(0, None, plan("B2", "4")).unwrap();
+    let summary = e.scenario_summary(0, &[(0, 5), (1, 2)], false).unwrap();
+    for (cell, wanted) in [("B6", 77.), ("C6", 77.), ("B7", 2.), ("C7", 4.)] {
+        assert_eq!(number(&e, summary, cell), wanted, "{cell}");
+    }
+    assert!(e.undo());
+    e.apply_scenario(0, 0).unwrap();
+    assert_eq!(number(&e, 0, "F1"), 77.);
+    assert_eq!(number(&e, 0, "C2"), 4.);
+    assert!(e.recalc_report().unsupported_coords.is_empty());
+    assert!(!e.recalc_report().incomplete());
+    // One that has no result after all still counts.
+    e.set_cell_input(0, 0, 5, "=IF(C2=B3,77,IFERROR(NOSUCHTHING(1),0))")
+        .unwrap();
+    assert!(e.recalc_report().unsupported_coords.contains(&(0, 0, 5)));
+    assert_eq!(e.recalc_report().unsupported_cells, 1);
+    assert!(e.scenario_summary(0, &[(0, 5)], false).is_err());
+    assert!(e.scenario_summary(0, &[(1, 2)], false).is_ok());
+}
+
+/// The same for a table that reads another one, which is worked out after it.
+#[test]
+fn a_table_that_waits_for_another_one_has_a_result() {
+    let mut e = book(&[
+        ("A1", "1"),
+        ("C1", "=IF(F2=E2,A1,IFERROR(NOSUCHTHING(1),0))"),
+        ("B2", "2"),
+        ("B3", "5"),
+        ("F1", "=A1"),
+        ("E2", "2"),
+        ("E3", "5"),
+    ]);
+    for area in ["E1:F3", "B1:C3"] {
+        let area = parse_range_ref(area).unwrap();
+        e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    }
+    assert_eq!(number(&e, 0, "C3"), 5.);
+    e.save_scenario(0, None, plan("E2", "4")).unwrap();
+    let summary = e.scenario_summary(0, &[(1, 2), (2, 2)], false).unwrap();
+    for (cell, wanted) in [("B6", 2.), ("C6", 2.), ("B7", 5.), ("C7", 5.)] {
+        assert_eq!(number(&e, summary, cell), wanted, "{cell}");
+    }
+    assert!(e.undo());
+    e.apply_scenario(0, 0).unwrap();
+    assert_eq!(number(&e, 0, "F2"), 4.);
+    assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
+/// A cell of a table for which the formula has no result still counts, and only that one.
+#[test]
+fn a_cell_of_a_table_without_a_result_is_counted() {
+    let mut e = book(&[
+        ("A1", "1"),
+        ("C1", "=IF(A1=5,IFERROR(NOSUCHTHING(1),0),A1)"),
+        ("B2", "2"),
+        ("B3", "5"),
+    ]);
+    let area = parse_range_ref("B1:C3").unwrap();
+    e.create_data_table(0, area, None, Some((0, 0))).unwrap();
+    for _ in 0..2 {
+        let found: Vec<_> = e.recalc_report().unsupported_coords.iter().collect();
+        assert_eq!(found, [&(0, 2, 2)]);
+        assert_eq!(e.recalc_report().unsupported_cells, 1);
+        e.recalculate_with_date(None).unwrap();
+    }
+    e.save_scenario(0, None, plan("B2", "4")).unwrap();
+    assert!(e.scenario_summary(0, &[(2, 2)], false).is_err());
+    let summary = e.scenario_summary(0, &[(1, 2)], false).unwrap();
+    assert_eq!(number(&e, summary, "C6"), 4.);
+    assert!(e.undo());
+    e.set_cell_input(0, 2, 1, "6").unwrap();
+    assert_eq!(number(&e, 0, "C3"), 6.);
+    assert!(e.recalc_report().unsupported_coords.is_empty());
+}
+
 #[test]
 fn forecast_creates_live_bounds_and_line_chart_in_one_edit() {
     for seasonality in [Some(2), None] {
