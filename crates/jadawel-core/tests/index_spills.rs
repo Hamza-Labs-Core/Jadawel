@@ -2211,6 +2211,24 @@ fn a_cell_of_a_list_can_read_the_size_of_all_of_it() {
     }
 }
 
+/// A zero in a list of its own is a zero as well, however it is written.
+#[test]
+fn a_list_with_only_a_zero_takes_all_of_another_list() {
+    for zero in ["{0}", "{0.5}", "{FALSE}", "{\"0\"}"] {
+        for (told, is_circular) in [(zero, false), (&*format!("{zero},1"), false), ("{1}", true)] {
+            let formula = format!("=ROWS(INDEX(INDEX(B2:B4,{{1;2}}),{told}))");
+            let mut s = book("", "", &formula);
+            put(&mut s, "B2", "=F1");
+            let report = s.recalc_report();
+            assert_eq!(report.circular_cells > 0, is_circular, "{formula}");
+            if !is_circular {
+                assert_eq!(["F1", "B2"].map(|cell| shown(&s, cell)), ["2", "2"]);
+                assert_eq!(report.unsupported_cells, 0, "{formula}");
+            }
+        }
+    }
+}
+
 /// A list cannot take several values from one that is an error, so that one is read first.
 #[test]
 fn a_list_out_of_one_value_can_still_be_its_error() {

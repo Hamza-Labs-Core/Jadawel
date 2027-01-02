@@ -2,7 +2,7 @@
 //! Ranges in formulas: where a function reads all of the cells, and where a formula means
 //! the one cell of them in its own row or column.
 use super::arrays::{
-    is_all, is_each_in_product, is_reference, is_spilling, same_name, substitute, takes_whole,
+    is_each_in_product, is_reference, is_spilling, means_all, same_name, substitute, takes_whole,
     BLOCK,
 };
 use super::*;
@@ -155,7 +155,10 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                 // Older versions of Excel only have it for blocks.
                 "TRANSPOSE" => return false,
                 // A whole row or column, which is not one value.
-                "INDEX" if asked != Asked::Whole && args.iter().skip(1).any(is_all) => {
+                "INDEX"
+                    if asked != Asked::Whole
+                        && args.iter().skip(1).any(|arg| means_all(wb, arg)) =>
+                {
                     return false;
                 }
                 // `CHOOSE({1,2},B1:B9,A1:A9)` puts columns next to each other.
@@ -355,9 +358,10 @@ fn is_line(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
         return false;
     };
     let is_table = |from| area(wb, at, from).is_some_and(|(rows, cols)| rows > 1 && cols > 1);
+    let all = |arg| means_all(wb, arg);
     match (name.as_str(), args.as_slice()) {
-        ("INDEX", [from, row]) => is_table(from) || is_all(row) && area(wb, at, from).is_some(),
-        ("INDEX", [from, row, col]) => (is_all(row) || is_all(col)) && area(wb, at, from).is_some(),
+        ("INDEX", [from, row]) => is_table(from) || all(row) && area(wb, at, from).is_some(),
+        ("INDEX", [from, row, col]) => (all(row) || all(col)) && area(wb, at, from).is_some(),
         ("XLOOKUP", [_, _, from, ..]) => is_table(from),
         _ => false,
     }
