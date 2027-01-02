@@ -253,7 +253,17 @@ impl Line {
 
 /// The value at a part of the list, from 0 to 1.
 pub(super) fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt<f64> {
-    let count = list.len() as f64;
+    percentile_of(list.len(), |index| list[index], part, is_exclusive)
+}
+
+/// The same for `len` numbers in order, which do not have to be in a list.
+pub(super) fn percentile_of(
+    len: usize,
+    at: impl Fn(usize) -> f64,
+    part: f64,
+    is_exclusive: bool,
+) -> Attempt<f64> {
+    let count = len as f64;
     let place = if is_exclusive {
         if part <= 0. || part >= 1. {
             return Err(CellError::Num);
@@ -267,27 +277,33 @@ pub(super) fn percentile(list: &[f64], part: f64, is_exclusive: bool) -> Attempt
     };
     // 0.07 times 100 is a little more than 7.
     let place = to_15_digits(place);
-    if list.is_empty() || place < 1. || place > count {
+    if len == 0 || place < 1. || place > count {
         return Err(CellError::Num);
     }
     let index = place as usize - 1;
-    let (low, rest) = (list[index], place.fract());
-    Ok(match list.get(index + 1) {
-        Some(high) if rest > 0. => low + rest * (high - low),
-        _ => low,
+    let (low, rest) = (at(index), place.fract());
+    Ok(if rest > 0. && index + 1 < len {
+        low + rest * (at(index + 1) - low)
+    } else {
+        low
     })
 }
 
 /// How often each number is there, the first one first.
 pub(super) fn tally(numbers: &[f64]) -> Vec<(f64, usize)> {
+    tally_of(numbers.iter().map(|&number| (number, 1)))
+}
+
+/// The same for numbers that are there several times.
+pub(super) fn tally_of(numbers: impl Iterator<Item = (f64, usize)>) -> Vec<(f64, usize)> {
     let mut found: Vec<(f64, usize)> = Vec::new();
     let mut places = HashMap::new();
-    for &number in numbers {
+    for (number, copies) in numbers {
         // Zero with and without a minus are one number.
         let place = *places.entry((number + 0.).to_bits()).or_insert(found.len());
         match found.get_mut(place) {
-            Some((_, times)) => *times += 1,
-            None => found.push((number, 1)),
+            Some((_, times)) => *times = times.saturating_add(copies),
+            None => found.push((number, copies)),
         }
     }
     found
