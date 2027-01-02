@@ -1261,6 +1261,54 @@ fn what_a_number_that_is_not_known_decides_is_certain_or_has_no_result() {
         ),
         // The largest of them is one that is not known.
         ("AGGREGATE(14,6,IFERROR(x/0,v),1)", None, None),
+        // A part or a place that is not known leads to no value. If it certainly is an error, so is
+        // the result.
+        (
+            "AGGREGATE(18,6,{1;2},INDEX({1;2},x,NA()))",
+            Some("#N/A"),
+            None,
+        ),
+        (
+            "IFERROR(AGGREGATE(18,6,{1;2},INDEX({1;2},x,NA())),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        (
+            "IFNA(AGGREGATE(18,6,{1;2},INDEX({1;2},x,NA())),77)",
+            Some("77"),
+            None,
+        ),
+        (
+            "IFERROR(AGGREGATE(14,6,{1;2},INDEX({1;2},x,NA())),77)",
+            Some("77"),
+            Some("77"),
+        ),
+        ("AGGREGATE(14,6,{1;2},x)", Some("1"), None),
+        ("AGGREGATE(15,6,{1;2},x)", Some("2"), None),
+        ("AGGREGATE(16,6,{1;2},x/4)", Some("1.5"), None),
+        ("AGGREGATE(17,6,{1;2},x)", Some("1.5"), None),
+        ("AGGREGATE(18,6,{1;2},x/4)", Some("1.5"), None),
+        ("AGGREGATE(19,6,{1;2},x)", Some("1.5"), None),
+        ("IFERROR(AGGREGATE(18,6,{1;2},x/4),77)", Some("1.5"), None),
+        ("PERCENTILE.EXC({1;2},x/4)", Some("1.5"), None),
+        ("PERCENTILE.INC({1;2},x/4)", Some("1.5"), None),
+        ("QUARTILE.EXC({1;2},x)", Some("1.5"), None),
+        ("AGGREGATE(18,6,{1;2},0.5)", Some("1.5"), Some("1.5")),
+        ("AGGREGATE(18,6,{1;2},0)", Some("#NUM!"), Some("#NUM!")),
+        ("AGGREGATE(18,6,{1;2},1)", Some("#NUM!"), Some("#NUM!")),
+        ("AGGREGATE(14,6,{1;2},0)", Some("#NUM!"), Some("#NUM!")),
+        // Nothing times a number is nothing, however often the number is there.
+        ("AGGREGATE(6,6,0,0*v+2)", Some("0"), Some("0")),
+        ("AGGREGATE(6,6,0*v+2,0)", Some("0"), Some("0")),
+        ("AGGREGATE(6,6,0*v,0*v+2)", Some("0"), Some("0")),
+        ("AGGREGATE(6,6,0*v+2)", Some("#NUM!"), Some("#NUM!")),
+        ("AGGREGATE(6,6,0*v+0.5)", Some("0"), Some("0")),
+        ("AGGREGATE(6,6,0*v-1)", Some("1"), Some("1")),
+        // An error is none of them, and neither is a number that is not known.
+        ("AGGREGATE(6,6,0,0*v+2,NA())", Some("0"), Some("0")),
+        ("AGGREGATE(6,4,0,0*v+2,NA())", Some("#N/A"), Some("#N/A")),
+        ("AGGREGATE(6,4,NA(),0*v+2,0)", Some("#N/A"), Some("#N/A")),
+        ("AGGREGATE(6,6,0,x)", Some("0"), None),
         // The first error counts, also that of a text, and one that is not certain hides which.
         (
             "IFNA(FILTER({1;2;3},VSTACK(\"bad\",NA(),x)),77)",
@@ -1340,6 +1388,82 @@ fn what_a_number_that_is_not_known_decides_is_certain_or_has_no_result() {
             let count = usize::from(open.is_none());
             assert_eq!(next.recalc_report().unsupported_cells, count, "{formula}");
         }
+    }
+}
+
+/// One value that stands for many rows counts as if each of them was there, without going out of
+/// the range of a number or losing the digits that matter on the way.
+#[test]
+fn a_value_for_many_rows_keeps_its_digits_and_its_size() {
+    const ROWS: f64 = 1_048_566.;
+    let all = ROWS + 1.;
+    let near = "1000000000001,0*@+1E12";
+    let near_back = "0*@+1E12,1000000000001";
+    let far = "0*@+1E153,0*@-1E153";
+    let power = |number: f64, times: i32| number.powi(times / 2);
+    let twos = 1e-300 * power(2., 1_500) * power(2., 1_500);
+    let halves = 1e300 * power(0.5, 1_500) * power(0.5, 1_500);
+    let threes = 1e-200 * power(3., 700) * power(3., 700);
+    for (op, values, wanted) in [
+        (1, "0*@+1E303", 1e303),
+        (1, "0*@+0.1", 0.1),
+        (1, near, 1e12 + 1. / all),
+        (1, "0*@+3,7", 3. + 4. / all),
+        (1, "7,0*@+3", 3. + 4. / all),
+        (1, "1E308,1E308", 1e308),
+        (1, "-1E308,0*@+1E308", 1e308 * ((ROWS - 1.) / all)),
+        (1, "{1;2;2;5}", 2.5),
+        (7, near, (1. / all).sqrt()),
+        (7, near_back, (1. / all).sqrt()),
+        (8, near, ROWS.sqrt() / all),
+        (8, near_back, ROWS.sqrt() / all),
+        (10, near, 1. / all),
+        (11, near, ROWS / all / all),
+        (8, "0*@+1E303", 0.),
+        (8, "7,0*@+3", 4. * ROWS.sqrt() / all),
+        (8, far, 1e153),
+        (10, far, 1e306 * (2. * ROWS / (2. * ROWS - 1.))),
+        (11, far, 1e306),
+        (8, "{1;2;2;5}", 1.5),
+        (11, "{1;2;2;5}", 2.25),
+        (10, "{1;2;2;5}", 3.),
+        (9, "0*@+3,7", 3. * ROWS + 7.),
+        (9, "-1E308,0*@+2E302", (1e302 * ROWS - 5e307) * 2.),
+        // A factor that is too large or too small by itself, and one that makes up for it.
+        (6, "1E-300,0*ROW(A5001:A6500)+2", twos),
+        (6, "0*ROW(A5001:A6500)+2,1E-300", twos),
+        (6, "1E-300,0*ROW(A5001:A6500)-2", twos),
+        (6, "1E-300,0*ROW(A5001:A6501)-2", -2. * twos),
+        (6, "1E300,0*ROW(A5001:A6500)+0.5", halves),
+        (6, "0*ROW(A5001:A5700)+3,1E-200", threes),
+        (6, "0*ROW(A5001:A5003)+1.5,{2;4}", 27.),
+    ] {
+        let values = values.replace('@', "ROW(A11:A1048576)");
+        let formula = format!("=AGGREGATE({op},6,{values})");
+        let new = book("", "", &formula);
+        let again = EditSession::from_workbook(reopened(new.workbook()));
+        for mut s in [new, again] {
+            s.recalculate_with_date(None).unwrap();
+            let CellValue::Number(got) = value(&s, "F1") else {
+                panic!("{formula}: {:?}", value(&s, "F1"))
+            };
+            assert!(
+                (got - wanted).abs() <= wanted.abs() * 1e-12,
+                "{formula}: {got}, not {wanted}"
+            );
+            assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
+        }
+    }
+    // These have a result that is too large, not only a step on the way.
+    for values in [
+        "9,6,0*ROW(A11:A1048576)+1E303",
+        "6,6,1E-300,0*ROW(A11:A1048576)+2",
+        "11,6,{1E200;3E200}",
+    ] {
+        let formula = format!("=AGGREGATE({values})");
+        let s = book("", "", &formula);
+        assert_eq!(filled(&s), "#NUM!", "{formula}");
+        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
     }
 }
 

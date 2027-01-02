@@ -2,6 +2,143 @@
 //! SUBTOTAL and AGGREGATE share a sparse scan. Only order statistics need a list.
 use super::{lookup::Attempt, *};
 
+/// A product that can leave the range of a number on its way: `part` times two to the power of
+/// `power`. `part` is from one up to two without its sign, or it is zero or no number.
+#[derive(Clone, Copy)]
+struct Product {
+    part: f64,
+    power: i64,
+}
+
+impl Product {
+    fn of(number: f64) -> Self {
+        if number == 0. || !number.is_finite() {
+            return Self {
+                part: number,
+                power: 0,
+            };
+        }
+        let (number, added) = if number.is_normal() {
+            (number, 0)
+        } else {
+            (number * two_to(64), 64)
+        };
+        let bits = number.to_bits();
+        Self {
+            part: f64::from_bits((bits & !(0x7ff << 52)) | (1_023 << 52)),
+            power: ((bits >> 52) & 0x7ff) as i64 - 1_023 - added,
+        }
+    }
+
+    fn times(self, other: Self) -> Self {
+        let found = Self::of(self.part * other.part);
+        Self {
+            power: found
+                .power
+                .saturating_add(self.power)
+                .saturating_add(other.power),
+            ..found
+        }
+    }
+
+    /// `number` as often as it is there.
+    fn repeated(number: f64, copies: usize) -> Self {
+        if copies <= 1 {
+            return Self::of(number);
+        }
+        let whole = number.powf(copies as f64);
+        if whole.is_normal() {
+            return Self::of(whole);
+        }
+        // Too large or too small by itself, which another factor can still make up for.
+        let half = Self::repeated(number, copies / 2);
+        let both = half.times(half);
+        if copies % 2 == 1 {
+            both.times(Self::of(number))
+        } else {
+            both
+        }
+    }
+
+    fn value(self) -> f64 {
+        if self.part == 0. || !self.part.is_finite() {
+            return self.part;
+        }
+        match self.power {
+            1_024.. => f64::INFINITY.copysign(self.part),
+            -1_022..=1_023 => self.part * two_to(self.power),
+            // Only the last step is rounded.
+            -1_100..=-1_023 => self.part * two_to(self.power + 200) * two_to(-200),
+            _ => 0.,
+        }
+    }
+}
+
+/// Two to the power of `power`, which is from -1022 to 1023.
+fn two_to(power: i64) -> f64 {
+    f64::from_bits(((power + 1_023) as u64) << 52)
+}
+
+/// The mean of numbers that can be there many times, and how far they are from it.
+#[derive(Default)]
+struct Moments {
+    count: f64,
+    first: f64,
+    /// How far the mean is from the first number. Near large numbers the mean itself has no room
+    /// for the digits that count.
+    mean: f64,
+    /// The squares of the distances from the mean.
+    squares: f64,
+    /// The mean and the mean square again, as parts of the whole. They have fewer digits, but are
+    /// never larger than what goes into them. For when one of those above is too large.
+    bounded: (f64, f64),
+}
+
+impl Moments {
+    fn add(&mut self, number: f64, copies: usize) {
+        let (before, times) = (self.count, copies as f64);
+        self.count += times;
+        if before == 0. {
+            self.first = number;
+            self.bounded.0 = number;
+            return;
+        }
+        let (old, new) = (before / self.count, times / self.count);
+        let distance = (number - self.first) - self.mean;
+        let step = distance * times / self.count;
+        self.mean += if step.is_finite() {
+            step
+        } else {
+            distance * new
+        };
+        let square = distance * distance;
+        self.squares += square * (before * new);
+        self.bounded = (
+            self.bounded.0 * old + number * new,
+            self.bounded.1 * old + square * old * new,
+        );
+    }
+
+    fn mean(&self) -> f64 {
+        let mean = self.first + self.mean;
+        if mean.is_finite() {
+            mean
+        } else {
+            self.bounded.0
+        }
+    }
+
+    /// The square of the standard deviation. A sample has one less to divide by.
+    fn variance(&self, is_sample: bool) -> f64 {
+        let count = self.count - f64::from(u8::from(is_sample));
+        if self.squares.is_finite() {
+            self.squares / count
+        } else {
+            self.bounded.1 * (self.count / count)
+        }
+    }
+}
+
 fn nested(expr: &Expr) -> bool {
     match expr {
         Expr::Call { name, args } => {
@@ -46,7 +183,15 @@ impl EvalCtx<'_, '_> {
             (code as u32 % 100, u8::from(code > 100.), refs)
         };
         let (refs, k) = match (op, refs) {
-            (14..=19, [array, k]) => (std::slice::from_ref(array), self.single_number(wb, at, k)?),
+            (14..=19, [array, k]) => {
+                let k = self.value(wb, at, k)?;
+                if is_error(&k) {
+                    // It is an error for any value, and nobody knows which one.
+                    return Ok(k);
+                }
+                self.unsupported |= unknown(&k);
+                (std::slice::from_ref(array), self.coerce_number(wb, &k)?)
+            }
             (14..=19, _) => return Err(CellError::Value),
             _ => (refs, 0.),
         };
@@ -56,7 +201,8 @@ impl EvalCtx<'_, '_> {
         let mut list = Vec::new();
         let mut n = 0usize;
         let mut nonempty = 0usize;
-        let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
+        let (mut sum, mut product) = (0_f64, Product::of(1.));
+        let mut moments = Moments::default();
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         // The last row of a whole column can stand for many. They are added at once, and a list has
         // the number once, with how often it is there.
@@ -74,17 +220,15 @@ impl EvalCtx<'_, '_> {
             }
             if let CellValue::Number(v) = *value {
                 n = n.saturating_add(copies);
-                if op >= 12 {
-                    list.push((v, copies))
-                } else {
-                    let times = copies as f64;
-                    sum += v * times;
-                    product *= if copies == 1 { v } else { v.powf(times) };
-                    min = min.min(v);
-                    max = max.max(v);
-                    let delta = v - mean;
-                    mean += delta * times / n as f64;
-                    m2 += times * delta * (v - mean);
+                match op {
+                    1 | 7 | 8 | 10 | 11 => moments.add(v, copies),
+                    4 => max = max.max(v),
+                    5 => min = min.min(v),
+                    6 => product = product.times(Product::repeated(v, copies)),
+                    // Rounded once, so that only the sum can be too large.
+                    9 => sum = v.mul_add(copies as f64, sum),
+                    12.. => list.push((v, copies)),
+                    _ => {}
                 }
             }
             Ok(())
@@ -213,12 +357,12 @@ impl EvalCtx<'_, '_> {
             1 | 7 | 8 | 10 | 11 if n == 0 => return Err(CellError::Div0),
             7 | 10 if n < 2 => return Err(CellError::Div0),
             _ if n == 0 => 0.,
-            1 => mean,
+            1 => moments.mean(),
             4 => max,
             5 => min,
-            6 => product,
+            6 => product.value(),
             7 | 8 | 10 | 11 => {
-                let v = m2 / (n - usize::from(op == 7 || op == 10)) as f64;
+                let v = moments.variance(op == 7 || op == 10);
                 if op <= 8 {
                     v.sqrt()
                 } else {
@@ -257,10 +401,11 @@ fn order_statistic(op: u32, mut list: Vec<(f64, usize)>, count: usize, k: f64) -
     match op {
         12 => percentile(0.5, false),
         14 | 15 => {
-            let rank = k.ceil() as usize;
-            if rank == 0 || rank > count {
+            let rank = k.ceil();
+            if !(1. ..=count as f64).contains(&rank) {
                 return Err(CellError::Num);
             }
+            let rank = rank as usize;
             Ok(at(if op == 14 { count - rank } else { rank - 1 }))
         }
         16 | 18 => percentile(k, op == 18),
