@@ -79,6 +79,11 @@ jobs:
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
           cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
+      # The log of the whole suite is long, and only its end can be read in some places.
+      - name: Show why calls of named functions failed
+        if: failure()
+        run: cargo test -p jadawel-core --no-default-features --locked --test let_functions -- --test-threads=1 2>&1 | tail -n 150
+
   build-and-test:
     name: ${{ matrix.platform }}
     strategy:
