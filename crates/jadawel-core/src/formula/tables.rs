@@ -11,6 +11,16 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!a.is_ascii() && a.to_lowercase() == b.to_lowercase())
 }
 
+/// Which of these columns a reference means with `name`. What is typed is what the header shows,
+/// and that goes first. Files can have `_x000a_` in it.
+pub(crate) fn column_named<'a>(
+    columns: impl Iterator<Item = &'a str> + Clone,
+    name: &str,
+) -> Option<usize> {
+    let find = |name: &str| columns.clone().position(|c| same(&column_text(c), name));
+    find(name).or_else(|| find(&column_text(name)))
+}
+
 /// The first row and column, and the last ones, that `spec` (`[Amount]`) means in `table`
 /// for a formula in `row`.
 pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u32, u32)> {
@@ -31,12 +41,8 @@ pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u3
                 if !is_first && before != wanted {
                     return None;
                 }
-                let find = |name: &str| {
-                    let mut names = table.columns.iter().map(|c| column_text(&c.name));
-                    names.position(|c| same(&c, name))
-                };
-                // What is typed is what the header shows. Files can have `_x000a_` in it.
-                let index = find(&name).or_else(|| find(&column_text(&name)))?;
+                let names = table.columns.iter().map(|c| c.name.as_str());
+                let index = column_named(names, &name)?;
                 columns.push(table.range.start_col + index as u32);
             }
             SrefItem::Special(part) => {

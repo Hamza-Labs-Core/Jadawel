@@ -1269,47 +1269,6 @@ fn format_style(
     }
 }
 
-/// Some names that no column has and that no formula uses, in cells, names, charts or shapes.
-/// They are short, whatever is in the workbook, because each can go into many formulas.
-pub(super) fn unused_names<'a>(
-    wb: &Workbook,
-    gone: impl Iterator<Item = &'a str>,
-    count: usize,
-) -> Vec<String> {
-    const MARK: char = '\u{E000}';
-    // The numbers that are after a mark somewhere.
-    let used = std::cell::RefCell::new(HashSet::<u64>::new());
-    let see = |text: &str| {
-        // An apostrophe in a reference goes away when it is read, so it parts nothing here.
-        let mut rest = text.chars().filter(|&c| c != '\'').peekable();
-        while let Some(c) = rest.next() {
-            if c != MARK {
-                continue;
-            }
-            let mut number = Some(0u64);
-            while let Some(digit) = rest.peek().and_then(|c| c.to_digit(10)) {
-                let longer = |n: u64| n.checked_mul(10)?.checked_add(digit.into());
-                number = number.and_then(longer);
-                rest.next();
-            }
-            // None of the new names has a longer one.
-            used.borrow_mut().extend(number);
-        }
-    };
-    for name in gone {
-        see(&column_text(name));
-    }
-    for sheet in &wb.sheets {
-        for column in sheet.tables.iter().flat_map(|table| &table.columns) {
-            see(&column_text(&column.name));
-        }
-    }
-    each_formula(wb, &|_, formula| see(formula));
-    let used = used.into_inner();
-    let free = (0..).filter(|number| !used.contains(number));
-    free.take(count).map(|n| format!("{MARK}{n}")).collect()
-}
-
 /// Where a formula is, for what its names mean and for the form that it has in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Place {
@@ -1441,38 +1400,35 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
 }
 
 /// Put the new names of columns in the formulas that use the old ones. The tables, which are on
-/// this sheet, have the new names already. Two columns can also swap theirs.
+/// this sheet, have the new names already. Each reference goes by the names from before, which
+/// its formula was calculated with, so two columns can also swap theirs.
 pub(super) fn carry_names(wb: &mut Workbook, sheet_idx: usize, renamed: &[Renamed]) {
-    // Columns that swap their names need a name in between that nobody has.
-    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
-    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
-    let between = (renamed.iter().any(swaps)).then(|| {
-        let gone = renamed.iter().map(|r| r.before.as_str());
-        unused_names(wb, gone, renamed.len())
-    });
-    let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
-        let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
+    let mut changes = Vec::new();
+    for table in &wb.sheets[sheet_idx].tables {
+        let range = table.range;
+        let own = || renamed.iter().filter(move |r| r.range == range);
+        let Some(first) = own().next() else {
+            continue;
+        };
+        let before: HashMap<&str, &String> = own().map(|r| (&*r.after, &r.before)).collect();
+        let new: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let old = new
+            .iter()
+            .map(|name| before.get(&**name).copied().unwrap_or(name));
+        let old: Vec<String> = old.cloned().collect();
+        changes.push((first, old, new));
+    }
+    for (table, old, new) in &changes {
+        let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumns {
             table_name,
-            old_col,
-            new_col,
+            old,
+            new,
             rewrite_unqualified,
         };
-        let home = Some((sheet_idx, r.range));
-        rewrite_workbook_structured_refs(wb, home, &rename(&r.display, true));
-        if !r.internal.eq_ignore_ascii_case(&r.display) {
-            rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
-        }
-    };
-    if let Some(between) = between {
-        for (r, name) in renamed.iter().zip(&between) {
-            rename(r, &r.before, name);
-        }
-        for (r, name) in renamed.iter().zip(&between) {
-            rename(r, name, &r.after);
-        }
-    } else {
-        for r in renamed {
-            rename(r, &r.before, &r.after);
+        let home = Some((sheet_idx, table.range));
+        rewrite_workbook_structured_refs(wb, home, &rename(&table.display, true));
+        if !table.internal.eq_ignore_ascii_case(&table.display) {
+            rewrite_workbook_structured_refs(wb, None, &rename(&table.internal, false));
         }
     }
 }
