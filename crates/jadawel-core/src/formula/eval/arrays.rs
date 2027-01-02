@@ -1292,6 +1292,11 @@ impl EvalCtx<'_, '_> {
                         if name == "IFERROR" || *error == CellError::Na)
                 };
                 if !value.is_one() {
+                    // One value has no size that counts. If nothing needs it, it is left alone as
+                    // beside a single value, and so is what is not known about it.
+                    if !value.cells.iter().any(is_caught) && seen::is_always_one(wb, at, &args[1]) {
+                        return self.each(&[&value], |_, values| values[0].clone());
+                    }
                     // Its size counts as well, and where the value has no more rows or columns
                     // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
                     // zero from a cell. Only the size is needed of a part that is not used, also if

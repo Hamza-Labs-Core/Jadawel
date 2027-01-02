@@ -51,6 +51,18 @@ pub(super) fn may_fill(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     found.may_fill && !look.is_barred && look.seen <= MOST_SEEN
 }
 
+/// Whether this part of a formula certainly has one value, whatever is in the cells that it reads.
+/// An `INDEX` in it that can get a zero from a cell is not certain, unless something such as `SUM`
+/// makes one value out of what it gives.
+pub(super) fn is_always_one(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
+    let mut look = Look {
+        is_inside: true,
+        is_any_cell: true,
+        ..Look::new(wb)
+    };
+    !look.part(at, expr, 0).fills() && look.seen <= MOST_SEEN
+}
+
 /// Whether an `INDEX` gives all rows or columns for a zero that is worked out.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum All {
@@ -582,6 +594,8 @@ struct Look<'a> {
     names: Names,
     /// This is in a function. There a number that is not looked at can always be a zero.
     is_inside: bool,
+    /// The number in a cell can be a zero as well, as if a function was told it.
+    is_any_cell: bool,
     /// The whole formula is worked out with blocks, also where it gives one value.
     is_grid: bool,
     /// See [`may_fill`].
@@ -596,6 +610,7 @@ impl<'a> Look<'a> {
             wb,
             names: None,
             is_inside: false,
+            is_any_cell: false,
             is_grid: false,
             is_barred: false,
             seen: 0,
@@ -604,6 +619,13 @@ impl<'a> Look<'a> {
 }
 
 impl Look<'_> {
+    fn cell(&self) -> Number {
+        Number {
+            is_told: self.is_any_cell,
+            ..Number::cell()
+        }
+    }
+
     fn find(&self, name: &str) -> Option<&Given> {
         let mut next = self.names.as_deref();
         while let Some(given) = next {
@@ -749,10 +771,10 @@ impl Look<'_> {
                 ..
             } => Seen {
                 is_line: is_whole_line(expr),
-                number: Number::cell(),
+                number: self.cell(),
                 ..Seen::sure(start_row != end_row, start_col != end_col)
             },
-            Expr::CellRef { .. } => Seen::one(Number::cell()),
+            Expr::CellRef { .. } => Seen::one(self.cell()),
             // How many cells they mean is not known before.
             Expr::Spilled(_) => Seen::anything(),
             _ if is_moving(expr) => Seen::anything(),
