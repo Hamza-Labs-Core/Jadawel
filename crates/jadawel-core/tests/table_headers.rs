@@ -1164,14 +1164,14 @@ fn letter(col: usize) -> char {
     char::from(b'A' + col as u8)
 }
 
-/// A file with `Tbl` from A1 on, with one row of data, and the formulas from A5 down.
-fn xlsx_file(headers: &[&str], formulas: &[String]) -> Vec<u8> {
+/// A file with `Tbl` from A1 on, and its headers as a file has them, with one row of data, and the formulas from A5 down.
+fn xlsx_file(headers: &[String], formulas: &[String]) -> Vec<u8> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const KINDS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const LINKS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
     let (mut top, mut data, mut columns) = (String::new(), String::new(), String::new());
     for (col, header) in headers.iter().enumerate() {
-        let (at, name, id) = (letter(col), stored(header), col + 1);
+        let (at, name, id) = (letter(col), header, col + 1);
         top += &format!("<c r=\"{at}1\" t=\"inlineStr\"><is><t>{name}</t></is></c>");
         data += &format!("<c r=\"{at}2\"><v>{}</v></c>", first_value(col));
         columns += &format!("<tableColumn id=\"{id}\" name=\"{name}\"/>");
@@ -1259,7 +1259,7 @@ type Repaired = (
     &'static [(&'static str, usize)],
 );
 
-const REPAIRED: [Repaired; 6] = [
+const REPAIRED: [Repaired; 11] = [
     (
         &["_x0041_", "_X0041_", "_X0041_2"],
         &["_x0041_", "_X0041_3", "_X0041_2"],
@@ -1292,12 +1292,75 @@ const REPAIRED: [Repaired; 6] = [
         &["_x0042_", "_X0042_3", "B2"],
         &[("_x0042_2", 2), ("B2", 2), ("_X0042_", 0)],
     ),
+    // Only a small `x` starts such a letter, and each one can be small or large.
+    (
+        &["_X0041__X0042_", "_x0041__X0042_", "A_X0042_2"],
+        &["_X0041__X0042_", "_x0041__X0042_3", "A_X0042_2"],
+        &[
+            ("_x0041__X0042_2", 2),
+            ("a_x0042_2", 2),
+            ("_x0041__X0042_", 0),
+        ],
+    ),
+    (
+        &[
+            "_X0041__X0042_",
+            "_x0041__X0042_",
+            "A_X0042_2",
+            "_X0041_B3",
+            "AB4",
+        ],
+        &[
+            "_X0041__X0042_",
+            "_x0041__X0042_5",
+            "A_X0042_2",
+            "_X0041_B3",
+            "AB4",
+        ],
+        &[
+            ("_x0041__X0042_2", 2),
+            ("_X0041__x0042_3", 3),
+            ("_x0041__x0042_4", 4),
+            ("_x0041__x0042_", 0),
+        ],
+    ),
+    // One `_` for two of them, which only one can use.
+    (
+        &["_X0041_X0042_", "_x0041_X0042_", "AX0042_2", "_X0041B3"],
+        &["_X0041_X0042_", "_x0041_X0042_4", "AX0042_2", "_X0041B3"],
+        &[
+            ("_x0041_X0042_2", 2),
+            ("_X0041_x0042_3", 3),
+            ("_x0041_x0042_", 0),
+        ],
+    ),
+    // Such a name takes no number at the end of any other. The rest do.
+    (
+        &["_x0041_", "_X0041_", "Price2"],
+        &["_x0041_", "_X0041_3", "Price2"],
+        &[("price2", 2), ("_X0041_", 0)],
+    ),
+    (
+        &["box_x", "Box_X", "Price2"],
+        &["box_x", "Box_X2", "Price2"],
+        &[("price2", 2), ("BOX_X", 0)],
+    ),
 ];
 
 /// Edit the columns, save and open again, a few times. Each formula from A5 down keeps to the
 /// column that it has here.
-fn check_cycles(mut s: EditSession, names_now: &[&str], meant: &[(String, usize)]) {
+fn check_cycles(s: EditSession, names_now: &[&str], meant: &[(String, usize)]) {
     let wanted: Vec<String> = names_now.iter().map(|name| stored(name)).collect();
+    check_stored(s, names_now, &wanted, meant);
+}
+
+/// The same with the names as the file has them in `wanted`.
+fn check_stored(
+    mut s: EditSession,
+    names_now: &[&str],
+    wanted: &[String],
+    meant: &[(String, usize)],
+) {
     let mut values: Vec<f64> = (0..names_now.len()).map(first_value).collect();
     let check = |s: &EditSession, values: &[f64]| {
         let wb = s.workbook();
@@ -1338,13 +1401,35 @@ fn a_repaired_name_in_a_file_takes_none_from_a_later_column() {
         let meant = sums_of(refs);
         let formulas: Vec<String> = meant.iter().map(|(text, _)| text.clone()).collect();
         let open = || {
-            let bytes = xlsx_file(headers, &formulas);
+            let headers: Vec<String> = headers.iter().map(|header| stored(header)).collect();
+            let bytes = xlsx_file(&headers, &formulas);
             parse_bytes(&bytes, Some("book.xlsx"), &SecurityLimits::default()).unwrap()
         };
         check_cycles(EditSession::from_workbook(open()), after, &meant);
         // Saved at once, before anything is edited.
         let again = EditSession::from_workbook(reopened(&open()));
         check_cycles(again, after, &meant);
+    }
+}
+
+/// A file may write a letter that it does not have to.
+#[test]
+fn a_name_with_a_written_letter_keeps_its_references() {
+    let headers = ["_X0041__X0042_", "_x005F_x0041__X0042_", "_x0041__X0042_2"];
+    let refs = [
+        ("_x0041__X0042_2", 2),
+        ("A_X0042_2", 2),
+        ("_x0041__X0042_", 0),
+        ("_X0041__X0042_", 0),
+    ];
+    let meant = sums_of(&refs);
+    let formulas: Vec<String> = meant.iter().map(|(text, _)| text.clone()).collect();
+    let bytes = xlsx_file(&headers.map(String::from), &formulas);
+    let open = || parse_bytes(&bytes, Some("book.xlsx"), &SecurityLimits::default()).unwrap();
+    let shown = ["_X0041__X0042_", "_x0041__X0042_3", "A_X0042_2"];
+    let wanted = [headers[0], "_x005F_x0041__X0042_3", headers[2]].map(String::from);
+    for wb in [open(), reopened(&open())] {
+        check_stored(EditSession::from_workbook(wb), &shown, &wanted, &meant);
     }
 }
 

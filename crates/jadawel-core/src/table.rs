@@ -508,11 +508,7 @@ fn units(name: &str) -> usize {
 }
 
 fn assign(used: HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<Vec<String>> {
-    let mut names = Names {
-        used,
-        next: HashMap::new(),
-        next_blank: 1,
-    };
+    let mut names = Names::new(used);
     let filled = |text: &&str| !text.trim().is_empty();
     let own = |wanted: &Wanted<'_>| match wanted {
         Wanted::Own(text) => Some(*text)
@@ -553,7 +549,9 @@ fn assign(used: HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<V
             continue;
         };
         let name = column_name(text, MAX_COLUMN_NAME);
-        *out = if names.keep(&name) {
+        // A shorter name was not in the table, and a reference could mean another column with it.
+        let is_new = units(text) > MAX_COLUMN_NAME && has_escape(&column_key(&name));
+        *out = if !is_new && names.keep(&name) {
             Some(name)
         } else if let Some(name) = names.numbered(&name, whole && own.is_some()) {
             Some(name)
@@ -566,26 +564,53 @@ fn assign(used: HashSet<String>, wanted: &[Wanted<'_>], whole: bool) -> Option<V
     out.into_iter().collect()
 }
 
+/// Whether a reference with this [`column_key`] can be written in the way of a file, with a letter
+/// such as `_x0041_`. It is one only with a small `x`, but names are found in any case: for the
+/// name `_X0041_2`, a formula can have `_x0041_2`, which means `A2` if there is no such name.
+fn has_escape(key: &str) -> bool {
+    column_text(key) != key
+}
+
 /// The names of a table while its columns get theirs.
 struct Names {
     used: HashSet<String>,
+    /// The numbers at the end of these, such as 2 and 12 for `Price12`.
+    ends: HashSet<u32>,
     /// The next number to try after a name with so many digits. The ones before it are taken, so
-    /// thousands of columns with one name do not each start again.
+    /// thousands of columns with one name do not each start again. All names with an escape share
+    /// one, without a name.
     next: HashMap<(String, u32), u32>,
     next_blank: u32,
 }
 
 impl Names {
-    /// Take this name. Returns whether it was free.
-    fn keep(&mut self, name: &str) -> bool {
-        self.used.insert(column_key(name))
+    fn new(used: HashSet<String>) -> Self {
+        let mut names = Self {
+            ends: HashSet::new(),
+            next: HashMap::new(),
+            next_blank: 1,
+            used: HashSet::new(),
+        };
+        for key in used {
+            names.take(key);
+        }
+        names
     }
 
-    /// Whether a reference with this text means no column yet. It can also have the name of one
-    /// in the way of a file, as `_x0042_2` has `B2`.
-    fn is_free(&self, name: &str) -> bool {
-        let key = column_key(name);
-        !self.used.contains(&key) && (!key.contains("_x") || !self.used.contains(&column_key(&key)))
+    /// Take a [`column_key`]. Returns whether it was free.
+    fn take(&mut self, key: String) -> bool {
+        let start = key.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        for at in start.max(key.len().saturating_sub(9))..key.len() {
+            if !key[at..].starts_with('0') {
+                self.ends.extend(key[at..].parse::<u32>());
+            }
+        }
+        self.used.insert(key)
+    }
+
+    /// Take this name. Returns whether it was free.
+    fn keep(&mut self, name: &str) -> bool {
+        self.take(column_key(name))
     }
 
     /// Take a name with a number after it, which may cut the name unless it has to be `whole`.
@@ -597,16 +622,21 @@ impl Names {
                 return None;
             }
             let start = column_name(name, room);
+            let key = column_key(&start);
+            // Each way to write the name, with a small or a large `x` in each escape, can mean
+            // another column, and all of them end with the number. So no other name may.
+            let has_escape = has_escape(&key);
+            let next = (if has_escape { String::new() } else { key }, digits);
             let end = 10_u32.pow(digits);
-            let next = self.next.entry((column_key(&start), digits));
-            let mut number = *next.or_insert((end / 10).max(2));
+            let mut number = self.next.get(&next).copied().unwrap_or((end / 10).max(2));
             let mut found = None;
             while number < end && found.is_none() {
                 let name = format!("{start}{number}");
+                let is_taken = has_escape && self.ends.contains(&number);
+                found = (!is_taken && !self.used.contains(&column_key(&name))).then_some(name);
                 number += 1;
-                found = self.is_free(&name).then_some(name);
             }
-            self.next.insert((column_key(&start), digits), number);
+            self.next.insert(next, number);
             if let Some(name) = found {
                 self.keep(&name);
                 return Some(name);
@@ -2398,5 +2428,88 @@ mod tests {
         let names = column_names(HashSet::new(), &wanted);
         assert_eq!(names, [format!("{}2", "n".repeat(254)), whole.clone()]);
         assert_eq!(whole_column_names(HashSet::new(), &wanted), None);
+    }
+
+    #[test]
+    fn many_names_with_escapes_take_no_long_time() {
+        let start = std::time::Instant::now();
+        let texts = (0..8_192).flat_map(|i| {
+            let end = format!("v{i}q");
+            [format!("_x005F_x0041_{end}"), format!("_X0041_{end}")]
+        });
+        let texts: Vec<String> = texts.collect();
+        let wanted: Vec<_> = texts.iter().map(|text| Wanted::Own(text)).collect();
+        let names = column_names(HashSet::new(), &wanted);
+        assert_eq!(names.last().unwrap(), "_X0041_v8191q8193");
+        let keys: HashSet<String> = names.iter().map(|name| column_key(name)).collect();
+        assert_eq!(keys.len(), names.len());
+        assert!(start.elapsed().as_secs() < 20);
+    }
+
+    /// The text with a small or a large letter for each `x`.
+    fn spellings(text: &str) -> Vec<String> {
+        text.chars().fold(vec![String::new()], |all, c| {
+            let letters = if c == 'x' { "xX".into() } else { c.to_string() };
+            let add = |start: String| {
+                let add = |c: char| format!("{start}{c}");
+                letters.chars().map(add).collect::<Vec<_>>()
+            };
+            all.into_iter().flat_map(add).collect()
+        })
+    }
+
+    /// Formulas find the columns as they do when they are worked out.
+    #[test]
+    fn a_number_changes_no_reference_however_it_is_written() {
+        use crate::formula::tables::column_named;
+        use crate::xml_text::to_column;
+        let find =
+            |names: &[String], text: &str| column_named(names.iter().map(String::as_str), text);
+        for text in [
+            "_x0041_",
+            "_x0041__x0042_",
+            "_x0041_x0042_",
+            "_x0041_ and _x005f_x0042_",
+            "_x005f_x0041_",
+            "box_x",
+        ] {
+            let all = spellings(text);
+            for later in &all {
+                for (first, second) in [(&all[0], &all[all.len() - 1]), (&all[1], &all[0])] {
+                    let read = |number: u32| column_text(&format!("{later}{number}")).into_owned();
+                    let shown = [
+                        first.clone(),
+                        second.clone(),
+                        read(2),
+                        read(3),
+                        "B12".into(),
+                    ];
+                    let old = shown.map(|name| to_column(&name).into_owned());
+                    let wanted = old.each_ref().map(|name| Wanted::Own(name));
+                    let new = column_names(HashSet::new(), &wanted);
+                    assert_eq!([&new[0], &new[2], &new[3]], [&old[0], &old[2], &old[3]]);
+                    assert_ne!(new[1], old[1]);
+                    for written in &all {
+                        for end in ["", "2", "3", "4", "12"] {
+                            let written = format!("{written}{end}");
+                            let before = find(&old, &written);
+                            if before.is_some() {
+                                assert_eq!(find(&new, &written), before, "{written} in {new:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_cut_takes_no_reference_either() {
+        let end = "n".repeat(248);
+        let long = format!("_x005F_x0041_{end}n");
+        let whole = format!("A{end}");
+        let names = column_names(HashSet::new(), &[Wanted::Own(&long), Wanted::Own(&whole)]);
+        assert_eq!(names[0], format!("_x005F_x0041_{}2", &end[1..]));
+        assert_eq!(names[1], whole);
     }
 }
