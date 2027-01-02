@@ -1,5 +1,6 @@
 use crate::error::{JadawelError, Result};
 use crate::model::{CellError, CellValue};
+use crate::table_xml::external_ref_len;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -158,21 +159,8 @@ pub(crate) fn tokenize_with_strings(
             }
             // Check whether a sheet qualifier `Sheet1!` follows the closing bracket.
             let after_bracket = i;
-            let mut k = after_bracket;
-            let mut saw_bang = false;
-            while k < len
-                && !matches!(
-                    chars[k],
-                    '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ';' | ')' | ' '
-                )
-            {
-                if chars[k] == '!' {
-                    saw_bang = true;
-                }
-                k += 1;
-            }
-            if saw_bang {
-                i = k;
+            if let Some(more) = external_ref_len(chars[i..].iter().copied()) {
+                i += more;
                 let raw: String = chars[start..i].iter().collect();
                 tokens.push(Token::ExternalRef(raw));
             } else {

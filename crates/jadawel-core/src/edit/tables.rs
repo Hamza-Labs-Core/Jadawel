@@ -5,7 +5,7 @@ use super::format::{too_many_formats, MAX_CELL_FORMATS};
 use super::*;
 use crate::formula::parse_formula;
 use crate::formula::tables::{cells, let_names};
-use crate::model::col_index_to_name;
+use crate::model::{col_index_to_name, RichTextRun};
 use crate::table_looks::{install, paint, paint_again, painted, Painted};
 use crate::table_xml::{
     column_name_needs_brackets, escape_sref_item, is_external_workbook_ref, is_ident_char,
@@ -20,6 +20,23 @@ pub const TABLE_ROOM_MESSAGE: &str =
 /// Shown when a table that ends in the last row of a sheet is to get a total row.
 pub const SHEET_END_MESSAGE: &str =
     "The table ends in the last row of the sheet, so there is no room for a total row.";
+
+/// Shown when a cell of a new header is more than its text says, such as a formula, a picture,
+/// or a number that is shown with fewer digits.
+pub const TABLE_HEADER_MESSAGE: &str =
+    "A cell in the header row would lose its formula, picture or exact value. Change it to text first, or turn off the header row.";
+/// Shown when a header is too long for the name of a column.
+pub const TABLE_NAME_MESSAGE: &str =
+    "A column name can have up to 255 characters. Shorten the header first.";
+
+/// Shown when a header has a letter that a formula in a file cannot have, such as a vertical
+/// tab. Without it, the formula could mean another column.
+pub const TABLE_CHARACTER_MESSAGE: &str =
+    "A header has a hidden character that formulas cannot keep in a file. Type that header again first.";
+
+/// Shown when a picture is in the cells of a new total row.
+pub const TABLE_PICTURE_MESSAGE: &str =
+    "There is a picture in the total row. Move the picture first, or turn off the total row.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -79,6 +96,149 @@ fn total_formula(table: &Table, column: &str, code: u32) -> String {
     } else {
         format!("SUBTOTAL({code},{name}[{item}])")
     }
+}
+
+/// Whether exactly this value, which is no text, can be read from `shown` again. There is no
+/// room for rounding: even the last digit of a time would be another value.
+fn says(wb: &Workbook, value: &CellValue, shown: &str) -> bool {
+    match (value, crate::typing::typed(wb, 0, shown).0) {
+        (CellValue::Number(n), CellValue::Number(read)) => *n == read,
+        (CellValue::Number(_), _) => false,
+        (value, read) => *value == read || shown == value.to_plain_string(),
+    }
+}
+
+/// These parts of a text with `\n` for every line break, also for one that two parts share.
+fn with_plain_breaks(runs: &[RichTextRun]) -> Vec<RichTextRun> {
+    let mut after_return = false;
+    let plain = runs.iter().map(|run| {
+        let mut text = String::with_capacity(run.text.len());
+        for ch in run.text.chars() {
+            match ch {
+                '\n' if after_return => {}
+                '\r' => text.push('\n'),
+                _ => text.push(ch),
+            }
+            after_return = ch == '\r';
+        }
+        RichTextRun {
+            text: text.into(),
+            font: run.font.clone(),
+        }
+    });
+    plain.filter(|run| !run.text.is_empty()).collect()
+}
+
+/// A picture in a new total row would become the total of its column, as an error.
+pub(super) fn check_no_pictures(sheet: &Sheet, line: MergedRange) -> Result<()> {
+    for row in line.start_row..=line.end_row {
+        let mut cells = sheet
+            .cells
+            .range((row, line.start_col)..=(row, line.end_col));
+        if cells.any(|(_, cell)| cell.picture().is_some()) {
+            tracing::debug!("refused a total row over a picture");
+            return Err(JadawelError::MalformedContent(TABLE_PICTURE_MESSAGE.into()));
+        }
+    }
+    Ok(())
+}
+
+/// What a cell says as a header. An error if that is not all there is to it.
+fn header_text(wb: &Workbook, cell: Option<&Cell>) -> Result<String> {
+    let Some(cell) = cell else {
+        return Ok(String::new());
+    };
+    let refused = || {
+        tracing::debug!("refused a header that would lose its content");
+        Err(JadawelError::MalformedContent(TABLE_HEADER_MESSAGE.into()))
+    };
+    if cell.formula.is_some() || cell.picture().is_some() {
+        return refused();
+    }
+    match &cell.value {
+        CellValue::Empty => Ok(String::new()),
+        text @ (CellValue::Text(_) | CellValue::RichText(_)) => {
+            let text = text.to_plain_string();
+            // A return becomes a line break.
+            let is_lost = |c: char| c != '\r' && crate::xml_text::is_written(c);
+            if !text.trim().is_empty() && text.contains(is_lost) {
+                tracing::debug!("refused a header that formulas cannot name in a file");
+                return Err(JadawelError::MalformedContent(
+                    TABLE_CHARACTER_MESSAGE.into(),
+                ));
+            }
+            Ok(text)
+        }
+        value => {
+            let shown = wb.format_cell_value(value, cell.style_id);
+            if says(wb, value, &shown) {
+                Ok(shown)
+            } else {
+                refused()
+            }
+        }
+    }
+}
+
+/// The cells of `row` as the header of a table, each with the name that its column gets. A blank
+/// one gets the name in `names` or a new one. Where a name is there already, a number is added.
+///
+/// The cells keep their links, their formats and the fonts of their text. An error if anything
+/// else would be lost.
+pub(super) fn header_cells<'a>(
+    wb: &Workbook,
+    sheet: usize,
+    row: u32,
+    cols: std::ops::RangeInclusive<u32>,
+    names: impl Fn(usize) -> Option<&'a str>,
+) -> Result<Vec<(String, Cell)>> {
+    // As the names of columns have them.
+    let with_breaks = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    let too_long = || {
+        tracing::debug!("refused a header that is too long");
+        JadawelError::MalformedContent(TABLE_NAME_MESSAGE.into())
+    };
+    let texts = cols.clone().map(|col| {
+        let text = header_text(wb, wb.sheets[sheet].get_cell(row, col))?;
+        let column = to_column(&text).into_owned();
+        Ok((text, column))
+    });
+    let texts: Vec<(String, String)> = texts.collect::<Result<_>>()?;
+    let wanted = texts.iter().enumerate().map(|(index, (text, column))| {
+        if text.trim().is_empty() {
+            Wanted::New(names(index))
+        } else {
+            Wanted::Own(column)
+        }
+    });
+    let wanted: Vec<Wanted<'_>> = wanted.collect();
+    let all = whole_column_names(&wanted).ok_or_else(too_long)?;
+    let mut out = Vec::new();
+    for ((col, (text, _)), name) in cols.zip(&texts).zip(all) {
+        let old = wb.sheets[sheet].get_cell(row, col);
+        let is_blank = text.trim().is_empty();
+        let shown = column_text(&name);
+        let mut value = CellValue::text(&*shown);
+        if !is_blank {
+            let added = shown.strip_prefix(with_breaks(text).as_str());
+            let added = added.ok_or_else(too_long)?;
+            if let Some(CellValue::RichText(runs)) = old.map(|cell| &cell.value) {
+                let mut runs = with_plain_breaks(runs);
+                if let Some(last) = runs.last_mut().filter(|_| !added.is_empty()) {
+                    last.text = format!("{}{added}", last.text).into();
+                }
+                value = CellValue::RichText(runs.into());
+            }
+        }
+        let cell = Cell {
+            value,
+            style_id: old.map_or(0, |cell| cell.style_id),
+            hyperlink: old.and_then(|cell| cell.hyperlink.clone()),
+            ..Cell::default()
+        };
+        out.push((name, cell));
+    }
+    Ok(out)
 }
 
 /// The cells of a row that has just become part of this table look like those above them.
@@ -505,7 +665,7 @@ impl EditSession {
             end_row: row,
             ..table.range
         };
-        results::check_no_results(&self.wb.sheets[sheet], line, |_| false)
+        results::check_no_results(&self.wb.sheets[sheet], line)
     }
 
     /// Before a header or a total goes away with its cells. An array formula goes as a whole or
@@ -529,7 +689,7 @@ impl EditSession {
     }
 
     /// Whether a row above or under a table has room for a header or a total. Results of a
-    /// formula take their room also where somebody cleared them.
+    /// formula take their room also where somebody cleared them, and so does a link without text.
     fn is_free(&self, index: usize, row: u32, table: &Table) -> bool {
         let sheet = &self.wb.sheets[index];
         let line = MergedRange {
@@ -537,7 +697,9 @@ impl EditSession {
             end_row: row,
             ..table.range
         };
-        let filled = |(_, cell): (_, &Cell)| !cell.value.is_empty() || cell.formula.is_some();
+        let filled = |(_, cell): (_, &Cell)| {
+            !cell.value.is_empty() || cell.formula.is_some() || cell.hyperlink.is_some()
+        };
         !sheet
             .cells
             .range((row, line.start_col)..=(row, line.end_col))

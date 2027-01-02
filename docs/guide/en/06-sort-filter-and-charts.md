@@ -112,7 +112,9 @@ Click a cell in the table and press <kbd>Ctrl+T</kbd> again. You can rename it, 
 
 **Convert to range** takes the table away. The cells keep their values and colors, and formulas that used the name of the table use its cells instead.
 
-A table cannot hold merged cells or lie over another table.
+A table cannot hold merged cells or lie over another table. It also cannot hold a formula that fills several cells, or any of its results.
+
+The cells of a header row become text and keep their links. If one holds a formula, a picture, or a number that is shown rounded, Jadawel creates no table and tells you why. Change that cell to text first, or turn off **Header row**. The same happens with a name of more than 255 characters.
 
 ## Colors, bars and icons from rules
 

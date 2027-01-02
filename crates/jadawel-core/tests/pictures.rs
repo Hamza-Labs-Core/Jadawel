@@ -5,9 +5,11 @@ mod package;
 
 use std::io::{Cursor, Write};
 
+use jadawel_core::edit::{TABLE_HEADER_MESSAGE, TABLE_PICTURE_MESSAGE};
 use jadawel_core::layout::{DisplayCommand, GridLayout, Rect, Viewport};
 use jadawel_core::model::{HorizontalAlign, MergedRange, VerticalAlign};
 use jadawel_core::picture::{InCell, Picture};
+use jadawel_core::table::{TableCreateOptions, TableOptionsPatch};
 use jadawel_core::{
     parse_bytes, write_xlsx, Clip, EditSession, MetricTextMeasurer, PasteMode, Workbook,
 };
@@ -305,6 +307,45 @@ fn a_cell_shows_its_picture() {
     };
     assert_eq!(*in_cell, Some(stands));
     assert_eq!(pictures[1].3, None);
+}
+
+/// The total of a column is a formula, and a header is a text. A picture is neither.
+#[test]
+fn a_picture_does_not_become_a_part_of_a_table() {
+    let options = |header_row, total_row| TableCreateOptions {
+        header_row,
+        total_row,
+        ..Default::default()
+    };
+    let pictures = |wb: &Workbook| [1, 2].map(|row| picture_of(wb, row, 1));
+    let there = [Some(b"another one".to_vec()), Some(PNG.to_vec())];
+    for (rows, options, why) in [
+        ((0, 2), options(true, true), TABLE_PICTURE_MESSAGE),
+        ((0, 1), options(false, true), TABLE_PICTURE_MESSAGE),
+        ((1, 2), options(true, false), TABLE_HEADER_MESSAGE),
+    ] {
+        let mut session = open(&with_cell_pictures());
+        let before = session.workbook().clone();
+        let result = session.create_table(0, rows.0, 0, rows.1, 1, options);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        let sheet = &session.workbook().sheets[0];
+        assert!(sheet.cells == before.sheets[0].cells && sheet.tables == before.sheets[0].tables);
+        assert!(!session.can_undo());
+        assert_eq!(pictures(&saved(&session).1), there);
+    }
+    // The total row of a table that is there would go over one, too. As data they stay.
+    let mut session = open(&with_cell_pictures());
+    let id = session
+        .create_table(0, 0, 0, 1, 1, options(true, false))
+        .unwrap();
+    let total = TableOptionsPatch {
+        total_row: Some(true),
+        ..Default::default()
+    };
+    let error = session.update_table_options(0, id, &total).unwrap_err();
+    assert!(error.to_string().contains(TABLE_PICTURE_MESSAGE), "{error}");
+    assert_eq!(pictures(&saved(&session).1), there);
 }
 
 #[test]
