@@ -1631,10 +1631,54 @@ fn groups_of_many_rows_add_up_to_the_same_however_they_are_put_together() {
                     let again = EditSession::from_workbook(reopened(new.workbook()));
                     for mut s in [new, again] {
                         for _ in 0..2 {
+                            s.recalculate_with_date(None).unwrap();
                             assert_eq!(value(&s, "F1"), CellValue::Number(wanted), "{formula}");
                             assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
-                            s.recalculate_with_date(None).unwrap();
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A sum just between the largest number and one that is too large. Anything small that is taken away
+/// decides it, in any order.
+#[test]
+fn a_small_group_decides_about_the_largest_number() {
+    let largest = "(2^1023-2^970)*2";
+    for (small, rows, fits) in [
+        ("-0.5", 1_000_000, true),
+        ("-1", 500_000, true),
+        ("-0.25", 2, true),
+        ("-1E-300", 1_000_000, true),
+        ("+0.5", 1_000_000, false),
+        ("+1E-300", 1_000_000, false),
+        ("+0", 1_000_000, false),
+    ] {
+        let small = format!("0*ROW(A{}:A1048576){small}", 1_048_577 - rows);
+        let small = small.as_str();
+        for order in [
+            [small, largest, "2^969", "2^969"],
+            ["2^969", largest, "2^969", small],
+            ["2^969", small, "2^969", largest],
+        ] {
+            let values = order.join(",");
+            let turned = order.map(|value| format!("-({value})")).join(",");
+            for (values, sign) in [(values, 1.), (turned, -1.)] {
+                let formula = format!("=AGGREGATE(9,6,{values})");
+                let wanted = if fits {
+                    CellValue::Number(f64::MAX * sign)
+                } else {
+                    CellValue::Error(jadawel_core::CellError::Num)
+                };
+                let new = book("", "", &formula);
+                let again = EditSession::from_workbook(reopened(new.workbook()));
+                for mut s in [new, again] {
+                    for _ in 0..2 {
+                        s.recalculate_with_date(None).unwrap();
+                        assert_eq!(value(&s, "F1"), wanted, "{formula}");
+                        assert_eq!(s.recalc_report().unsupported_cells, 0, "{formula}");
                     }
                 }
             }

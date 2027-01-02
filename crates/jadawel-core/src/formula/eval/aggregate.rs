@@ -183,10 +183,18 @@ impl Total {
         if !self.has_copies && self.plain.is_finite() {
             return self.plain / count;
         }
-        let large = self.large.value();
-        // Beside one of this size the small ones are nothing.
-        if large.abs() >= two_to(900 - Self::POWER) {
-            return large / count * two_to(Self::POWER);
+        if self.large.value().abs() >= two_to(900 - Self::POWER) {
+            // Beside one of this size the small ones only count if it is just between two numbers.
+            for part in self.small.parts {
+                let number = part * two_to(-Self::POWER);
+                // Where there is no room for it, it is enough on which side of zero it is.
+                self.large.add(if number == 0. {
+                    f64::from_bits(1).copysign(part)
+                } else {
+                    number
+                });
+            }
+            return self.large.value() / count * two_to(Self::POWER);
         }
         for part in self.large.parts {
             self.small.add(part * two_to(Self::POWER));
