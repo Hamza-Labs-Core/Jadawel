@@ -259,6 +259,8 @@ struct Number {
     /// Which error it is, if [`Self::is_error`].
     fault: Fault,
     never_zero: bool,
+    /// It is one or more, or an error, and so it is never a zero either. See [`Self::is_over`].
+    at_least_one: bool,
     /// It comes from something that a function was told, known or not. Somebody who writes
     /// `INDEX(A1:A9,B1)` wants one of the cells, but a function can be called with anything.
     is_told: bool,
@@ -267,7 +269,8 @@ struct Number {
     /// not looked at can be a zero. What such a number chooses is no different. See
     /// [`Self::settled`].
     is_answer: bool,
-    /// If it is not known, that is only because of what is in cells.
+    /// It is not known, and that is only because of what is in cells. A number of the formula that
+    /// a cell only chooses is not one.
     is_cell: bool,
 }
 
@@ -278,6 +281,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
+            at_least_one: false,
             is_told: false,
             is_answer: false,
             is_cell: false,
@@ -319,6 +323,7 @@ impl Number {
             kind: Kind::Number,
             fault: Fault::Other,
             never_zero: false,
+            at_least_one: false,
             is_told,
             is_answer: false,
             is_cell: false,
@@ -367,6 +372,52 @@ impl Number {
         }
     }
 
+    /// Whether it is certainly one or more, or an error.
+    fn is_over(self) -> bool {
+        match self.is {
+            Some(number) => !number.is_finite() || number >= 1.,
+            None => self.at_least_one,
+        }
+    }
+
+    /// The same for a number that is not known, with what is certain about its size.
+    fn sized(self, never_zero: bool, at_least_one: bool) -> Self {
+        Self {
+            never_zero: never_zero || at_least_one,
+            at_least_one,
+            ..self
+        }
+    }
+
+    /// Whether what is worked out with these two is never a zero, and whether it is one or more.
+    /// A number that is added to nothing or multiplied by one stays what it is.
+    fn size_of(self, op: BinaryOp, other: Self) -> (bool, bool) {
+        let is = |number: Self, test: fn(f64) -> bool| number.is.is_some_and(test);
+        let is_none = |number: Self| is(number, |n| n == 0.);
+        let is_not_less = |number: Self| number.is_over() || is(number, |n| n >= 0.);
+        // Dividing by one of these makes no number smaller.
+        let is_part = |number: Self| is(number, |n| n != 0. && n.abs() <= 1.);
+        let (a, b) = (self.is_never_zero(), other.is_never_zero());
+        let (over, other_over) = (self.is_over(), other.is_over());
+        match op {
+            BinaryOp::Add => (
+                (a && is_none(other)) || (b && is_none(self)),
+                (over && is_not_less(other)) || (other_over && is_not_less(self)),
+            ),
+            BinaryOp::Sub => (
+                (a && is_none(other)) || (b && is_none(self)),
+                over && is(other, |n| n <= 0.),
+            ),
+            BinaryOp::Mul => (a && b, over && other_over),
+            BinaryOp::Div => (
+                a && is_part(other),
+                over && is_part(other) && is(other, |n| n > 0.),
+            ),
+            BinaryOp::Pow => (a && is_not_less(other), over && is_not_less(other)),
+            _ => (false, false),
+        }
+    }
+
     /// The value, if a comparison with it is certain.
     fn value(self) -> Option<CellValue> {
         let number = self.is.filter(|number| number.is_finite())?;
@@ -390,10 +441,13 @@ impl Number {
             };
         }
         Self {
-            never_zero: all.iter().all(|number| number.is_never_zero()),
-            is_cell: all.iter().all(Self::is_of_cells),
+            is_cell: !all.is_empty() && all.iter().all(|number| number.is_cell),
             ..Self::unknown(is_told)
         }
+        .sized(
+            all.iter().all(|number| number.is_never_zero()),
+            all.iter().all(|number| number.is_over()),
+        )
     }
 
     /// What is worked out with these in a way that is not looked at.
@@ -436,9 +490,12 @@ impl Number {
         };
         // Nothing times any number is nothing, but it can be an error.
         let is_nothing = op == BinaryOp::Mul && (self.is == Some(0.) || other.is == Some(0.));
-        // A comparison with a text is not looked at, and can be FALSE.
-        let is_sum = matches!(op, BinaryOp::Add | BinaryOp::Sub);
-        let is_worked_out = is_sum || matches!(op, BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow);
+        // A comparison with a text is not looked at, and can be FALSE. See [`Self::settled`].
+        let is_worked_out = matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
+        );
+        let (never_zero, at_least_one) = self.size_of(op, other);
         match known {
             Some(number) => Self {
                 is_told,
@@ -448,8 +505,9 @@ impl Number {
             None => Self {
                 is_answer,
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
-                ..Self::unknown(is_told || is_nothing || (is_answer && !is_sum))
-            },
+                ..Self::unknown(is_told || is_nothing)
+            }
+            .sized(never_zero, at_least_one),
         }
     }
 }
@@ -618,13 +676,15 @@ impl Look<'_> {
                 [value] if grid.is_one() => self.part(at, &literal(value), depth),
                 values => {
                     let (rows, cols) = grid.size();
-                    let never_zero = values.len() <= MOST_VALUES
-                        && values.iter().all(|value| match value {
-                            CellValue::Number(number) => number.trunc() != 0.,
-                            CellValue::Bool(is_true) => *is_true,
-                            CellValue::Error(_) => true,
-                            _ => false,
-                        });
+                    let all_are = |test: fn(f64) -> bool| {
+                        values.len() <= MOST_VALUES
+                            && values.iter().all(|value| match value {
+                                CellValue::Number(number) => test(*number),
+                                CellValue::Bool(is_true) => *is_true,
+                                CellValue::Error(_) => true,
+                                _ => false,
+                            })
+                    };
                     // One of these can be what `IFERROR` or `IFNA` puts something else for.
                     let has_error = values
                         .iter()
@@ -634,10 +694,8 @@ impl Look<'_> {
                         .seen
                         .saturating_add(values.len().min(MOST_VALUES) as u64);
                     Seen {
-                        number: Number {
-                            never_zero,
-                            ..Number::unknown(self.is_inside || has_error)
-                        },
+                        number: Number::unknown(self.is_inside || has_error)
+                            .sized(all_are(|n| n.trunc() != 0.), all_are(|n| n >= 1.)),
                         ..Seen::sure(rows > 1, cols > 1)
                     }
                 }
@@ -682,6 +740,7 @@ impl Look<'_> {
                 });
                 number.kind = Kind::Number;
                 number.never_zero &= *op != UnaryOp::Percent;
+                number.at_least_one &= *op == UnaryOp::Pos;
                 value
             }
             Expr::Binary { left, rest } => {
@@ -824,7 +883,8 @@ impl Look<'_> {
                 // What is made of an error, or of what was said about one, is not looked at.
                 let is_choice = matches!(name, "IFERROR" | "IFNA" | "IFS" | "SWITCH");
                 let has_error = seen.iter().any(|value| {
-                    value.number.is_error() || (value.number.is_answer && name != "INDEX")
+                    let is_open = value.number.is_answer && name != "INDEX";
+                    value.number.is_error() || (is_open && !found.number.is_cell)
                 });
                 // `INDEX` says more itself. The others here get a function that says anything.
                 let is_open = self.is_inside && name != "INDEX"
@@ -1157,11 +1217,11 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
             }
         } else {
             Number {
-                never_zero: from.number.is_never_zero(),
                 is_answer: from.number.is_answer,
                 is_cell: from.number.is_cell,
                 ..Number::unknown(is_told)
             }
+            .sized(from.number.is_never_zero(), from.number.is_over())
         },
         takes_all,
         may_fill,
@@ -1376,9 +1436,27 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     );
     let is_over =
         |value: &Seen| value.number.kind == Kind::Number && value.known().is_some_and(|n| n >= 1.);
+    // These leave out the sign or what comes after the point, and a number that is not too small
+    // stays one. What they make of a cell is as ordinary as the cell.
+    let is_rounded = match (name, numbers) {
+        ("ABS" | "SIGN" | "INT" | "TRUNC", [_]) => true,
+        ("ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC", [_, digits]) => {
+            digits.is.is_some_and(|digits| digits >= 0.)
+        }
+        _ => false,
+    };
+    let (never_zero, at_least_one) = match numbers.first() {
+        Some(number) if is_rounded => {
+            let never_zero = number.is_never_zero();
+            let is_over = number.is_over() || (name == "ABS" && never_zero);
+            (never_zero, is_over)
+        }
+        _ => (false, counts || (name == "MAX" && seen.iter().any(is_over))),
+    };
     Number {
-        never_zero: counts || (name == "MAX" && seen.iter().any(is_over)),
         is_told: found.is_told || is_unsure,
+        is_cell: is_rounded && numbers.first().is_some_and(|number| number.is_cell),
         ..found
     }
+    .sized(never_zero, at_least_one)
 }
