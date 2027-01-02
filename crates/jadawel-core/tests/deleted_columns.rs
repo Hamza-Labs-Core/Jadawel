@@ -219,3 +219,187 @@ fn a_twin_keeps_its_references_in_its_table_and_in_names() {
         }
     }
 }
+
+/// The book with these names, in the program and in formulas, for its two tables. Files can have
+/// names that are alike in small letters, and an edit cannot make them.
+fn renamed(names: [(&str, &str); 2], refs: &[String]) -> EditSession {
+    let mut wb = book(["K", KELVIN, "Two", "End"], &[]).workbook().clone();
+    for (table, (name, shown)) in wb.sheets[0].tables.iter_mut().zip(names) {
+        table.name = name.into();
+        table.display_name = shown.into();
+    }
+    let mut s = EditSession::from_workbook(wb);
+    for (row, reference) in (1..).zip(refs) {
+        put(&mut s, &format!("A{row}"), &format!("=SUM({reference})"));
+    }
+    s
+}
+
+/// A table with a K in ASCII has no references with the other letter, which mean no table or
+/// another one. A table with the other letter has both.
+#[test]
+fn a_deleted_column_breaks_only_references_to_its_table() {
+    let other = format!("{KELVIN}tbl");
+    let other = other.as_str();
+    let refs = [
+        "Ktbl[K]".to_owned(),
+        format!("{other}[K]"),
+        "ktbl[_x004b_]".to_owned(),
+        format!("{other}[_x004b_]"),
+    ];
+    let apart = ["3", "20", "3", "20"];
+    let first = ["3"; 4];
+    let second = ["20"; 4];
+    for (names, before, without_first, without_second) in [
+        // Another name in the program, or the one that is shown.
+        (
+            [("Ktbl", "Ktbl"), (other, "Other")],
+            apart,
+            ["-", "20", "-", "20"],
+            ["3", "-", "3", "-"],
+        ),
+        (
+            [("Ktbl", "Shown"), ("Inner", other)],
+            apart,
+            ["-", "20", "-", "20"],
+            ["3", "-", "3", "-"],
+        ),
+        (
+            [("Inner", "Ktbl"), (other, other)],
+            apart,
+            ["-", "20", "-", "20"],
+            ["3", "-", "3", "-"],
+        ),
+        // The first table that fits has all of them.
+        ([(other, "Shown"), ("Ktbl", "Ktbl")], first, ["-"; 4], first),
+        (
+            [("Inner", other), ("Ktbl", "Other")],
+            first,
+            ["-"; 4],
+            first,
+        ),
+        // There is no other table for them.
+        (
+            [("Shown", "Shown"), (other, "Other")],
+            second,
+            second,
+            ["-"; 4],
+        ),
+    ] {
+        let twins = [(3, before), (8, before)];
+        let columns = [(2, without_first), (7, without_second)];
+        for (deleted, after) in columns.into_iter().chain(twins) {
+            let when = format!("{names:?} without {deleted}");
+            let mut s = renamed(names, &refs);
+            check(&s, &before, &when);
+            s.delete_cols(0, deleted, 1).unwrap();
+            check(&s, &after, &when);
+            assert!(s.undo());
+            check(&s, &before, &when);
+            assert!(s.redo());
+            check(&s, &after, &when);
+            s.recalculate_in_place_with_date(None).unwrap();
+            check(&s, &after, &when);
+        }
+    }
+}
+
+/// A reference to no table is not one to the deleted column.
+#[test]
+fn a_reference_without_a_table_keeps_its_text() {
+    let refs = ["K", "_x004b_", KELVIN].map(|column| format!("{KELVIN}tbl[{column}]"));
+    for names in [
+        [("Ktbl", "Ktbl"), ("Other", "Other")],
+        [("Ktbl", "Shown"), ("Other", "Other")],
+        [("Inner", "Ktbl"), ("Other", "Other")],
+    ] {
+        for (first, count) in [(2, 1), (3, 1), (2, 2)] {
+            let mut s = renamed(names, &refs);
+            put(&mut s, "A4", "=SUM(Ktbl[K])");
+            let texts = |s: &EditSession| ["A1", "A2", "A3"].map(|cell| formula(s, cell));
+            let old = texts(&s);
+            assert!(old.iter().all(|text| !text.contains("#REF!")), "{old:?}");
+            s.delete_cols(0, first, count).unwrap();
+            assert_eq!(texts(&s), old, "{names:?}");
+            let gone = formula(&s, "A4") == "SUM(#REF!)";
+            assert_eq!(gone, first == 2, "{names:?}");
+            assert!(s.undo());
+            assert_eq!(texts(&s), old);
+            assert!(s.redo());
+            assert_eq!(texts(&s), old);
+            s.recalculate_in_place_with_date(None).unwrap();
+            assert_eq!(texts(&s), old);
+        }
+    }
+}
+
+/// After the K is gone, a new reference with it finds the other letter, and goes away with that.
+#[test]
+fn columns_can_go_away_one_after_the_other() {
+    let kelvin = format!("Tbl[{KELVIN}]");
+    let refs = ["Tbl[K]", &*kelvin, "Tbl[Two]", "Tbl[[K]:[End]]"];
+    let mut s = book(["K", KELVIN, "Two", "End"], &refs);
+    let before = ["3", "5", "7", "26"];
+    let once = ["-", "5", "7", "-", "5"];
+    let twice = ["-", "-", "7", "-", "-"];
+    check(&s, &before, "before");
+    s.delete_cols(0, 2, 1).unwrap();
+    check(&s, &once[..4], "without one");
+    put(&mut s, "A5", "=SUM(Tbl[K])");
+    check(&s, &once, "with a new one");
+    s.delete_cols(0, 2, 1).unwrap();
+    check(&s, &twice, "without two");
+    assert!(s.undo());
+    check(&s, &once, "undone");
+    assert!(s.undo());
+    assert!(s.undo());
+    check(&s, &before, "all undone");
+    for _ in 0..3 {
+        assert!(s.redo());
+    }
+    check(&s, &twice, "done again");
+    s.recalculate_in_place_with_date(None).unwrap();
+    check(&s, &twice, "worked out");
+    let mut again = EditSession::from_workbook(reopened(s.workbook()));
+    check(&again, &twice, "opened");
+    again.recalculate_in_place_with_date(None).unwrap();
+    check(&again, &twice, "opened and worked out");
+}
+
+/// The names that only one sheet has.
+#[test]
+fn a_twin_keeps_its_references_in_names_of_a_sheet() {
+    let mut s = book(["K", KELVIN, "Two", "End"], &[]);
+    let kelvin = format!("Tbl[{KELVIN}]");
+    s.set_name(Some(0), None, "First", "Tbl[K]", "").unwrap();
+    s.set_name(Some(0), None, "Second", &kelvin, "").unwrap();
+    put(&mut s, "A1", "=SUM(First)");
+    put(&mut s, "A2", "=SUM(Second)");
+    let check = |s: &EditSession, texts: [&str; 2], sums: [&str; 2], when: &str| {
+        let names = s.workbook().sheets[0].local_names();
+        assert_eq!(
+            ["First", "Second"].map(|name| &*names[name]),
+            texts,
+            "{when}"
+        );
+        assert_eq!(["A1", "A2"].map(|cell| shown(s, cell)), sums, "{when}");
+    };
+    let before = (["Tbl[K]", kelvin.as_str()], ["3", "5"]);
+    let once = (["#REF!", kelvin.as_str()], ["#REF!", "5"]);
+    let twice = (["#REF!"; 2], ["#REF!"; 2]);
+    check(&s, before.0, before.1, "before");
+    s.delete_cols(0, 2, 1).unwrap();
+    check(&s, once.0, once.1, "without one");
+    s.delete_cols(0, 2, 1).unwrap();
+    check(&s, twice.0, twice.1, "without two");
+    assert!(s.undo());
+    check(&s, once.0, once.1, "undone");
+    assert!(s.undo());
+    check(&s, before.0, before.1, "all undone");
+    assert!(s.redo());
+    check(&s, once.0, once.1, "done again");
+    s.recalculate_in_place_with_date(None).unwrap();
+    check(&s, once.0, once.1, "worked out");
+    let again = EditSession::from_workbook(reopened(s.workbook()));
+    check(&again, once.0, once.1, "opened");
+}

@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use crate::formula::excel_names::{given_names, to_file, OwnFunctions};
-use crate::formula::tables::{column_named, DeletedColumns};
+use crate::formula::tables::{column_named, DeletedColumns, TableNames};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{column_text, Table, TableAutoFilter, TableColumn};
 
@@ -33,11 +33,13 @@ pub enum StructuredRefRewrite<'a> {
         new: &'a [String],
         rewrite_unqualified: bool,
     },
-    /// Delete columns of `table_name`: replaces any structured reference that meant one of them
-    /// before (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`. Another
-    /// column with a name that is only alike keeps its references.
+    /// Delete columns of a table: replaces any structured reference that meant one of them before
+    /// (qualified or, when `rewrite_unqualified`, unqualified) with `#REF!`. `table` is its sheet
+    /// and its place there among the `tables` from before the edit. Another table or column with
+    /// a name that is only alike keeps its references.
     DeleteColumns {
-        table_name: &'a str,
+        table: (usize, usize),
+        tables: &'a TableNames,
         columns: &'a DeletedColumns,
         rewrite_unqualified: bool,
     },
@@ -624,12 +626,13 @@ fn rewrite_one_sref(
             format!("{}{new_bracket}", table_ident.unwrap_or_default())
         }
         StructuredRefRewrite::DeleteColumns {
-            table_name,
+            table,
+            tables,
             columns,
             rewrite_unqualified,
         } => {
             let matches_table = match table_ident {
-                Some(t) => eq_case_insensitive(t, table_name),
+                Some(t) => tables.find(t) == Some(*table),
                 None => *rewrite_unqualified,
             };
             if !matches_table {

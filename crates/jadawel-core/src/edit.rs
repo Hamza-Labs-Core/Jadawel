@@ -57,7 +57,7 @@ use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
 use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::filter::{KnownRules, Pass};
-use crate::formula::tables::DeletedColumns;
+use crate::formula::tables::{DeletedColumns, TableNames};
 use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
     CellCoord, EvalLimits, OldResult, RecalcReport,
@@ -2733,6 +2733,8 @@ impl EditSession {
             |wb| {
                 let before = drawing_shift::axis_before(&wb.sheets[sheet_idx], false);
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                // What references mean is what they found before anything is deleted.
+                let table_names = TableNames::new(wb);
                 let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_col, count, false, true);
@@ -2777,9 +2779,11 @@ impl EditSession {
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
                     let mut deleted_tables: Vec<(String, String)> = Vec::new();
-                    let mut deleted_cols: Vec<(String, String, MergedRange, DeletedColumns)> =
-                        Vec::new();
+                    let mut deleted_cols: Vec<(usize, MergedRange, DeletedColumns)> = Vec::new();
+                    let mut next_table = 0;
                     sheet.tables.retain_mut(|tbl| {
+                        let table = next_table;
+                        next_table += 1;
                         if at_col > tbl.range.end_col {
                             return true;
                         }
@@ -2799,8 +2803,7 @@ impl EditSession {
                             let deleted = rel_start as usize..rel_end as usize + 1;
                             let names = tbl.columns.iter().map(|tc| tc.name.as_str());
                             deleted_cols.push((
-                                tbl.display_name.clone(),
-                                tbl.name.clone(),
+                                table,
                                 new_range,
                                 DeletedColumns::new(names, deleted.clone()),
                             ));
@@ -2869,27 +2872,17 @@ impl EditSession {
                         );
                     }
                 }
-                for (disp, internal, rng, columns) in deleted_cols {
+                for (table, rng, columns) in deleted_cols {
                     rewrite_workbook_structured_refs(
                         wb,
                         Some((sheet_idx, rng)),
                         &StructuredRefRewrite::DeleteColumns {
-                            table_name: &disp,
+                            table: (sheet_idx, table),
+                            tables: &table_names,
                             columns: &columns,
                             rewrite_unqualified: true,
                         },
                     );
-                    if !internal.eq_ignore_ascii_case(&disp) {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            None,
-                            &StructuredRefRewrite::DeleteColumns {
-                                table_name: &internal,
-                                columns: &columns,
-                                rewrite_unqualified: false,
-                            },
-                        );
-                    }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
                 sort_filter::refresh_visibility(wb, sheet_idx, pass);
@@ -4246,11 +4239,13 @@ fn rewrite_workbook_structured_refs(
             rewrite_unqualified: false,
         },
         StructuredRefRewrite::DeleteColumns {
-            table_name,
+            table,
+            tables,
             columns,
             ..
         } => StructuredRefRewrite::DeleteColumns {
-            table_name,
+            table: *table,
+            tables,
             columns,
             rewrite_unqualified: false,
         },

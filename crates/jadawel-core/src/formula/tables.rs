@@ -57,6 +57,40 @@ impl DeletedColumns {
     }
 }
 
+/// The sheet of a table, and its place among the tables there.
+type Place = (usize, usize);
+
+/// The names that the tables of a workbook have at some time, to see later which one a reference
+/// meant.
+#[derive(Debug)]
+pub struct TableNames {
+    /// The places of all tables with each of their two names, by that name in small
+    /// letters.
+    before: HashMap<String, Vec<(Place, String)>>,
+}
+
+impl TableNames {
+    pub(crate) fn new(wb: &Workbook) -> Self {
+        let mut before: HashMap<String, Vec<(Place, String)>> = HashMap::new();
+        for (on, sheet) in wb.sheets.iter().enumerate() {
+            for (index, table) in sheet.tables.iter().enumerate() {
+                for name in [&table.name, &table.display_name] {
+                    let same_key = before.entry(name.to_lowercase()).or_default();
+                    same_key.push(((on, index), name.clone()));
+                }
+            }
+        }
+        Self { before }
+    }
+
+    /// The table that a reference with `name` meant. It is the one that [`named`] finds.
+    pub(crate) fn find(&self, name: &str) -> Option<Place> {
+        let tables = self.before.get(&name.to_lowercase())?;
+        let found = tables.iter().find(|(_, own)| same(own, name));
+        found.map(|(place, _)| *place)
+    }
+}
+
 /// The first row and column, and the last ones, that `spec` (`[Amount]`) means in `table`
 /// for a formula in `row`.
 pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u32, u32)> {
