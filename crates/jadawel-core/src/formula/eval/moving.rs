@@ -471,6 +471,45 @@ impl EvalCtx<'_, '_> {
         self.audit = audit;
     }
 
+    /// Whether a part has no result even if each cell that is known to have none had one. `draw` is
+    /// where its random numbers begin.
+    pub(super) fn has_other_gap(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        part: &Expr,
+        draw: u64,
+        placing: Option<&Placing>,
+    ) -> bool {
+        let unknown = std::mem::take(&mut self.unknown_coords);
+        // What is known of ranges has those cells in it.
+        let totals = self.totals.take();
+        let blocks = std::mem::take(&mut self.blocks);
+        let audit = self.audit.take();
+        let before = self.take_gaps();
+        let draw = std::mem::replace(&mut self.draw, draw);
+        let mut part = part.clone();
+        if let Some(placing) = placing {
+            // The calls that stayed because of such a cell are no gaps of their own.
+            let mut placing = Placing {
+                home: placing.home,
+                read: Vec::new(),
+                names: placing.names,
+                is_plain: placing.is_plain,
+            };
+            self.walk(wb, at, &mut part, false, &mut placing);
+        }
+        self.grid(wb, at, &part);
+        let found = self.take_gaps();
+        self.has_gaps(before);
+        self.draw = draw;
+        self.audit = audit;
+        self.blocks = blocks;
+        self.totals = totals;
+        self.unknown_coords = unknown;
+        found.unsupported
+    }
+
     /// The cells that a reference reads. Those of `A1#` come with A1.
     fn read_by(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Option<RangeKey> {
         match expr {

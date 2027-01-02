@@ -220,6 +220,13 @@ fn a_reference_that_is_only_tried_has_not_read_it() {
         ("INDIRECT(\"F\"&3)+1", 10.),
         // This asks where F1 is, and not what it has.
         ("OFFSET(F1,2,0)+1", 10.),
+        // What was found out about the cells for the one that is not needed is no matter of others.
+        (
+            "IF(TRUE,IFERROR(NOSUCHTHING(1),42),INDIRECT(SUM(F1:F3)))",
+            42.,
+        ),
+        ("IF(FALSE,INDIRECT(SUM(F1:F3)),SUM(B2:B4))", 24.),
+        ("IF(FALSE,INDIRECT(MEDIAN(F1:F3)),MEDIAN(B2:B4))", 8.),
     ] {
         assert_eq!(work_out(&s, text), CellValue::Number(number), "{text}");
     }
@@ -231,6 +238,12 @@ fn a_reference_that_is_only_tried_has_not_read_it() {
         "IF(TRUE,IFERROR(INDIRECT(F1),42),7)",
         "IFERROR(LET(x,F1&\"\",INDIRECT(x)),42)",
         "LET(x,F1&\"\",IFERROR(INDIRECT(x),42))",
+        // The same cells again, whose total is known since the first time.
+        "IF(FALSE,INDIRECT(SUM(F1:F3)),SUM(F1:F3))",
+        "IFERROR(INDIRECT(SUM(F1:F3)),42)",
+        "IF(FALSE,INDIRECT(MEDIAN(F1:F3)),MEDIAN(F1:F3))",
+        "IF(FALSE,INDIRECT(LARGE(F1:F3,1)),LARGE(F1:F3,2))",
+        "IFERROR(INDIRECT(MEDIAN(F1:F3)),42)",
     ];
     for text in needed {
         let result = work_out(&s, text);
@@ -357,6 +370,70 @@ fn a_value_in_the_way_leaves_nothing_behind() {
     put(&mut s, "A1", "1");
     assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
     assert_eq!([shown(&s, "J1"), shown(&s, "K1")], ["24", "10"]);
+}
+
+/// A name of `LET` only reads the cell without a result if something needs the name.
+#[test]
+fn a_name_that_nothing_needs_has_not_read_it() {
+    let mut s = file(OPEN, true);
+    let limits = EvalLimits::default();
+    let place = (0, 0, 12);
+    let rule = |text: &str| EntryRule {
+        test: EntryTest::Formula(text.replace("F1", "$F$1").replace("F3", "$F$3")),
+        ..Default::default()
+    };
+    for (text, is_needed) in [
+        ("LET(x,F1+1,7)", false),
+        ("LET(x,SUM(F1:F3),7)", false),
+        ("LET(x,RAND()+F1,7)", false),
+        ("LET(x,F1+1,y,x*2,7)", false),
+        ("LET(x,F1+1,IF(TRUE,7,x))", false),
+        ("LET(x,F1:F3*2,IF(TRUE,7,SUM(x)))", false),
+        ("IF(TRUE,7,LET(x,F1&\"\",INDIRECT(x)))", false),
+        ("LET(x,INDIRECT(F1)&\"\",7)", false),
+        ("LET(x,F1+1,x)", true),
+        ("LET(x,F1+1,y,x*2,y)", true),
+        ("LET(x,F1+1,IF(TRUE,x,7))", true),
+        ("LET(x,F1:F3*2,IF(TRUE,SUM(x),7))", true),
+        ("IFERROR(LET(x,F1+1,x),7)", true),
+    ] {
+        let wanted = if is_needed { UNKNOWN } else { "7" };
+        put(&mut s, "M1", &format!("={text}"));
+        assert_eq!(shown(&s, "M1"), wanted, "{text}");
+        // A formula in no cell has no blocks that were not written as such.
+        if !text.contains("F1:F3*2") {
+            let result = evaluate_formula_str(s.workbook(), 0, 9, 9, text, &limits);
+            assert_eq!(result.to_plain_string(), wanted, "{text}");
+            let steps = audit::steps(s.workbook(), place);
+            let last = steps.last().unwrap();
+            assert!(last.ends_with(&format!("→ {wanted}")), "{text}: {steps:?}");
+        }
+        // A rule that is known refuses this, and one that nobody can check refuses nothing.
+        let rule = rule(&format!("=({text})>9"));
+        s.add_entry_rule(0, &[at("N1")], &rule).unwrap();
+        let misfit = s.check_entry(0, 0, 13, "5").unwrap();
+        assert_eq!(misfit.is_none(), is_needed, "{text}");
+    }
+
+    // Something else that is not known here still is not.
+    for text in ["LET(x,NOSUCHTHING(1),7)", "LET(x,F1+NOSUCHTHING(1),7)"] {
+        put(&mut s, "M1", &format!("={text}"));
+        assert_eq!(shown(&s, "M1"), UNKNOWN, "{text}");
+    }
+    // And a limit is one wherever it is met.
+    let with_steps = |max_steps: usize| {
+        let limits = EvalLimits {
+            max_steps,
+            ..Default::default()
+        };
+        evaluate_formula_str(s.workbook(), 0, 9, 9, "LET(x,F1+1,7)", &limits)
+    };
+    let limit = CellValue::Error(CellError::Limit);
+    let enough = (1..100).find(|&steps| with_steps(steps) != limit).unwrap();
+    assert!(enough > 3, "{enough}");
+    for steps in enough..enough + 5 {
+        assert_eq!(with_steps(steps), CellValue::Number(7.), "{steps}");
+    }
 }
 
 /// Without any time nothing is worked out, and nothing is lost.

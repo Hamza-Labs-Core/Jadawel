@@ -75,6 +75,7 @@ impl EvalCtx<'_, '_> {
     pub(super) fn begin(&mut self) {
         self.draw = 0;
         self.unsupported = false;
+        self.reads_unknown = false;
         self.limit_hit = false;
         self.lacks.now = None;
     }

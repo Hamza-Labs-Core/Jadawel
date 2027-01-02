@@ -1412,11 +1412,20 @@ struct EvalCtx<'a, 'c> {
     draw: u64,
 }
 
+/// Why something that was worked out has no result.
+#[derive(Clone, Copy, Default)]
+struct Gaps {
+    /// See [`EvalCtx::unsupported`].
+    unsupported: bool,
+    /// See [`EvalCtx::reads_unknown`].
+    reads_unknown: bool,
+}
+
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
 #[derive(Clone, Copy, Default)]
 struct RangeTotals {
-    /// Whether there is a cell with no known result.
-    unsure: bool,
+    /// What is said if there is a cell with no known result.
+    unsure: Gaps,
     error: Option<CellError>,
     sum: f64,
     numbers: usize,
@@ -1469,6 +1478,29 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         } else {
             self.unknown_coords.remove(&at)
         }
+    }
+
+    /// Work something out, and say what only this had no result for. Whoever keeps the one has to
+    /// keep the other, see [`Self::has_gaps`].
+    fn gaps_of<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> (T, Gaps) {
+        let before = self.take_gaps();
+        let result = work(self);
+        let found = self.take_gaps();
+        self.has_gaps(before);
+        self.has_gaps(found);
+        (result, found)
+    }
+
+    fn take_gaps(&mut self) -> Gaps {
+        Gaps {
+            unsupported: std::mem::take(&mut self.unsupported),
+            reads_unknown: std::mem::take(&mut self.reads_unknown),
+        }
+    }
+
+    fn has_gaps(&mut self, gaps: Gaps) {
+        self.unsupported |= gaps.unsupported;
+        self.reads_unknown |= gaps.reads_unknown;
     }
 
     /// Take note of a cell that a formula reads.
@@ -1996,7 +2028,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut all = self.totals_of(wb, at, &args[0])?;
                 for arg in &args[1..] {
                     let one = self.totals_of(wb, at, arg)?;
-                    all.unsure |= one.unsure;
                     all.error = all.error.or(one.error);
                     all.sum += one.sum;
                     all.numbers += one.numbers;
@@ -2015,18 +2046,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         // While arrays are worked out nothing is known for long, so each formula looks again.
         if let Some(totals) = self.totals.as_ref().and_then(|known| known.get(&key)) {
             let totals = *totals;
-            self.unsupported |= totals.unsure;
+            self.has_gaps(totals.unsure);
             return Some(totals);
         }
-        let before = std::mem::take(&mut self.unsupported);
-        let mut totals = self
-            .scan_totals(wb, key)
-            .unwrap_or_else(|error| RangeTotals {
-                error: Some(error),
-                ..RangeTotals::default()
-            });
-        totals.unsure = self.unsupported;
-        self.unsupported |= before;
+        let (found, unsure) = self.gaps_of(|ctx| ctx.scan_totals(wb, key));
+        let mut totals = found.unwrap_or_else(|error| RangeTotals {
+            error: Some(error),
+            ..RangeTotals::default()
+        });
+        totals.unsure = unsure;
         // A limit has to be met again by each formula that reads the range.
         if !self.limit_hit {
             if let Some(known) = &mut self.totals {

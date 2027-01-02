@@ -236,6 +236,8 @@ fn label(expr: &Expr, depth: u8) -> String {
             UnaryOp::Pos => format!("+{}", part(expr)),
             UnaryOp::Percent => format!("{}%", part(expr)),
         },
+        // A part that works with blocks, which nobody has written like that.
+        Expr::Call { name, args } if name == "{}" && args.len() == 1 => label(&args[0], depth),
         Expr::Call { name, args } => {
             let mut parts = args.iter().take(3).map(part).collect::<Vec<_>>();
             if args.len() > 3 {
