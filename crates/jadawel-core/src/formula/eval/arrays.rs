@@ -496,8 +496,39 @@ pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
     };
     tables::resolve(wb, at, &mut expr);
     block(wb, at, &expr, &mut Vec::new(), 0, false)
-        || seen::takes_all(wb, at, &expr)
+        || match seen::takes_all(wb, at, &expr) {
+            seen::All::Yes => true,
+            // A whole column beside it would not stay one value, also if the block is not used.
+            seen::All::Maybe => !has_whole_line(wb, at, &expr, 0),
+            seen::All::No => false,
+        }
         || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
+}
+
+/// Whether a whole row or column stands for its one cell beside the formula here. Inside of a
+/// function it is a [`block`].
+fn has_whole_line(wb: &Workbook, at: CellCoord, expr: &Expr, depth: usize) -> bool {
+    match expr {
+        Expr::RangeRef { .. } => is_whole_line(expr),
+        Expr::Name(name) => lines::definition(wb, at, name)
+            .filter(|_| depth < 8)
+            .is_some_and(|(scope, def)| has_whole_line(wb, (scope, at.1, at.2), &def, depth + 1)),
+        Expr::Unary { expr, .. } => has_whole_line(wb, at, expr, depth),
+        Expr::Binary { left, rest } => {
+            has_whole_line(wb, at, left, depth)
+                || rest
+                    .iter()
+                    .any(|(_, right)| has_whole_line(wb, at, right, depth))
+        }
+        _ => false,
+    }
+}
+
+/// Whether this is a range of whole rows or columns.
+fn is_whole_line(expr: &Expr) -> bool {
+    matches!(expr, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
+        if (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1)
+            || (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1))
 }
 
 /// `inside` a function whole columns are blocks as well.
@@ -523,11 +554,7 @@ fn block(
             end_row,
             end_col,
             ..
-        } => {
-            let whole = (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1)
-                || (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1);
-            (start_row, start_col) != (end_row, end_col) && (inside || !whole)
-        }
+        } => (start_row, start_col) != (end_row, end_col) && (inside || !is_whole_line(expr)),
         Expr::Name(name) => {
             if let Some((_, block)) = names.iter().rev().find(|(n, _)| same_name(n, name)) {
                 return *block;

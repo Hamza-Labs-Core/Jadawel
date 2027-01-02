@@ -475,13 +475,19 @@ fn a_function_that_is_not_needed_does_not_count() {
 /// The results in E1:F3. They are the same after everything is worked out again, and in a file that
 /// was opened again, before and after that. C2:C4 has ten times the numbers in B2:B4.
 fn filled(input: &str) -> Vec<String> {
+    filled_from(1, input)
+}
+
+/// The same for a formula in this row, and the two rows below it.
+fn filled_from(first: usize, input: &str) -> Vec<String> {
     let mut s = book();
     for (cell, number) in [("C2", "30"), ("C3", "90"), ("C4", "50")] {
         put(&mut s, cell, number);
     }
-    put(&mut s, "E1", input);
+    put(&mut s, &format!("E{first}"), input);
     let cells = |s: &EditSession| -> Vec<String> {
-        let rows = (1..=3).map(|row| ["E", "F"].map(|col| shown(s, &format!("{col}{row}"))));
+        let rows =
+            (first..first + 3).map(|row| ["E", "F"].map(|col| shown(s, &format!("{col}{row}"))));
         rows.map(|row| row.join(" ").trim_end().to_owned())
             .collect()
     };
@@ -1235,10 +1241,114 @@ fn a_question_about_an_error_on_the_way_to_a_fallback_has_an_answer() {
         (kind, "1/0", second, true),
         (kind_less, "1/0", all, false),
         (plain, "1/0", divided, true),
-        (plain, "2", second, false),
+        (plain, "2", second, true),
         (not, "1/0", divided, true),
     ];
     check_fallbacks(&cases);
+}
+
+/// What `NOT`, `N` and others make of such an answer can be a zero, also if the answer is none.
+#[test]
+fn what_is_made_of_an_answer_about_an_error_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let not = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,NOT(ISERROR(f(#)))))";
+    let not_missing = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,NOT(ISNA(f(#)))))";
+    let handed = "LET(f,LAMBDA(x,1),g,LAMBDA(h,NOT(ISERROR(h(#)))),@INDEX(B2:B4,g(f)))";
+    let missing = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,N(ISNA(f(#)))))";
+    let error = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,N(ISERROR(f(#)))))";
+    let given = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,N(ISNA(f(#)))))";
+    let text = "LET(f,LAMBDA(x,x),@INDEX(B2:B4,N(f(#))))";
+    let both = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,AND(ISERROR(f(1,2)),#)))";
+    let caught = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,NOT(IFERROR(f(1,2),#))))";
+    let both_caught = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,AND(IFERROR(f(1,2),1),#)))";
+    let compared = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,ISERROR(f(1,2))=#))";
+    let chosen = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,IF(ISERROR(f(#)),1,2)))";
+    // Nobody calls these.
+    let bare_not = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,NOT(ISERROR(f))))";
+    let bare_missing = "LET(f,LAMBDA(x,1),@INDEX(B2:B4,N(ISNA(f))))";
+    let cases = [
+        (not, "1,2", all, false),
+        (not, "1", first, true),
+        (not_missing, "1,2", first, true),
+        (handed, "1,2", all, false),
+        (handed, "1", first, true),
+        (missing, "1,2", all, false),
+        (missing, "1", all, false),
+        (error, "1,2", first, true),
+        (error, "1", all, false),
+        (given, "NA()", first, true),
+        (given, "1/0", all, false),
+        // The cell could have #N/A.
+        (given, "B2/0", all, false),
+        (text, "TRUE", first, true),
+        (text, "\"2\"", all, false),
+        // These are not looked at.
+        (both, "FALSE", all, false),
+        (both, "TRUE", first, false),
+        (both_caught, "FALSE", all, false),
+        (compared, "\"x\"", all, false),
+        (compared, "TRUE", first, true),
+        (caught, "1", all, false),
+        (caught, "0", first, true),
+        (chosen, "1,2", first, true),
+        (chosen, "1", second, true),
+        (bare_not, "", all, false),
+        (bare_missing, "", all, false),
+    ];
+    check_fallbacks(&cases);
+}
+
+/// A part that is perhaps not used makes no block of a whole column beside it, which stands for
+/// the cell in the row of the formula.
+#[test]
+fn a_zero_in_a_part_that_is_perhaps_used_leaves_a_whole_column_alone() {
+    let rows = "INDEX(B2:B4,1-1)";
+    let shown = |input: &str| filled_from(2, &format!("={input}"));
+    let one = |value: &str| vec![value.to_owned(), String::new(), String::new()];
+    let all = ["3", "9", "5"];
+    for (used, unused) in [
+        (
+            format!("IF(LEN(\"\"),7,{rows})"),
+            format!("IF(LEN(\"x\"),7,{rows})"),
+        ),
+        (
+            format!("IF(LEN(\"x\"),{rows},7)"),
+            format!("IF(LEN(\"\"),{rows},7)"),
+        ),
+        (
+            format!("CHOOSE(LEN(\"xx\"),7,{rows})"),
+            format!("CHOOSE(LEN(\"x\"),7,{rows})"),
+        ),
+    ] {
+        // The row of the formula is that of the 3.
+        assert_eq!(shown(&format!("B:B+{unused}")), one("10"), "{unused}");
+        assert_eq!(shown(&format!("-B:B+{unused}")), one("4"), "{unused}");
+        // All rows do not go into the one value, and nothing else is wrong.
+        assert_eq!(shown(&format!("B:B+{used}")), one("#UNKNOWN!"), "{used}");
+        // Without the column, there is room for them.
+        assert_eq!(shown(&unused), one("7"), "{unused}");
+        assert_eq!(shown(&used), all, "{used}");
+        for name in ["IFERROR", "IFNA"] {
+            let with = |value: &str| shown(&format!("B:B+{name}({value},{unused})"));
+            assert_eq!([with("NA()"), with("7")], [one("10"), one("10")], "{name}");
+        }
+    }
+    // A zero that is certainly used is the same as one that is written there. The result would be
+    // a whole column, which has no place here.
+    let whole = |input: &str| {
+        let mut s = book();
+        put(&mut s, "E2", &format!("=B:B+{input}"));
+        cells::shown(&s, "E2")
+    };
+    let written = whole("INDEX(B2:B4,0)");
+    assert_ne!(written, "10");
+    assert_eq!(whole(rows), written);
+    assert_eq!(whole(&format!("IF(LEN(\"x\"),{rows},{rows})")), written);
+    for name in ["IFERROR", "IFNA"] {
+        assert_eq!(whole(&format!("{name}(NA(),{rows})")), written, "{name}");
+        assert_eq!(shown(&format!("B:B+{name}(7,{rows})")), one("10"), "{name}");
+    }
 }
 
 /// A zero that is worked out gives all rows, and a formula that shows one value keeps it.
