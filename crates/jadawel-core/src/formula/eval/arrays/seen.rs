@@ -758,9 +758,11 @@ struct Number {
     is_cell: bool,
     /// It is not known, and what is in cells has a part in it, also if something else has.
     has_cell: bool,
-    /// It is what is in cells that have a text, TRUE or FALSE now, and no number. What adds up
-    /// leaves that out. See [`Look::leaves_out`].
-    is_text: bool,
+    /// It is what is in one of these cells, or in all of them. If they have a text, TRUE or FALSE
+    /// now, and no number, what adds up leaves that out. See [`Look::leaves_out`].
+    cells: Option<RangeKey>,
+    /// How it is there.
+    held: Held,
     /// It is not known, and can be less than one with cells that are good places, as a tenth of
     /// one is. `INDEX` leaves out what comes after the point, and then it is a zero. What is made
     /// of it stays that.
@@ -780,6 +782,18 @@ struct Number {
     work: Work,
     /// What its [`Self::line`] does not say about the values in it.
     traces: Traces,
+}
+
+/// How a function gets what is in some cells. It makes a difference for TRUE and a text, which only
+/// count as a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The cells themselves, as from `IF`, `INDEX` or a name for them.
+    Cells,
+    /// What is in them, as a block. That is what a function of the formula is told.
+    Block,
+    /// The value of one of them, as if it was written there.
+    Value,
 }
 
 /// How a number can be related to the values that it is made of, where no [`Line`] says it. What
@@ -855,7 +869,8 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
-            is_text: false,
+            cells: None,
+            held: Held::Cells,
             is_small: false,
             line: None,
             own: None,
@@ -907,7 +922,8 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
-            is_text: false,
+            cells: None,
+            held: Held::Cells,
             is_small: false,
             line: None,
             own: None,
@@ -939,6 +955,18 @@ impl Number {
     /// Whether it is known, or would be with the cells.
     fn is_of_cells(&self) -> bool {
         self.is.is_some() || self.is_cell
+    }
+
+    /// The same after it was worked out by itself: one value that came from a block is as if it was
+    /// written there.
+    fn as_value(self) -> Self {
+        Self {
+            held: match self.held {
+                Held::Block => Held::Value,
+                held => held,
+            },
+            ..self
+        }
     }
 
     /// The same where it is used. One that is there because of an answer and was not looked at can
@@ -1522,32 +1550,50 @@ impl Look<'_> {
     fn cell(&mut self, at: CellCoord, sheet: Option<&str>, row: u32, col: u32) -> Number {
         let found = self.range(at, sheet, (row, col, row, col));
         Number {
-            is_text: self.has_only_texts(at, sheet, (row, col, row, col)),
+            cells: self.placed(at, sheet, (row, col, row, col)),
             line: found.map(|(of, _)| Line::value(of)),
             sources: found.map_or(0, |(_, sources)| sources),
             ..Number::cell()
         }
     }
 
-    /// See [`Number::is_text`]. The values of a large range are not looked at.
-    fn has_only_texts(
-        &mut self,
+    /// See [`Number::cells`].
+    fn placed(
+        &self,
         at: CellCoord,
         sheet: Option<&str>,
         (r1, c1, r2, c2): (u32, u32, u32, u32),
-    ) -> bool {
-        if !self.leaves_out {
-            return false;
-        }
+    ) -> Option<RangeKey> {
         let sheet = match sheet {
+            _ if !self.leaves_out => None,
             Some(name) => self.wb.sheet_index_by_name(name),
             None => Some(at.0),
         };
-        let Some(sheet) = sheet.and_then(|index| self.wb.sheets.get(index)) else {
+        sheet.map(|sheet| (sheet, r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+    }
+
+    /// Whether something that adds up leaves this argument out.
+    fn is_left_out(&mut self, arg: &Expr, value: &Seen) -> bool {
+        let Some(cells) = value.number.cells else {
             return false;
         };
-        let (rows, cols) = (r1.min(r2)..=r1.max(r2), c1.min(c2)..=c1.max(c2));
-        let count = (u64::from(r1.abs_diff(r2)) + 1) * (u64::from(c1.abs_diff(c2)) + 1);
+        if !self.has_only_texts(cells) {
+            return false;
+        }
+        // A name has the value itself. Anything else can still be a part of a block.
+        let is_value = value.number.held == Held::Value
+            && (matches!(arg, Expr::Name(_)) || self.is_literal(arg));
+        !is_value
+    }
+
+    /// Whether there is a text, TRUE or FALSE in these cells, and no number. The values of a large
+    /// range are not looked at.
+    fn has_only_texts(&mut self, (sheet, r1, c1, r2, c2): RangeKey) -> bool {
+        let Some(sheet) = self.wb.sheets.get(sheet) else {
+            return false;
+        };
+        let (rows, cols) = (r1..=r2, c1..=c2);
+        let count = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
         if count > MOST_VALUES as u64 {
             return false;
         }
@@ -1642,6 +1688,7 @@ impl Look<'_> {
         match self.given(at, expr, depth) {
             Given::Value(mut value) => {
                 value.number.is_told = true;
+                value.number.held = Held::Block;
                 Given::Value(value)
             }
             function => function,
@@ -1672,9 +1719,12 @@ impl Look<'_> {
             let nothing = || Given::value(Seen::one(Number::blank()));
             self.give(name, args.next().unwrap_or_else(nothing));
         }
-        let found = self.part((function.sheet, at.1, at.2), body, depth + 1);
+        let mut found = self.part((function.sheet, at.1, at.2), body, depth + 1);
         self.names = outside;
         self.is_inside = was_inside;
+        if !found.fills() {
+            found.number = found.number.as_value();
+        }
         found
     }
 
@@ -1765,7 +1815,7 @@ impl Look<'_> {
                     let cells = (*start_row, *start_col, *end_row, *end_col);
                     let found = self.range(at, sheet.as_deref(), cells);
                     Number {
-                        is_text: self.has_only_texts(at, sheet.as_deref(), cells),
+                        cells: self.placed(at, sheet.as_deref(), cells),
                         sources: found.map_or(0, |(_, sources)| sources),
                         ..Number::cell()
                     }
@@ -1803,7 +1853,7 @@ impl Look<'_> {
                     UnaryOp::Percent => n / 100.,
                 });
                 number.kind = Kind::Number;
-                number.is_text = false;
+                number.cells = None;
                 number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
                 let by = match op {
                     UnaryOp::Neg => -1.,
@@ -1927,11 +1977,12 @@ impl Look<'_> {
             ("REDUCE", _) => return Seen::error(),
             _ => {}
         }
-        if let Some((sheet, definition)) = named_lambda(self.wb, at, name) {
+        if let Some((_, definition)) = named_lambda(self.wb, at, name) {
             let args = args.iter().map(|arg| self.told(at, arg, depth)).collect();
             let function = Function {
                 definition,
-                sheet,
+                // It is worked out for the sheet where it is called.
+                sheet: at.0,
                 names: None,
             };
             return self.called(at, &function, args, depth);
@@ -1993,8 +2044,13 @@ impl Look<'_> {
                         }
                     }
                     self.adds_up = true;
-                    if seen.iter().any(|value| value.number.is_text) {
-                        return self.without_texts(name, seen);
+                    let pairs = args.iter().zip(&seen);
+                    let rest: Vec<Seen> = pairs
+                        .filter(|(arg, value)| !self.is_left_out(arg, value))
+                        .map(|(_, value)| *value)
+                        .collect();
+                    if rest.len() < seen.len() {
+                        return self.without_texts(name, &rest);
                     }
                 }
                 self.is_barred |= match (name, seen.as_slice()) {
@@ -2026,8 +2082,7 @@ impl Look<'_> {
     }
 
     /// What is left for something that adds up without the cells that have no number now.
-    fn without_texts(&self, name: &str, mut seen: Vec<Seen>) -> Seen {
-        seen.retain(|value| !value.number.is_text);
+    fn without_texts(&self, name: &str, seen: &[Seen]) -> Seen {
         if seen.is_empty() {
             return Seen::one(match name {
                 "AVERAGE" => Number::error(Fault::Other),
@@ -2035,7 +2090,7 @@ impl Look<'_> {
             });
         }
         let numbers: Vec<Number> = seen.iter().map(|value| value.number).collect();
-        let mut number = number(name, &seen, &numbers);
+        let mut number = number(name, seen, &numbers);
         number.is_told |= self.is_inside && number.is.is_none();
         Seen::one(number)
     }
@@ -2086,7 +2141,12 @@ impl Look<'_> {
         let was_named = std::mem::replace(&mut self.is_named, true);
         for [name, value] in pairs {
             // The value does not know its own name.
-            let value = self.given(at, value, depth);
+            let mut value = self.given(at, value, depth);
+            if let Given::Value(value) = &mut value {
+                if !value.fills() {
+                    value.number = value.number.as_value();
+                }
+            }
             if let Expr::Name(name) = name {
                 self.give(name, value);
             }
@@ -2141,7 +2201,12 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
                     ..fallback.number
                 },
                 // Which error it is decides between the two.
-                None => Number::either(&[value.number, fallback.number], is_error),
+                // If there is a text in the cells, it is no error.
+                None => Number {
+                    cells: value.number.cells,
+                    held: value.number.held,
+                    ..Number::either(&[value.number, fallback.number], is_error)
+                },
             };
             Seen {
                 number,
@@ -2171,13 +2236,23 @@ fn result(name: &str, args: &[Expr], seen: &[Seen]) -> Seen {
             } else {
                 !seen.is_empty() && seen.len().is_multiple_of(2)
             };
+            let size = like(all());
+            // They are told values, whatever those come from, and give one of them.
+            let held = if size.fills() {
+                Held::Block
+            } else {
+                Held::Value
+            };
             Seen {
                 number: if is_complete {
-                    chosen(is_switch, seen)
+                    Number {
+                        held,
+                        ..chosen(is_switch, seen)
+                    }
                 } else {
                     Number::error(Fault::Other)
                 },
-                ..like(all())
+                ..size
             }
         }
         ("XLOOKUP", [value, list, from, rest @ ..]) => {
@@ -2375,6 +2450,8 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
                 floor: from.number.floor,
                 work: from.number.work,
                 traces: from.number.traces.and(Traces::COPY),
+                cells: from.number.cells.and_then(|cells| part_of(cells, places)),
+                held: from.number.held,
                 ..Number::unknown(is_told)
             }
             .sized(from.number.is_never_zero(), from.number.range())
@@ -2390,6 +2467,36 @@ fn index(from: Seen, places: &[Seen], size: Option<(f64, f64)>) -> Seen {
         is_many: false,
         ..found
     }
+}
+
+/// The ones of these cells that `INDEX` gives for these places, or all that it can be if a place is
+/// not known.
+fn part_of((sheet, r1, c1, r2, c2): RangeKey, places: &[Seen]) -> Option<RangeKey> {
+    if places.iter().any(|place| place.fills()) {
+        return None;
+    }
+    let (row, col) = match places {
+        [row, col] => (Some(row), Some(col)),
+        // One number for a single row counts its columns.
+        [place] if r1 == r2 => (None, Some(place)),
+        [place] => (Some(place), None),
+        _ => return None,
+    };
+    let part = |place: Option<&Seen>, first: u32, last: u32| {
+        let Some(number) = place.and_then(|place| place.known()) else {
+            return Some((first, last));
+        };
+        let number = number.trunc();
+        if number == 0. {
+            return Some((first, last));
+        }
+        let is_there = number >= 1. && number <= f64::from(last - first) + 1.;
+        let line = first + is_there.then_some(number as u32 - 1)?;
+        Some((line, line))
+    };
+    let (r1, r2) = part(row, r1, r2)?;
+    let (c1, c2) = part(col, c1, c2)?;
+    Some((sheet, r1, c1, r2, c2))
 }
 
 /// The number that `IFS` or `SWITCH` gives. What comes after a test that is certain does not
@@ -2649,21 +2756,18 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             };
         }
     }
-    // What is nothing at all is not one of the numbers that an average is made of.
-    let is_counted = |value: &&Seen| name != "AVERAGE" || value.number.kind != Kind::Blank;
     let made_of = |one: fn(Seen) -> Option<f64>| {
-        let counted = seen.iter().filter(is_counted);
-        let numbers: Option<Vec<f64>> = counted.map(|value| one(*value)).collect();
+        let numbers: Option<Vec<f64>> = seen.iter().map(|value| one(*value)).collect();
         numbers.and_then(|numbers| worked_out(name, &numbers))
     };
     let is = made_of(Seen::known);
-    // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, and an
-    // average is without it.
+    // Whether TRUE or a text counts for a sum depends on where it is. Nothing adds nothing, but
+    // whether it counts for an average is not described, see [`known_gaps`].
     let can_be_left_out = |value: &Seen| {
         let kind = value.number.kind;
         value.known().is_some_and(f64::is_finite)
             && kind != Kind::Number
-            && !(kind == Kind::Blank && matches!(name, "SUM" | "AVERAGE"))
+            && !(kind == Kind::Blank && name == "SUM")
     };
     let is_unsure = adds_up(name) && seen.iter().any(can_be_left_out);
     if let Some(is) = is.filter(|is| !is_unsure || is.is_nan()) {
@@ -2691,7 +2795,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         let Range { least, most } = Range::total(seen);
         // An average is this part of what they add up to.
         let parts = match name {
-            "AVERAGE" => seen.iter().filter(is_counted).count().max(1) as f64,
+            "AVERAGE" => seen.len() as f64,
             _ => 1.,
         };
         Range {

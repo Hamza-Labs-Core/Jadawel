@@ -116,7 +116,7 @@ fn close(expr: &mut Expr, own: &mut Vec<String>) {
     }
 }
 
-pub(in crate::formula::eval) fn named_lambda(
+pub(in crate::formula) fn named_lambda(
     wb: &Workbook,
     at: CellCoord,
     name: &str,
