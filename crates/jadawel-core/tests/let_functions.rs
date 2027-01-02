@@ -1778,6 +1778,87 @@ fn a_cell_in_the_place_of_an_error_that_is_not_made_smaller_is_one_place() {
     }
 }
 
+/// A part of a cell can be a zero, but not what is one or more whatever that part is.
+#[test]
+fn a_place_that_is_one_or_more_with_every_cell_is_one_place() {
+    let (first, second) = (["3", "", ""], ["9", "", ""]);
+    let places = [
+        "1+ABS(i/10)",
+        "ABS(i/10)+1",
+        "1+ABS(i)*0.1",
+        "1-(-ABS(i%))",
+        "-(-1-ABS(i/10))",
+        "1+ABS(0/i)",
+        "1+0/i",
+        "1+1/ABS(i)",
+        "1+ROUND(ABS(i),-1)",
+        "(i/10)^2+1",
+        "1^i",
+        "1^(i/10)",
+        "POWER(1,i)",
+        "2^ABS(i/10)",
+        "MAX(ABS(i/10),1)",
+        "IF(B3>0,1+ABS(i/10),2)",
+    ];
+    check_places_with_a_cell(&places.map(|place| (place, first, true)));
+    check_places_with_a_cell(&[
+        ("(1+ABS(i/10))*2", second, true),
+        // This is one or less than nothing.
+        ("(-1)^i", ["#VALUE!", "", ""], true),
+    ]);
+    // The same without a function, and for what a function is told.
+    check_fallbacks(&[
+        (
+            "@LET(i,IFNA(NA(),B2),INDEX(B2:B4,1+ABS(i/10)))",
+            "",
+            first,
+            true,
+        ),
+        ("@LET(i,IFNA(NA(),B2),INDEX(B2:B4,1^i))", "", first, true),
+    ]);
+    for told in ["B2", "0", "B2-3"] {
+        for place in ["1+ABS(x/10)", "1^x"] {
+            let formula = format!("LET(f,LAMBDA(x,INDEX(B2:B4,{place})),@f(#))");
+            let formula: &'static str = Box::leak(formula.into_boxed_str());
+            check_fallbacks(&[(formula, told, first, true)]);
+        }
+    }
+}
+
+/// Beside each of those there is one that can be a zero, and here most of them are.
+#[test]
+fn a_place_that_is_only_nearly_one_or_more_can_be_a_zero() {
+    let all = ["3", "9", "5"];
+    let zeros = [
+        "ABS(i/10)",
+        "1-ABS(i/10)",
+        "0.5+ABS(i/10)",
+        "1+ABS(i/10)-1",
+        "1+ABS(i/10)-2",
+        "0*(1+ABS(i/10))",
+        "1/(1+ABS(i))",
+        "ROUND(1+ABS(i/10),-1)",
+        "MIN(ABS(i/10),1)",
+        "(i/10)^2",
+        "(1^i)-1",
+        "(1^i)*0.1",
+        "0^i",
+        "0.5^ABS(i)",
+        "2^(-ABS(i))",
+        "POWER(0.5,i)",
+        "IF(B3>0,ABS(i/10),2)",
+    ];
+    check_places_with_a_cell(&zeros.map(|place| (place, all, false)));
+    // With another cell these are one.
+    check_places_with_a_cell(&[
+        ("1+i/10", ["3", "", ""], false),
+        ("(i/10)^3+1", ["3", "", ""], false),
+        ("2^(i/10)", ["3", "", ""], false),
+    ]);
+    let told = "LET(f,LAMBDA(x,INDEX(B2:B4,ABS(x/10))),@f(#))";
+    check_fallbacks(&[(told, "B2", all, false), (told, "0", all, false)]);
+}
+
 /// A part that is perhaps not used makes no block of a whole column beside it, which stands for
 /// the cell in the row of the formula.
 #[test]

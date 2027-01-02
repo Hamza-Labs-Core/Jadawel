@@ -297,6 +297,45 @@ fn a_cell_in_the_place_of_an_error_still_says_how_many_rows_a_fallback_has() {
     }
 }
 
+/// A place that is one or more with every cell says nothing about the rows, and the one beside it
+/// that can be a zero still does.
+#[test]
+fn a_place_that_is_always_one_or_more_leaves_the_rows_to_the_value() {
+    for name in ["IFERROR", "IFNA"] {
+        for (place, all) in [
+            ("1+ABS(#(NA(),A2)/10)", "3|9"),
+            ("1^#(NA(),A2+1)", "3|9"),
+            ("1-ABS(#(NA(),A2))", "3|9|50"),
+        ] {
+            let place = place.replace('#', name);
+            let formula = format!("={name}(INDEX(B2:B3,A1),INDEX(C2:C4,{place}))");
+            let steps = [
+                ("0", "1", all),
+                ("0", "0", "3|9"),
+                ("2", "1", "9"),
+                ("2", "0", "9"),
+                ("0", "1", all),
+            ];
+            for (first, second) in [("0", "1"), ("2", "0")] {
+                let mut s = book(first, second, &formula);
+                assert!(is_marked(&s, "F1"), "{formula}");
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                assert_eq!(filled(&again), filled(&s), "{formula}");
+                follow_both(&mut s, &formula, &steps);
+                follow_both(&mut again, &formula, &steps);
+            }
+        }
+        // Nothing here can have more than one value.
+        let formula = format!("=LET(i,{name}(NA(),A2),INDEX(B2:B4,1+ABS(i/10)))");
+        let mut s = book("", "0", &formula);
+        assert!(!is_marked(&s, "F1"), "{formula}");
+        for (value, wanted) in [("5", "3"), ("10", "9"), ("0", "3"), ("-20", "5")] {
+            put(&mut s, "A2", value);
+            assert_eq!(filled(&s), wanted, "{formula} for {value}");
+        }
+    }
+}
+
 /// A position is never a zero, so only the first part says how many rows there are. Something
 /// that is not looked at, and has no cell in it, can be one, and then one value is not certain.
 #[test]
