@@ -663,7 +663,7 @@ impl Spills {
             return None;
         }
         let size = (saved.rows, saved.cols);
-        let error = self.blocked(wb, at, size, &mut |_| false);
+        let error = self.blocked(wb, at, size, &saved.values, &mut |_| false);
         if error.is_none() {
             self.fill(wb, at, size, &saved.values);
             self.restored(at);
@@ -723,13 +723,14 @@ impl Spills {
         held.now = Some(range);
     }
 
-    /// Why a result cannot be shown. `spend` counts the cells that are looked at, and
-    /// says when that is too much.
+    /// Why a result with these `values` cannot be shown. `spend` counts the cells that are
+    /// looked at, and says when that is too much.
     fn blocked(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
         (rows, cols): (u32, u32),
+        values: &[CellValue],
         spend: &mut dyn FnMut(u64) -> bool,
     ) -> Option<CellError> {
         let (index, row, col) = at;
@@ -775,20 +776,29 @@ impl Spills {
         if hit {
             return Some(CellError::Spill);
         }
+        // The cells that [`put`] would add: not the one of the formula or another that is there,
+        // and none for a blank value. Values that `values` leaves out count as well.
+        let mut added = (rows as usize)
+            .saturating_mul(cols as usize)
+            .saturating_sub(values.len());
+        let others = values.iter().skip(1);
+        added += others.filter(|value| !value.is_empty()).count();
         let mut seen = 0;
         for (&(r, c), cell) in sheet.cells.scan_range((row, 0)..=(range.end_row, u32::MAX)) {
             seen += 1;
             if seen % 4096 == 0 && spend(4096) {
                 return Some(CellError::Limit);
             }
-            if (r, c) != (row, col)
-                && (range.start_col..=range.end_col).contains(&c)
-                && (cell.formula.is_some() || !cell.value.is_empty())
-            {
+            if (r, c) == (row, col) || !(range.start_col..=range.end_col).contains(&c) {
+                continue;
+            }
+            if cell.formula.is_some() || !cell.value.is_empty() {
                 return Some(CellError::Spill);
             }
+            let place = (r - row) as usize * cols as usize + (c - col) as usize;
+            added -= usize::from(values.get(place).is_some_and(|value| !value.is_empty()));
         }
-        if (rows as usize).saturating_mul(cols as usize) > self.room {
+        if added > self.room {
             return Some(CellError::Limit);
         }
         None
@@ -1081,7 +1091,8 @@ impl EvalCtx<'_, '_> {
             }
         }
         let size = (grid.size().0 as u32, grid.size().1 as u32);
-        let blocked = spills.blocked(wb, at, size, &mut |work| self.charge_work(work).is_some());
+        let mut spend = |work| self.charge_work(work).is_some();
+        let blocked = spills.blocked(wb, at, size, &grid.cells, &mut spend);
         if let Some(error) = blocked {
             if error == CellError::Limit {
                 let _ = self.hit_limit();

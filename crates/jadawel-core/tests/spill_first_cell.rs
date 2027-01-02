@@ -4,7 +4,7 @@
 use jadawel_core::formula::audit;
 use jadawel_core::validation::{EntryRule, EntryTest};
 use jadawel_core::{evaluate_formula_str, CellError, EditSession, EvalLimits, OldResult};
-use jadawel_core::{model::CellValue, Workbook};
+use jadawel_core::{model::CellValue, Cell, SecurityLimits, Workbook};
 
 mod cells;
 mod package;
@@ -324,6 +324,54 @@ fn a_formula_that_cannot_be_read_has_its_results_before_the_others() {
     assert!(s.undo());
     assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
     assert_eq!([shown(&s, "K1"), shown(&s, "M1")], ["10", "17"]);
+}
+
+/// The nine cells of the file are all that there may be. Two of them come back into their places.
+#[test]
+fn a_workbook_without_room_for_more_keeps_them_too() {
+    let limits = SecurityLimits {
+        max_materialized_cells: 9,
+        ..Default::default()
+    };
+    for formula in [OPEN, UNREAD] {
+        let bytes = saved(&file(formula, true));
+        let open = |bytes: &[u8]| EditSession::open(bytes, Some("a.xlsx"), &limits).unwrap();
+        let mut s = open(&bytes);
+        stays(&s, "opened");
+        for input in ["7", "8"] {
+            put(&mut s, "A1", input);
+            check(&s, true, input);
+            let bytes = saved(&s);
+            let cell = first(Package::read_all(&bytes).text(SALES)).to_owned();
+            assert!(cell.contains("ref=\"F1:F3\""), "{cell}");
+            s = open(&bytes);
+            stays(&s, "opened again");
+        }
+        // There is still no room for another cell.
+        assert!(s.set_cell_input(0, 20, 20, "1").is_err());
+        stays(&s, "refused");
+    }
+}
+
+/// New results take as much room as they add cells, and not one more.
+#[test]
+fn results_fill_the_last_cells_that_there_may_be() {
+    for (most, fits) in [(5, false), (6, true), (7, true)] {
+        let mut wb = session(&[("A1", "1"), ("A2", "2"), ("A3", "3")])
+            .workbook()
+            .clone();
+        let limits = SecurityLimits {
+            max_materialized_cells: most,
+            ..Default::default()
+        };
+        // One of the cells is there, as it has a format.
+        wb.sheets[0].set_cell(1, 2, Cell::default());
+        let mut s = EditSession::from_workbook(wb);
+        s.set_workbook_limits(&limits);
+        put(&mut s, "C1", "=A1:A3*2");
+        let all = column(&s, "C", 1..=3);
+        assert_eq!(all == ["2", "4", "6"], fits, "{most}: {all:?}");
+    }
 }
 
 /// If the file has no result at all, there is nothing to keep, and the cell says so.
