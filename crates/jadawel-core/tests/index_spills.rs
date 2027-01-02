@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that fill more than their own cell only for some values of the cells that they read,
 //! such as `INDEX(B2:B4,A1)`, which gives all rows for a zero.
-use jadawel_core::model::{Cell, CellValue};
-use jadawel_core::EditSession;
+use jadawel_core::edit::ReplaceIn;
+use jadawel_core::losses::ods_gaps;
+use jadawel_core::model::{Cell, CellValue, FindOptions};
+use jadawel_core::{parse_bytes, write_ods, EditSession, SecurityLimits};
 use std::io::Cursor;
 
 mod cells;
@@ -48,7 +50,10 @@ fn is_marked(s: &EditSession, cell: &str) -> bool {
 
 fn has_metadata(s: &EditSession) -> bool {
     let zip = zip::ZipArchive::new(Cursor::new(saved(s))).unwrap();
-    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = zip
+        .file_names()
+        .map(|name| name.unwrap().into_owned())
+        .collect();
     names.iter().any(|name| name == "xl/metadata.xml")
 }
 
@@ -167,6 +172,151 @@ fn a_block_with_errors_gets_the_fallback_for_each_of_them() {
         put(&mut s, "B4", "=1/0");
         follow(&mut s, formula, &[("2", one), ("0", all), ("2", one)]);
     }
+}
+
+/// The steps of [`follow`], and the same after everything is worked out again.
+fn follow_and_repeat(s: &mut EditSession, formula: &str, steps: &[(&str, &str)]) {
+    for step in steps {
+        follow(s, formula, std::slice::from_ref(step));
+        s.recalculate_with_date(None).unwrap();
+        assert_eq!(filled(s), step.1, "{formula} for {} again", step.0);
+    }
+}
+
+/// Where the value has no more rows or columns it has #N/A, and the fallback is for that too.
+#[test]
+fn a_fallback_with_more_cells_than_the_value_counts_for_the_size() {
+    for name in ["IFERROR", "IFNA"] {
+        for (args, all, one) in [
+            ("B2:B3,INDEX(C2:C4,A1)", "3|9|50", "3|9"),
+            ("B2:C2,INDEX(B3:D3,A1)", "3,30,900", "3,30"),
+            ("B2:B3,INDEX(B2:D2,A1)", "3,3,3|9,9,9", "3|9"),
+            ("B2:B3,LET(i,A1+0,INDEX(C2:C4,i))", "3|9|50", "3|9"),
+            ("LET(r,B2:B3,r),INDEX(C2:C4,A1)", "3|9|50", "3|9"),
+        ] {
+            let formula = format!("={name}({args})");
+            let steps = [("0", all), ("2", one), ("0", all), ("2", one)];
+            for first in ["0", "2"] {
+                let mut s = book(first, "", &formula);
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                follow_and_repeat(&mut s, &formula, &steps);
+                follow_and_repeat(&mut again, &formula, &steps);
+            }
+        }
+    }
+}
+
+/// An array of an older Excel has #N/A where no part has a value.
+#[test]
+fn a_fixed_array_gets_the_rows_of_a_longer_fallback() {
+    for name in ["IFERROR", "IFNA"] {
+        let formula = format!("{name}(B2:B3,INDEX(C2:C4,A1))");
+        let mut wb = session(NUMBERS).workbook().clone();
+        let cell = Cell {
+            formula: Some(formula.as_str().into()),
+            array_range: Some(at("F1:F3")),
+            ..Cell::default()
+        };
+        wb.sheets[0].set_cell(0, 5, cell);
+        let mut s = EditSession::from_workbook(wb);
+        let steps = [("0", "3|9|50"), ("2", "3|9|#N/A"), ("0", "3|9|50")];
+        follow_and_repeat(&mut s, &formula, &steps);
+        let mut s = EditSession::from_workbook(reopened(s.workbook()));
+        assert!(!is_marked(&s, "F1"), "{formula}");
+        follow_and_repeat(&mut s, &formula, &steps);
+    }
+}
+
+/// A number that `LET` works out is no zero of the formula itself, also in a file.
+#[test]
+fn a_fallback_behind_names_gives_its_cells_back() {
+    for (name, divided) in [("IFERROR", "3|9|5"), ("IFNA", "#DIV/0!")] {
+        for formula in [
+            format!("=LET(i,A2+0,{name}(A1,INDEX(B2:B4,i)))"),
+            format!("=LET(i,A2,{name}(A1,INDEX(B2:B4,i)))"),
+            format!("=LET(r,B2:B4,i,A2+0,{name}(A1,INDEX(r,i)))"),
+            format!("=LET(x,INDEX(B2:B4,A2),{name}(A1,x))"),
+            format!("=LET(x,INDEX(B2:B4,A2+0)*1,{name}(A1,x))"),
+        ] {
+            let steps = [
+                ("7", "7"),
+                ("=NA()", "3|9|5"),
+                ("=1/0", divided),
+                ("=NA()", "3|9|5"),
+                ("7", "7"),
+            ];
+            for first in ["=NA()", "7"] {
+                let mut s = book(first, "0", &formula);
+                let mut again = EditSession::from_workbook(reopened(s.workbook()));
+                assert_eq!(filled(&again), filled(&s), "{formula} for {first}");
+                follow_and_repeat(&mut s, &formula, &steps);
+                follow_and_repeat(&mut again, &formula, &steps);
+                put(&mut again, "A1", "=NA()");
+                put(&mut again, "A2", "3");
+                assert_eq!(filled(&again), "5", "{formula}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pasted_formula_fills_its_cells_too() {
+    for formula in [
+        "=INDEX($B$2:$B$4,$A$1)",
+        "=LET(i,$A$1+0,IFERROR(1/$A$1*0+9,INDEX($B$2:$B$4,i)))",
+    ] {
+        let mut s = book("2", "", formula);
+        let clip = copy(&s, "F1");
+        paste(&mut s, "J1", &clip);
+        assert!(is_marked(&s, "J1"), "{formula}");
+        for (value, wanted) in [
+            ("0", ["3", "9", "5"]),
+            ("2", ["9", "", ""]),
+            ("0", ["3", "9", "5"]),
+        ] {
+            put(&mut s, "A1", value);
+            assert_eq!(column(&s, "J", 1..=3), wanted, "{formula} for {value}");
+        }
+    }
+}
+
+#[test]
+fn replacing_a_part_of_the_formula_decides_again() {
+    let options = FindOptions {
+        match_case: false,
+        whole_cell: false,
+        formulas: true,
+        exact: false,
+    };
+    let mut s = book("0", "", "=INDEX(B2:B4,2)");
+    assert!(!is_marked(&s, "F1"));
+    let all = ReplaceIn::Sheet(0);
+    s.replace("B4,2)", "B4,A1)", options, all).unwrap();
+    assert_eq!(filled(&s), "3|9|5");
+    follow(&mut s, "replaced", &[("2", "9"), ("0", "3|9|5")]);
+    let all = ReplaceIn::Sheet(0);
+    s.replace("B4,A1)", "B4,2)", options, all).unwrap();
+    assert_eq!(filled(&s), "9");
+    assert!(!is_marked(&s, "F1"));
+}
+
+/// An OpenDocument file from here does not say which cells belong to a formula. What was in them
+/// may be typed, so it stays, and the message before the save says so.
+#[test]
+fn an_open_document_keeps_the_results_as_values_and_that_is_said_before() {
+    let plain = book("0", "", "=SUM(B2:B4)");
+    assert!(!ods_gaps(plain.workbook()).filled_cells);
+    let scalar = book("2", "", "=INDEX(B2:B4,A1)");
+    assert!(ods_gaps(scalar.workbook()).filled_cells);
+    let s = book("0", "", "=INDEX(B2:B4,A1)");
+    assert!(ods_gaps(s.workbook()).filled_cells);
+
+    let bytes = write_ods(s.workbook()).unwrap();
+    let wb = parse_bytes(&bytes, Some("again.ods"), &SecurityLimits::default()).unwrap();
+    let mut again = EditSession::from_workbook(wb);
+    assert!(!is_marked(&again, "F1"));
+    put(&mut again, "A1", "2");
+    assert_eq!(column(&again, "F", 1..=3), ["9", "9", "5"]);
 }
 
 #[test]

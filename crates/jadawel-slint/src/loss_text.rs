@@ -40,6 +40,12 @@ pub(crate) fn for_odf(book: &Workbook, missing: &[LossKind], label: &str, arabic
             "قد تختلف نتائج دوال Excel الخاصة وصيغ الصفائف",
         ),
         (
+            gaps.filled_cells,
+            "Formulas that fill several cells: only the first cell keeps the formula, and the \
+             others become fixed values that no longer change with it",
+            "الصيغ التي تملأ عدة خلايا: تبقى الصيغة في الخلية الأولى فقط، وتصبح بقية الخلايا قيمًا ثابتة لا تتغير معها",
+        ),
+        (
             gaps.covered_cells,
             "Hidden values or formulas inside merged cells",
             "القيم أو الصيغ المخفية داخل الخلايا المدمجة",
@@ -637,6 +643,13 @@ mod tests {
                 },
                 "Notes",
                 "الملاحظات",
+            ),
+            (
+                |s| {
+                    s.set_cell_input(0, 0, 3, "=INDEX(B2:B3,E1)").unwrap();
+                },
+                "the others become fixed values that no longer change with it",
+                "وتصبح بقية الخلايا قيمًا ثابتة لا تتغير معها",
             ),
             (
                 |s| {

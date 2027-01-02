@@ -504,6 +504,16 @@ pub(crate) fn can_give_block(wb: &Workbook, at: CellCoord, formula: &str) -> boo
     })
 }
 
+/// Whether a formula that has the mark keeps its one value while a fallback in it is not used,
+/// because nothing but the cells that it reads says whether it is a block. The names of a `LET`
+/// are still in it here. Once their values are in their places, a zero from a cell looks like one
+/// that is written in the formula.
+fn keeps_one(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
+    resolved(wb, at, formula).is_some_and(|expr| {
+        !is_block(wb, at, &expr) && (!has_blocks(&expr) || seen::may_fill(wb, at, &expr))
+    })
+}
+
 fn resolved(wb: &Workbook, at: CellCoord, formula: &str) -> Option<Expr> {
     let depth = EvalLimits::default().max_depth;
     let mut expr = wb.parse_formula(formula, depth).ok()?;
@@ -1177,8 +1187,7 @@ impl EvalCtx<'_, '_> {
         Ok(pairs)
     }
 
-    /// Whether the formula that fills other cells now would have one value without its mark, and
-    /// nothing but the cells that it reads says whether it is a block.
+    /// Whether [`keeps_one`] is true for the formula that is worked out with its mark now.
     fn is_one_by_now(&self, wb: &Workbook) -> bool {
         let Some(at) = self.filling else {
             return false;
@@ -1188,7 +1197,7 @@ impl EvalCtx<'_, '_> {
             .get(at.0)
             .and_then(|sheet| sheet.get_cell(at.1, at.2));
         let formula = cell.and_then(|cell| cell.formula.as_deref());
-        formula.is_some_and(|formula| !gives_block(wb, at, formula))
+        formula.is_some_and(|formula| keeps_one(wb, at, formula))
     }
 
     /// The value of a part that works with blocks, where one value is expected.
@@ -1283,15 +1292,10 @@ impl EvalCtx<'_, '_> {
                         if name == "IFERROR" || *error == CellError::Na)
                 };
                 if !value.is_one() {
-                    // A fallback with several values counts for the size. Another one is only
-                    // worked out if it is there for an error.
-                    let is_needed =
-                        value.cells.iter().any(is_caught) || seen::can_fill(wb, at, &args[1]);
-                    let fallback = if is_needed {
-                        self.grid(wb, at, &args[1])
-                    } else {
-                        Grid::one(CellValue::Empty)
-                    };
+                    // Its size counts as well, and where the value has no more rows or columns
+                    // there is #N/A. That cannot be seen before, as an `INDEX` in it can get a
+                    // zero from a cell.
+                    let fallback = self.grid(wb, at, &args[1]);
                     return self.each(&[&value, &fallback], |_, values| {
                         let is_other = unknown(&values[1]) || is_caught(&values[0]);
                         values[usize::from(is_other)].clone()

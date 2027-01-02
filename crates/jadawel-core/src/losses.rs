@@ -400,8 +400,11 @@ pub struct OdsGaps {
     pub tables: bool,
     /// The password of a sheet, if it is one of an Excel file.
     pub protection: bool,
-    /// Functions that only Excel has, and formulas in several cells.
+    /// Functions that only Excel has, and array formulas in one cell.
     pub formulas: bool,
+    /// Formulas that fill several cells, or can do so. The file has the formula in the first one,
+    /// and the results in the others as if somebody had typed them.
+    pub filled_cells: bool,
     /// Values and formulas under merged cells.
     pub covered_cells: bool,
     /// Paper, margins, headers, breaks, print areas and titles, if somebody chose them.
@@ -444,8 +447,12 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
             gaps.formats |= matches!(cell.value, CellValue::RichText(_))
                 || kept.get(cell.style_id) == Some(&false);
             gaps.charts |= cell.picture.is_some();
-            gaps.formulas |= cell.array_range.is_some()
-                || cell.spill.is_some()
+            let has_more = |area: MergedRange| {
+                (area.start_row, area.start_col) != (area.end_row, area.end_col)
+            };
+            let fills = cell.spill.is_some() || cell.array_range.is_some_and(has_more);
+            gaps.filled_cells |= fills;
+            gaps.formulas |= (cell.array_range.is_some() && !fills)
                 || cell
                     .formula
                     .as_deref()
@@ -459,6 +466,7 @@ pub fn ods_gaps(wb: &Workbook) -> OdsGaps {
         tables = gaps.tables,
         protection = gaps.protection,
         formulas = gaps.formulas,
+        filled_cells = gaps.filled_cells,
         covered_cells = gaps.covered_cells,
         page_setup = gaps.page_setup,
         "checked what an open document keeps in part"

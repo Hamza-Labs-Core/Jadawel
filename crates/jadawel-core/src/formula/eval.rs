@@ -1369,8 +1369,7 @@ struct EvalCtx<'a, 'c> {
     /// See [`random_seed`].
     seed: u64,
     draw: u64,
-    /// The cell of a formula that can fill others, if only the cells that it reads say whether it
-    /// works with blocks.
+    /// The cell of the formula that can fill others, while it is worked out.
     filling: Option<CellCoord>,
 }
 
