@@ -236,6 +236,25 @@ impl Seen {
         }
     }
 
+    /// What this is as a part of a sum, if it counts.
+    fn total(self) -> Range {
+        if self.fills() {
+            Range::ANY
+        } else {
+            self.number.range()
+        }
+    }
+
+    /// Whether it counts for a sum wherever it is.
+    fn counts(self) -> bool {
+        let number = self.number;
+        !self.fills()
+            && match number.is {
+                Some(_) => number.kind == Kind::Number,
+                None => number.is_number,
+            }
+    }
+
     /// The number, if it is the only value.
     fn known(self) -> Option<f64> {
         self.number.is.filter(|_| !self.fills())
@@ -373,15 +392,34 @@ impl Range {
         is_one.then(|| Line::fixed(self.least))
     }
 
+    /// What `SUM` or `AVERAGE` certainly gives for these, if that is no zero for `INDEX`. Rounding
+    /// keeps the order of two numbers, so what the ends of them give in the same steps are the
+    /// ends of the result. One that may be left out is nothing for a sum.
+    fn proven(name: &str, all: &[Seen]) -> Option<Self> {
+        let parts = match name {
+            "SUM" => 1.,
+            "AVERAGE" if all.iter().all(|value| value.counts()) => all.len() as f64,
+            _ => return None,
+        };
+        let total = all.iter().fold(Self::only(0.), |total, value| {
+            let range = value.total();
+            total.plus(if value.counts() {
+                range
+            } else {
+                range.or(Self::only(0.))
+            })
+        });
+        let found = Self {
+            least: total.least / parts,
+            most: total.most / parts,
+        };
+        (found.least >= 1. || found.most <= -1.).then_some(found)
+    }
+
     /// What `SUM` gives for these, which it adds in this order, if all of them count.
     fn total(all: &[Seen]) -> Self {
-        all.iter().fold(Self::only(0.), |total, value| {
-            total.plus(if value.fills() {
-                Self::ANY
-            } else {
-                value.number.range()
-            })
-        })
+        all.iter()
+            .fold(Self::only(0.), |total, value| total.plus(value.total()))
     }
 
     /// All numbers of both.
@@ -768,6 +806,9 @@ struct Number {
     is_cell: bool,
     /// It is not known, and what is in cells has a part in it, also if something else has.
     has_cell: bool,
+    /// It is not known, and certainly a number if it is no error: something was worked out. What
+    /// only was chosen can be a text or TRUE, which a sum leaves out in some places.
+    is_number: bool,
     /// It is what is in one of these cells, or in all of them. If they have a text, TRUE or FALSE
     /// now, and no number, what adds up leaves that out. See [`Look::leaves_out`].
     cells: Option<RangeKey>,
@@ -879,6 +920,7 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
+            is_number: false,
             cells: None,
             held: Held::Cells,
             is_small: false,
@@ -932,6 +974,7 @@ impl Number {
             is_answer: false,
             is_cell: false,
             has_cell: false,
+            is_number: false,
             cells: None,
             held: Held::Cells,
             is_small: false,
@@ -1430,6 +1473,7 @@ impl Number {
                 is_answer,
                 is_cell: is_worked_out && self.is_of_cells() && other.is_of_cells(),
                 has_cell: self.has_cell || other.has_cell,
+                is_number: is_worked_out,
                 is_small: self.is_small || other.is_small || (is_scaled && !stays),
                 line,
                 own,
@@ -1866,6 +1910,7 @@ impl Look<'_> {
                     UnaryOp::Percent => n / 100.,
                 });
                 number.kind = Kind::Number;
+                number.is_number |= *op != UnaryOp::Pos;
                 number.cells = None;
                 number.is_small |= *op == UnaryOp::Percent && number.is.is_none();
                 let by = match op {
@@ -2817,6 +2862,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
         }
     });
     let is_nothing = total.is_some_and(Range::is_all_zero);
+    let proven = Range::proven(name, seen);
     // Beside others, such a number is as one that is written there, but for those that can be one
     // of its kind.
     let meets_fixed = name == "SUM" && meets_fixed(seen);
@@ -2923,6 +2969,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
             };
             (false, range)
         }
+        ("SUM" | "AVERAGE", _) => (false, proven.unwrap_or(Range::ANY)),
         _ if is_truth(name) => (false, Range::TRUTH),
         _ if counts(name) => (false, Range::over(1.)),
         _ => (false, Range::ANY),
@@ -2967,6 +3014,7 @@ fn number(name: &str, seen: &[Seen], numbers: &[Number]) -> Number {
     Number {
         is_told: found.is_told || is_unsure || is_nothing,
         is_cell: is_digits && numbers.iter().all(Number::is_of_cells),
+        is_number: is_digits || adds_up(name) || matches!(name, "POWER" | "MOD"),
         is_small: is_digits && (!is_rounded || numbers.iter().any(|number| number.is_small)),
         is_rest: matches!((name, numbers), ("MOD", [_, by]) if by.is.is_some_and(is_divisor)),
         // A sign is no more than one, and the others keep a whole number that is less.
