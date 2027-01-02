@@ -579,10 +579,26 @@ fn a_search_by_halves_reads_whole_columns_as_far_as_they_are_used() {
     assert_eq!(three(&s, "J5"), ["five", "", ""]);
     assert_eq!(three(&s, "J6"), ["nine", "", ""]);
     assert_eq!(three(&s, "J7"), ["five", "", ""]);
-    // That only counts results that were kept.
-    assert_eq!(s.recalc_report().unsupported_cells, 0);
+    // Each of these has no result, and no other cell. None keeps an old one.
+    let report = s.recalc_report();
+    let without: Vec<_> = report.unsupported_coords.iter().copied().collect();
+    assert_eq!(without, [0, 1, 2, 3, 7].map(|row| (0, row, 9)));
+    assert_eq!(report.unsupported_cells, 5);
+    assert!(report.old_results.is_empty(), "{:?}", report.old_results);
     put(&mut s, "A3", "30");
     assert_eq!(three(&s, "J1"), ["new", "3", ""]);
+    // In order and without equal ones all of them have a result again.
+    put(&mut s, "A2", "20");
+    for (cell, expected) in [
+        ("J1", ["new", "3", ""]),
+        ("J2", ["b", "2", ""]),
+        ("J3", ["new", "3", ""]),
+        ("J4", ["none", "", ""]),
+        ("J8", ["3", "", ""]),
+    ] {
+        assert_eq!(three(&s, cell), expected, "{cell}");
+    }
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
 }
 
 /// A workbook with a list in column A, and three searches in it that a file has results for.
