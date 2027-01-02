@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Functions that `LET` gives a name, such as `LET(f,LAMBDA(x,x*2),f(3))`.
 use jadawel_core::formula::{parse_formula, shown_formula, DependencyGraph};
+use jadawel_core::model::{Cell, CellValue};
 use jadawel_core::EditSession;
 
 mod cells;
@@ -2979,28 +2980,158 @@ fn a_text_that_is_put_in_a_cell_with_a_name_changes_what_is_certain() {
     }
 }
 
+const LIMIT: &str = "#LIMIT!";
+
+/// Names of the workbook that say nothing, and a function that reads Z1.
+fn with_many_names() -> EditSession {
+    let mut wb = book().workbook().clone();
+    for (name, text) in [
+        ("ReadZ", "LAMBDA(x,$Z$1)"),
+        ("Outer", "LAMBDA(x,ReadZ(x))"),
+        (
+            "Several",
+            "LAMBDA(first,second,LET(third,first,third+second))",
+        ),
+    ] {
+        wb.defined_names.insert(name.into(), text.into());
+    }
+    for index in 1..=256 {
+        wb.defined_names.insert(format!("Pad_{index}"), "0".into());
+    }
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "Y1", "5");
+    put(&mut s, "Z1", "=Y1+1");
+    put(&mut s, "B9", "=Y1*2");
+    s
+}
+
+fn pads(count: usize) -> String {
+    (1..=count).map(|index| format!("+Pad_{index}")).collect()
+}
+
+/// A name counts once, however it is written and used. What a function calls its parameters is no
+/// name of the workbook, and neither is what makes it a function.
+#[test]
+fn only_names_of_the_workbook_count_as_names_to_follow() {
+    for (formula, room, wanted) in [
+        ("ReadZ(1)", 255, "6"),
+        ("readz(1)+READZ(2)*0+pad_1+PAD_2", 255, "6"),
+        // Used as a value, it is the same one.
+        ("ReadZ(1)+IF(TRUE,0,ReadZ)", 254, "6"),
+        ("Several(1,2)", 255, "3"),
+        ("LAMBDA(one,two,one+two)(1,2)+ReadZ(1)", 255, "9"),
+        ("LET(f,LAMBDA(q,q*0),f(1))+ReadZ(1)", 255, "6"),
+        // Two of them.
+        ("Outer(1)", 254, "6"),
+        ("ReadZ(1)+Several(1,2)", 254, "9"),
+    ] {
+        for (count, wanted) in [(room, wanted), (room + 1, LIMIT)] {
+            for formula in [
+                format!("={formula}{}", pads(count)),
+                format!("=0{}+{formula}", pads(count)),
+            ] {
+                let mut s = with_many_names();
+                put(&mut s, "A1", &formula);
+                assert_eq!(shown(&s, "A1"), wanted, "{formula}");
+                let is_known = wanted != LIMIT;
+                assert_eq!(s.recalc_report().incomplete(), !is_known, "{formula}");
+                // Nobody has marked the names of this one.
+                let parsed = [((0, 0, 0), parse_formula(&formula[1..], 64).unwrap())].into();
+                let graph = DependencyGraph::try_build(s.workbook(), &parsed);
+                assert_eq!(graph.is_some(), is_known, "{formula}");
+            }
+        }
+    }
+}
+
+/// What is found of a formula with too many names depends on where they are. That is no reason to
+/// call it a circle, nor to take the result of a file away.
+#[test]
+fn a_formula_with_too_many_names_is_no_circle_and_keeps_the_result_of_a_file() {
+    let readers = [
+        ("A1", "Z1+1"),
+        ("A3", "IFERROR(Z1,1)"),
+        ("A4", "INDIRECT(\"Z1\")+1"),
+        ("A5", "SUM(Y1:Z1)"),
+        ("A6", "A1*0"),
+    ];
+    // Without the values that a file has for them, unless there is one here.
+    let open = |cells: &[(&str, &str, Option<f64>)]| {
+        let mut wb = with_many_names().workbook().clone();
+        for (name, formula, number) in cells {
+            let place = at(name);
+            let cell = Cell {
+                value: number.map_or(CellValue::Empty, CellValue::Number),
+                formula: Some(formula.trim_start_matches('=').into()),
+                ..Cell::default()
+            };
+            wb.sheets[0].set_cell(place.start_row, place.start_col, cell);
+        }
+        EditSession::from_workbook(wb)
+    };
+    for cached in [None, Some(42.)] {
+        let kept = cached.map_or(LIMIT, |_| "42");
+        for formula in [
+            format!("=ReadZ(1){}", pads(256)),
+            format!("=0{}+ReadZ(1)", pads(256)),
+        ] {
+            let mut cells = vec![("Z1", formula.as_str(), cached), ("C1", "Z1+0", cached)];
+            cells.extend(readers.map(|(at, reads)| (at, reads, None)));
+            let mut s = open(&cells);
+            for input in ["5", "7", "5"] {
+                put(&mut s, "Y1", input);
+                s.recalculate_in_place_with_date(None).unwrap();
+                assert_eq!(shown(&s, "Z1"), kept, "{formula}");
+                assert_eq!(shown(&s, "C1"), kept, "{formula}");
+                for (at, reads) in readers {
+                    assert_eq!(shown(&s, at), LIMIT, "{reads} of {formula}, {cached:?}");
+                }
+                let report = s.recalc_report();
+                assert_eq!(report.circular_cells, 0, "{formula}");
+                assert!(report.incomplete() && !report.timed_out, "{formula}");
+            }
+
+            // The older way to enter a formula for several cells.
+            let s = open(&[("D1", formula.as_str(), cached), ("E1", "D2+1", None)]);
+            let mut wb = s.workbook().clone();
+            wb.sheets[0].get_cell_mut(0, 3).unwrap().array_range = Some(at("D1:D2"));
+            if let Some(number) = cached {
+                let cell = Cell {
+                    value: CellValue::Number(number),
+                    ..Cell::default()
+                };
+                wb.sheets[0].set_cell(1, 3, cell);
+            }
+            let mut s = EditSession::from_workbook(wb);
+            for _ in 0..2 {
+                s.recalculate_in_place_with_date(None).unwrap();
+                assert_eq!(shown(&s, "D1"), kept, "{formula}");
+                if cached.is_some() {
+                    assert_eq!(shown(&s, "D2"), kept, "{formula}");
+                }
+                assert_eq!(shown(&s, "E1"), LIMIT, "{formula}, {cached:?}");
+            }
+        }
+        // With one name less all that it reads is known, and it is a circle.
+        for formula in [
+            format!("=ReadZ(1){}", pads(255)),
+            format!("=0{}+ReadZ(1)", pads(255)),
+        ] {
+            let mut s = open(&[("Z1", formula.as_str(), cached), ("A1", "Z1+1", None)]);
+            for _ in 0..2 {
+                s.recalculate_in_place_with_date(None).unwrap();
+                assert_eq!([shown(&s, "Z1"), shown(&s, "A1")], ["#CIRC!"; 2]);
+                assert_eq!(s.recalc_report().circular_cells, 1, "{formula}");
+            }
+        }
+    }
+}
+
 /// Only so many names of one formula are followed. One with more of them could read anything, also
 /// its own cell, so it has no result. The others are worked out.
 #[test]
 fn a_formula_with_too_many_names_to_follow_has_no_result() {
-    const LIMIT: &str = "#LIMIT!";
-    let start = || {
-        let mut wb = book().workbook().clone();
-        wb.defined_names
-            .insert("ReadZ".into(), "LAMBDA(x,$Z$1)".into());
-        for index in 1..=256 {
-            wb.defined_names.insert(format!("Pad_{index}"), "0".into());
-        }
-        let mut s = EditSession::from_workbook(wb);
-        put(&mut s, "Y1", "5");
-        put(&mut s, "Z1", "=Y1+1");
-        put(&mut s, "B9", "=Y1*2");
-        s
-    };
-    let pads = |count: usize| {
-        let names = (1..=count).map(|index| format!("+Pad_{index}"));
-        names.collect::<String>()
-    };
+    let start = with_many_names;
     // The function is found last, and is the first one too many.
     let (most, too_many) = (pads(255), pads(256));
     let last = format!("=ReadZ(1){too_many}");
