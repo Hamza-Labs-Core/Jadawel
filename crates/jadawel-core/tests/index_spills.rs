@@ -516,11 +516,28 @@ fn a_fallback_with_a_zero_that_is_worked_out_counts_for_the_size() {
                 }
             }
         }
+        // A name that is taken away from itself is nothing, also in a function.
+        for fallback in [
+            "LET(i,A1,f,LAMBDA(v,INDEX(v,i-i)),f(C2:C4))",
+            "LET(i,A1,INDEX(C2:C4,(i-i)*2))",
+            "LET(i,A1,f,LAMBDA(v,INDEX(v,i*2-i-i)),f(C2:C4))",
+        ] {
+            let formula = format!("={name}(B2:B3,{fallback})");
+            for value in ["1", "0", "7"] {
+                let s = book(value, "", &formula);
+                assert_eq!(filled(&s), "3|9|50", "{formula} for {value}");
+                let again = EditSession::from_workbook(reopened(s.workbook()));
+                assert_eq!(filled(&again), "3|9|50", "{formula} for {value}");
+            }
+        }
         for place in [
             "MATCH(9,B2:B4,0)",
             "1+ABS(A1)",
             "INDEX({1},1)",
             "1+LEN(\"x\")",
+            "1+(A1=9)",
+            "ROUND(0.5+ABS(A1/10),0)",
+            "LET(i,A1,1+(i-i))",
         ] {
             let formula = format!("={name}(B2:B3,INDEX(C2:C4,{place}))");
             assert_eq!(filled(&book("1", "", &formula)), "3|9", "{formula}");
