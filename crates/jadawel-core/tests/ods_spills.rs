@@ -1136,12 +1136,28 @@ fn a_damaged_mark_takes_no_cells() {
         format!("3 3 1 {formula} {formula}"),
         format!("3 2 1 {formula} {results}"),
         format!("3 4 1 {formula} {results}"),
+        format!("3 3 2 {formula} {results}"),
+        format!("3 1 3 {formula} {results}"),
     ];
     for mark in &others {
         let mut s = open_flat(&with(&xml, MARK, mark));
         assert_eq!(state(&s, "F1"), (true, None), "{mark}");
-        put(&mut s, "A1", "2");
-        assert_eq!(filled(&s), "9|9|5", "{mark}");
+        // It neither takes them away nor writes over them, also not after the next file.
+        for _ in 0..2 {
+            for (value, wanted) in [("2", "9|9|5"), ("0", "#SPILL!|9|5"), ("2", "9|9|5")] {
+                put(&mut s, "A1", value);
+                assert_eq!(filled(&s), wanted, "{mark} for {value}");
+                assert_eq!(state(&s, "F1"), (true, None), "{mark} for {value}");
+            }
+            s = again(s.workbook(), "fods");
+            assert_eq!(state(&s, "F1"), (true, None), "{mark} again");
+        }
+        // Once they are gone, the formula fills them and has them as its own.
+        put(&mut s, "F2", "");
+        put(&mut s, "F3", "");
+        put(&mut s, "A1", "0");
+        assert_eq!(filled(&s), "3|9|5", "{mark}");
+        assert_eq!(state(&s, "F1"), (true, Some(at("F1:F3"))), "{mark}");
     }
     // The size of an array counts if it is one, with our mark and without it.
     let xml = with_size(&xml, "3", "1");
@@ -1295,10 +1311,12 @@ fn results_without_room_to_look_at_them_are_saved_as_values() {
 /// results after it, however many formulas give the same one.
 #[test]
 fn repeated_long_results_without_room_leave_it_to_the_others() {
-    let address = format!("https://example.org/{}", "a".repeat(3_200));
+    // As long as a link can be. There is room for one of them and not for two.
+    let address = format!("https://example.org/{}", "a".repeat(2_028));
+    assert_eq!(address.len(), 2_048);
     for (text, link, room) in [
         ("=REPT(\"long \",6400)", None, 1_100),
-        ("x", Some(address.as_str()), 130),
+        ("x", Some(address.as_str()), 90),
         ("=REPT(\"long \",3200)", Some("https://example.org/"), 1_100),
     ] {
         let mut s = session(&[("A1", "0"), ("B2", "3"), ("B3", text)]);
