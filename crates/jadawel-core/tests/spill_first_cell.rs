@@ -241,6 +241,43 @@ fn a_result_on_the_way_does_not_take_their_place() {
     assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
 }
 
+/// An older array formula reads the results, so it changes after they are back. The formula then
+/// has its turn once more, and what it said about the value in its way is not true any more.
+#[test]
+fn a_value_in_the_way_leaves_nothing_behind() {
+    let mut s = file(OPEN, true);
+    put(&mut s, "D1", "8");
+    put(&mut s, "D2", "9");
+    let file = Package::read_all(&saved(&s));
+    let array = "<c r=\"D1\"><f t=\"array\" ref=\"D1:D2\">F2:F3</f><v>8</v></c>";
+    let file = file.replace(SALES, "<c r=\"D1\"><v>8</v></c>", array);
+    let mut s = open(&file.bytes());
+    for round in 0..2 {
+        put(&mut s, "F3", "50");
+        assert_eq!(column(&s, "F", 1..=4), ["#SPILL!", "", "50", ""], "{round}");
+        assert_eq!([shown(&s, "D2"), shown(&s, "K1")], ["50", "51"], "{round}");
+        put(&mut s, "F3", "");
+        // The last one only reads what is there, and so does a formula in no cell.
+        for input in ["1", "2"] {
+            assert_eq!(value(&s, "F1"), CellValue::Empty, "{round}");
+            assert_eq!(column(&s, "F", 2..=4), ["8", "9", ""], "{round}");
+            assert_eq!(column(&s, "D", 1..=2), ["8", "9"], "{round}");
+            // The sum said that there was an error, and that is no result to go back to.
+            assert_eq!([shown(&s, "J1"), shown(&s, "K1")], [UNKNOWN, "10"]);
+            let work_out =
+                |text: &str| evaluate_formula_str(s.workbook(), 0, 9, 9, text, &Default::default());
+            assert_eq!(work_out("F1+1"), CellValue::Error(CellError::Unknown));
+            assert_eq!(work_out("F3+1"), CellValue::Number(10.));
+            put(&mut s, "Z9", input);
+        }
+        s = again(&s);
+    }
+    // The result of our own fills them all.
+    put(&mut s, "A1", "1");
+    assert_eq!(column(&s, "F", 1..=3), ["7", "8", "9"]);
+    assert_eq!([shown(&s, "J1"), shown(&s, "K1")], ["24", "10"]);
+}
+
 /// Without any time nothing is worked out, and nothing is lost.
 #[test]
 fn a_calculation_without_time_keeps_them_too() {

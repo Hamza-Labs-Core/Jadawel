@@ -980,9 +980,16 @@ fn recalculate_once(
                         ctx.begin();
                         let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
                         let expr = placed.as_ref().unwrap_or(expr);
+                        let mut is_new = false;
                         let val = if spills.holds(coord) {
+                            let own = |wb: &Workbook| {
+                                let cell = wb.sheets.get(coord.0)?.get_cell(coord.1, coord.2);
+                                cell.map(|cell| cell.value.clone())
+                            };
+                            let before = own(wb);
                             let val = ctx.eval_spill(wb, coord, expr, spills);
                             any_ordinary_changed |= spills.touched;
+                            is_new = before != own(wb);
                             val
                         } else {
                             ctx.eval_cell(wb, coord, expr)
@@ -993,7 +1000,10 @@ fn recalculate_once(
                         ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
+                        // Then its older result is in the cell already, or why that has no place.
+                        // What was there before this calculation can be older than that.
                         let keeps = (hit_limit || used_unsupported) && spills.keeps(coord);
+                        any_ordinary_changed |= keeps && is_new;
                         // One that is blocked says so, and that is known.
                         let says_so = keeps && !spills.lacks_first(wb, coord);
                         if let Some(cell) = wb
@@ -1003,7 +1013,7 @@ fn recalculate_once(
                         {
                             let original = original_values
                                 .get(&coord)
-                                .filter(|original| original.stays(ctx.ran_out()));
+                                .filter(|original| !keeps && original.stays(ctx.ran_out()));
                             let is_unknown = used_unsupported && original.is_none() && !says_so;
                             any_ordinary_changed |= ctx.mark_unknown(coord, is_unknown);
                             if hit_limit {
